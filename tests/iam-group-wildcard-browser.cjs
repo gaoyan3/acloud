@@ -111,6 +111,7 @@ const {chromium}=require(process.env.PLAYWRIGHT_MODULE||'playwright-core');
     const location=page.url();
     await open();
     await pickMode('指定项目（可多选）','账号：Peer owner fixture');
+    await drawer.getByText(/可选当前账号和系统级中允许在所选项目使用的角色/).waitFor();
     const picker=drawer.getByTestId('group-grant-projects');
     await picker.click();
     let options=awaitOptions('projects');

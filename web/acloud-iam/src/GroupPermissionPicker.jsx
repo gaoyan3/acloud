@@ -3,6 +3,7 @@ import {Alert,Button,Drawer,Input,Select,Table} from '@arco-design/web-react';
 import {IconClose,IconRefresh,IconSearch} from '@arco-design/web-react/icon';
 import '@arco-design/web-react/es/Drawer/style/css.js';
 import {api,errorText} from './api.mjs';
+import {groupGrantCanSubmit,groupGrantHint} from './group-grant-state.mjs';
 import {IAM_LIST_PAGE_SIZE,IamListPager,IamListText} from './IamList.jsx';
 import './GroupMemberDrawer.css';
 import {RemoteOptions,roleOwnerLabel} from './GrantScopeForm.jsx';
@@ -24,6 +25,7 @@ export function GroupPermissionPicker({group,scope,scopeName,account,activeRole,
   const current=state?.key===key?state:null;
   const data=current?.data;
   const changed=selected&&data&&selected.revision!==data.revision;
+  const canSubmit=groupGrantCanSubmit({pending,target,selected,data});
   useEffect(()=>{
     const timer=setTimeout(()=>search(text),250);
     return()=>clearTimeout(timer);
@@ -44,7 +46,7 @@ export function GroupPermissionPicker({group,scope,scopeName,account,activeRole,
     setSelected(null);setError('');setTrail([null]);retry(n=>n+1);
   }
   async function save(){
-    if(pending||!target||!selected||changed)return;
+    if(!canSubmit)return;
     setPending(true);setError('');
     try{
       const binding={subject_kind:'group',subject:group.id,role:selected.id};
@@ -59,7 +61,7 @@ export function GroupPermissionPicker({group,scope,scopeName,account,activeRole,
     className="iam-group-member-drawer" placement="right" width="min(920px, 100vw)" maskClosable={false}
     closable={!pending} escToExit={!pending} focusLock autoFocus onCancel={()=>{if(!pending)close();}}
     footer={<><Button disabled={pending} onClick={close}>取消</Button>
-      <Button type="primary" loading={pending} disabled={!selected||Boolean(changed)} onClick={save}>确认授权</Button></>}>
+      <Button type="primary" loading={pending} disabled={!canSubmit} onClick={save}>确认授权</Button></>}>
     <div className="iam-group-picker-heading"><div><strong>授权给用户组</strong><p>{group.name} · {scopeName}</p></div>
       <Button type="outline" disabled={pending} icon={<IconRefresh/>} aria-label="刷新可授予角色" onClick={reset}/></div>
     {accountGroup&&<div className="scope-actions">
@@ -79,17 +81,14 @@ export function GroupPermissionPicker({group,scope,scopeName,account,activeRole,
         }} multiple format={item=>item.name+(item.slug?' · '+item.slug:'')} disabled={pending} placeholder="搜索并选择项目"/>
       </div>
     </div>}
-    <p className="scope-ownership-hint">{accountGroup?(mode==='account'?'覆盖此账号的账号级资源及项目，具体权限由 IAM Policy 判定。'
-        :mode==='projects'?'只在所选项目生效，不包含账号级操作。仅显示所有所选项目都可授予且尚未直接绑定的角色。'
-        :'先选择角色的生效范围。角色归属单独显示。')
-      :'角色仅在当前项目生效，具体权限由 IAM Policy 判定。'}</p>
+    <p className="scope-ownership-hint">{groupGrantHint(accountGroup,mode)}</p>
     {(error||current?.error||changed)&&<Alert type="error" content={error||current?.error||'数据已更新，请刷新后重新选择。'}/>}
     {target&&<div className="iam-group-picker-grid">
       <section className="iam-group-picker-candidates" aria-label="可授予角色">
         <Input prefix={<IconSearch/>} allowClear aria-label="搜索可授予角色" placeholder="搜索角色名称或 ID"
           value={text} onChange={setText} onPressEnter={()=>search(text)} disabled={pending}/>
         <Table size="small" tableLayoutFixed pagination={false} rowKey="id" border={false} data={data?.items??[]} loading={!current}
-          noDataElement={data?(query?'没有匹配的可授予角色，请换个关键词。':'没有可授予的角色。'):undefined}
+          noDataElement={current?.error?'无法加载角色选项，请刷新重试。':data?(query?'没有匹配的可授予角色，请换个关键词。':'没有可授予的角色。'):undefined}
           rowSelection={{type:'radio',selectedRowKeys:selected?[selected.id]:[],
             checkboxProps:()=>({disabled:pending||Boolean(changed)}),
             onChange:keys=>{const row=data?.items.find(r=>r.id===keys[0]);if(row)setSelected({...row,revision:data.revision});}}}
