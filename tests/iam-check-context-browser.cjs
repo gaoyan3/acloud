@@ -51,16 +51,17 @@ const resource='arn:jaco:docs:::bucket/browser-check';
       const reply=await new Promise(resolve=>{sendReply.push(resolve);});
       await route.fulfill(reply).catch(()=>{}); // A fixed client can abort.
     });
-    const begin=async()=>{
+    const begin=async(actions)=>{
       const i=earlier.length;
       const received=page.waitForRequest(req=>new URL(req.url()).pathname==='/api/scoped/check');
+      if(actions)await page.locator('input[name=action]').fill(actions);
       await page.locator('textarea[name=resources]').fill(resource);
       await page.getByRole('button',{name:'运行鉴权验证'}).click();
       await received;
       assert.deepEqual(earlier[i].resources,[resource]);
       return i;
     };
-    const result=(decision)=>({status:200,json:{checks:[{resource,decision,scope:project.id}]}});
+    const result=(decision,scope=project.id)=>({status:200,json:{checks:[{resource,decision,scope}]}});
     const navigate=async(projectQuery,role='')=>{
       const entered=page.waitForResponse(res=>new URL(res.url()).pathname==='/api/scoped/workspace-context'&&
         res.request().postDataJSON().role===(role||null)&&res.request().postDataJSON().scope===project.id);
@@ -75,9 +76,18 @@ const resource='arn:jaco:docs:::bucket/browser-check';
     await page.goto(origin+'/iam/checks?account=default&project=&role=');
     const first=await begin();
     await navigate('default');
-    const second=await begin();
+    const second=await begin('docs:Put');
+    await page.locator('input[name=action]').fill('docs:Get');
     sendReply[second](result('explicit_deny'));
     await panel.getByText('明确拒绝',{exact:true}).waitFor();
+    await panel.getByText('命中拒绝规则；拒绝优先于允许。',{exact:true}).waitFor();
+    assert.equal(await panel.getByText('docs:Put',{exact:true}).count(),1,'show the submitted action, not current form text');
+    assert.equal(await panel.getByText('全部角色',{exact:true}).count(),1);
+    await page.setViewportSize({width:390,height:844});
+    const tag=panel.getByRole('row').last().getByText('明确拒绝',{exact:true});
+    assert.equal(await tag.evaluate(el=>el.getBoundingClientRect().right<=
+      el.closest('.scope-table').getBoundingClientRect().right),true,'the verdict must fit on mobile');
+    await page.setViewportSize({width:1280,height:720});
     sendReply[first](result('allow'));
     // With the fixed client, fulfillment fails after its fetch is canceled.
     // Give a non-canceling client enough time to process the released response.
@@ -91,6 +101,7 @@ const resource='arn:jaco:docs:::bucket/browser-check';
     assert.deepEqual(earlier[fourth].active_role,{account:account.id,role:roleId});
     sendReply[fourth](result('allow'));
     await panel.getByText('允许',{exact:true}).waitFor();
+    assert.equal(await panel.getByText('账号管理员',{exact:true}).count(),1);
     sendReply[third]({status:503,json:{error:'旧工作区测试错误'}});
     await page.waitForTimeout(250);
     assert.equal(await page.getByText('旧工作区测试错误',{exact:true}).count(),0,'previous role must not display an error');
@@ -100,8 +111,10 @@ const resource='arn:jaco:docs:::bucket/browser-check';
     await page.getByText('当前鉴权请求暂不可用',{exact:true}).waitFor();
     assert.equal(await panel.count(),0);
     const retry=await begin();
-    sendReply[retry](result('implicit_deny'));
+    sendReply[retry](result('implicit_deny',null));
     await panel.getByText('隐式拒绝',{exact:true}).waitFor();
+    await panel.getByText('未得到允许判定。不区分资源不可见与不存在。',{exact:true}).waitFor();
+    assert.equal(await panel.getByText(project.id,{exact:true}).count(),0,'do not infer ownership of an undisclosed resource');
     assert.equal(await page.getByText('当前鉴权请求暂不可用',{exact:true}).count(),0);
     console.log('Prior workspace/role responses are discarded; the latest failure remains visible and can be retried.');
   }finally{

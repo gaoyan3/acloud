@@ -71,7 +71,15 @@ function Glyph({name,size=18}){
   return <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.65" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d={glyphs[name]}/></svg>;
 }
 const label={system:'系统级',account:'账号级',project:'项目级'};
-const decisionLabel={allow:'允许',implicit_deny:'隐式拒绝',explicit_deny:'明确拒绝',indeterminate:'无法判定'};
+const checkDecisions={
+  allow:{label:'允许',color:'green',note:'此操作对该资源通过鉴权。'},
+  implicit_deny:{label:'隐式拒绝',color:'red',note:'未得到允许判定。不区分资源不可见与不存在。'},
+  explicit_deny:{label:'明确拒绝',color:'red',note:'命中拒绝规则；拒绝优先于允许。'},
+  indeterminate:{label:'无法判定',color:'orange',note:'验证未得到确定结果，请重试。'},
+};
+function checkDecision(value){
+  return Object.hasOwn(checkDecisions,value)?checkDecisions[value]:checkDecisions.indeterminate;
+}
 const policyExample='{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"docs:Get","Resource":"*"}]}';
 function productOrigin(raw) {
   try {
@@ -471,9 +479,14 @@ export function ScopedConsole({session,logout}) {
     const body={action:f.action,resources:f.resources.split(/\r?\n/).map(s=>s.trim()).filter(Boolean)};
     if(f.user)body.user=f.user;
     if(activeRole)body.active_role=activeRole;
+    const requestContext={
+      action:body.action,
+      subject:body.user||identity.user.username||identity.user.id,
+      role:activeRole?(pickedRole?.name??activeRole.role):'全部角色',
+    };
     try{
       const outcome=await api('/scoped/check',{method:'POST',body:JSON.stringify(body),signal:request.signal});
-      if(!request.signal.aborted)setResult(outcome);
+      if(!request.signal.aborted)setResult({checks:outcome.checks,context:requestContext});
     }catch(e){
       if(!request.signal.aborted)setError(errorText(e));
     }finally{
@@ -690,13 +703,26 @@ export function ScopedConsole({session,logout}) {
               <div className="scope-form-footer"><Button type="primary" htmlType="submit" loading={checking} icon={<Glyph name="checks" size={16}/>}>运行鉴权验证</Button></div>
             </Form>
           </Card>
-          {result&&<section className="scope-section" data-testid="check-results">
+          {result&&<section className="scope-section scope-check-results" data-testid="check-results">
             <div className="scope-panel-title"><h2>鉴权结果</h2><span className="scope-count">{result.checks.length} 条结果</span></div>
-            <Table titles={['资源','实际归属','结论']} rows={result.checks.map(c=>[
-              <code>{c.resource}</code>,c.scope?<code>{c.scope}</code>:null,
-              <Tag className={'scope-result '+c.decision} color={c.decision==='allow'?'green':c.decision==='indeterminate'?'orange':'red'}
-                icon={<Glyph name={c.decision==='allow'?'check':'refuse'} size={14}/>}>{decisionLabel[c.decision]||c.decision}</Tag>
-            ])}/>
+            <dl className="scope-check-context" aria-label="本次验证参数">
+              <div><dt>操作</dt><dd><code>{result.context.action}</code></dd></div>
+              <div><dt>验证用户</dt><dd>{result.context.subject}</dd></div>
+              <div><dt>角色</dt><dd>{result.context.role}</dd></div>
+            </dl>
+            <Table titles={['资源','实际归属','结论']} rows={result.checks.map(c=>{
+              const verdict=checkDecision(c.decision);
+              return [
+                <code>{c.resource}</code>,c.scope?<code>{c.scope}</code>:null,
+                <Tag className={'scope-result '+c.decision} color={verdict.color}
+                  icon={<Glyph name={verdict.color==='green'?'check':'refuse'} size={14}/>}>{verdict.label}</Tag>
+              ];
+            })}/>
+            <dl className="scope-check-notes" aria-label="判定说明">
+              {[...new Set(result.checks.map(c=>checkDecision(c.decision)))].map(verdict=>
+                <div key={verdict.label}><dt>{verdict.label}：</dt><dd>{verdict.note}</dd></div>
+              )}
+            </dl>
           </section>}
         </>}
       </>}
