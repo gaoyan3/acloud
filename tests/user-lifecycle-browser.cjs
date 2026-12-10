@@ -394,6 +394,7 @@ const missing='arn:jaco:docs:::bucket/workflow/unregistered';
     assert.equal(new Set(syntaxColors).size,3);
     await permissions.screenshot({path:path.join(out,'IAM-用户组权限-策略JSON.png'),animations:'disabled'});
     await preview.getByRole('tab',{name:'权限摘要'}).click();
+    assert.equal(await preview.getByText(/^原始 JSON/).count(),0);
     await preview.getByRole('table',{name:'策略规则'}).waitFor();
     await permissions.screenshot({path:path.join(out,'IAM-用户组权限-权限摘要.png'),animations:'disabled'});
     await permissions.getByRole('button',{name:'收起策略 监控文档只读'}).click();

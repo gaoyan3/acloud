@@ -22,7 +22,7 @@ function PolicyPreview({workspace,policy,refresh}){
         <PolicyJson source={json}/>
       </div>:<p>没有可查看的策略文档。</p>}
     </Tabs.TabPane>
-    <Tabs.TabPane key="summary" title="权限摘要"><PolicyRules document={item.document}/></Tabs.TabPane>
+    <Tabs.TabPane key="summary" title="权限摘要"><PolicyRules document={item.document} showRaw={false}/></Tabs.TabPane>
   </Tabs>;
 }
 
