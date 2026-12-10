@@ -39,6 +39,20 @@ const {chromium}=require(process.env.PLAYWRIGHT_MODULE||'playwright-core');
     const open=()=>panel.getByRole('button',{name:'添加权限',exact:true}).click();
     async function save(){const p=changeResponse();await drawer.getByRole('button',{name:'确认授权',exact:true}).click();const r=await p;assert.equal(r.status(),201,await r.text());return r.request().postDataJSON().change;}
     await page.goto(origin+'/iam/groups?account=default&project=&role=');
+    const person=page.getByTestId('person-menu');
+    await person.waitFor();
+    const avatarBox=await person.boundingBox();
+    assert.ok(avatarBox.width>=32&&avatarBox.width<=40,JSON.stringify(avatarBox));
+    assert.equal((await person.textContent()).trim(),'');
+    await person.focus();
+    await page.keyboard.press('Enter');
+    const personal=page.getByTestId('person-accounts');
+    await personal.getByTestId('person-profile').getByText('admin',{exact:true}).waitFor();
+    await personal.getByTestId('current-account').getByText('default',{exact:true}).waitFor();
+    await personal.getByRole('button',{name:'退出登录',exact:true}).waitFor();
+    await page.keyboard.press('Escape');
+    await personal.waitFor({state:'hidden'});
+
     await page.getByLabel('添加权限 Wildcard drawer group',{exact:true}).click();
     await drawer.getByTestId('group-permission-scope').waitFor();
     await drawer.getByRole('button',{name:'取消',exact:true}).click();

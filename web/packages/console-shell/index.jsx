@@ -171,16 +171,13 @@ function Person({user,account,accounts,loadAccounts,onAccount,logout,workspacePe
   const back=()=>{returnFocus.current=true;setPicking(false);};
   const choose=id=>{setPicking(false);close(true);if(!workspacePending&&id!==account?.id)onAccount?.(id);};
   return <details className="ac-disclosure ac-person" ref={menu} onToggle={e=>{if(!e.currentTarget.open)setPicking(false);}}>
-    <summary ref={trigger} data-testid="person-menu" aria-label={'个人菜单：'+legal}>
-      <span aria-hidden="true" className="ac-avatar">{Array.from(legal.trim())[0]||'人'}</span>
-      <span className="ac-person-label"><span className="ac-name" title={legal}>{legal}</span>
-        {account&&<span className="ac-person-account" title={account.name}>{account.name}</span>}</span>
-      <span className="ac-person-caret"><Mark name="down" size={14}/></span>
+    <summary ref={trigger} data-testid="person-menu" aria-label={'个人菜单：'+legal} title={account?.name?legal+' · '+account.name:legal}>
+      <span className="ac-avatar" aria-hidden="true"><Mark name="account" size={15}/></span>
     </summary>
     <div className="ac-popup ac-person-popup" data-testid="person-accounts">
       {picking?(loadAccounts?<RemoteAccountMenu account={account} load={loadAccounts} onBack={back} onChoose={choose}/>
         :<AccountPicker account={account} accounts={accounts} onBack={back} onChoose={choose}/>):<>
-        <div className="ac-profile"><strong>{legal}</strong><span>个人用户名 · {user?.username??user?.id}</span></div>
+        <div className="ac-profile" data-testid="person-profile"><strong>{legal}</strong><span>个人用户名 · {user?.username??user?.id}</span></div>
         {onAccount&&<>
           <div className="ac-current" data-testid="current-account"><span>当前账号</span><strong>{account?.name??'未选择账号'}</strong></div>
           {(loadAccounts||accounts.length>0)?<button ref={switchButton} type="button" data-testid="open-account-picker" disabled={workspacePending} onClick={()=>setPicking(true)}>

@@ -95,8 +95,8 @@ const deny='{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Action":"docs
     await page.waitForURL(u=>urlScope(u)===scopes.net);
     await pick(page,'project-switch','全部项目');
     await mut({kind:'project',account:scopes.two,id:'monitoring',name:'客户监控'});
-    await page.getByTestId('person-menu').getByText('高岩',{exact:true}).waitFor();
     await page.getByTestId('person-menu').click();
+    await page.getByTestId('person-profile').getByText('高岩',{exact:true}).waitFor();
     await page.getByTestId('current-account').getByText('研发中心',{exact:true}).waitFor();
     assert.equal(await page.getByTestId('account-choice-'+scopes.one).count(),0);
     await page.getByTestId('open-account-picker').click();

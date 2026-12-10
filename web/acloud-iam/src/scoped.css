@@ -31,8 +31,6 @@
 .scope-sidebar a.active{background:var(--sc-blue-soft);color:var(--sc-blue-ink);font-weight:730}
 .scope-sidebar a.active svg{color:var(--sc-blue)}
 .scope-sidebar a.active::before{position:absolute;content:"";left:0;top:11px;bottom:11px;width:3px;background:var(--sc-blue);border-radius:3px}
-/* Account names may change length without shifting the adjacent selectors. */
-.scope-app > .ac-console-header .ac-person-label{width:clamp(6rem,10vw,8.5rem)}
 .scope-switch-state [role=status]{color:var(--sc-muted);padding:12px 0}
 .scope-switch-state [role=alert] .arco-btn{margin-top:12px}
 .scope-main{min-width:0}
