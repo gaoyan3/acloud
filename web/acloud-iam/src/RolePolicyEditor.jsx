@@ -18,6 +18,13 @@ export function RolePolicySelect({scope,activeRole,selected,pick,busy,label='关
 const previewChange=(change,revision,activeRole)=>api('/scoped/role-policy-preview',{
   method:'POST',body:JSON.stringify({expected_revision:revision,change,...(activeRole?{active_role:activeRole}:{})})
 });
+function PolicyPreviewList({items,label}){
+  if(!items.length)return null;
+  return <div><h4>{label}</h4><ul aria-label={label}>{items.map(item=>
+    <li key={item.id} style={{overflowWrap:'anywhere'}}>
+      <span>{item.name}</span><br/><small>{item.arn||item.id}</small>
+    </li>)}</ul></div>;
+}
 export function RoleQuickAction({kind,role,revision,activeRole,submit,close,deleted}){
   const [selected,setSelected]=useState([]);
   const [review,setReview]=useState(null);
@@ -58,7 +65,7 @@ export function RoleQuickAction({kind,role,revision,activeRole,submit,close,dele
     <p><strong>{role.name}</strong></p>
     <p className="scope-ownership-hint" style={{overflowWrap:'anywhere'}}>{role.arn}</p>
     {deleting?<p>请先撤销授予用户或用户组的角色，并解除关联的策略。删除角色不会删除策略本身。</p>:
-      review?<><h4>将关联以下策略</h4><ul>{review.data.attach.map(item=><li key={item.id}>{item.name}</li>)}</ul>
+      review?<><PolicyPreviewList label="将关联以下策略" items={review.data.attach}/>
         <p>变更会影响已获授这个角色的用户和用户组。</p>
         <Button type="text" size="mini" disabled={busy} onClick={()=>setReview(null)}>返回修改</Button></>:
         <RolePolicySelect key={attempt} scope={role.owner} activeRole={activeRole} excludeRole={role.id}
@@ -128,9 +135,8 @@ function Editor({workspace,role,onChange,refresh,close,showOwner}){
       onOk={publish} confirmLoading={busy} okText="确认变更" cancelText="取消">
       <p><strong>{preview.review.role.name}</strong></p>
       <p className="scope-ownership-hint" style={{overflowWrap:"anywhere"}}>{preview.review.role.arn||preview.review.role.scope}</p>
-      {[[preview.review.attach,'新增关联'],[preview.review.detach,'解除关联']].map(([items,label])=>items.length>0&&
-        <div key={label}><h4>{label}</h4><ul>{items.map(item=>
-          <li key={item.id} style={{overflowWrap:"anywhere"}}>{item.name} <small>{item.arn||item.id}</small></li>)}</ul></div>)}
+      <PolicyPreviewList label="新增关联" items={preview.review.attach}/>
+      <PolicyPreviewList label="解除关联" items={preview.review.detach}/>
       <p>变更可能影响直接获授此角色的用户，以及通过用户组继承此角色的用户。其他策略关联不变。</p>
     </Modal>}
     {error&&<Alert type="error" content={error}/>}
