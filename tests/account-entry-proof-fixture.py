@@ -1,0 +1,190 @@
+"""Differential guard for Account Management entry, row and field permissions."""
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+import hashlib
+import json
+import statistics
+import time
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
+
+ROUTE = "/api/account/"
+TENANTS = [(f"a/entry-proof-{i:02}",str(779600000000+i)) for i in range(36)]
+A, B = TENANTS[0][0], TENANTS[1][0]
+OWNER = "arn:acloud:iam:::user/gaoyan"
+
+
+from console_split_fixture import add_identity_fixture
+
+def seed(cur):
+    def rule(action, resource="*", effect="Allow"):
+        return {"Effect":effect,"Action":action,"Resource":resource}
+
+    def role(scope,code,rules):
+        id=scope+"/"+code
+        cur.execute("INSERT INTO scoped_role VALUES (%s,%s,%s,FALSE)", (id,scope,code))
+        cur.execute("INSERT INTO scoped_policy VALUES (%s,%s,%s,FALSE,%s)", (id,scope,code,
+          json.dumps({"Version":"2012-10-17","Statement":rules})))
+        cur.execute("INSERT INTO scoped_role_policy VALUES (%s,%s)", (id,id))
+        return id
+
+    def grant(user,scope,role):
+        cur.execute("INSERT INTO scoped_grant VALUES ('user',%s,%s,%s)", (user,role,scope))
+
+    def member(user,scope):
+        cur.execute("INSERT INTO scoped_member VALUES (%s,%s,FALSE)", (user,scope))
+
+    names=["split","mixed","project","system","first","last","none"]
+    for code in names:
+        id="entry-"+code
+        add_identity_fixture(cur,id,id)
+        cur.execute("INSERT INTO scoped_user_login VALUES (%s,%s)", (id,id))
+        grant(id,"system","system/personal-self-service")
+    for i,(account,number) in enumerate(TENANTS):
+        project=account+"/default"
+        cur.execute("INSERT INTO scoped_scope VALUES (%s,'system','account',%s,%s),(%s,%s,'project','default','Default project')",
+                    (account,account.rsplit("/",1)[1],f"Entry proof {i:02}",project,account))
+        cur.execute("INSERT INTO scoped_workspace_number VALUES (%s,%s),(%s,%s)", (number,account,number+"1000",project))
+        member("gaoyan",account)
+        cur.execute("INSERT INTO scoped_account_owner VALUES (%s,'gaoyan')", (account,))
+        for subject in ("entry-first","entry-last","entry-none"):
+            member(subject,account)
+        reader=role(account,"reader",[rule("iam:GetAccount")])
+        for subject in ("entry-first","entry-last","entry-none"):
+            grant(subject,account,reader)
+        if i in (0,35):
+            both=role(account,"full",[rule(["iam:GetAccount","iam:ViewAccountConsole"])])
+            grant("entry-first" if i==0 else "entry-last",account,both)
+        if i<=2:
+            member("entry-mixed",account)
+        if i==1:
+            grant("entry-mixed",account,reader)
+        if i==2:
+            grant("entry-mixed",account,role(account,"mixed-console-only",[rule("iam:ViewAccountConsole")]))
+        if i==0:
+            member("entry-split",account)
+            grant("entry-split",account,reader)
+            member("entry-project",project)
+            grant("entry-project",project,role(project,"project-admin",
+                [rule(["iam:GetProject","iam:GetAccount","iam:ViewAccountConsole","iam:ListWorkspace"])]))
+        if i==1:
+            member("entry-split",account)
+            grant("entry-split",account,role(account,"console-only",[
+                rule(["iam:ViewAccountConsole","iam:ListWorkspace","iam:GetUser"]),
+                rule("iam:GetUser",OWNER,"Deny"),
+            ]))
+    grant("entry-system","system",role("system","entry-proof-console",[
+        rule(["iam:ViewAccountConsole","iam:GetAccount"]),
+        rule("iam:GetAccount",f"arn:acloud:iam::{TENANTS[0][1]}:account/{TENANTS[0][1]}","Deny"),
+    ]))
+
+
+def verify(backend,account_backend,password,log):
+    def call(path,args=None,expected=200,cookie=None):
+        headers={"Content-Type":"application/json"}
+        if cookie:
+            headers["Cookie"]=cookie
+        product=path.startswith(ROUTE)
+        if product and args is not None:
+            headers["X-ACloud-Intent"]="account-admin"
+        data=None if args is None else json.dumps(args).encode()
+        try:
+            with urlopen(Request((account_backend if product else backend)+path,data=data,headers=headers),timeout=12) as res:
+                assert res.status==expected,(path,res.status,expected)
+                return json.load(res),res.headers.get("Set-Cookie")
+        except HTTPError as exc:
+            body=exc.read()
+            assert exc.code==expected,(path,args,exc.code,expected,body)
+            return json.loads(body or b"null"),None
+
+    def login(who):
+        return call("/api/login",{"username":who,"password":password})[1].split(";",1)[0]
+
+    summary,accounts,detail,owners=[ROUTE+part for part in
+        ("summary","accounts-page","details-page","owner-options-page")]
+    q={"limit":15,"query":"entry-proof"}
+    cookies={name:login("entry-"+name) for name in ("split","project","system","first","last","none")}
+    split,project,system=[cookies[name] for name in ("split","project","system")]
+    def decisions(offset,user):
+        with log.open() as stream:
+            stream.seek(offset)
+            events=[json.loads(line) for line in stream if line.startswith("{") and line.rstrip().endswith("}")]
+        return [e for e in events if e.get("event")=="policy_decision" and e.get("username")==user]
+
+    # Capture the actual policy action/target shape; a GetAccount rejection
+    # for B must not be rescued by evaluating B's otherwise granted console action.
+    time.sleep(.15)
+    offset=log.stat().st_size
+    call(summary,None,403,split)
+    time.sleep(.15)
+    trace=decisions(offset,"entry-split")
+    def arn(i):
+        number=TENANTS[i][1]
+        return f"arn:acloud:iam::{number}:account/{number}"
+    assert [(e["action"].lower(),e["resource"],e["resource_type"]) for e in trace]==[
+        ("iam:getaccount",arn(0),"account"),
+        ("iam:viewaccountconsole",arn(0),"iam-target"),
+        ("iam:getaccount",arn(1),"account"),
+    ], trace
+    call(accounts,q,403,split)
+    call(summary,None,403,project)
+    call(accounts,q,403,project)
+    # Account 0 has no attachments. B read-only and C console-only are in
+    # the same growing batch; its verdict must not combine them.
+    mixed=login("entry-mixed")
+    call(summary,None,403,mixed)
+    call(accounts,q,403,mixed)
+    editor=login("gaoyan")
+    revision=call(summary,cookie=editor)[0]["revision"]
+    role=B+"/reader"
+    change={"kind":"grant","scope":B,"role":role,"subject_kind":"user","subject":"entry-split"}
+    call("/api/scoped/changes",{"expected_revision":revision,"change":change},201,editor)
+    admitted=call(summary,cookie=split)[0]
+    assert admitted["authenticated"]
+    rows=call(accounts,q,cookie=split)[0]["accounts"]
+    assert [(row["id"],row["owner"]) for row in rows]==[(B,None)]
+    hidden=call(accounts,q|{"query":"entry-proof-00"},cookie=split)[0]
+    assert hidden["accounts"]==[]
+    call(detail,{"account":A,"tab":"projects","limit":15},403,split)
+    assert call(detail,{"account":B,"tab":"projects","limit":15},cookie=split)[0]["account"]["id"]==B
+    call(owners,q,403,split)
+    assert call(summary,cookie=system)[0]["authenticated"]
+    assert call(accounts,q|{"query":"entry-proof-00"},cookie=system)[0]["accounts"]==[]
+    assert len(call(accounts,q|{"query":"entry-proof-01"},cookie=system)[0]["accounts"])==1
+    call(detail,{"account":A,"tab":"projects","limit":15},403,system)
+    call(owners,q,403,system)
+    call("/api/scoped/changes",{"expected_revision":admitted["revision"],"change":change|{"kind":"revoke"}},201,editor)
+    call(summary,None,403,split)
+    call(accounts,q,403,split)
+    print("Account entry: split proof denied, matching account allowed, exact row/detail/owner isolation, "
+          "system shortcut stays distinct, project-only denied, revoke takes effect in the same session.",flush=True)
+
+    for name,expected in [("system",200),("first",200),("last",200),("none",403)]:
+        cookie=cookies[name]
+        for path,args in [(summary,None),(accounts,q)]:
+            reference=call(path,args,expected,cookie)[0]
+            if expected==200 and args and name!="system":
+                assert [r["id"] for r in reference["accounts"]]==[TENANTS[0 if name=="first" else -1][0]]
+            time.sleep(.12)
+            offset=log.stat().st_size
+            def once(_):
+                start=time.perf_counter()
+                assert call(path,args,expected,cookie)[0]==reference
+                return (time.perf_counter()-start)*1000
+            latency=[once(i) for i in range(8)]
+            time.sleep(.12)
+            rows=decisions(offset,"entry-"+name)
+            counts=Counter(e["action"].lower() for e in rows)
+            trips=len({e["policy_request_id"] for e in rows})
+            assert trips and trips%8==0 and all(v%8==0 for v in counts.values()),(name,path,counts,trips)
+            with ThreadPoolExecutor(max_workers=16) as pool:
+                burst=sorted(pool.map(once,range(128)))
+            digest=hashlib.sha256(json.dumps(reference,sort_keys=True,separators=(",",":")).encode()).hexdigest()
+            print(f"Account entry {name} {path.rsplit('/',1)[1]}: {expected}, {trips//8} RPCs, "
+                  f"checks {dict((k,v//8) for k,v in sorted(counts.items()))}, P50 {statistics.median(latency):.2f} ms, "
+                  f"concurrent P95 {burst[121]:.2f} ms, 136/136 exact, SHA256 {digest}",flush=True)
+
+    def outage(expected):
+        for path,args in [(summary,None),(accounts,q)]:
+            call(path,args,expected,cookies["last"])
+    return outage

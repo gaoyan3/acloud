@@ -1,0 +1,32 @@
+--- a/src/iam_http.rs
++++ b/src/iam_http.rs
+@@ -435,6 +435,13 @@
+         Err(_) => error(StatusCode::SERVICE_UNAVAILABLE, "reload worker failed"),
+     }
+ }
++#[cfg(target_os = "linux")]
++fn label_publisher() {
++    unsafe extern "C" { fn prctl(option: std::ffi::c_int, ...)->std::ffi::c_int; }
++    let _ = unsafe { prctl(15, c"iam-publisher".as_ptr(), 0usize, 0usize, 0usize) };
++}
++#[cfg(not(target_os = "linux"))]
++fn label_publisher() {}
+ async fn update(State(s): State<Arc<StateData>>, req: HttpRequest) -> Response {
+     if !s.admin.as_ref().is_some_and(|t| authentic(req.headers(),t)) {
+         return error(StatusCode::UNAUTHORIZED,"admin credential required");
+@@ -445,6 +452,7 @@
+     };
+     let q:Update=match serde_json::from_slice(&bytes){Ok(v)=>v,Err(_)=>return error(StatusCode::BAD_REQUEST,"invalid update request")};
+     match tokio::task::spawn_blocking(move || {
++        label_publisher();
+         let Ok(mut store)=s.db.as_ref().unwrap().lock() else {return error(StatusCode::SERVICE_UNAVAILABLE,"publisher unavailable");};
+         let head=s.snapshot.load_full();
+         match store.apply(&head,q) {
+@@ -473,6 +481,7 @@
+         // Hold the same publisher lock through rebuilding and swapping.
+         // Thus a same-revision compaction cannot overwrite a newer update.
+         // Authorization never uses this lock.
++        label_publisher();
+         let Ok(mut store)=s.db.as_ref().unwrap().lock() else {return error(StatusCode::SERVICE_UNAVAILABLE,"publisher unavailable");};
+         let head=s.snapshot.load_full();
+         match store.compact(&head){

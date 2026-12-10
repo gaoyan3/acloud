@@ -1,0 +1,247 @@
+"""Opt-in Policy latency replay through the real IAM console on disposable data."""
+import argparse
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from http.client import HTTPConnection
+import importlib.util
+import json
+import math
+import os
+from pathlib import Path
+import platform
+import secrets
+import shutil
+import time
+
+ROOT = Path(__file__).resolve().parents[2]
+SPEC = importlib.util.spec_from_file_location("console_fixture", ROOT / "tests/four-service-console-local.py")
+console = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(console)
+fixture = console.fixture
+SCOPE = "a/default"
+ROLE = {"account": SCOPE, "role": SCOPE + "/account-admin"}
+ENDPOINT = "/api/scoped/workspace-members-page"
+DOCUMENTS = 5_015
+ATTACHED = 2_000
+READS_PER_SECOND = 36
+WRITE_INTERVAL = 2
+WARM_EPOCHS = 4
+TARGET = SCOPE + "/bench-5000"
+
+
+def policy_doc(statement):
+    return json.dumps({"Version": "2012-10-17", "Statement": [statement]}, separators=(",", ":"))
+
+
+def unrelated(i):
+    return policy_doc({"Effect": "Allow", "Action": "dns:ListZones",
+                       "Resource": f"arn:acloud:dns::*:zone/bench-{i}"})
+
+
+def identity_doc(i):
+    target = f"arn:acloud:iam::100000000000:user/bench-not-matching-{i}"
+    variants = {
+        0: {"Action": "iam:List*", "Effect": "Allow", "Resource": "*"},
+        1: {"Action": "iam:ListUsers", "Effect": "Allow", "NotResource": target},
+        2: {"Action": "iam:ListUsers", "Effect": "Deny", "Resource": target + "*",
+            "Condition": {"StringEquals": {"acloud:workspaceaccount": "100000000000"}}},
+    }
+    return policy_doc(variants.get(i % 20, {"Action": "iam:ListUsers", "Resource": target,
+                                           "Effect": "Deny" if i % 2 == 0 else "Allow"}))
+
+
+def seed(node, profile):
+    # All SQL values here come only from constants and counters, not from flags or live data.
+    for start in range(0, DOCUMENTS, 250):
+        rows = []
+        for i in range(start, min(DOCUMENTS, start + 250)):
+            doc = identity_doc(i) if i < ATTACHED else unrelated(i)
+            rows.append(f"('{SCOPE}/bench-{i}','{SCOPE}','Synthetic {i}',FALSE,'{doc}')")
+        node.root("INSERT INTO `acloud-iam`.scoped_policy (id,owner,name,reusable,doc) VALUES " + ",".join(rows))
+    if profile == "dense":
+        for start in range(0, ATTACHED, 250):
+            rows = [f"('{ROLE['role']}','{SCOPE}/bench-{i}')" for i in range(start, min(ATTACHED, start + 250))]
+            node.root("INSERT INTO `acloud-iam`.scoped_role_policy(role_id,policy_id) VALUES " + ",".join(rows))
+
+
+def until(deadline):
+    while (delay := deadline - time.monotonic()) > 0:
+        time.sleep(delay)
+
+
+def percentiles(sequence):
+    ordered = sorted(sequence)
+    if not ordered:
+        return {}
+    return {f"p{int(q * 100)}": round(ordered[math.ceil(len(ordered) * q) - 1] * 1000, 3)
+            for q in (.50, .95, .99)}
+
+
+@dataclass(frozen=True)
+class Sample:
+    phase: str
+    dispatch: float
+    sent: float
+    status: int
+    correct: bool
+    revision: int | None
+
+
+def measurement(samples):
+    return {
+        "requests": len(samples), "correct": sum(s.correct for s in samples),
+        "statuses": dict(sorted(Counter(s.status for s in samples).items())),
+        "from_schedule_ms": percentiles(s.dispatch + s.sent for s in samples),
+        "from_send_ms": percentiles(s.sent for s in samples),
+        "dispatch_ms": percentiles(s.dispatch for s in samples),
+    }
+
+
+def session(port, cookie):
+    connection = HTTPConnection("127.0.0.1", port, timeout=8)
+    headers = {"Content-Type": "application/json", "Cookie": cookie, "Origin": f"http://127.0.0.1:{port}"}
+
+    def send(path, payload):
+        connection.request("POST", path, body=json.dumps(payload), headers=headers)
+        response = connection.getresponse()
+        raw = response.read()
+        try:
+            body = json.loads(raw)
+        except ValueError:
+            body = None
+        return response.status, body if isinstance(body, dict) else {}
+
+    return connection, send
+
+
+def sample_run(port, password, changes, profile):
+    login = console.request(port, "/api/login", method="POST", payload={"username": "admin", "password": password})
+    if login[0] != 200 or "set-cookie" not in login[2]:
+        raise RuntimeError(f"synthetic admin login failed (HTTP {login[0]})")
+    cookie = login[2]["set-cookie"].split(";", 1)[0]
+    options = {"scope": SCOPE, "active_role": ROLE, "limit": 30}
+    first, _ = console.expect(console.request(port, ENDPOINT, method="POST", payload=options, cookie=cookie),
+                                   {200}, "synthetic baseline list")
+    initial, expected = first.get("revision"), first.get("items")
+    if type(initial) is not int or not isinstance(expected, list) or not any(
+        item.get("username") == "admin" and item.get("id", "").startswith("u_") for item in expected
+    ):
+        raise RuntimeError("initial list did not include the seeded ordinary administrator")
+
+    per_epoch = READS_PER_SECOND * WRITE_INTERVAL
+    epochs = changes + 2 * WARM_EPOCHS
+    start = time.monotonic() + 1.5
+
+    def reader(lane):
+        connection, send = session(port, cookie)
+        try:
+            if send(ENDPOINT, options)[0] != 200:
+                raise RuntimeError("could not warm the synthetic reader")
+            rows = []
+            for slot in range(lane, epochs * per_epoch, READS_PER_SECOND):
+                epoch = slot // per_epoch
+                phase = "before" if epoch < WARM_EPOCHS else "after" if epoch >= WARM_EPOCHS + changes else "updates"
+                due = start + slot / READS_PER_SECOND
+                until(due)
+                dispatch = time.monotonic()
+                status, body = send(ENDPOINT, options)
+                sent = time.monotonic() - dispatch
+                rev = body.get("revision")
+                minimum = initial + changes if phase == "after" else initial
+                maximum = initial if phase == "before" else initial + changes
+                correct = status == 200 and body.get("items") == expected and type(rev) is int and minimum <= rev <= maximum
+                rows.append(Sample(phase, dispatch - due, sent, status, correct, rev if type(rev) is int else None))
+            return rows
+        finally:
+            connection.close()
+
+    def writer():
+        connection, send = session(port, cookie)
+        try:
+            rows = []
+            for i in range(changes):
+                due = start + (WARM_EPOCHS + i) * WRITE_INTERVAL
+                until(due)
+                sent = time.monotonic()
+                status, body = send("/api/scoped/changes", {
+                    "expected_revision": initial + i, "active_role": ROLE,
+                    "change": {"kind": "edit_policy", "policy": TARGET, "name": "Synthetic edited",
+                               "description": "Synthetic unrelated policy", "document_json": unrelated(DOCUMENTS + i)},
+                })
+                elapsed = time.monotonic() - sent
+                result = body.get("revision")
+                rows.append((sent - due, elapsed, status, result))
+                if status != 201 or result != initial + i + 1:
+                    break
+            return rows
+        finally:
+            connection.close()
+
+    with ThreadPoolExecutor(max_workers=READS_PER_SECOND + 1) as pool:
+        readers = [pool.submit(reader, lane) for lane in range(READS_PER_SECOND)]
+        writes = pool.submit(writer)
+        rows = [sample for job in readers for sample in job.result()]
+        updates = writes.result()
+    final = initial + changes
+    expected_revisions = set(range(initial + 1, final + 1))
+    observed = {r.revision for r in rows if r.correct} & expected_revisions
+    # The existing list authorization path uses the requested exact revision,
+    # so a successful list at each new revision is our non-polling witness.
+    good = (len(rows) == epochs * per_epoch and all(r.correct for r in rows)
+            and len(updates) == changes and len(observed) == changes
+            and all(s == 201 and rev == initial + i + 1 for i, (_, _, s, rev) in enumerate(updates)))
+    return {
+        "profile": profile, "passed": good, "reads_per_second_offered": READS_PER_SECOND,
+        "policies_added": DOCUMENTS, "synthetic_role_attachments": ATTACHED if profile == "dense" else 0,
+        "updates_planned": changes, "updates_committed": sum(s == 201 for _, _, s, _ in updates),
+        "updates_observed_in_authorized_list": len(observed), "unobserved_revisions": sorted(expected_revisions - observed),
+        "write_dispatch_ms": percentiles(r[0] for r in updates), "write_latency_ms": percentiles(r[1] for r in updates),
+        "request_count": len(rows), "correct_responses": sum(r.correct for r in rows),
+        "window": {kind: measurement([x for x in rows if x.phase == kind])
+                   for kind in ("before", "updates", "after")},
+    }
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--bin-dir", type=Path, required=True)
+    parser.add_argument("--out", type=Path, required=True, help="new or empty directory for local evidence")
+    parser.add_argument("--mysql-image", help="run a disposable Docker MySQL image instead of local binaries")
+    parser.add_argument("--order", choices=("sparse-dense", "dense-sparse"), default="sparse-dense")
+    parser.add_argument("--writes", type=int, default=16, choices=range(2, 33), metavar="2–32")
+    args = parser.parse_args()
+    binaries, out = args.bin_dir.resolve(), args.out.resolve()
+    for name in ("acloud-iam-api", "acloud-iam-policy", "acloud-dns-server"):
+        if not os.access(binaries / name, os.X_OK):
+            parser.error(f"build {name} first")
+    if out.exists() and (not out.is_dir() or any(out.iterdir())):
+        parser.error("--out must be a new or empty directory")
+    out.mkdir(parents=True, exist_ok=True)
+    mysql, mysqld = shutil.which("mysql"), shutil.which("mysqld")
+    if not args.mysql_image and not (mysql and mysqld):
+        parser.error("install MySQL 8.4 or pass --mysql-image=mysql:8.4")
+    results = []
+    for profile in args.order.split("-"):
+        path = out / profile
+        path.mkdir()
+        database = fixture.docker_servers(args.mysql_image) if args.mysql_image else fixture.servers(mysqld=mysqld, mysql=mysql)
+        password = secrets.token_urlsafe(24)
+        with database as nodes:
+            creds = fixture.bootstrap(nodes, admin_hash=fixture.fixture_argon2id(password))
+            seed(nodes["iam"], profile)
+            with console.serve(binaries, nodes, creds, path, fixture_password=password) as (ports, _):
+                result = sample_run(ports["iam"], password, args.writes, profile)
+        results.append(result)
+        print(json.dumps(result, sort_keys=True), flush=True)
+        if not result["passed"]:
+            break
+    (out / "summary.json").write_text(json.dumps({"scenario": "iam-console-policy-v1",
+        "architecture": platform.machine(), "write_interval_seconds": WRITE_INTERVAL,
+        "order": args.order, "results": results}, indent=2, sort_keys=True) + "\n")
+    if len(results) != 2 or not all(r["passed"] for r in results):
+        raise SystemExit("replay did not preserve all expected list responses and revisions")
+
+
+if __name__ == "__main__":
+    main()

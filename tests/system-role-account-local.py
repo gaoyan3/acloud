@@ -1,0 +1,178 @@
+#!/usr/bin/env python3
+"""Real Account/IAM/Policy fixture for delegated system RBAC."""
+import argparse
+from importlib.util import module_from_spec, spec_from_file_location
+import json
+from pathlib import Path
+import secrets
+import shutil
+
+spec = spec_from_file_location("console", Path(__file__).with_name("four-service-console-local.py"))
+console = module_from_spec(spec)
+spec.loader.exec_module(console)
+fixture = console.fixture
+
+def verify(bin_dir, output):
+    password = secrets.token_urlsafe(24)
+    with fixture.servers(mysqld=shutil.which("mysqld"), mysql=shutil.which("mysql")) as nodes:
+        credentials = fixture.bootstrap(nodes, admin_hash=fixture.fixture_argon2id(password))
+        seed = ",".join(f"('system/rbac-fixture-{i:03}','system','RBAC option {i:03}',0)" for i in range(17))
+        nodes["iam"].root("INSERT INTO `acloud-iam`.scoped_role (id,owner,name,reusable) VALUES "+seed+";")
+        with console.serve(bin_dir, nodes, credentials, output, fixture_password=password) as (ports, offline):
+            iam, account, policy = (ports[x] for x in ("iam", "account", "policy"))
+            def login(name):
+                _, h = console.expect(console.request(iam, "/api/login", method="POST", payload={
+                    "username":name,"password":password,
+                }), {200}, "test login")
+                return h["set-cookie"].split(";",1)[0]
+
+            admin = login("admin")
+            rev = console.expect(console.request(iam, "/api/session", cookie=admin), {200}, "session")[0]["revision"]
+            console.wait_policy_revision(policy, rev)
+
+            def request(port, path, data, cookie=admin, expect=200):
+                return console.expect(console.request(port, path, method="POST", cookie=cookie, payload=data,
+                    intent="account-admin" if port == account else None), {expect}, path)[0]
+
+            def mutation(change, *, port=account, cookie=admin, expect=201, at=None):
+                nonlocal rev
+                path="/api/account/changes" if port==account else "/api/scoped/changes"
+                result = request(port,path,{"expected_revision":rev if at is None else at,"change":change},cookie,expect)
+                if expect==201:
+                    assert result["revision"]==rev+1
+                    rev=result["revision"]
+                    console.wait_policy_revision(policy,rev)
+                else:
+                    assert console.expect(console.request(policy,"/ready"),{200},"policy revision")[0]["revision"]==rev
+                return result
+
+            def add(name):
+                return mutation({"kind":"user","username":name,"name":name,"password":password})["id"]
+
+            def grants(subject, cookie=admin, expect=200):
+                return request(account,"/api/account/user-relations-page",{
+                    "user":subject,"tab":"roles","page":{"limit":30},
+                },cookie,expect)
+
+            def options(subject, cookie=admin, expect=200, query="", cursor=None):
+                p={"limit":15,"query":query}
+                if cursor is not None:p["cursor"]=cursor
+                return request(account,"/api/account/system-role-options-page",{"user":subject,"page":p},cookie,expect)
+
+            role="system/platform-admin"
+            recipient=add("rbac-recipient")
+            account_only=add("rbac-local-admin")
+            mutation({"kind":"add_member","scope":"a/default","username":"rbac-local-admin"},port=iam)
+            mutation({"kind":"grant","scope":"a/default","role":"system/builtin-account-admin",
+                      "subject_kind":"user","subject":account_only},port=iam)
+            local=login("rbac-local-admin")
+            peer=login("rbac-recipient")
+            assert any(row["id"]==role and row["scope"]=="system" for row in grants("admin")["items"])
+            assert [r["id"] for r in options(recipient,query="全局管理员")["items"]]==[role]
+            assert all(row["id"]!="system/builtin-account-admin" for row in options(recipient)["items"])
+            first=options(recipient,query="RBAC option")
+            assert len(first["items"])==15 and first["next_cursor"]
+            second=options(recipient,query="RBAC option",cursor=first["next_cursor"])
+            assert len(second["items"])==2 and second["next_cursor"] is None
+            assert len({row["id"] for row in first["items"]+second["items"]})==17
+            options(recipient,query="not the same filter",cursor=first["next_cursor"],expect=400)
+            options(recipient,cookie=local,expect=403)
+            options(recipient,cookie=None,expect=401)
+            change={"kind":"grant","scope":"system","role":role,"subject_kind":"user","subject":recipient}
+            mutation(change,cookie=local,expect=403)
+            mutation(dict(change,scope="a/default"),expect=400)
+            mutation(dict(change,subject_kind="group"),expect=400)
+            request(account,"/api/account/user-relations-page",{"user":recipient,"tab":"roles","page":{"limit":30}},peer,403)
+
+            old=rev
+            mutation(change)
+            assert any(row["id"]==role and row["scope"]=="system" for row in grants(recipient)["items"])
+            assert options(recipient,query="全局管理员")["items"]==[]
+            # Existing session gains and loses the Policy decisions; no username check.
+            grants("admin",cookie=peer)
+            mutation(change,expect=409,at=old)
+            mutation(dict(change,kind="revoke"),cookie=local,expect=403)
+
+            # Even a principal holding the wildcard role is bound by explicit Deny.
+            deny=mutation({"kind":"policy","scope":"system","name":"Deny system role revoke test",
+                           "document_json":json.dumps({"Version":"2012-10-17","Statement":[{
+                               "Effect":"Deny","Action":"iam:RevokeRole","Resource":"*"}]})},port=iam)["id"]
+            restricted=mutation({"kind":"role","scope":"system","name":"Revoke denied test","policies":[deny]},port=iam)["id"]
+            mutation(dict(change,role=restricted))
+            mutation(dict(change,kind="revoke"),cookie=peer,expect=403)
+            mutation(dict(change,kind="revoke",role=restricted))
+            mutation(dict(change,kind="revoke"))
+            assert grants(recipient)["items"]==[]
+            grants("admin",cookie=peer,expect=403)
+
+            # The API accepts other system-owned roles with the same checks.
+            arbitrary=mutation({"kind":"role","scope":"system","name":"Test system role"},port=iam)["id"]
+            options_now=options(recipient,query="Test system role")["items"]
+            assert [r["id"] for r in options_now]==[arbitrary]
+            mutation(dict(change,role=arbitrary))
+            assert any(row["id"]==arbitrary for row in grants(recipient)["items"])
+            mutation(dict(change,role=arbitrary,kind="revoke"))
+            assert not grants(recipient)["items"]
+            # The role-centric page is generic and lists bindings by exact
+            # system role. Ordinary account admins cannot read or replace them.
+            def members(*, cookie=admin, expect=200, available=False, query="", cursor=None, selected=role):
+                return request(account, "/api/account/system-role-members-page",
+                               {"role": selected, "limit": 15, "query": query, "available": available,
+                                **({"cursor": cursor} if cursor else {})}, cookie, expect)
+            [initial_admin] = members()["items"]
+            assert initial_admin["username"]=="admin" and initial_admin["id"].startswith("u_")
+            admin_id=initial_admin["id"]
+            assert members(query="not on the list")["items"]==[]
+            assert [r["id"] for r in members(available=True,query="rbac-recipient")["items"]]==[recipient]
+            assert members(available=True,query="admin")["items"]!=members(query="admin")["items"]
+            members(cookie=local,expect=403)
+            members(cookie=local,expect=403,available=True)
+            members(selected="system/builtin-account-admin",expect=400)
+            members(cursor="not a cursor",expect=400)
+            assert members(selected=arbitrary)["items"]==[]
+            mutation(change)
+            replacement=add("rbac-replacement")
+            replace={"kind":"replace_system_role_member","role":role,"previous":recipient,"next":replacement}
+            mutation(replace,cookie=local,expect=403)
+            mutation(replace,port=iam,expect=403)
+            mutation(dict(replace,next="admin"),expect=409)
+            mutation(replace,at=rev-1,expect=409)
+            mutation(dict(change,role=restricted))
+            mutation(replace,cookie=peer,expect=403)
+            assert {r["id"] for r in members()["items"]}=={admin_id,recipient}
+            mutation(dict(change,kind="revoke",role=restricted))
+            recipient_roles_before=grants(recipient)["items"]
+            assert any(row["id"]==role for row in recipient_roles_before)
+            mutation(replace)
+            assert {r["id"] for r in members()["items"]}=={admin_id,replacement}
+            assert not any(row["id"]==role for row in grants(recipient)["items"])
+            audit=nodes["iam"].root("SELECT operation FROM `acloud-iam`.scoped_audit WHERE revision="+str(rev))
+            assert audit==[("replace_system_role_member",)]
+            mutation(dict(change,kind="revoke",subject=replacement))
+            assert [r["username"] for r in members()["items"]]==["admin"]
+            for n in range(17):
+                username=f"fixture-role-page-{n:02}"
+                candidate=add(username)
+                mutation(dict(change,role=arbitrary,subject=candidate))
+            front=members(selected=arbitrary,query="fixture-role-page")
+            back=members(selected=arbitrary,query="fixture-role-page",cursor=front["next_cursor"])
+            assert len(front["items"])==15 and len(back["items"])==2 and back["next_cursor"] is None
+            assert len({r["id"] for r in front["items"]+back["items"]})==17
+            members(selected=arbitrary,query="other filter",cursor=front["next_cursor"],expect=400)
+            members(selected=arbitrary,query="fixture-role-page",cursor=front["next_cursor"],available=True,expect=400)
+            mutation(dict(change,role=arbitrary,subject=back["items"][0]["id"],kind="revoke"))
+            members(selected=arbitrary,query="fixture-role-page",cursor=front["next_cursor"],expect=409)
+            with offline("policy"):
+                options(recipient,expect=503)
+                members(expect=503)
+        print(json.dumps({"system-role-options":True,"ordinary-account-admin-denied":True,
+                          "grant-revoke-same-session":True,"arbitrary-system-role":True,"explicit-deny-blocks-admin":True,
+                          "generic-role-member-page-and-atomic-replace":True,"authority-outage-closed":True},sort_keys=True))
+
+if __name__=="__main__":
+    cli=argparse.ArgumentParser(description=__doc__)
+    cli.add_argument("--bin-dir",type=Path,required=True)
+    cli.add_argument("--out",type=Path,required=True)
+    args=cli.parse_args()
+    args.out.mkdir(parents=True,exist_ok=True)
+    verify(args.bin_dir.resolve(),args.out.resolve())

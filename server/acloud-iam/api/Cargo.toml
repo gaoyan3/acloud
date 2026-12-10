@@ -1,0 +1,8 @@
+[package]
+name = "acloud-iam-api"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+acloud-iam-core = {path="../core", features=["control"]}

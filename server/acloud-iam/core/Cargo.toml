@@ -1,0 +1,32 @@
+[package]
+name = "acloud-iam-core"
+version = "0.3.11"
+edition = "2021"
+rust-version = "1.85"
+
+[features]
+control = ["dep:icu_normalizer", "dep:argon2", "dep:getrandom", "scoped-policy"]
+scoped-policy = ["dep:sha2", "dep:reqwest"]
+
+[dependencies]
+reqwest = {workspace=true,optional=true}
+argon2 = {version="0.5.3",optional=true}
+icu_normalizer = {version="2.1.1",optional=true,default-features=false,features=["compiled_data"]}
+getrandom = {workspace=true,optional=true}
+sha2 = {workspace=true,optional=true}
+libc = "0.2"
+arc-swap = "1.7"
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
+ipnet = { version = "2", features = ["serde"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["arbitrary_precision", "raw_value"] }
+subtle = "2.6"
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
+base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+bigdecimal = "0.4"
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http-body-util = "0.1"
+
+futures-util = {version="0.3",default-features=false,features=["std"]}

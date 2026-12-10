@@ -1,0 +1,76 @@
+:root {font-family:Inter,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;color:#18243b;background:#f6f8fc}
+body {margin:0}
+.dns-app {--dns-ink:#18243b;--dns-muted:#52637e;--dns-line:var(--ac-line);--dns-blue:var(--ac-blue);display:grid;grid-template-columns:188px minmax(0,1fr);grid-template-rows:auto 1fr;min-height:100vh;background:var(--ac-surface);color:var(--dns-ink)}
+.dns-sidebar {background:var(--ac-surface);position:sticky;top:58px;align-self:start;height:calc(100vh - 58px);border-right:1px solid var(--dns-line);box-sizing:border-box;padding:22px 13px}
+.dns-sidebar nav {display:grid;gap:11px}
+.dns-sidebar nav>span {color:var(--dns-muted);font-size:11px;font-weight:650;padding:0 11px}
+.dns-sidebar a {display:flex;align-items:center;gap:8px;min-height:39px;padding:2px 11px;color:#214cb1;background:#eaf0ff;font-weight:680;text-decoration:none;border-radius:8px}
+.dns-sidebar a svg {width:17px;height:17px}
+.dns-main {box-sizing:border-box;min-width:0;width:auto;max-width:1540px;margin:14px 16px 14px 8px;padding:24px clamp(15px,2.2vw,32px) 38px;background:white;border:1px solid var(--ac-line);border-radius:14px}
+.dns-heading {display:flex;flex-direction:column;align-items:flex-start;gap:6px;margin-bottom:22px}
+.dns-heading h1 {font-size:30px;line-height:1.24;margin:0;font-weight:730;letter-spacing:-.02em}
+.dns-heading p,.dns-table-header p,.dns-scope-bar p {margin:0;font-size:13px;color:var(--dns-muted);line-height:1.6}
+.dns-eyebrow {font-size:10px;letter-spacing:.12em;font-weight:760;color:#4161a0}
+.dns-saved-mode {display:inline-flex;align-items:center;gap:7px;border:1px solid #e4ddc9;border-radius:6px;font-size:12px;color:#6d5726;background:#fcf7e9;padding:4px 8px;margin-top:7px}
+.dns-saved-mode span {width:6px;height:6px;border-radius:50%;background:#b38934;flex:none}
+.dns-scope-bar {display:flex;align-items:center;justify-content:space-between;gap:14px;background:#fff;border:1px solid var(--dns-line);border-radius:11px;padding:13px 16px;margin-bottom:16px}
+.dns-scope-bar span {font-size:13px;font-weight:680}
+.dns-app .ac-project-label .arco-select {width:clamp(132px,22vw,260px)}
+.dns-breadcrumb {display:flex;align-items:center;gap:7px;margin-bottom:14px;color:var(--dns-muted);font-size:13px;min-width:0}
+.dns-breadcrumb span {overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.dns-table-panel {border:1px solid var(--dns-line);border-radius:12px;background:#fff;min-width:0;box-shadow:0 2px 7px #192f4909}
+.dns-table-header {display:flex;justify-content:space-between;align-items:center;gap:15px;padding:17px 18px 12px}
+.dns-table-header h2 {margin:0 0 4px;font-size:19px;display:flex;align-items:center;gap:8px}
+.dns-actions {display:flex;gap:8px;align-items:center;flex:none}
+.dns-filters {display:flex;gap:8px;padding:6px 18px 14px}
+.dns-filters .arco-input-group-wrapper {max-width:340px}
+.dns-filters .arco-select {width:126px}
+.dns-table-panel .arco-table {border-radius:0 0 12px 12px;overflow:hidden}
+.dns-table-panel .arco-pagination {padding:0 16px}
+.dns-table-panel .arco-table-th {background:#f2f5fa;color:#344971;font-size:12px}
+.dns-table-panel .arco-table-td {vertical-align:middle}
+.dns-action-column .dns-actions {gap:0}
+.dns-action-column .arco-btn {padding:0 8px}
+.dns-scroll-note {display:none}
+.dns-name-button {appearance:none;border:0;background:none;padding:3px 0;color:#204ea9;font:inherit;font-weight:680;display:flex;gap:9px;align-items:center;text-align:left;cursor:pointer;overflow-wrap:anywhere}
+.dns-name-button:hover span:last-child{text-decoration:underline}
+.dns-domain-icon {display:grid;place-items:center;width:29px;height:29px;flex:none;border-radius:8px;background:#eaf0ff;color:#2855c2}
+.dns-domain-icon svg {width:16px;height:16px}
+.dns-cell-desc {color:var(--dns-muted);overflow-wrap:anywhere}
+.dns-record-value {overflow-wrap:anywhere;white-space:pre-wrap}
+.dns-numeric {font-variant-numeric:tabular-nums}
+.dns-inline {margin:2px 18px 13px}
+.dns-empty {display:grid;place-items:center;gap:5px;padding:30px 10px;color:var(--dns-ink)}
+.dns-empty strong {font-weight:670}
+.dns-empty p {margin:0;color:var(--dns-muted);font-size:13px}
+.dns-unavailable,.dns-loading {display:grid;gap:12px;justify-items:start;padding:20px;border:1px solid var(--dns-line);border-radius:11px;background:#fff}
+.dns-unavailable .arco-select {width:min(100%,360px)}
+.dns-unavailable a {color:var(--dns-blue)}
+.dns-dialog {max-width:calc(100vw - 24px)}
+.dns-fields {display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:14px}
+.dns-field {display:grid;gap:6px;align-content:start;min-width:0}
+.dns-field.full {grid-column:1/-1}
+.dns-field label,.dns-label {font-size:13px;font-weight:640}
+.dns-field small {font-size:11px;color:#55647c;overflow-wrap:anywhere}
+.dns-dialog-error {margin-bottom:15px}
+.dns-dialog-footer {justify-content:flex-end;flex-wrap:wrap}
+@media(max-width:680px){
+  .dns-app {grid-template-columns:minmax(0,1fr)}
+  .dns-sidebar {position:static;height:auto;padding:8px 13px;border-right:0;border-bottom:1px solid var(--dns-line)}
+  .dns-sidebar nav {display:flex;align-items:center}
+  .dns-sidebar a {min-height:30px}
+  .dns-main {padding:16px 12px 26px;margin:8px;border-radius:11px}
+  .dns-heading h1 {font-size:24px}
+  .dns-table-header,.dns-scope-bar {flex-wrap:wrap}
+  .dns-scroll-note {display:block;margin:0;padding:0 18px 8px;color:var(--dns-muted);font-size:11px}
+}
+@media(max-width:420px){
+  .dns-fields,.dns-filters {display:grid;grid-template-columns:1fr}
+  .dns-filters .arco-select,.dns-filters .arco-input-group-wrapper {width:100%;max-width:none}
+}
+
+.dns-pagination{display:flex;align-items:center;justify-content:flex-end;flex-wrap:wrap;gap:8px;padding:12px 16px;border-top:1px solid var(--color-border-2);color:var(--color-text-2)}
+.dns-pagination .arco-select{width:114px}
+.dns-action-column .dns-actions{gap:4px;white-space:nowrap;flex-wrap:nowrap}
+
+.dns-scope-pages{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:8px 10px;border-top:1px solid var(--color-border-2);color:var(--color-text-2);font-size:12px}

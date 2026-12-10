@@ -1,0 +1,38 @@
+.ah-brand{display:flex;align-items:center;gap:11px;color:#172741}
+.ah-brand>span{display:grid;place-items:center;width:38px;height:38px;border-radius:10px;background:#2855c2;color:white;flex:none}
+.ah-brand strong,.ah-brand small{display:block}
+.ah-brand strong{font-size:19px;letter-spacing:-.035em}
+.ah-brand small{font-size:11px;color:#627491}
+.ah-home{min-height:100vh;background:#f6f8fc;color:#18243b}
+.ah-main{max-width:1120px;margin:auto;padding:36px 22px 60px}
+.ah-hero{display:flex;justify-content:space-between;align-items:center;gap:15px;padding:32px 36px;border:1px solid #dce6fc;border-radius:16px;background:linear-gradient(120deg,#fff,#edf3ff)}
+.ah-hero h1,.ah-intro h1{font-size:clamp(29px,4vw,43px);line-height:1.14;letter-spacing:-.045em;margin:5px 0 10px}
+.ah-kicker{font-size:11px;font-weight:760;letter-spacing:.1em;color:#3159b3}
+.ah-hero p,.ah-product p,.ah-login-card p{color:#536784}
+.ah-hero-icon{display:grid;place-items:center;width:104px;height:104px;border-radius:22px;flex:none;background:#e0eaff;color:#345dc0}
+.ah-section-title{display:flex;align-items:center;justify-content:space-between;margin:24px 0 12px}
+.ah-section-title h2{font-size:19px}.ah-section-title span{font-size:12px;color:#64758e}
+.ah-products{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:15px}
+.ah-product{display:flex;align-items:center;gap:14px;min-height:106px;padding:17px;border:1px solid #dce4f0;border-radius:12px;background:#fff;color:#18243b}
+.ah-product:hover{background:#fbfcff;border-color:#aabfee}.ah-product div{flex:1}
+.ah-product h3{font-size:17px;margin:0 0 3px}.ah-product p{font-size:13px}
+.ah-product>svg{color:#2855c2;flex:none}
+.ah-product-icon{flex:none;display:grid;place-items:center;width:44px;height:44px;border-radius:10px;background:#e9f0ff;color:#2855c2}
+.ah-product-icon.kube{background:#e5f4f0;color:#28776b}
+.ah-login{display:grid;grid-template-columns:1fr 1fr;min-height:100vh;background:#fff}
+.ah-intro,.ah-signin{display:flex;padding:clamp(25px,6vw,90px)}
+.ah-intro{flex-direction:column;justify-content:space-between;background:#152a50;color:#fff}
+.ah-intro .ah-brand{color:white}.ah-intro small,.ah-intro p{color:#c3d5ff}.ah-intro .ah-kicker{color:#a5beff}
+.ah-signin{justify-content:center;align-items:center}
+.ah-login-card{width:min(100%,360px)}
+.ah-login-card > .arco-card-body{display:grid;gap:10px;padding:0}
+.ah-login-card h2{font-size:29px}.ah-login-card form{display:grid;gap:13px}
+.ah-error{padding:9px 11px;border-radius:7px;background:#fff0f1;color:#96374a}
+.ah-global-error{position:fixed;right:12px;bottom:12px;z-index:10}
+.ah-loading{min-height:100vh;display:grid;place-items:center;color:#52637e}
+@media(max-width:650px){.ah-products,.ah-login{grid-template-columns:1fr}.ah-intro{gap:24px}.ah-intro h1 br{display:none}.ah-hero{padding:20px}.ah-hero-icon{display:none}.ah-main{padding-top:20px}}
+:root{font:14px/1.55 Inter,"PingFang SC","Microsoft YaHei",system-ui,sans-serif;background:#f6f8fc;color:#18243b}
+*{box-sizing:border-box}body,h1,h2,h3,p{margin:0}a{color:inherit;text-decoration:none}
+button,input{font:inherit}button{cursor:pointer}button:disabled{opacity:.55}
+label{display:grid;gap:5px;color:#334a68;font-weight:650}
+:where(a,button,summary,input):focus-visible{outline:2px solid #3868e0;outline-offset:3px}

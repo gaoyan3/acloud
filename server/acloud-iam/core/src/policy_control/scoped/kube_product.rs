@@ -1,0 +1,365 @@
+//! Policy admission for Kubernetes-owned resources. The authenticated product
+//! attests existence; IAM owns scope identity, membership and all decisions.
+use super::{
+    default_roles, evaluate_scoped_many, forbidden, kube_names, ActiveRole, Fault, Graph, Resource,
+    Scope, R,
+};
+use crate::iam_runtime::Decision;
+use axum::http::{header, HeaderMap, StatusCode};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeSet;
+use subtle::ConstantTimeEq;
+
+const CLUSTER_ACTIONS: &[&str] = &[
+    "kubernetes:ListClusters",
+    "kubernetes:UpdateCluster",
+    "kubernetes:DeleteCluster",
+];
+
+/// Additional service authentication, never a substitute for a user session.
+pub(super) fn require_service(headers: &HeaderMap, expected: &str) -> R<()> {
+    let mut values = headers.get_all(header::AUTHORIZATION).iter();
+    let actual = values
+        .next()
+        .and_then(|header| header.to_str().ok())
+        .and_then(|header| header.strip_prefix("Bearer "));
+    if let Some(actual) = actual.filter(|actual| {
+        (32..=256).contains(&actual.len()) && actual.bytes().all(|byte| byte.is_ascii_graphic())
+    }) {
+        if values.next().is_none()
+            && (32..=256).contains(&expected.len())
+            && bool::from(Sha256::digest(actual).ct_eq(&Sha256::digest(expected)))
+        {
+            return Ok(());
+        }
+    }
+    Err(Fault(StatusCode::UNAUTHORIZED, "需要受信服务凭据"))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AttestedResource {
+    arn: String,
+    scope: String,
+    scope_owner: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ClusterAuthorize {
+    scope: String,
+    role: Option<String>,
+    resources: Vec<AttestedResource>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct InventoryAuthorize {
+    scope: String,
+    role: Option<String>,
+    kind: kube_names::Kind,
+    resources: Vec<AttestedResource>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Register {
+    scope: String,
+    role: Option<String>,
+}
+
+struct Workspace<'a> {
+    scope: &'a Scope,
+    account: &'a str,
+    selected: Option<ActiveRole>,
+}
+
+fn workspace<'a>(
+    graph: &'a Graph,
+    actor: &str,
+    requested: &str,
+    role: Option<String>,
+) -> R<Workspace<'a>> {
+    let scope = graph
+        .scopes
+        .get(requested)
+        .filter(|scope| match scope.kind.as_str() {
+            "account" => graph.account_visible(actor, &scope.id),
+            "project" => graph.access(actor, &scope.id),
+            _ => false,
+        })
+        .ok_or_else(forbidden)?;
+    let account = graph.account_of(&scope.id).ok_or_else(forbidden)?;
+    let selected = role.map(|role| ActiveRole {
+        account: account.to_owned(),
+        role,
+    });
+    if let Some(role) = &selected {
+        graph.selected_at(actor, role, &scope.id)?;
+    }
+    Ok(Workspace { scope, account, selected })
+}
+
+fn matches_scope(actual: &Scope, workspace: &Workspace<'_>, immutable_id: &str) -> bool {
+    actual.public_id.as_deref() == Some(immutable_id)
+        && (actual.id == workspace.scope.id
+            || (workspace.scope.kind == "account"
+                && actual.kind == "project"
+                && actual.parent == workspace.account))
+}
+
+fn in_workspace(
+    graph: &Graph,
+    actor: &str,
+    workspace: &Workspace<'_>,
+    attested: &AttestedResource,
+) -> bool {
+    graph.scopes.get(&attested.scope).is_some_and(|actual| {
+        matches_scope(actual, workspace, &attested.scope_owner)
+            && graph.access(actor, &actual.id)
+            && workspace
+                .selected
+                .as_ref()
+                .is_none_or(|role| graph.selected_at(actor, role, &actual.id).is_ok())
+    })
+}
+
+fn cluster_arn(arn: &str) -> bool {
+    arn.strip_prefix(kube_names::CLUSTER_PREFIX)
+        .is_some_and(kube_names::cluster_id)
+}
+
+fn flags(
+    graph: &Graph,
+    actor: &str,
+    workspace: &Workspace<'_>,
+    attestations: &[AttestedResource],
+    arn_is_valid: impl Fn(&str) -> bool,
+    resource_type: &str,
+    actions: &[&str],
+) -> R<Vec<[bool; 3]>> {
+    if attestations.len() > 256 {
+        return Err(super::bad("Kubernetes 授权批次过大"));
+    }
+    if actions.iter().any(|action| !graph.registry_action(action)) {
+        return Err(Fault(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Kubernetes 授权动作尚未配置",
+        ));
+    }
+    let mut seen = BTreeSet::new();
+    let mut evaluated = Vec::new();
+    let mut indexes = Vec::new();
+    for (index, record) in attestations.iter().enumerate() {
+        if !arn_is_valid(&record.arn) || !seen.insert(record.arn.as_str()) {
+            return Err(super::bad("无效或重复的 Kubernetes 资源名"));
+        }
+        if in_workspace(graph, actor, workspace, record) {
+            evaluated.push(Resource {
+                id: record.arn.clone(),
+                owner: record.scope.clone(),
+                name: String::new(),
+                resource_type: resource_type.to_owned(),
+            });
+            indexes.push(index);
+        }
+    }
+    let mut result = vec![[false; 3]; attestations.len()];
+    if evaluated.is_empty() {
+        // Empty/fully excluded requests must still validate the Policy revision.
+        graph.evaluate_batch(vec![])?;
+        return Ok(result);
+    }
+    let requests: Vec<_> = evaluated
+        .iter()
+        .flat_map(|resource| actions.iter().map(move |action| (*action, resource)))
+        .collect();
+    let decisions = evaluate_scoped_many(graph, actor, &requests, workspace.selected.as_ref())?;
+    if decisions.len() != requests.len() || decisions.contains(&Decision::Indeterminate) {
+        return Err(Fault(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "无法确认 Kubernetes 资源访问权限",
+        ));
+    }
+    for (index, decisions) in indexes.into_iter().zip(decisions.chunks_exact(actions.len())) {
+        for (flag, decision) in result[index].iter_mut().zip(decisions) {
+            *flag = *decision == Decision::Allow;
+        }
+    }
+    Ok(result)
+}
+
+pub(super) fn authorize(graph: &Graph, actor: &str, q: ClusterAuthorize) -> R<Value> {
+    let workspace = workspace(graph, actor, &q.scope, q.role)?;
+    let permissions = flags(
+        graph, actor, &workspace, &q.resources, cluster_arn, "cluster", CLUSTER_ACTIONS,
+    )?;
+    let items: Vec<_> = q.resources.into_iter().zip(permissions).map(|(record, bits)| {
+        json!({
+            "arn": record.arn, "scope": record.scope, "scope_owner": record.scope_owner,
+            "list": bits[0], "update": bits[1], "delete": bits[2],
+        })
+    }).collect();
+    Ok(json!({"actor": actor, "revision": graph.revision, "items": items}))
+}
+
+pub(super) fn inventory(graph: &Graph, actor: &str, q: InventoryAuthorize) -> R<Value> {
+    let workspace = workspace(graph, actor, &q.scope, q.role)?;
+    let permissions = flags(
+        graph, actor, &workspace, &q.resources, |arn| kube_names::cluster_of(arn, q.kind).is_some(),
+        q.kind.segment(), q.kind.actions(),
+    )?;
+    let items: Vec<_> = q.resources.into_iter().zip(permissions).map(|(record, bits)| {
+        json!({
+            "arn": record.arn, "scope": record.scope, "scope_owner": record.scope_owner,
+            "list": bits[0], "cordon": bits[1], "uncordon": bits[2],
+        })
+    }).collect();
+    Ok(json!({"actor": actor, "revision": graph.revision, "items": items}))
+}
+
+pub(super) fn register(graph: &Graph, actor: &str, q: Register) -> R<Value> {
+    let workspace = workspace(graph, actor, &q.scope, q.role)?;
+    default_roles::require(
+        graph,
+        actor,
+        &workspace.scope.id,
+        "kubernetes:RegisterCluster",
+        None,
+        workspace.selected.as_ref(),
+    )?;
+    let owner = workspace.scope.public_id.as_deref().ok_or(Fault(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "Kubernetes 工作区缺少不可变标识",
+    ))?;
+    Ok(json!({
+        "actor": actor, "revision": graph.revision, "scope": workspace.scope.id,
+        "scope_owner": owner, "account": workspace.account,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn requires_exactly_one_matching_bearer_header() {
+        let key = "test-token-0123456789-0123456789-ab";
+        let mut headers = HeaderMap::new();
+        assert!(require_service(&headers, key).is_err());
+        let bearer = format!("Bearer {key}").parse().unwrap();
+        headers.insert(header::AUTHORIZATION, bearer);
+        assert!(require_service(&headers, key).is_ok());
+        let different = "test-token-0123456789-0123456789-ac";
+        assert!(require_service(&headers, different).is_err());
+        headers.append(header::AUTHORIZATION, "Bearer duplicate".parse().unwrap());
+        assert!(require_service(&headers, key).is_err());
+    }
+
+    #[test]
+    fn rejects_reused_slugs_and_other_projects_in_an_exact_project_view() {
+        let scope = |id: &str, parent: &str, kind: &str, public: &str| Scope {
+            id: id.into(),
+            parent: parent.into(),
+            kind: kind.into(),
+            slug: id.rsplit('/').next().unwrap().into(),
+            name: String::new(),
+            description: String::new(),
+            public_id: Some(public.into()),
+        };
+        let account = scope("a/team", "system", "account", "123456789012");
+        let left = scope("a/team/dev", "a/team", "project", "1234567890123456");
+        let right = scope("a/team/prod", "a/team", "project", "1234567890123457");
+        let foreign = scope("a/neighbour/dev", "a/neighbour", "project", "1234567890123458");
+        let account_view = Workspace { scope: &account, account: &account.id, selected: None };
+        let project_view = Workspace { scope: &left, account: &account.id, selected: None };
+        assert!(matches_scope(&left, &account_view, "1234567890123456"));
+        assert!(matches_scope(&right, &account_view, "1234567890123457"));
+        assert!(!matches_scope(&left, &account_view, "1111111111111111"));
+        assert!(!matches_scope(&foreign, &account_view, "1234567890123458"));
+        assert!(matches_scope(&left, &project_view, "1234567890123456"));
+        assert!(!matches_scope(&right, &project_view, "1234567890123457"));
+        assert!(!matches_scope(&account, &project_view, "123456789012"));
+    }
+
+    #[test]
+    fn typed_batch_preserves_exact_policy_deny_and_generation() {
+        let scope = |id: &str, parent: &str, kind: &str, public: Option<&str>| json!({
+            "id":id, "parent":parent, "kind":kind, "slug":id.rsplit('/').next().unwrap(),
+            "name":id, "public_id":public,
+        });
+        let account = "a/team";
+        let project = "a/team/dev";
+        let foreign = "a/neighbour";
+        let valid = "arn:acloud:kubernetes:::cluster/guarded";
+        let other = "arn:acloud:kubernetes:::cluster/other";
+        let stale = "arn:acloud:kubernetes:::cluster/stale";
+        let cross = "arn:acloud:kubernetes:::cluster/cross";
+        let entry = |id: &str, owner: &str| json!({
+            "id":id, "owner":owner, "name":id, "reusable":false,
+        });
+        let document = |effect: &str, actions: &[&str], resource: &str| json!({
+            "Version":"2012-10-17", "Statement":[{"Effect":effect,"Action":actions,"Resource":resource}],
+        }).to_string();
+        let registry: serde_json::Map<String, Value> = CLUSTER_ACTIONS.iter().map(|action| (
+            (*action).to_owned(),
+            json!({"resource_types":{"cluster":"arn:acloud:kubernetes:::cluster/*"},
+                "required_types":["cluster"]}),
+        )).collect();
+        let wire: super::super::Wire = serde_json::from_value(json!({
+            "revision":5,"registry":{"actions":registry},
+            "scopes":{
+                "system":scope("system","","system",None),
+                (account):scope(account,"system","account",Some("123456789012")),
+                (project):scope(project,account,"project",Some("1234567890123456")),
+                (foreign):scope(foreign,"system","account",Some("123456789013")),
+            },
+            "users":{"fixture-user":false},
+            "members":{"fixture-user":{(account):false,(foreign):false}},
+            "policies":{
+                "p-allow":[entry("p-allow",account),document("Allow",CLUSTER_ACTIONS,"arn:acloud:kubernetes:::cluster/*")],
+                "p-deny":[entry("p-deny",project),document("Deny",&["kubernetes:DeleteCluster"],valid)],
+            },
+            "roles":{"r-allow":entry("r-allow",account),"r-deny":entry("r-deny",project)},
+            "role_policies":{"r-allow":["p-allow"],"r-deny":["p-deny"]},
+            "resources":{},"groups":{},"user_groups":{},
+            "grants":[
+                {"kind":"user","subject":"fixture-user","role":"r-allow","scope":account},
+                {"kind":"user","subject":"fixture-user","role":"r-deny","scope":project}
+            ],
+        })).unwrap();
+        let graph = wire.compile().unwrap();
+        let q: ClusterAuthorize = serde_json::from_value(json!({
+            "scope":account, "role":"r-allow",
+            "resources":[
+                {"arn":valid,"scope":project,"scope_owner":"1234567890123456"},
+                {"arn":other,"scope":project,"scope_owner":"1234567890123456"},
+                {"arn":stale,"scope":project,"scope_owner":"1234567890123458"},
+                {"arn":cross,"scope":foreign,"scope_owner":"123456789013"}
+            ],
+        })).unwrap();
+        let result = authorize(&graph,"fixture-user",q).unwrap();
+        assert_eq!(result["revision"],5);
+        let items=result["items"].as_array().unwrap();
+        assert_eq!(items.len(),4);
+        // The selected broad allow cannot suppress an applicable exact deny.
+        assert_eq!(items[0]["list"],true);
+        assert_eq!(items[0]["delete"],false);
+        assert_eq!(items[1]["delete"],true);
+        for excluded in &items[2..] {
+            assert_eq!(excluded["list"],false);
+            assert_eq!(excluded["update"],false);
+            assert_eq!(excluded["delete"],false);
+        }
+    }
+
+    #[test]
+    fn strict_cluster_arn_is_not_an_inventory_arn() {
+        assert!(cluster_arn("arn:acloud:kubernetes:::cluster/c-0123"));
+        assert!(!cluster_arn("arn:acloud:kubernetes:::cluster/*"));
+        assert!(!cluster_arn("arn:acloud:kubernetes:::cluster/c-a/node/n"));
+        assert!(!cluster_arn("arn:aws:kubernetes:::cluster/c-a"));
+    }
+}

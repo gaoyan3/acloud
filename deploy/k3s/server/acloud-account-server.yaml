@@ -1,0 +1,43 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: acloud-account-server
+  namespace: acloud
+spec:
+  selector: {app: acloud-account-server}
+  ports: [{name: http, port: 8094, targetPort: http}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: acloud-account-server
+  namespace: acloud
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: acloud-account-server}
+  template:
+    metadata:
+      labels: {app: acloud-account-server}
+      annotations: {acloud.dev/console-generation: "isolated-account-identity-1"}
+    spec:
+      automountServiceAccountToken: false
+      containers:
+        - name: server
+          image: registry.cn-beijing.aliyuncs.com/gaoyan-public/acloud-iam-api:latest
+          imagePullPolicy: Always
+          command: ["/usr/local/bin/acloud-iam-api"]
+          args: [account-console, "0.0.0.0:8094", "http://acloud-iam-server.acloud.svc.dev.k8s.example.test:8091"]
+          ports: [{name: http, containerPort: 8094}]
+          env:
+            - {name: POLICY_MYSQL_HOST, value: acloud-mysql.acloud.svc.dev.k8s.example.test}
+            - {name: POLICY_MYSQL_DB, value: acloud-account}
+            - {name: POLICY_MYSQL_USER, value: acloud-account}
+            - name: POLICY_MYSQL_PASSWORD
+              valueFrom:
+                secretKeyRef: {name: acloud-lab-credentials, key: account-db-password}
+            - name: ACLOUD_ACCOUNT_IAM_TOKEN
+              valueFrom:
+                secretKeyRef: {name: acloud-lab-credentials, key: account-iam-token}
+          readinessProbe:
+            httpGet: {path: /api/account/health, port: http}

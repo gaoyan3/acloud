@@ -1,0 +1,50 @@
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: acloud-account
+  namespace: acloud
+spec:
+  parentRefs:
+    - group: gateway.networking.k8s.io
+      kind: Gateway
+      name: eg
+      namespace: envoy-gateway-system
+  hostnames: ["account.acloud.example.test"]
+  rules:
+    - matches:
+        - path: {type: Exact, value: /}
+        - path: {type: Exact, value: /users}
+        - path: {type: Exact, value: /users/}
+        - path: {type: Exact, value: /admins}
+        - path: {type: Exact, value: /admins/}
+        - path: {type: Exact, value: /accounts/detail/users}
+        - path: {type: Exact, value: /accounts/detail/users/}
+        - path: {type: Exact, value: /accounts/detail/projects}
+        - path: {type: Exact, value: /accounts/detail/projects/}
+        - path: {type: Exact, value: /accounts/detail/groups}
+        - path: {type: Exact, value: /accounts/detail/groups/}
+        - path: {type: Exact, value: /accounts/detail/roles}
+        - path: {type: Exact, value: /accounts/detail/roles/}
+        - path: {type: Exact, value: /accounts/detail/policies}
+        - path: {type: Exact, value: /accounts/detail/policies/}
+        - path: {type: Exact, value: /users/detail/accounts}
+        - path: {type: Exact, value: /users/detail/accounts/}
+        - path: {type: Exact, value: /users/detail/roles}
+        - path: {type: Exact, value: /users/detail/roles/}
+        - path: {type: Exact, value: /users/detail/groups}
+        - path: {type: Exact, value: /users/detail/groups/}
+      filters:
+        - type: URLRewrite
+          urlRewrite:
+            path: {type: ReplaceFullPath, replaceFullPath: /account/}
+      backendRefs:
+        - {name: acloud-account-web, port: 80}
+    - matches:
+        - path: {type: PathPrefix, value: /account/assets}
+      backendRefs:
+        - {name: acloud-account-web, port: 80}
+    - matches:
+        - path: {type: PathPrefix, value: /api/account}
+        - path: {type: Exact, value: /api/logout}
+      backendRefs:
+        - {name: acloud-home-web, port: 8090}

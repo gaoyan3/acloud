@@ -1,0 +1,211 @@
+{
+  "version": 1,
+  "admin": {
+    "policy": "platform-admin",
+    "role": "platform-admin",
+    "name": "全局管理员",
+    "document": {
+      "Version": "2012-10-17",
+      "Statement": [
+        {
+          "Effect": "Allow",
+          "Action": "*",
+          "Resource": "*"
+        }
+      ]
+    }
+  },
+  "services": {
+    "dns": {
+      "说明": "数据库内管理域名及 A/AAAA/CNAME/TXT/MX/NS 记录，不发布真实解析。",
+      "actions": [
+        "dns:ListZones",
+        "dns:CreateZone",
+        "dns:UpdateZone",
+        "dns:DeleteZone",
+        "dns:ListRecords",
+        "dns:CreateRecord",
+        "dns:UpdateRecord",
+        "dns:DeleteRecord"
+      ],
+      "roles": [
+        {
+          "id": "dns-reader",
+          "name": "DNS 只读",
+          "policy": {
+            "Version": "2012-10-17",
+            "Statement": [
+              {
+                "Effect": "Allow",
+                "Action": [
+                  "dns:ListZones",
+                  "dns:ListRecords"
+                ],
+                "Resource": "*"
+              }
+            ]
+          }
+        },
+        {
+          "id": "dns-record-operator",
+          "name": "DNS 记录维护",
+          "policy": {
+            "Version": "2012-10-17",
+            "Statement": [
+              {
+                "Effect": "Allow",
+                "Action": [
+                  "dns:ListZones",
+                  "dns:ListRecords",
+                  "dns:CreateRecord",
+                  "dns:UpdateRecord",
+                  "dns:DeleteRecord"
+                ],
+                "Resource": "*"
+              }
+            ]
+          }
+        },
+        {
+          "id": "dns-admin",
+          "name": "DNS 管理员",
+          "policy": {
+            "Version": "2012-10-17",
+            "Statement": [
+              {
+                "Effect": "Allow",
+                "Action": "dns:*",
+                "Resource": "*"
+              }
+            ]
+          }
+        }
+      ]
+    },
+    "kubernetes": {
+      "说明": "集群目录、Node、Pod 查询和目录维护。登记集群仍由范围管理员控制；Node 调度标记不执行真实集群操作。",
+      "actions": [
+        "kubernetes:ListClusters",
+        "kubernetes:ListNodes",
+        "kubernetes:ListPods",
+        "kubernetes:CordonNode",
+        "kubernetes:UncordonNode",
+        "kubernetes:UpdateCluster",
+        "kubernetes:DeleteCluster"
+      ],
+      "roles": [
+        {
+          "id": "kubernetes-reader",
+          "name": "Kubernetes 只读",
+          "policy": {
+            "Version": "2012-10-17",
+            "Statement": [
+              {
+                "Effect": "Allow",
+                "Action": [
+                  "kubernetes:ListClusters",
+                  "kubernetes:ListNodes",
+                  "kubernetes:ListPods"
+                ],
+                "Resource": "*"
+              }
+            ]
+          }
+        },
+        {
+          "id": "kubernetes-node-operator",
+          "name": "Kubernetes 节点运维",
+          "policy": {
+            "Version": "2012-10-17",
+            "Statement": [
+              {
+                "Effect": "Allow",
+                "Action": [
+                  "kubernetes:ListClusters",
+                  "kubernetes:ListNodes",
+                  "kubernetes:ListPods",
+                  "kubernetes:CordonNode",
+                  "kubernetes:UncordonNode"
+                ],
+                "Resource": "*"
+              }
+            ]
+          }
+        },
+        {
+          "id": "kubernetes-directory-admin",
+          "name": "Kubernetes 目录维护",
+          "policy": {
+            "Version": "2012-10-17",
+            "Statement": [
+              {
+                "Effect": "Allow",
+                "Action": [
+                  "kubernetes:ListClusters",
+                  "kubernetes:ListNodes",
+                  "kubernetes:ListPods",
+                  "kubernetes:CordonNode",
+                  "kubernetes:UncordonNode",
+                  "kubernetes:UpdateCluster",
+                  "kubernetes:DeleteCluster"
+                ],
+                "Resource": "*"
+              }
+            ]
+          }
+        }
+      ]
+    },
+    "iam": {
+      "说明": "角色可授予资源读取。创建项目/角色/策略、邀请与授权等管理操作仍需对应范围管理员身份。",
+      "actions": [
+        "iam:GetAccount",
+        "iam:GetProject",
+        "iam:GetUser",
+        "iam:GetGroup",
+        "iam:GetRole",
+        "iam:GetPolicy",
+        "iam:ListUsers"
+      ],
+      "roles": [
+        {
+          "id": "iam-reader",
+          "name": "IAM 只读",
+          "policy": {
+            "Version": "2012-10-17",
+            "Statement": [
+              {
+                "Effect": "Allow",
+                "Action": [
+                  "iam:GetAccount",
+                  "iam:GetProject",
+                  "iam:GetUser",
+                  "iam:GetGroup",
+                  "iam:GetRole",
+                  "iam:GetPolicy",
+                  "iam:ListUsers"
+                ],
+                "Resource": "*"
+              }
+            ]
+          }
+        }
+      ]
+    },
+    "account": {
+      "说明": "账号和全局用户由系统管理员管理。账号负责人管理本账号权限；这些管理入口没有独立 Policy 动作，不初始化虚假的角色。",
+      "actions": [],
+      "roles": []
+    },
+    "home": {
+      "说明": "登录、登出和产品导航，无独立数据资源，因此不初始化 Policy 或 Role。",
+      "actions": [],
+      "roles": []
+    },
+    "policy": {
+      "说明": "策略节点负责执行授权和同步。使用服务凭证，不初始化可供用户绑定的管理角色。",
+      "actions": [],
+      "roles": []
+    }
+  }
+}

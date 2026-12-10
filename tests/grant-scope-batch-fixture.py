@@ -1,0 +1,154 @@
+"""Defensive cross-project role binding regression through MySQL and real Policy."""
+import concurrent.futures
+import json
+import os
+import statistics
+import time
+import urllib.error
+import urllib.request
+
+ACCOUNT = "a/grant-spread"
+NUMBER = "766700000000"
+PROJECTS = [(f"{ACCOUNT}/p{i:02}", f"76670000000000{i:02}") for i in range(36)]
+USER = "grant-spread-manager"
+TOO_FEW = "grant-spread-project-reader"
+ADMIN_ROLE = ACCOUNT + "/manager"
+LIST_ROLE = ACCOUNT + "/auditor"
+GROUP = PROJECTS[4][0] + "/reader-group"
+ROUTE = "/api/scoped/grants-page"
+
+
+from console_split_fixture import add_identity_fixture
+
+def seed(cur):
+    cur.execute("INSERT INTO scoped_scope VALUES (%s,'system','account','grant-spread','跨项目授权')", (ACCOUNT,))
+    cur.execute("INSERT INTO scoped_workspace_number VALUES (%s,%s)", (NUMBER, ACCOUNT))
+    cur.execute("INSERT INTO scoped_scope VALUES (%s,%s,'project','default','默认项目')",(ACCOUNT+"/default",ACCOUNT))
+    cur.execute("INSERT INTO scoped_workspace_number VALUES ('7667000000000099',%s)",(ACCOUNT+"/default",))
+    for i, (project, public_id) in enumerate(PROJECTS):
+        cur.execute("INSERT INTO scoped_scope VALUES (%s,%s,'project',%s,%s)", (project, ACCOUNT, f"p{i:02}", f"项目 {i:02}"))
+        cur.execute("INSERT INTO scoped_workspace_number VALUES (%s,%s)", (public_id, project))
+        cur.execute("INSERT INTO scoped_role VALUES (%s,%s,%s,FALSE)", (project+"/local-role", project, f"被授角色 {i:02}"))
+        cur.execute("INSERT INTO scoped_grant VALUES ('user','gaoyan',%s,%s)", (project+"/local-role",project))
+    for user in (USER, TOO_FEW):
+        add_identity_fixture(cur,user,user)
+        cur.execute("INSERT INTO scoped_user_login VALUES (%s,%s)", (user,user))
+        cur.execute("INSERT INTO scoped_grant VALUES ('user',%s,'system/personal-self-service','system')",(user,))
+    cur.execute("INSERT INTO scoped_member VALUES (%s,%s,FALSE),(%s,%s,FALSE)",(USER,ACCOUNT,TOO_FEW,PROJECTS[-1][0]))
+    project_arn = lambda i: f"arn:acloud:iam::{NUMBER}:project/{PROJECTS[i][1]}"
+    account_arn = f"arn:acloud:iam::{NUMBER}:account/{NUMBER}"
+    def statement(effect, action, resource="*"):
+        return {"Effect":effect,"Action":action,"Resource":resource}
+    def role(id, label, rules):
+        cur.execute("INSERT INTO scoped_role VALUES (%s,%s,%s,FALSE)",(id,ACCOUNT,label))
+        cur.execute("INSERT INTO scoped_policy VALUES (%s,%s,%s,FALSE,%s)",(id,ACCOUNT,label,json.dumps({
+            "Version":"2012-10-17","Statement":rules
+        })))
+        cur.execute("INSERT INTO scoped_role_policy VALUES (%s,%s)",(id,id))
+    role(ADMIN_ROLE,"范围管理",[
+        statement("Allow",["iam:GetAccount","iam:GetProject","iam:GetRole","iam:GetUser","iam:GetGroup","iam:ListWorkspace","iam:ListRoleGrants"]),
+        statement("Allow","iam:ManageWorkspace",[project_arn(i) for i in range(36)]),
+        statement("Deny","iam:ListRoleGrants",project_arn(0)),
+        statement("Deny","iam:ManageWorkspace",project_arn(1)),
+        statement("Deny","iam:GetRole",project_arn(2)+"/role/local-role"),
+        statement("Deny","iam:GetUser","arn:acloud:iam:::user/gaoyan") |
+            {"Condition":{"StringEquals":{"acloud:workspaceproject":PROJECTS[3][1]}}},
+        statement("Deny","iam:ManageWorkspace",account_arn),
+    ])
+    role(LIST_ROLE,"仅查看绑定",[statement("Allow",["iam:GetRole","iam:GetGroup","iam:ListRoleGrants"])])
+    cur.execute("INSERT INTO scoped_grant VALUES ('user',%s,%s,%s),('user',%s,%s,%s),('user',%s,%s,%s)",
+                (USER,ADMIN_ROLE,ACCOUNT,USER,LIST_ROLE,ACCOUNT,TOO_FEW,'system/builtin-project-reader',PROJECTS[-1][0]))
+    cur.execute("INSERT INTO scoped_group VALUES (%s,%s,'范围验证组')",(GROUP,PROJECTS[4][0]))
+    cur.execute("INSERT INTO scoped_grant VALUES ('group',%s,%s,%s),('user',%s,%s,%s)",
+                (GROUP,PROJECTS[4][0]+"/local-role",PROJECTS[4][0],TOO_FEW,PROJECTS[-1][0]+"/local-role",PROJECTS[-1][0]))
+
+
+def verify(backend, password, log, wait):
+    def call(route, payload, cookie=None, status=200):
+        headers = {"Content-Type":"application/json"}
+        if cookie:
+            headers["Cookie"] = cookie
+        req = urllib.request.Request(backend+route, data=json.dumps(payload).encode(), headers=headers)
+        try:
+            with urllib.request.urlopen(req, timeout=10) as res:
+                assert res.status == status
+                return json.load(res), res.headers.get("Set-Cookie")
+        except urllib.error.HTTPError as exc:
+            assert exc.code == status, (route,payload,exc.code,exc.read())
+            return None,None
+
+    def login(username):
+        return call("/api/login", {"username":username,"password":password})[1].split(";",1)[0]
+    cookie = login(USER)
+    defaults = {"scope":ACCOUNT,"all_projects":True,"limit":15,"query":"被授角色"}
+    expected = [p for p,_ in PROJECTS[4:]]
+    def page(**more):
+        return call(ROUTE, defaults|more,cookie)[0]
+    def grants(data):
+        return [(r["scope"],r["kind"],r["subject"],r["role"]) for r in data["items"]]
+    first = page()
+    first_rows = grants(first)
+    assert len(first_rows) == 15 and first["next_cursor"]
+    seen = list(first_rows)
+    cursor = first["next_cursor"]
+    for _ in range(3):
+        following = page(cursor=cursor)
+        seen.extend(grants(following))
+        cursor=following["next_cursor"]
+        if not cursor:
+            break
+    assert cursor is None
+    expected_rows = [(p, "user","gaoyan",p+"/local-role") for p in expected]
+    expected_rows.insert(0,(PROJECTS[4][0],"group",GROUP,PROJECTS[4][0]+"/local-role"))
+    expected_rows.append((PROJECTS[-1][0],"user",TOO_FEW,PROJECTS[-1][0]+"/local-role"))
+    expected_rows.sort()
+    assert seen == expected_rows, seen
+    assert grants(page(query="被授角色 35")) == expected_rows[-2:]
+    call(ROUTE,defaults|{"scope":"a/no-access"},cookie,403)
+    call(ROUTE,defaults|{"cursor":first["next_cursor"],"query":"其他搜索"},cookie,400)
+    own = {"scope":ACCOUNT,"user":USER,"limit":15}
+    mine = call(ROUTE,own,cookie)[0]
+    assert {r["role"] for r in mine["items"]} == {ADMIN_ROLE,LIST_ROLE}
+    assert all(not r["can_revoke"] for r in mine["items"])
+    call(ROUTE,own|{"user":"gaoyan"},cookie,403)
+    for role,status in ((ADMIN_ROLE,200),(LIST_ROLE,403)):
+        group = call(ROUTE,{"scope":PROJECTS[4][0],"group":GROUP,"limit":15,
+            "active_role":{"account":ACCOUNT,"role":role}},cookie,status)[0]
+        if group:
+            assert len(group["items"]) == 1 and group["items"][0]["can_revoke"]
+    single_cookie=login(TOO_FEW)
+    # Membership/list without ManageWorkspace does not open the account's child grants.
+    assert call(ROUTE,defaults,single_cookie)[0]["items"] == []
+    time.sleep(.15)
+    offset=log.stat().st_size
+    records=[]
+    for _ in range(30):
+        start=time.perf_counter()
+        assert grants(page())==first_rows
+        records.append((time.perf_counter()-start)*1000)
+    baseline=os.getenv("ACLOUD_TEST_GRANT_SCOPE_BASELINE")=="1"
+    def rpc_count():
+        with log.open() as stream:
+            stream.seek(offset)
+            rows=[json.loads(line) for line in stream if line.startswith("{") and line.rstrip().endswith("}")]
+        rows=[r for r in rows if r.get("event")=="policy_decision" and r.get("username")==USER]
+        if sum(r.get("action","").lower()=="iam:getaccount" for r in rows)<30:
+            raise OSError("waiting for the last Policy log")
+        calls={r["policy_request_id"] for r in rows}
+        if len(calls)%30:
+            raise OSError("waiting for the last Policy log")
+        count=len(calls)//30
+        assert (count>=55 if baseline else 5<=count<=12), count
+        return count
+    time.sleep(.15)  # Drain the nonblocking per-request Policy log.
+    count=wait(rpc_count)
+    def perf(xs):return f"P50 {statistics.median(xs):.2f} ms, P95 {sorted(xs)[(len(xs)*95+99)//100-1]:.2f} ms"
+    print(f"Grant page across 36 projects, 15 rows, 30/30 correct: {count} Policy RPCs/page, {perf(records)}",flush=True)
+    def one(_):
+        start=time.perf_counter()
+        assert grants(page())==first_rows
+        return (time.perf_counter()-start)*1000
+    with concurrent.futures.ThreadPoolExecutor(max_workers=16) as pool:
+        burst=list(pool.map(one,range(160)))
+    print(f"Grant pages at 16 concurrent: {len(burst)}/160 correct, {perf(burst)}",flush=True)
+    print("Grant child ManageWorkspace AND ListRoleGrants, object Deny, role narrowing, exact self, cross-account, cursor and search: passed",flush=True)

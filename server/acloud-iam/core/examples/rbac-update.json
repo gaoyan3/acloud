@@ -1,0 +1,14 @@
+{
+  "operation_id": "bootstrap-rbac-001",
+  "expected_revision": 42,
+  "identity_changes": [
+    {
+      "op": "put",
+      "kind": "user",
+      "id": "arn:aws:iam::111111111111:user/alice",
+      "value": {"account": "111111111111", "groups": ["readers"]}
+    },
+    {"op": "put", "kind": "group", "id": "readers", "value": {"roles": ["report-reader"]}},
+    {"op": "put", "kind": "role", "id": "report-reader", "value": {"policy_scopes": ["alice"]}}
+  ]
+}

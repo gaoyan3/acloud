@@ -1,0 +1,46 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: acloud-dns-server
+  namespace: acloud
+spec:
+  selector: {app: acloud-dns-server}
+  ports: [{name: http, port: 8095, targetPort: http}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: acloud-dns-server
+  namespace: acloud
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: acloud-dns-server}
+  template:
+    metadata:
+      annotations: {acloud.dev/console-generation: "access-bootstrap-1"}
+      labels: {app: acloud-dns-server}
+    spec:
+      automountServiceAccountToken: false
+      containers:
+        - name: server
+          image: registry.cn-beijing.aliyuncs.com/gaoyan-public/acloud-dns-server:latest
+          imagePullPolicy: Always
+          ports: [{name: http, containerPort: 8095}]
+          env:
+            - {name: ACLOUD_DNS_LISTEN, value: "0.0.0.0:8095"}
+            - {name: ACLOUD_DNS_IAM_ORIGIN, value: "http://acloud-iam-server.acloud.svc.dev.k8s.example.test:8091"}
+            - name: ACLOUD_DNS_IAM_TOKEN
+              valueFrom:
+                secretKeyRef: {name: acloud-lab-credentials, key: dns-iam-token}
+            - name: ACLOUD_DNS_LIFECYCLE_TOKEN
+              valueFrom:
+                secretKeyRef: {name: acloud-lab-credentials, key: dns-lifecycle-token}
+            - {name: POLICY_MYSQL_HOST, value: acloud-mysql.acloud.svc.dev.k8s.example.test}
+            - {name: POLICY_MYSQL_DB, value: acloud-dns}
+            - {name: POLICY_MYSQL_USER, value: acloud-dns}
+            - name: POLICY_MYSQL_PASSWORD
+              valueFrom:
+                secretKeyRef: {name: acloud-lab-credentials, key: dns-db-password}
+          readinessProbe:
+            httpGet: {path: /api/dns/health, port: http}

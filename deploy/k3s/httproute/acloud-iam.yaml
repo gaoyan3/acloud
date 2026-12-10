@@ -1,0 +1,75 @@
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: acloud-iam
+  namespace: acloud
+spec:
+  parentRefs:
+    - group: gateway.networking.k8s.io
+      kind: Gateway
+      name: eg
+      namespace: envoy-gateway-system
+  hostnames: ["iam.acloud.example.test"]
+  rules:
+    - matches:
+        - path: {type: Exact, value: /}
+        - path: {type: Exact, value: /projects}
+        - path: {type: Exact, value: /projects/}
+        - path: {type: Exact, value: /projects/new}
+        - path: {type: Exact, value: /projects/new/}
+        - path: {type: Exact, value: /projects/edit}
+        - path: {type: Exact, value: /projects/edit/}
+        - path: {type: Exact, value: /projects/detail/groups}
+        - path: {type: Exact, value: /projects/detail/groups/}
+        - path: {type: Exact, value: /projects/detail/roles}
+        - path: {type: Exact, value: /projects/detail/roles/}
+        - path: {type: Exact, value: /projects/detail/policies}
+        - path: {type: Exact, value: /projects/detail/policies/}
+        - path: {type: Exact, value: /users}
+        - path: {type: Exact, value: /users/}
+        - path: {type: Exact, value: /users/actions}
+        - path: {type: Exact, value: /users/actions/}
+        - path: {type: Exact, value: /users/permissions}
+        - path: {type: Exact, value: /users/permissions/}
+        - path: {type: Exact, value: /groups}
+        - path: {type: Exact, value: /groups/}
+        - path: {type: Exact, value: /groups/actions}
+        - path: {type: Exact, value: /groups/actions/}
+        - path: {type: Exact, value: /policies}
+        - path: {type: Exact, value: /policies/}
+        - path: {type: Exact, value: /policies/actions}
+        - path: {type: Exact, value: /policies/actions/}
+        - path: {type: Exact, value: /roles}
+        - path: {type: Exact, value: /roles/}
+        - path: {type: Exact, value: /roles/actions}
+        - path: {type: Exact, value: /roles/actions/}
+        - path: {type: Exact, value: /grants}
+        - path: {type: Exact, value: /grants/}
+        - path: {type: Exact, value: /grants/actions}
+        - path: {type: Exact, value: /grants/actions/}
+        - path: {type: Exact, value: /entitlements}
+        - path: {type: Exact, value: /entitlements/}
+        - path: {type: Exact, value: /checks}
+        - path: {type: Exact, value: /checks/}
+      filters:
+        - type: URLRewrite
+          urlRewrite:
+            path: {type: ReplaceFullPath, replaceFullPath: /iam/}
+      backendRefs:
+        - {name: acloud-iam-web, port: 80}
+    - matches:
+        - path: {type: Exact, value: /iam}
+        - path: {type: Exact, value: /iam/}
+      filters:
+        - type: RequestRedirect
+          requestRedirect:
+            path: {type: ReplaceFullPath, replaceFullPath: /}
+            statusCode: 302
+    - matches:
+        - path: {type: PathPrefix, value: /api}
+      backendRefs:
+        - {name: acloud-home-web, port: 8090}
+    - matches:
+        - path: {type: PathPrefix, value: /iam/}
+      backendRefs:
+        - {name: acloud-iam-web, port: 80}

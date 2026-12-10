@@ -1,0 +1,12 @@
+.git
+**/target
+**/node_modules
+**/__pycache__
+**/.env
+**/*.sqlite*
+benchmarks
+docs
+test-output
+
+**/.generated
+**/dist

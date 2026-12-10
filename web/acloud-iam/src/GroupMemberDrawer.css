@@ -1,0 +1,15 @@
+.iam-group-picker-heading{display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:12px}
+.iam-group-picker-heading p{margin:4px 0 0;color:var(--color-text-3)}
+.iam-group-member-drawer .arco-alert{margin-bottom:12px}
+.iam-group-picker-grid{display:grid;grid-template-columns:minmax(0,1.7fr) minmax(0,1fr);border:1px solid var(--color-border-2);border-radius:6px;overflow:hidden}
+.iam-group-picker-candidates{min-width:0}
+.iam-group-picker-candidates>.arco-input-inner-wrapper{display:flex;width:calc(100% - 20px);margin:10px}
+.iam-group-picker-selected{min-width:0;min-height:150px;border-left:1px solid var(--color-border-2);padding:10px 14px}
+.iam-group-picker-selected>div{display:flex;min-width:0;align-items:center;justify-content:space-between;gap:8px}
+.iam-group-picker-selected>div:first-child{padding-bottom:6px}
+.iam-group-member-drawer .arco-drawer-footer .arco-btn+.arco-btn{margin-left:10px}
+@media(max-width:600px){
+  .iam-group-picker-grid{grid-template-columns:1fr}
+  .iam-group-picker-selected{border-left:0;border-top:1px solid var(--color-border-2);min-height:0}
+  .iam-group-picker-candidates .iam-list-pager{flex-wrap:wrap}
+}

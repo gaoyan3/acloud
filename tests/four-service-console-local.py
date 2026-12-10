@@ -1,0 +1,635 @@
+#!/usr/bin/env python3
+"""Run freshly built ACloud services and verify isolation and authorization locally.
+
+Requires MySQL 8.4 client/server and argon2-cffi (or ACLOUD_TEST_ARGON_HASHER).
+See four-service-isolation-local.py for MySQL environment overrides.
+"""
+import argparse
+from contextlib import ExitStack, contextmanager
+import http.client
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from urllib.parse import urlencode
+
+from importlib.util import module_from_spec, spec_from_file_location
+
+spec = spec_from_file_location("four_service_fixture", Path(__file__).with_name("four-service-isolation-local.py"))
+fixture = module_from_spec(spec)
+spec.loader.exec_module(fixture)
+ROOT = fixture.ROOT
+
+
+def request(port, path, *, method="GET", payload=None, cookie=None, intent=None):
+    headers = {"Origin": f"http://127.0.0.1:{port}"}
+    if cookie:
+        headers["Cookie"] = cookie
+    if intent:
+        headers["X-ACloud-Intent"] = intent
+    data = None
+    if payload is not None:
+        headers["Content-Type"] = "application/json"
+        data = json.dumps(payload)
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=20)
+    try:
+        conn.request(method, path, body=data, headers=headers)
+        response = conn.getresponse()
+        raw_body = response.read()
+        try:
+            obj = json.loads(raw_body) if raw_body else None
+        except ValueError:
+            obj = None
+        return response.status, obj, {k.lower(): v for k, v in response.getheaders()}
+    finally:
+        conn.close()
+
+
+def expect(actual, statuses, message):
+    status, data, headers = actual
+    fixture.need(status in statuses, f"{message}: expected {sorted(statuses)}, got HTTP {status}")
+    return data, headers
+
+
+def wait_policy_revision(port, expected, *, timeout=8):
+    """Wait for edge publication, never retry a write or accept an old decision."""
+    deadline = time.monotonic() + timeout
+    last = None
+    while True:
+        try:
+            status, doc, _ = request(port, "/ready")
+        except (OSError, http.client.HTTPException):
+            status, doc = 503, None
+        fixture.need(status in (200, 503), f"unexpected Policy readiness status: {status}")
+        if status == 200:
+            fixture.need(isinstance(doc, dict) and doc.get("mode") == "scoped-policy",
+                         "invalid Policy readiness response")
+            last = doc.get("revision")
+            fixture.need(type(last) is int and last <= expected,
+                         f"unexpected Policy revision {last!r}; expected {expected}")
+            if last == expected:
+                return
+        if time.monotonic() >= deadline:
+            raise AssertionError(f"Policy did not activate revision {expected}; last active: {last}")
+        time.sleep(.05)
+
+
+def registry_file(path):
+    server = (ROOT / "deploy/k3s/server/acloud-iam-server.yaml").read_text()
+    item = re.search(r"(?m)^  initial\.jsonl: \|\s*\n    (\{[^\n]+\})", server)
+    fixture.need(item is not None, "IAM action registry not found in deployment")
+    path.write_text(json.dumps(json.loads(item[1]), ensure_ascii=False) + "\n")
+    return path
+
+
+def emit_failure_evidence(output, names, secrets_to_redact, stream=None):
+    """Container teardown removes files, so surface a bounded diagnostic first."""
+    stream = sys.stderr if stream is None else stream
+    for service in names:
+        log = output / (service + ".log")
+        try:
+            with log.open("rb") as source:
+                end = source.seek(0, os.SEEK_END)
+                # Read enough extra bytes to detect a secret that crosses the
+                # truncation boundary before limiting the sanitized output.
+                overlap = max((len(token.encode()) for token in secrets_to_redact), default=0)
+                source.seek(max(end - 8192 - overlap, 0))
+                tail = source.read().decode("utf-8", "replace")
+        except FileNotFoundError:
+            continue
+        for token in secrets_to_redact:
+            if token:
+                tail = tail.replace(token, "[redacted]")
+        text = "\n".join(tail[-8192:].splitlines()[-30:])
+        if text:
+            print(f"--- {service} log ---\n{text}", file=stream)
+
+
+@contextmanager
+def serve(binaries, dbs, credentials, output, *, fixture_password, policy_proxy=None):
+    names = ("iam", "account", "dns", "kubernetes", "policy")
+    port = dict(zip(names, fixture.ports(len(names))))
+    addr = {name: f"127.0.0.1:{number}" for name, number in port.items()}
+    origin = {name: "http://" + listen for name, listen in addr.items()}
+    tokens = {f"ACLOUD_{label}_TOKEN": secrets.token_hex(32) for label in (
+        "ACCOUNT_IAM", "DNS_IAM", "DNS_LIFECYCLE", "KUBE_IAM", "KUBE_LIFECYCLE", "SCOPED_SYNC", "SCOPED_CHECK")}
+    health = {"iam": "/api/session", "account": "/api/account/health", "dns": "/api/dns/health",
+              "kubernetes": "/api/kubernetes/health", "policy": "/ready"}
+    with tempfile.TemporaryDirectory(prefix="acloud-four-web-") as temp, ExitStack() as stack:
+        directory = Path(temp)
+        registry = registry_file(directory / "actions.jsonl")
+        api = str(binaries / "acloud-iam-api")
+        command = {
+            "iam": [api, "scoped-console", addr["iam"], str(registry)],
+            "account": [api, "account-console", addr["account"], origin["iam"]],
+            "dns": [str(binaries / "acloud-dns-server")],
+            "kubernetes": [api, "kubernetes-console", addr["kubernetes"], origin["iam"]],
+            "policy": [str(binaries / "acloud-iam-policy"), "scoped-policy", addr["policy"],
+                       origin["iam"], str(directory / "policy.sqlite")],
+        }
+        tls = ("ACLOUD_SCOPED_COOKIE_SECURE", "POLICY_MYSQL_SOCKET", "POLICY_MYSQL_TLS_MODE",
+               "POLICY_MYSQL_SSL_MODE", "POLICY_MYSQL_SSL_CA")
+        environment = {}
+        for service in names:
+            env = {key: value for key, value in os.environ.items()
+                   if not key.startswith(("ACLOUD_", "POLICY_MYSQL_")) and key not in tls}
+            if service in dbs:
+                user, password = credentials[service]
+                env.update(POLICY_MYSQL_HOST="127.0.0.1", POLICY_MYSQL_PORT=str(dbs[service].port),
+                           POLICY_MYSQL_DB=fixture.SCHEMAS[service], POLICY_MYSQL_USER=user,
+                           POLICY_MYSQL_PASSWORD=password)
+            environment[service] = env
+        evaluation_origin = (stack.enter_context(policy_proxy(port["policy"])) if policy_proxy
+                             else origin["policy"])
+        environment["iam"].update(tokens, ACLOUD_SCOPED_POLICY_URL=evaluation_origin,
+                                  ACLOUD_ACCOUNT_ORIGIN=origin["account"],
+                                  ACLOUD_DNS_ORIGIN=origin["dns"], ACLOUD_KUBE_ORIGIN=origin["kubernetes"])
+        environment["account"]["ACLOUD_ACCOUNT_IAM_TOKEN"] = tokens["ACLOUD_ACCOUNT_IAM_TOKEN"]
+        environment["dns"].update(ACLOUD_DNS_LISTEN=addr["dns"], ACLOUD_DNS_IAM_ORIGIN=origin["iam"],
+                                  **{key: value for key, value in tokens.items() if key.startswith("ACLOUD_DNS_")})
+        environment["kubernetes"].update({key: value for key, value in tokens.items() if key.startswith("ACLOUD_KUBE_")})
+        environment["policy"].update({key: value for key, value in tokens.items() if key.startswith("ACLOUD_SCOPED_")})
+        processes, logs = {}, {}
+        for service in names:
+            logs[service] = stack.enter_context((output / (service + ".log")).open("wb"))
+
+        def start(service):
+            child = subprocess.Popen(command[service], env=environment[service],
+                                     stdout=logs[service], stderr=logs[service], cwd=ROOT)
+            stack.callback(fixture.stop, child)
+            processes[service] = child
+
+        def wait(service):
+            statuses = {200, 401} if service == "iam" else {200}
+            end = time.monotonic() + 45
+            while time.monotonic() < end:
+                if processes[service].poll() is not None:
+                    break
+                try:
+                    if request(port[service], health[service])[0] in statuses:
+                        return
+                except (OSError, http.client.HTTPException):
+                    pass
+                time.sleep(.1)
+            raise RuntimeError(f"{service}: not ready; see its local fixture log")
+
+        @contextmanager
+        def unavailable(service):
+            fixture.stop(processes[service])
+            yield
+            start(service)
+            wait(service)
+
+        try:
+            for service in ("account", "dns", "kubernetes", "iam", "policy"):
+                start(service)
+            for service in ("account", "dns", "kubernetes", "policy", "iam"):
+                wait(service)
+            yield port, unavailable
+        except Exception:
+            private = [*tokens.values(), *(pair[1] for pair in credentials.values()), fixture_password]
+            emit_failure_evidence(output, names, private)
+            raise
+
+
+def workflows(ports, unavailable, nodes, password):
+    iam, account, dns, kube = (ports[key] for key in ("iam", "account", "dns", "kubernetes"))
+
+    def login(username, pw):
+        doc, headers = expect(request(iam, "/api/login", method="POST",
+                                      payload={"username": username, "password": pw}), {200}, "password login")
+        cookie = headers.get("set-cookie", "").split(";", 1)[0]
+        fixture.need(doc["authenticated"] and cookie, "login produced no authenticated session")
+        return cookie
+
+    admin = login("admin", password)
+    expect(request(iam, "/api/login", method="POST", payload={"username": "admin", "password": "fixture-wrong-password"}),
+           {401}, "invalid password")
+    expect(request(account, "/internal/account/verify-password", method="POST",
+                   payload={"username": "admin", "password": password}), {401, 403}, "Account private authentication")
+    expect(request(account, "/api/account/profile", cookie=admin), {200}, "shared Account session")
+
+    def change(payload, statuses=frozenset({201}), *, account_api=False, actor=admin, active_role=None):
+        doc, _ = expect(request(iam, "/api/session", cookie=admin), {200}, "IAM session revision")
+        route = "/api/account/changes" if account_api else "/api/scoped/changes"
+        target = account if account_api else iam
+        response = request(target, route, method="POST", cookie=actor,
+                           intent="account-admin" if account_api else None,
+                           payload={"change": payload, "expected_revision": doc["revision"],
+                                    **({"active_role": active_role} if active_role else {})})
+        result = expect(response, statuses, payload["kind"])
+        if response[0] == 201:
+            revision = result[0]["revision"]
+            fixture.need(revision == doc["revision"] + 1, "unexpected IAM revision after mutation")
+            wait_policy_revision(ports["policy"], revision)
+        return result
+
+    # The default account administrator is an ordinary account-owned role,
+    # not the protected system template or a grant inferred from "admin".
+    default = "a/default"
+    owned = default + "/account-admin"
+    selected = {"account": default, "role": owned}
+    workspace = {"scope": default, "active_role": selected}
+    for kind, edit in (("role", "edit_role"), ("policy", "edit_policy")):
+        item, _ = expect(request(iam, "/api/scoped/catalog-item", method="POST", cookie=admin,
+                                 payload={"workspace": workspace, "kind": kind, "id": owned}),
+                         {200}, f"read account-owned {kind}")
+        fixture.need(not item["item"]["metadata_protected"], f"protected default {kind}")
+        fixture.need(item["item"]["ownership"]["level"] == "account"
+                     and item["item"]["required_grant_level"] is None,
+                     f"default {kind} must not be mislabeled as a template")
+        body = {"kind": edit, kind: owned, "name": "Fixture account admin " + kind,
+                "description": "Edited using the ordinary IAM endpoint"}
+        if kind == "policy":
+            body["document_json"] = json.dumps({"Version": "2012-10-17", "Statement": [
+                {"Effect": "Allow", "Action": "*", "Resource": "*"}]})
+        change(body, active_role=selected)
+    for kind in ("role", "policy"):
+        for template, level in (("system/builtin-project-admin", "project"),
+                                ("system/builtin-account-admin", "account")):
+            doc, _ = expect(request(iam, "/api/scoped/catalog-item", method="POST", cookie=admin,
+                                    payload={"workspace": {"scope": default}, "kind": kind, "id": template}),
+                            {200}, f"read template {kind}")
+            item = doc["item"]
+            fixture.need(item["ownership"]["level"] == "system" and item["required_grant_level"] == level,
+                         f"template ownership vs grant level: {item}")
+    identities = []
+    for suffix in ("user", "group"):
+        username = f"fixture-owned-admin-{suffix}"
+        person, _ = change({"kind": "user", "username": username, "name": username, "password": password},
+                           account_api=True)
+        change({"kind": "add_member", "scope": default, "username": username}, active_role=selected)
+        identities.append((person["id"], login(username, password)))
+    group, _ = change({"kind": "group", "scope": default, "name": "Fixture account admin group", "code": "fixture-owned-admin"}, active_role=selected)
+    change({"kind": "group_member", "group": group["id"], "user": identities[1][0]}, active_role=selected)
+    for (user, cookie), kind, subject in zip(identities, ("user", "group"), (identities[0][0], group["id"])):
+        grant = {"kind": "grant", "scope": default, "role": owned, "subject_kind": kind, "subject": subject}
+        change(grant, active_role=selected)
+        payload = {"user": user, "scope": default, "collection": "roles", "limit": 30}
+        result, _ = expect(request(iam, "/api/scoped/user-permissions-page", method="POST",
+                                   cookie=cookie, payload=payload), {200}, "account-owned role binding")
+        fixture.need(any(r["role"] == owned and r["source"] == kind and r["scope"] == default
+                         for r in result["items"]), f"missing {kind} account grant")
+        change({"kind": "project", "account": default, "code": f"owned-admin-{kind}", "name": kind}, actor=cookie)
+        change({"kind": "account", "code": f"owned-outside-{kind}", "name": kind, "owner_user": user},
+               {403}, account_api=True, actor=cookie)
+        change(dict(grant, kind="revoke"), active_role=selected)
+        change({"kind": "project", "account": default, "code": f"owned-denied-{kind}", "name": kind},
+               {403}, actor=cookie)
+
+    scope = "a/isolation-fixture"
+    project, peer = scope + "/work", scope + "/peer"
+    change({"kind": "account", "code": "isolation-fixture", "name": "Isolation fixture", "owner_user": "admin"})
+    for code in ("work", "peer"):
+        change({"kind": "project", "account": scope, "code": code, "name": code})
+    def member_page(actor, target, statuses):
+        return expect(request(iam, "/api/scoped/workspace-members-page", method="POST", cookie=actor,
+                              payload={"scope": target, "limit": 30}),
+                      statuses, f"IAM member list at {target}")[0]
+
+    def account_role_ids(user_id):
+        return nodes["iam"].root("SELECT role_id FROM `acloud-iam`.scoped_grant "
+                                 f"WHERE subject_kind='user' AND subject_id='{user_id}' AND scope_id='{scope}' "
+                                 "ORDER BY role_id;")
+
+    member_name = "membership-without-grant"
+    joined, _ = change({"kind": "user", "username": member_name, "password": password}, account_api=True)
+    member_id = joined["id"]
+    change({"kind": "add_member", "scope": scope, "username": member_name})
+    member = login(member_name, password)
+    fixture.need(account_role_ids(member_id) == [], "account membership minted a role")
+    fixture.need(any(x["id"] == member_id for x in member_page(admin, scope, {200})["items"]),
+                 "administrator cannot see the membership before any role was granted")
+    for target in (scope, project, peer):
+        member_page(member, target, {403})
+        for port, path in ((dns, "/api/dns/zones?"), (kube, "/api/kubernetes/clusters?")):
+            status, data, _ = request(port, path + urlencode({"scope": target}), cookie=member)
+            fixture.need(status == 403 or (status == 200 and data["items"] == []),
+                         "membership alone exposed product resources")
+    read_grant = {"subject_kind": "user", "subject": member_id, "scope": scope,
+                  "role": "system/builtin-account-reader"}
+    change(dict(read_grant, kind="grant"))
+    audit = "/api/scoped/grant-audit-page"
+
+    def by_actor(value, *, operation="grant", at=scope, who=admin, active_role=None, statuses=frozenset({200})):
+        payload = {"scope": at, "operation": operation, "limit": 3, "filter": {"field": "actor", "value": value}}
+        if active_role:
+            payload["active_role"] = active_role
+        doc, _ = expect(request(iam, audit, method="POST", cookie=who, payload=payload), statuses,
+                        "exact actor grant audit")
+        return doc
+
+    events = by_actor("  admin  ")["items"]
+    fixture.need(any(event["subject"] == member_id for event in events)
+                 and all(event["scope"] == scope and event["actor_username"] == "admin"
+                         and event["operation"] == "grant" for event in events), "exact filtered grant missing")
+    for name in ("ADMIN", "管理员", "fixture-absent"):
+        fixture.need(by_actor(name)["items"] == [], "actor matching lost exact byte semantics")
+    fixture.need(by_actor("admin", at=project)["items"] == [], "audit inherited another scope's events")
+    by_actor("admin", active_role=selected, statuses={403})
+    by_actor("admin", who=member, statuses={403})
+    member_page(member, scope, {200})
+    member_page(member, project, {200})
+
+    # Suspension blocks use, not management of the stored bindings.
+    detail = "/api/scoped/user-permissions-page"
+    detail_groups, _ = change({"kind": "group", "scope": project, "name": "Suspension group",
+                               "code": "suspension-group"})
+    change({"kind": "group_member", "group": detail_groups["id"], "user": member_id})
+    group_grant = {"kind": "grant", "subject_kind": "group", "subject": detail_groups["id"],
+                   "scope": project, "role": "system/builtin-project-reader"}
+    change(group_grant)
+    view = {"user": member_id, "scope": scope, "collection": "roles", "all_projects": True}
+    def inspect(payload, who=admin, statuses=frozenset({200}), route=detail):
+        return expect(request(iam, route, method="POST", cookie=who, payload=payload),
+                      statuses, "suspended user relation visibility")[0]
+
+    before = inspect(view)
+    fixture.need(before["user"].get("suspended", False) is False, "enabled member flagged suspended")
+    fixture.need(any(r["role"] == read_grant["role"] and r["source"] == "user" for r in before["items"]),
+                 "missing account role")
+    fixture.need(any(r["role"] == group_grant["role"] and r["source"] == "group" for r in before["items"]),
+                 "missing inherited project role")
+    suspension = {"kind": "set_account_access", "account": scope, "user": member_id}
+    change(dict(suspension, disabled=True))
+    disabled = inspect(view)
+    fixture.need(disabled["user"]["suspended"] and disabled["items"] == before["items"],
+                 "suspended user's direct or inherited role disappeared")
+    inspect({"user": member_id, "scope": project, "collection": "roles"})
+    groups = inspect({"user": member_id, "scope": project, "collection": "groups"})
+    fixture.need([row["id"] for row in groups["items"]] == [detail_groups["id"]], "group missing")
+    grant_key = next(row["grant"] for row in disabled["items"] if row["source"]=="user")
+    policies = inspect({"user": member_id, "scope": scope, "collection": "policies", "grant": grant_key})
+    fixture.need(any(row["id"] == "system/builtin-account-reader" for row in policies["items"]),
+                 "retained role policy missing")
+    inspect({"user": member_id, "scope": scope}, route="/api/scoped/permissions")
+    inspect(view, who=member, statuses={403})
+    inspect(dict(view, scope=default), statuses={403})
+    inspect(view, who=identities[0][1], statuses={403})
+    member_page(member, scope, {403})
+    member_page(member, project, {403})
+    change(dict(suspension, disabled=False))
+    enabled = inspect(view)
+    fixture.need(not enabled["user"]["suspended"] and enabled["items"] == before["items"],
+                 "reenabling changed retained bindings")
+    member_page(member, project, {200})
+    change(dict(group_grant, kind="revoke"))
+    change({"kind": "remove_group_member", "group": detail_groups["id"], "user": member_id})
+    change({"kind": "delete_group", "group": detail_groups["id"]})
+    change({"kind": "member", "scope": scope, "user": member_id, "admin": True})
+    fixture.need(account_role_ids(member_id) == [("system/builtin-account-admin",), ("system/builtin-account-reader",)],
+                 "explicit admin grant silently replaced reader")
+    change({"kind": "member", "scope": scope, "user": member_id})
+    fixture.need(len(account_role_ids(member_id)) == 2, "membership update implicitly changed grants")
+    change({"kind": "member", "scope": scope, "user": member_id, "admin": False})
+    fixture.need(account_role_ids(member_id) == [("system/builtin-account-reader",)],
+                 "admin demotion did not preserve the existing explicit reader")
+    change(dict(read_grant, kind="revoke"))
+    member_page(member, scope, {403})
+    reader_name, reader_password = "isolation-reader", secrets.token_urlsafe(24)
+    change({"kind": "user", "username": reader_name, "name": "Isolation Reader", "password": reader_password},
+           account_api=True)
+    change({"kind": "add_member", "scope": project, "username": reader_name})
+    reader = login(reader_name, reader_password)
+    member_page(reader, project, {403})
+    expect(request(account, "/api/account/profile", cookie=reader), {403},
+           "a project-only reader cannot open the account profile")
+    zone_path = "/api/dns/zones?" + urlencode({"scope": project})
+    cluster_path = "/api/kubernetes/clusters?" + urlencode({"scope": project})
+
+    def empty_or_denied(port, path, actor=reader):
+        status, data, _ = request(port, path, cookie=actor)
+        fixture.need(status == 403 or (status == 200 and data["items"] == []), "unauthorized product data visible")
+
+    zone, _ = expect(request(dns, zone_path, method="POST", cookie=admin, intent="dns-mutation",
+                            payload={"name": "isolation-fixture.test"}), {201}, "create DNS zone")
+    cluster, _ = expect(request(kube, cluster_path, method="POST", cookie=admin, intent="cluster-mutation",
+                               payload={"name": "Isolation cluster"}), {201}, "register Kubernetes cluster")
+    empty_or_denied(dns, zone_path, member)
+    empty_or_denied(kube, cluster_path, member)
+    empty_or_denied(dns, zone_path)
+    empty_or_denied(kube, cluster_path)
+    for role in ("system/dns-reader", "system/kubernetes-reader"):
+        change({"kind": "grant", "subject_kind": "user", "subject": reader_name, "role": role, "scope": project})
+    selected_dns = {"role": "system/dns-reader"}
+    exact_dns, _ = expect(request(dns, "/api/dns/profile?" + urlencode({
+        "scope": project, "compact": "true", **selected_dns}), cookie=reader), {200}, "DNS-only project profile")
+    fixture.need(exact_dns["current"] is not None and exact_dns["current"]["id"] == project,
+                 "DNS-only reader could list zones but could not select the project")
+    fixture.need(exact_dns["current"]["name"] == project.rsplit("/", 1)[1]
+                 and exact_dns["current"]["public_id"] is None,
+                 "product scope discovery exposed IAM project metadata")
+    account_entry, _ = expect(request(dns, "/api/dns/profile?" + urlencode({
+        "scope": scope, "compact": "true", **selected_dns}), cookie=reader), {200}, "DNS account entry")
+    fixture.need(account_entry["current"] == exact_dns["current"], "account entry lost the authorized DNS project")
+    dns_scopes, _ = expect(request(dns, "/api/dns/scopes?" + urlencode({
+        "scope": scope, **selected_dns}), cookie=reader), {200}, "DNS-only scope options")
+    fixture.need([item["id"] for item in dns_scopes["items"]] == [project],
+                 "selected DNS role must show only its projects and no account-level resources")
+    dns_projects, _ = expect(request(dns, "/api/dns/scopes?" + urlencode({
+        "kind": "projects", "scope": scope, **selected_dns}), cookie=reader), {200}, "DNS project-only directory")
+    fixture.need([item["id"] for item in dns_projects["items"]] == [project],
+                 "project picker escaped the selected account/role")
+    dns_accounts, _ = expect(request(dns, "/api/dns/scopes?kind=accounts", cookie=reader),
+                             {200}, "DNS parent account directory")
+    fixture.need([(item["id"], item["public_id"]) for item in dns_accounts["items"]] == [(scope, None)],
+                 "discovering a DNS child must not expose other accounts or private parent metadata")
+    expect(request(dns, "/api/dns/scopes?" + urlencode({
+        "kind": "accounts", "scope": project, **selected_dns}), cookie=reader), {400},
+        "account picker must not reuse role selection from the old account")
+    no_peer, _ = expect(request(dns, "/api/dns/profile?" + urlencode({
+        "scope": peer, "compact": "true", **selected_dns}), cookie=reader), {200}, "explicit peer DNS profile")
+    fixture.need(no_peer["current"] is None, "explicit peer was auto-routed or exposed")
+    expect(request(dns, "/api/dns/zones?" + urlencode({"scope": scope, **selected_dns}), cookie=reader),
+           {403}, "project DNS role cannot read the account zone list")
+    expect(request(dns, zone_path + "&" + urlencode(selected_dns), method="POST", cookie=reader,
+                   intent="dns-mutation", payload={"name": "still-denied.test"}), {403}, "DNS-only role cannot write")
+    member_page(reader, project, {403})
+    for port, path, resource in ((dns, zone_path, zone), (kube, cluster_path, cluster)):
+        doc, _ = expect(request(port, path, cookie=reader), {200}, "product reader list")
+        fixture.need([row["id"] for row in doc["items"]] == [resource["id"]], "reader scope filtered unexpectedly")
+        expect(request(port, path.split("?")[0] + "?" + urlencode({"scope": peer}), cookie=reader),
+               {403}, "peer project access")
+    expect(request(dns, zone_path, method="POST", cookie=reader, intent="dns-mutation",
+                   payload={"name": "denied.test"}), {403}, "read-only write")
+
+    # Actual document updates transition explicit Deny / Allow in a
+    # preexisting session, including when its active role is narrower.
+    def dns_rule(effect):
+        return json.dumps({"Version":"2012-10-17","Statement":[
+            {"Effect":effect,"Action":"dns:ListZones","Resource":"*"}]})
+    update_policy, _ = change({"kind":"policy","scope":project,"name":"DNS revision policy","document_json":dns_rule("Deny")})
+    policy_id=update_policy["id"]
+    update_role, _ = change({"kind":"role","scope":project,"name":"DNS revision role","policies":[policy_id]})
+    link_policy={"subject_kind":"user","subject":reader_name,"scope":project,"role":update_role["id"]}
+    change(dict(link_policy,kind="grant"))
+    narrowed=zone_path+"&"+urlencode(selected_dns)
+    expect(request(dns,narrowed,cookie=reader),{403},"explicit deny applies across role selection")
+    for effect,status in (("Allow",200),("Deny",403),("Allow",200)):
+        change({"kind":"edit_policy","policy":policy_id,"name":"DNS revision policy","description":"fixture","document_json":dns_rule(effect)})
+        doc, _ = expect(request(dns,narrowed,cookie=reader),{status},f"same-session policy document {effect}")
+        if status==200:
+            fixture.need([x["id"] for x in doc["items"]]==[zone["id"]],"policy document edit changed DNS row identity")
+    change(dict(link_policy,kind="revoke"))
+
+    # The existing authenticated session must lose product rights after revoke.
+    # Restore them separately so the remainder can test Account/Policy outages.
+    for role in ("system/dns-reader", "system/kubernetes-reader"):
+        change({"kind": "revoke", "subject_kind": "user", "subject": reader_name,
+                "role": role, "scope": project})
+    empty_or_denied(dns, zone_path)
+    empty_or_denied(kube, cluster_path)
+    for role in ("system/dns-reader", "system/kubernetes-reader"):
+        change({"kind": "grant", "subject_kind": "user", "subject": reader_name,
+                "role": role, "scope": project})
+
+    statements = {
+        "dns": "SELECT name,scope FROM `acloud-dns`.acloud_dns_zone ORDER BY name;",
+        "kubernetes": "SELECT name,scope FROM `acloud-kubernetes`.kubernetes_cluster_directory ORDER BY name;",
+    }
+    snapshot = {key: nodes[key].root(sql) for key, sql in statements.items()}
+    fixture.need(snapshot == {"dns": [("isolation-fixture.test", project)], "kubernetes": [("Isolation cluster", project)]},
+                 "product resources did not persist in the owning databases")
+
+    with unavailable("account"):
+        _, headers = expect(request(iam, "/api/login", method="POST",
+                                    payload={"username": reader_name, "password": reader_password}),
+                            {502, 503, 504}, "Account outage credentials must not fall back")
+        fixture.need("set-cookie" not in headers, "local credential fallback during Account outage")
+    login(reader_name, reader_password)
+    with unavailable("policy"):
+        expect(request(account, "/api/account/profile", cookie=admin), {503},
+               "unavailable Policy must not look like an account permission denial")
+        for port, path, intent, body in (
+            (dns, zone_path, "dns-mutation", {"name": "policy-offline.test"}),
+            (kube, cluster_path, "cluster-mutation", {"name": "Offline Policy"}),
+        ):
+            expect(request(port, path, cookie=admin), {502, 503, 504}, "Policy outage read must fail closed")
+            expect(request(port, path, method="POST", cookie=admin, intent=intent, payload=body),
+                   {502, 503, 504}, "Policy outage write must fail closed")
+        fixture.need(snapshot == {key: nodes[key].root(sql) for key, sql in statements.items()},
+                     "Policy outage changed product data")
+    for suffix in ("dns-occupied", "kube-occupied", "dependency-down"):
+        change({"kind": "project", "account": scope, "code": suffix, "name": suffix})
+    dns_busy, kube_busy, dependency_down = (scope + "/" + name for name in
+                                           ("dns-occupied", "kube-occupied", "dependency-down"))
+    expect(request(dns, "/api/dns/zones?" + urlencode({"scope": dns_busy}), method="POST",
+                   cookie=admin, intent="dns-mutation", payload={"name": "occupied.test"}),
+           {201}, "DNS occupancy fixture")
+    expect(request(kube, "/api/kubernetes/clusters?" + urlencode({"scope": kube_busy}), method="POST",
+                   cookie=admin, intent="cluster-mutation", payload={"name": "Occupied cluster"}),
+           {201}, "Kubernetes occupancy fixture")
+    for busy in (dns_busy, kube_busy):
+        change({"kind": "remove_workspace", "id": busy}, {409})
+    with unavailable("dns"):
+        change({"kind": "remove_workspace", "id": dependency_down}, {502, 503, 504})
+        persisted = nodes["iam"].root("SELECT id FROM `acloud-iam`.scoped_scope "
+                                     "WHERE id='a/isolation-fixture/dependency-down';")
+        fixture.need(persisted == [(dependency_down,)], "DNS outage deleted a workspace")
+    for empty in (peer, dependency_down):
+        change({"kind": "remove_workspace", "id": empty})
+    # A direct SQL edit of an unrelated stored document must not acquire
+    # validation merely because its ID existed in the previous graph.
+    db=nodes["iam"]
+    sql="USE `acloud-iam`; "
+    before=db.root(sql+"SELECT revision FROM scoped_revision WHERE id=1;")
+    prior_policy=db.root(sql+"SELECT doc FROM scoped_policy WHERE id='system/dns-reader';")[0][0]
+    malformed=json.dumps({"Version":"2012-10-17","Statement":[{"Effect":"Broken","Action":"dns:ListZones","Resource":"*"}]})
+    def edit_stored_document(value):
+        return db.root(sql+"UPDATE scoped_policy SET doc=CONVERT(0x"+value.encode().hex()+" USING utf8mb4) "
+                        "WHERE id='system/dns-reader';")
+    audit_before=db.root(sql+"SELECT COUNT(*) FROM scoped_audit;")
+    operation={"kind":"project","account":scope,"code":"validator-atomic","name":"Validator atomic"}
+    edit_stored_document(malformed)
+    try:
+        page=change(operation,{400})
+        fixture.need("回滚" in page[0]["error"],"wrong failure from unrelated changed document")
+        fixture.need(db.root(sql+"SELECT revision FROM scoped_revision WHERE id=1;")==before,
+                     "validation failure changed stored revision")
+        fixture.need(db.root(sql+"SELECT COUNT(*) FROM scoped_audit;")==audit_before,
+                     "validation failure leaked its audit change")
+        fixture.need(not db.root(sql+"SELECT id FROM scoped_scope WHERE slug='validator-atomic';"),
+                     "validation failure leaked project")
+        fixture.need(request(ports["policy"],"/ready")[1]["revision"]==int(before[0][0]),
+                     "validation failure advanced policy revision")
+    finally:
+        edit_stored_document(prior_policy)
+    change(operation)
+    return {"five_processes_started": True, "account_login": "passed", "scoped_reader": "passed",
+            "unrelated_invalid_policy_edit_rolled_back": True, "same_session_document_deny_allow": True,
+            "real_owner_persistence": True, "same_session_revoke": "passed",
+            "membership_without_implicit_roles": "account/project joins denied resource reads; explicit grant and revoke verified",
+            "default_account_owned_role": "editable, grants to user and group, scoped and revocable",
+            "policy_revision_barrier": "passed", "account_and_policy_outages_fail_closed": True,
+            "workspace_removal": "occupied denied; empty removed; DNS outage denied then recovered"}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--bin-dir", type=Path, required=True)
+    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--mysqld", default=os.environ.get("ACLOUD_REVIEW_MYSQLD") or shutil.which("mysqld"))
+    parser.add_argument("--mysql", default=os.environ.get("ACLOUD_REVIEW_MYSQL") or shutil.which("mysql"))
+    mysql_mode = parser.add_mutually_exclusive_group()
+    mysql_mode.add_argument("--mysql-image", help="Use one disposable Docker MySQL container with four schemas")
+    mysql_mode.add_argument("--compose-mysql", action="store_true", help=argparse.SUPPRESS)
+    args = parser.parse_args()
+    if not (args.mysql_image or args.compose_mysql) and (not args.mysql or not args.mysqld):
+        parser.error("install MySQL 8.4 client and server or set ACLOUD_REVIEW_MYSQL{,D}")
+    args.bin_dir, args.out = args.bin_dir.resolve(), args.out.resolve()
+    for name in ("acloud-iam-api", "acloud-iam-policy", "acloud-dns-server"):
+        if not os.access(args.bin_dir / name, os.X_OK):
+            parser.error(f"build {name} first")
+    args.out.mkdir(parents=True, exist_ok=True)
+    password = secrets.token_urlsafe(24)
+    if args.compose_mysql:
+        database = fixture.compose_mysql()
+    elif args.mysql_image:
+        database = fixture.docker_servers(args.mysql_image)
+    else:
+        database = fixture.servers(mysqld=args.mysqld, mysql=args.mysql)
+    with database as nodes:
+        credentials = fixture.bootstrap(nodes, admin_hash=fixture.fixture_argon2id(password))
+        admin_ids = []
+        for product in ("account", "iam"):
+            rows = nodes[product].root(f"""SELECT u.name, l.username, u.id
+                FROM `acloud-{product}`.scoped_user AS u
+                JOIN `acloud-{product}`.scoped_user_login AS l ON l.user_id=u.id
+                WHERE l.username='admin';""")
+            fixture.need(len(rows)==1 and rows[0][:2]==("admin", "admin")
+                         and re.fullmatch(r"u_[0-9a-f]{32}", rows[0][2]), f"{product}: incorrect bootstrap user")
+            admin_ids.append(rows[0][2])
+        fixture.need(admin_ids[0]==admin_ids[1], "Account and IAM generated different admin IDs")
+        rows = nodes["iam"].root(f"""SELECT role_id,scope_id FROM `acloud-iam`.scoped_grant
+            WHERE subject_kind='user' AND subject_id='{admin_ids[0]}';""")
+        fixture.need(set(rows)=={("system/platform-admin","system"),("system/personal-self-service","system"),
+                                 ("a/default/account-admin","a/default")}, "initial grants did not follow the generated ID")
+        rows = nodes["iam"].root("""SELECT s.name, n.public_id
+            FROM `acloud-iam`.scoped_scope AS s
+            JOIN `acloud-iam`.scoped_workspace_number AS n ON n.scope_id=s.id
+            WHERE s.id='a/default';""")
+        fixture.need(rows == [("default", "100000000000")], "incorrect bootstrap account name or ID")
+        # Force the edge past the small-bundle threshold before serving.
+        # The same-session edit/revoke/outage assertions below then
+        # exercise actual authorization on a sharded installed snapshot.
+        rows = []
+        for i in range(300):
+            doc = json.dumps({"Version": "2012-10-17", "Statement": [
+                {"Effect": "Allow", "Action": "dns:ListZones", "Resource": "*"}]})
+            rows.append(f"('a/default/shard-fixture-{i}','a/default','Synthetic {i}',FALSE,'{doc}')")
+        nodes['iam'].root("INSERT INTO `acloud-iam`.scoped_policy (id,owner,name,reusable,doc) VALUES " + ",".join(rows) + ";")
+        summary = fixture.audit(nodes, credentials)
+        with serve(args.bin_dir, nodes, credentials, args.out, fixture_password=password) as (ports, unavailable):
+            summary.update(workflows(ports, unavailable, nodes, password))
+    (args.out / "summary.json").write_text(json.dumps(summary, indent=2, sort_keys=True) + "\n")
+    print(json.dumps(summary, sort_keys=True))
+
+
+if __name__ == "__main__":
+    main()

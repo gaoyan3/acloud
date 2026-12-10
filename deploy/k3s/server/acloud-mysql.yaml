@@ -1,0 +1,120 @@
+# Set stringData.password in a local copy before applying. Do not commit it.
+# K3s lab only. Set root-password in a local copy; never commit the real password.
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: acloud-lab-credentials
+  namespace: acloud
+type: Opaque
+stringData:
+  scoped-policy-sync-token: "REPLACE_SCOPED_POLICY_SYNC_TOKEN"
+  scoped-policy-check-token: "REPLACE_SCOPED_POLICY_CHECK_TOKEN"
+  control-admin-token: "REPLACE_CONTROL_ADMIN_TOKEN"
+  control-sync-token: "REPLACE_CONTROL_SYNC_TOKEN"
+  account-iam-token: "REPLACE_ACCOUNT_IAM_TOKEN"
+  dns-iam-token: "REPLACE_DNS_IAM_TOKEN"
+  dns-lifecycle-token: "REPLACE_DNS_LIFECYCLE_TOKEN"
+  kube-iam-token: "REPLACE_KUBE_IAM_TOKEN"
+  kube-lifecycle-token: "REPLACE_KUBE_LIFECYCLE_TOKEN"
+  iam-db-password: "REPLACE_IAM_DB_PASSWORD"
+  account-db-password: "REPLACE_ACCOUNT_DB_PASSWORD"
+  dns-db-password: "REPLACE_DNS_DB_PASSWORD"
+  kubernetes-db-password: "REPLACE_KUBERNETES_DB_PASSWORD"
+  password: "REPLACE_MYSQL_ROOT_PASSWORD" # Set in your local copy only.
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: acloud-mysql
+  namespace: acloud
+spec:
+  type: ClusterIP
+  selector:
+    app: acloud-mysql
+  ports:
+    - name: mysql
+      port: 3306
+      targetPort: mysql
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: acloud-mysql-headless
+  namespace: acloud
+spec:
+  clusterIP: None
+  selector:
+    app: acloud-mysql
+  ports:
+    - name: mysql
+      port: 3306
+      targetPort: mysql
+
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: acloud-mysql
+  namespace: acloud
+spec:
+  serviceName: acloud-mysql-headless
+  replicas: 1
+  selector:
+    matchLabels:
+      app: acloud-mysql
+  template:
+    metadata:
+      labels:
+        app: acloud-mysql
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 90
+      containers:
+        - name: mysql
+          image: registry.cn-beijing.aliyuncs.com/gaoyan-public/mysql:8.4
+          args:
+            - --server-id=86
+            - --log-bin=/var/lib/mysql/mysql-bin
+            - --binlog-format=ROW
+            - --binlog-row-image=FULL
+            - --binlog-transaction-compression=OFF
+            - --binlog-expire-logs-seconds=604800
+            - --sync-binlog=1
+            - --innodb-flush-log-at-trx-commit=1
+            - --require-secure-transport=OFF
+          env:
+            - name: MYSQL_ROOT_PASSWORD
+              valueFrom:
+                secretKeyRef: {name: acloud-lab-credentials, key: password}
+          ports:
+            - name: mysql
+              containerPort: 3306
+          startupProbe:
+            tcpSocket:
+              port: mysql
+            periodSeconds: 5
+            failureThreshold: 120
+          readinessProbe:
+            tcpSocket:
+              port: mysql
+            periodSeconds: 5
+            timeoutSeconds: 2
+          resources:
+            requests:
+              cpu: 500m
+              memory: 512Mi
+            limits:
+              memory: 2Gi
+          volumeMounts:
+            - {name: data, mountPath: /var/lib/mysql}
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: [ReadWriteOnce]
+        storageClassName: local-path
+        resources:
+          requests:
+            storage: 20Gi

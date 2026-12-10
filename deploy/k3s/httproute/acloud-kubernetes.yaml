@@ -1,0 +1,41 @@
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: acloud-kubernetes
+  namespace: acloud
+spec:
+  parentRefs:
+    - group: gateway.networking.k8s.io
+      kind: Gateway
+      name: eg
+      namespace: envoy-gateway-system
+  hostnames: ["kubernetes.acloud.example.test"]
+  rules:
+    - matches:
+        - path: {type: Exact, value: /}
+        - path: {type: Exact, value: /nodes}
+        - path: {type: Exact, value: /nodes/}
+        - path: {type: Exact, value: /pods}
+        - path: {type: Exact, value: /pods/}
+      filters:
+        - type: URLRewrite
+          urlRewrite:
+            path: {type: ReplaceFullPath, replaceFullPath: /kubernetes/}
+      backendRefs:
+        - {name: acloud-kubernetes-web, port: 80}
+    - matches:
+        - path: {type: Exact, value: /kubernetes}
+        - path: {type: Exact, value: /kubernetes/}
+      filters:
+        - type: RequestRedirect
+          requestRedirect:
+            path: {type: ReplaceFullPath, replaceFullPath: /}
+            statusCode: 302
+    - matches:
+        - path: {type: PathPrefix, value: /api}
+      backendRefs:
+        - {name: acloud-home-web, port: 8090}
+    - matches:
+        - path: {type: PathPrefix, value: /kubernetes/}
+      backendRefs:
+        - {name: acloud-kubernetes-web, port: 80}

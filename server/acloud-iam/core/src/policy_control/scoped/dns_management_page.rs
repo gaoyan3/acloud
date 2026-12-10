@@ -1,0 +1,162 @@
+//! Minimal DNS workspace profile and Policy-filtered scope picker.
+use super::*;
+use std::ops::Bound::{Excluded, Included, Unbounded};
+
+#[derive(Deserialize)]
+#[serde(tag="mode",rename_all="snake_case",deny_unknown_fields)]
+pub(super) enum Request {
+    Profile,
+    Options { q:Option<String>, cursor:Option<String>, limit:usize, kind:Option<DirectoryKind> },
+}
+
+#[derive(Deserialize,Serialize,Clone,Copy,PartialEq,Eq)]
+#[serde(rename_all="snake_case")]
+pub(super) enum DirectoryKind { Accounts, Projects }
+
+fn workspace_view(scope:&Scope,metadata:bool)->Value{
+    // ListZones permits discovering the DNS workspace key, not reading IAM
+    // metadata. A product-only role can use its scope without GetProject.
+    json!({"id":scope.id,"kind":scope.kind,"name":if metadata{&scope.name}else{&scope.slug},"slug":scope.slug,
+        "parent":scope.parent,"is_default":scope.is_default_project(),
+        "public_id":if metadata{scope.public_id.as_deref()}else{None}})
+}
+
+fn visible(g:&Graph, actor:&str, active:Option<&ActiveRole>, scope:&Scope)->R<Option<bool>>{
+    let kind=match scope.kind.as_str(){
+        "account"=>IamKind::Account,
+        "project"=>IamKind::Project,
+        _=>return Ok(None),
+    };
+    let Some(resource)=dns_resource(g,actor,scope,active) else{return Ok(None);};
+    match evaluate_scoped_resource(g,actor,"dns:ListZones",&resource,active)?{
+        Decision::Allow=>Ok(Some(g.iam_read_checked(actor,&scope.id,None,kind,g.scope_arn(scope).as_deref())?)),
+        Decision::ExplicitDeny|Decision::ImplicitDeny=>Ok(None),
+        _=>Err(Fault(StatusCode::SERVICE_UNAVAILABLE,"Policy 未能完成 DNS 范围鉴权")),
+    }
+}
+
+fn candidates<'a>(g:&'a Graph, account:Option<&'a str>, after:&'a str)->Box<dyn Iterator<Item=&'a Scope>+'a>{
+    if let Some(id)=account{
+        let account=g.scopes.get(id).filter(|s|s.id.as_str()>after);
+        let prefix=format!("{id}/");
+        let lower=if prefix.as_str()>after{Included(prefix.as_str())}else{Excluded(after)};
+        // Do not scan the whole platform on a query pinned to one account.
+        return Box::new(account.into_iter().chain(
+            g.scopes.range::<str,_>((lower,Unbounded)).map(|(_,s)|s)
+                .take_while(move|s|s.id.starts_with(&prefix)),
+        ));
+    }
+    Box::new(g.scopes.range::<str,_>((Excluded(after),Unbounded)).map(|(_,s)|s))
+}
+
+fn preferred_scope<'a>(g:&'a Graph,actor:&str,active:Option<&'a ActiveRole>,account:Option<&str>)
+    ->R<Option<(&'a Scope,bool)>>{
+    let scopes=if let Some(account)=account{
+        Box::new(g.catalog_index.projects_in(account).into_iter().flatten().filter_map(|id|g.scopes.get(id)))
+            as Box<dyn Iterator<Item=&Scope>>
+    }else{candidates(g,active.map(|r|r.account.as_str()),"")};
+    let (mut account,mut project)=(None,None);
+    for scope in scopes{
+        match scope.kind.as_str(){
+            "account" if account.is_none()=>{
+                if let Some(metadata)=visible(g,actor,active,scope)?{account=Some((scope,metadata));}
+            }
+            "project" if scope.is_default_project()||project.is_none()=>{
+                let Some(metadata)=visible(g,actor,active,scope)? else{continue;};
+                if scope.is_default_project(){return Ok(Some((scope,metadata)));}
+                project=Some((scope,metadata));
+            }
+            _=>{}
+        }
+    }
+    Ok(account.or(project))
+}
+
+fn matches_search(scope:&Scope, search:&str,metadata:bool)->bool{
+    search.is_empty()||[scope.slug.as_str(),scope.id.as_str(),
+        if metadata{scope.name.as_str()}else{""},
+        if metadata{scope.public_id.as_deref().unwrap_or("")}else{""}]
+        .into_iter().any(|value|value.to_lowercase().contains(search))
+}
+
+pub(super) fn read(g:&Graph,actor:&str,scope:Option<&str>,role:Option<String>,request:Request)->R<Value>{
+    let user=g.users.get(actor).ok_or(Fault(StatusCode::UNAUTHORIZED,"请先登录"))?;
+    if scope.is_some_and(|scope|scope.is_empty()||scope.len()>256||scope.chars().any(char::is_control)){
+        return Err(bad("DNS 范围参数无效"));
+    }
+    let active=role.map(|role|->R<_>{
+        let account=scope.and_then(|id|g.account_of(id)).ok_or_else(forbidden)?;
+        Ok(ActiveRole{account:account.to_owned(),role})
+    }).transpose()?;
+    let active=active.as_ref();
+    match request{
+        Request::Profile=>{
+            let current=match scope.and_then(|id|g.scopes.get(id)){
+                Some(item)=>match visible(g,actor,active,item)?{
+                    Some(metadata)=>Some((item,metadata)),
+                    // IAM "all projects" is represented by the account ID.
+                    // Suggest only a project in it already allowed by this
+                    // exact role selection. This does not authorize an
+                    // account request, explicit project, or record URL.
+                    None if item.kind=="account"=>preferred_scope(g,actor,active,Some(&item.id))?,
+                    None=>None,
+                },
+                None if scope.is_none()=>preferred_scope(g,actor,active,None)?,
+                None=>None,
+            };
+            Ok(json!({"authenticated":true,"revision":g.revision,
+                "current":current.map(|(scope,metadata)|workspace_view(scope,metadata)),
+                "user":{"id":actor,"username":user.username,"display_name":user.name}}))
+        }
+        Request::Options { q,cursor,limit,kind }=>{
+            let account_filter=match kind{
+                Some(DirectoryKind::Projects)=>Some(scope.and_then(|id|g.account_of(id)).ok_or_else(forbidden)?),
+                _=>active.map(|r|r.account.as_str()),
+            };
+            // Account switching clears the previous account's selected role.
+            if kind==Some(DirectoryKind::Accounts)&&active.is_some(){return Err(bad("切换账号时不能指定角色"));}
+            let query=q.as_deref().unwrap_or("").trim();
+            if !(1..=100).contains(&limit)||query.chars().count()>100||query.chars().any(char::is_control){
+                return Err(bad("DNS 分页或搜索参数无效"));
+            }
+            let query=query.to_lowercase();
+            let context=crate::scoped_policy::fingerprint(&serde_json::to_vec(
+                &json!([actor,query,active.map(|selection|[&selection.account,&selection.role]),kind,account_filter]),
+            ).map_err(|_|bad("分页参数无效"))?);
+            let after=cursor.as_ref().map(|raw|->R<String>{
+                if raw.len()>2048{return Err(bad("DNS 分页位置无效"));}
+                let bytes=URL_SAFE_NO_PAD.decode(raw).map_err(|_|bad("DNS 分页位置无效"))?;
+                let (hash,id):(String,String)=serde_json::from_slice(&bytes).map_err(|_|bad("DNS 分页位置无效"))?;
+                if hash!=context||id.len()>256||id.chars().any(char::is_control){
+                    return Err(bad("DNS 分页位置无效"));
+                }
+                Ok(id)
+            }).transpose()?.unwrap_or_default();
+            let mut items=Vec::with_capacity(limit);
+            let mut next_cursor=None;
+            let mut last=None;
+            for scope in candidates(g,account_filter,&after){
+                if kind==Some(DirectoryKind::Accounts)&&scope.kind!="account"{continue;}
+                if kind==Some(DirectoryKind::Projects)&&scope.kind=="account"&&!query.is_empty(){continue;}
+                if !matches_search(scope,&query,true){continue;}
+                let metadata=match visible(g,actor,active,scope)?{
+                    Some(metadata)=>metadata,
+                    // Discovering an account through a usable child is navigation
+                    // only. It neither grants account access nor exposes its metadata.
+                    None if kind==Some(DirectoryKind::Accounts)&&matches_search(scope,&query,false)
+                        &&preferred_scope(g,actor,None,Some(&scope.id))?.is_some()=>false,
+                    None=>continue,
+                };
+                if !matches_search(scope,&query,metadata){continue;}
+                if items.len()==limit{
+                    next_cursor=Some(URL_SAFE_NO_PAD.encode(serde_json::to_vec(&(&context,last.take().unwrap()))
+                        .map_err(|_|bad("DNS 分页位置无效"))?));
+                    break;
+                }
+                last=Some(scope.id.as_str());
+                items.push(workspace_view(scope,metadata));
+            }
+            Ok(json!({"revision":g.revision,"items":items,"next_cursor":next_cursor}))
+        }
+    }
+}

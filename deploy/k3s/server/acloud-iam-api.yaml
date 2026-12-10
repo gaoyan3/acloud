@@ -1,0 +1,88 @@
+# Apply tools/sql/acloud-iam/ddl.sql and init.sql before starting.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: acloud-iam-api-proxy
+  namespace: acloud
+data:
+  api.Caddyfile: |
+    {
+      auto_https off
+    }
+    http://:8443 {
+      @distribution path /v1/head /v1/bootstrap /v1/events /v1/ack /v1/node-status
+      @portal path /v1/head /v1/nodes /v1/releases/* /v1/policies /v1/identities /v1/relations /v1/changes /v1/sync-status
+      handle @distribution {
+        reverse_proxy 127.0.0.1:7700
+      }
+      handle @portal {
+        reverse_proxy 127.0.0.1:7700
+      }
+      respond 404
+    }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: acloud-iam-api
+  namespace: acloud
+spec:
+  selector: {app: acloud-iam-api}
+  ports:
+    - {name: http, port: 80, targetPort: http}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: acloud-iam-api
+  namespace: acloud
+spec:
+  replicas: 1
+  # One starter avoids concurrent first-time initialization of the same database.
+  strategy: {type: Recreate}
+  selector:
+    matchLabels: {app: acloud-iam-api}
+  template:
+    metadata:
+      labels: {app: acloud-iam-api}
+    spec:
+      automountServiceAccountToken: false
+      containers:
+        - name: api
+          image: registry.cn-beijing.aliyuncs.com/gaoyan-public/acloud-iam-api:latest
+          imagePullPolicy: Always
+          args: ["127.0.0.1:7700"]
+          env:
+            - name: POLICY_ADMIN_TOKEN
+              valueFrom:
+                secretKeyRef: {name: acloud-lab-credentials, key: control-admin-token}
+            - name: POLICY_SYNC_TOKEN
+              valueFrom:
+                secretKeyRef: {name: acloud-lab-credentials, key: control-sync-token}
+            - {name: POLICY_CONTROL_NOTIFY, value: poll}
+            - {name: POLICY_TARGET_NODES, value: acloud-iam-policy-0}
+            - {name: POLICY_CLUSTER_ID, value: acloud-dev-1}
+            - {name: POLICY_MYSQL_HOST, value: acloud-mysql.acloud.svc.dev.k8s.example.test}
+            - {name: POLICY_MYSQL_PORT, value: "3306"}
+            - {name: POLICY_MYSQL_DB, value: acloud-iam}
+            - {name: POLICY_MYSQL_USER, value: acloud-iam}
+            - name: POLICY_MYSQL_PASSWORD
+              valueFrom:
+                secretKeyRef: {name: acloud-lab-credentials, key: iam-db-password}
+          readinessProbe:
+            exec:
+              command:
+                - /bin/sh
+                - -ec
+                - |
+                  curl -fsS --max-time 2 -H "Authorization: Bearer $POLICY_SYNC_TOKEN" http://127.0.0.1:7700/v1/head >/dev/null
+            timeoutSeconds: 3
+        - name: http-proxy
+          image: registry.cn-beijing.aliyuncs.com/gaoyan-public/caddy:2-alpine
+          args: ["caddy", "run", "--config", "/cfg/api.Caddyfile", "--adapter", "caddyfile"]
+          ports: [{name: http, containerPort: 8443}]
+          readinessProbe: {tcpSocket: {port: http}}
+          volumeMounts:
+            - {name: proxy, mountPath: /cfg, readOnly: true}
+      volumes:
+        - {name: proxy, configMap: {name: acloud-iam-api-proxy}}

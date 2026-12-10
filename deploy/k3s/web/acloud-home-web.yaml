@@ -1,0 +1,42 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: acloud-home-web
+  namespace: acloud
+spec:
+  selector: {app: acloud-home-web}
+  ports:
+    - {name: http, port: 8090, targetPort: http}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: acloud-home-web
+  namespace: acloud
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: acloud-home-web}
+  template:
+    metadata:
+      labels: {app: acloud-home-web}
+      annotations: {acloud.dev/console-generation: "access-bootstrap-1"}
+    spec:
+      automountServiceAccountToken: false
+      containers:
+        - name: web
+          image: registry.cn-beijing.aliyuncs.com/gaoyan-public/acloud-home-web:latest
+          imagePullPolicy: Always
+          ports: [{name: http, containerPort: 8090}]
+          env:
+            - {name: PORTAL_BACKEND_URL, value: "http://acloud-iam-server.acloud.svc.dev.k8s.example.test:8091"}
+            - {name: PORTAL_KUBE_BACKEND_URL, value: "http://acloud-kubernetes-server.acloud.svc.dev.k8s.example.test:8093"}
+            - {name: PORTAL_ACCOUNT_BACKEND_URL, value: "http://acloud-account-server.acloud.svc.dev.k8s.example.test:8094"}
+            - {name: PORTAL_ACCOUNT_ORIGIN, value: "http://acloud-account-web.acloud.svc.dev.k8s.example.test"}
+            - {name: PORTAL_IAM_ORIGIN, value: "http://acloud-iam-web.acloud.svc.dev.k8s.example.test"}
+            - {name: PORTAL_KUBE_ORIGIN, value: "http://acloud-kubernetes-web.acloud.svc.dev.k8s.example.test"}
+            - {name: PORTAL_DNS_BACKEND_URL, value: "http://acloud-dns-server.acloud.svc.dev.k8s.example.test:8095"}
+            - {name: PORTAL_DNS_ORIGIN, value: "http://acloud-dns-web.acloud.svc.dev.k8s.example.test"}
+            - {name: PORTAL_COOKIE_DOMAIN, value: acloud.example.test}
+          readinessProbe:
+            httpGet: {path: /, port: http}

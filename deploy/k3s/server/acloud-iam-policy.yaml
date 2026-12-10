@@ -1,0 +1,64 @@
+# The scoped Policy serves console-authenticated requests; no MySQL credentials.
+apiVersion: v1
+kind: Service
+metadata:
+  name: acloud-iam-policy
+  namespace: acloud
+spec:
+  selector: {app: acloud-iam-policy}
+  ports:
+    - {name: http, port: 80, targetPort: http}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: acloud-iam-policy-headless
+  namespace: acloud
+spec:
+  clusterIP: None
+  selector: {app: acloud-iam-policy}
+  ports:
+    - {name: http, port: 80, targetPort: http}
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: acloud-iam-policy
+  namespace: acloud
+spec:
+  serviceName: acloud-iam-policy-headless
+  replicas: 1
+  selector:
+    matchLabels: {app: acloud-iam-policy}
+  template:
+    metadata:
+      labels: {app: acloud-iam-policy}
+    spec:
+      automountServiceAccountToken: false
+      securityContext: {fsGroup: 10001}
+      containers:
+        - name: policy
+          image: registry.cn-beijing.aliyuncs.com/gaoyan-public/acloud-iam-policy:latest
+          imagePullPolicy: Always
+          args: ["scoped-policy", "0.0.0.0:7800", "http://acloud-iam-server.acloud.svc.dev.k8s.example.test:8091", "/var/lib/acloud/scoped-policy.sqlite"]
+          env:
+            - name: ACLOUD_SCOPED_SYNC_TOKEN
+              valueFrom:
+                secretKeyRef: {name: acloud-lab-credentials, key: scoped-policy-sync-token}
+            - name: ACLOUD_SCOPED_CHECK_TOKEN
+              valueFrom:
+                secretKeyRef: {name: acloud-lab-credentials, key: scoped-policy-check-token}
+          ports: [{name: http, containerPort: 7800}]
+          readinessProbe:
+            httpGet: {path: /ready, port: http}
+          volumeMounts:
+            - {name: data, mountPath: /var/lib/acloud}
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        storageClassName: local-path
+        accessModes: [ReadWriteOnce]
+        resources:
+          requests:
+            storage: 10Gi

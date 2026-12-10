@@ -1,0 +1,38 @@
+.scope-content-list{
+  background:#fff;max-width:none;margin:10px 12px 12px 0;
+  padding:26px clamp(20px,2vw,38px) 32px;border-radius:12px;
+  min-height:calc(100vh - 82px);
+}
+.scope-content-list .scope-page{align-items:center;gap:12px;margin-bottom:18px}
+.scope-content-list .scope-page h1{font-size:24px;letter-spacing:0;margin:0 0 5px}
+.scope-content-list .scope-page p{margin:0}
+.scope-list-toolbar,.scope-list-controls{display:flex;align-items:center;gap:10px;min-width:0}
+.scope-list-toolbar{justify-content:space-between;margin-bottom:18px}
+.scope-list-controls{flex:1;flex-wrap:wrap}
+.scope-project-filter{width:170px;max-width:100%}
+.scope-directory-search{max-width:460px;flex:1 1 215px}
+.scope-content-list :is(.arco-btn,.arco-input-inner-wrapper){border-radius:5px}
+.scope-content-list .scope-list-refresh{width:36px;height:36px;border:1px solid #dbe1eb;background:#fff;color:#3e4859}
+.scope-app .scope-content-list :is(.arco-table-th,.scope-table th){background:#f5f7fa;color:#47515f}
+.scope-content-list .scope-directory-table{border-radius:6px;overflow:hidden}
+.scope-content-list .scope-directory-table .arco-table-th-item{line-height:1.3}
+.scope-content-list .scope-directory-table .arco-table-td{height:54px}
+.scope-content-list .scope-directory-table .arco-table-td .scope-actions{row-gap:3px;column-gap:9px}
+.scope-directory-status{display:inline-flex;align-items:center;gap:7px;white-space:nowrap}
+.scope-directory-status::before{content:"";width:7px;height:7px;border-radius:50%;background:currentColor}
+.scope-directory-status.active{color:#17794a}.scope-directory-status.disabled{color:#b0283e}
+@media(max-width:690px){
+  .scope-content-list{margin:8px;padding:16px 13px 24px;min-height:0}
+  .scope-content-list .scope-page{align-items:flex-start}
+  .scope-directory-search{flex-basis:100%;max-width:none}
+  .scope-list-toolbar{align-items:flex-start}
+  .scope-directory-table .arco-table-col-fixed-right{position:static;z-index:auto}
+  .scope-directory-table .arco-table-col-fixed-right-first::after{display:none}
+}
+.scope-content-list .scope-workspace-table{overflow:hidden;border-radius:6px}
+/* Arco creates an inner scrolling table when a column is fixed. Fill the
+   available desktop surface but keep enough room for columns on narrow screens. */
+.scope-content-list .scope-directory-table table{width:100%!important;min-width:760px}
+.scope-content-list .scope-directory-table th:first-child{width:185px}
+.scope-content-list .scope-directory-search .arco-input{border:0;outline:0;border-radius:0;min-height:30px;background:transparent}
+.scope-content-list .scope-directory-search:focus-within{outline:2px solid #165dff;outline-offset:1px}

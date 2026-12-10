@@ -1,0 +1,123 @@
+import {readWorkspaceQuery,writeWorkspaceQuery} from '@acloud/console-shell/workspace-url';
+
+const paths = Object.freeze({
+  projects:'/projects', members: '/users', groups: '/groups', policies: '/policies',
+  roles: '/roles', grants: '/grants', entitlements: '/entitlements', checks: '/checks',
+});
+export const projectDetailTabs = Object.freeze(['groups','roles','policies']);
+const tabs = new Map(Object.entries(paths).map(([tab, path]) => [path, tab]));
+
+const actions = {
+  members:{add_member:false,manage_roles:true},
+  groups:{members:true,manage_roles:true,edit_group:true,group:false,group_member:false},
+  roles:{detail:true,role:false,manage_policies:true,edit_role:true},
+  policies:{detail:true,policy:false,edit_policy:true},grants:{grant:false},
+};
+export const editingAction=op=>Boolean(op&&!['members','detail'].includes(op.kind));
+const actionTabs=new Map(Object.keys(actions).map(tab=>[paths[tab]+'/actions',tab]));
+
+function base(url) {
+  return url.pathname === '/iam' || url.pathname.startsWith('/iam/') ? '/iam' : '';
+}
+
+export function readWorkspace(url = new URL(location.href)) {
+  const slug = url.pathname.slice(base(url).length).replace(/\/$/, '') || '/';
+  const permissionUser = slug === '/users/permissions' && url.searchParams.get('user');
+  const projectMode=slug==='/projects/new'?'create':slug==='/projects/edit'?'edit':null;
+  const detailTab=slug.startsWith('/projects/detail/')?slug.slice('/projects/detail/'.length):null;
+  const projectDetail=projectDetailTabs.includes(detailTab)?detailTab:null;
+  const actionTab=actionTabs.get(slug), kind=url.searchParams.get('action');
+  const target=url.searchParams.get('id');
+  const operation=actionTab&&Object.hasOwn(actions[actionTab],kind)&&(!actions[actionTab][kind]||target)
+    ? {kind,id:actions[actionTab][kind]?target:null,
+      ...(['detail','manage_policies','manage_roles','edit_group','edit_policy','edit_role'].includes(kind)&&url.searchParams.get('resource_view')?{view:url.searchParams.get('resource_view')}: {})} : null;
+  return { tab: permissionUser ? 'members' : (projectMode||projectDetail?'projects':actionTab) || tabs.get(slug) || 'members',
+    ...(operation ? {operation} : {}),
+    ...(projectMode ? {projectMode} : {}),
+    ...(projectMode==='edit'&&url.searchParams.has('edit_target')?{
+      projectTarget:url.searchParams.getAll('edit_target').length===1?url.searchParams.get('edit_target'):''
+    }:{}),
+    ...(projectDetail ? {projectDetail} : {}),
+    ...(permissionUser ? {permissionUser} : {}), ...readWorkspaceQuery(url.searchParams,url.hash.startsWith('#scoped?')?
+      new URLSearchParams(url.hash.slice(8)):undefined) };
+}
+
+export function workspaceHref(scope, tab = 'members', role = null, url = new URL(location.href)) {
+  const params = writeWorkspaceQuery(new URLSearchParams(),{scope,role});
+  const path = base(url) + (Object.hasOwn(paths, tab) ? paths[tab] : paths.members);
+  return path + (params.size ? '?' + params : '');
+}
+
+// The top-bar controls change authorization context, not the current route.
+export function workspaceSelectionHref(scope,role=null,url=new URL(location.href)){
+  const next=new URL(url);
+  if(readWorkspace(url).scope!==scope){
+    for(const key of ['resource_view','from_role_view']){
+      const view=next.searchParams.get(key);
+      // An explicit catalogue view can only be the selected workspace or
+      // one of its direct projects when the selected workspace is an account.
+      if(view&&view!==scope&&!(scope?.split('/').length===2&&view.startsWith(scope+'/')))
+        next.searchParams.delete(key);
+    }
+  }
+  writeWorkspaceQuery(next.searchParams,{scope,role});
+  return next.pathname+next.search+next.hash;
+}
+
+export function projectDetailHref(scope,tab='groups',role=null,url=new URL(location.href)){
+  const target=new URL(workspaceHref(scope,'projects',role,url),url);
+  const selected=projectDetailTabs.includes(tab)?tab:projectDetailTabs[0];
+  target.pathname+='/detail/'+selected;
+  return target.pathname+target.search;
+}
+
+export function projectFormHref(scope,mode,role=null,url=new URL(location.href)){
+  const target=new URL(workspaceHref(scope,'projects',role,url),url);
+  target.pathname+=mode==='edit'?'/edit':'/new';
+  return target.pathname+target.search;
+}
+
+// Edit targets are not part of the console's authorization/switcher selection.
+export function projectEditHref(scope,target,role=null,url=new URL(location.href)){
+  const href=new URL(projectFormHref(scope,'edit',role,url),url);
+  href.searchParams.set('edit_target',target);
+  return href.pathname+href.search;
+}
+
+export function operationHref(scope, tab, kind, id=null, role=null, url=new URL(location.href)) {
+  const detail=new URL(workspaceHref(scope,tab,role,url),url);
+  if(!Object.hasOwn(actions,tab)||!Object.hasOwn(actions[tab],kind)||(actions[tab][kind]&&!id))
+    return detail.pathname+detail.search;
+  detail.pathname+='/actions';
+  detail.searchParams.set('action',kind);
+  if(actions[tab][kind])detail.searchParams.set('id',id);
+  return detail.pathname+detail.search;
+}
+
+export function userPermissionHref(scope, user, role = null, url = new URL(location.href)) {
+  const detail = new URL(workspaceHref(scope, 'members', role, url), url);
+  detail.pathname += '/permissions';
+  detail.searchParams.set('user', user);
+  return detail.pathname + detail.search;
+}
+
+// Old bookmarks are converted once, not used for normal navigation.
+export function oldWorkspaceHref(url = new URL(location.href)) {
+  if (url.hash !== '#scoped' && !url.hash.startsWith('#scoped?')) return null;
+  const legacy = new URLSearchParams(url.hash.split('?')[1]);
+  const context=readWorkspaceQuery(url.searchParams,legacy);
+  if(context.error)return null;
+  return workspaceHref(context.scope,legacy.get('tab')??readWorkspace(url).tab,context.role,url);
+}
+
+// The bare IAM entry is a link to Users, not a second page. Preserve even
+// malformed context so the normal parser can reject it instead of widening it.
+export function workspaceEntryHref(url = new URL(location.href)) {
+  const legacy = oldWorkspaceHref(url);
+  if (legacy) return legacy;
+  const mount = base(url);
+  if (url.pathname === mount || url.pathname === mount + '/') {
+    return mount + paths.members + url.search + url.hash;
+  }
+  return null;
+}

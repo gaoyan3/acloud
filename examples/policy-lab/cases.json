@@ -1,0 +1,310 @@
+{
+  "exact-allow": {
+    "expect": "allow",
+    "request": {
+      "action": "docs:Get",
+      "caller": {
+        "kind": "user",
+        "id": "arn:aws:iam::111111111111:user/acloud-fixture-reader-v1",
+        "account": "111111111111"
+      },
+      "checks": [
+        {
+          "action": "docs:Get",
+          "resource": "arn:jaco:docs:::bucket/lab-fixture/public/report",
+          "resource_type": "object",
+          "resource_account": "111111111111"
+        }
+      ]
+    }
+  },
+  "no-role": {
+    "expect": "implicit_deny",
+    "request": {
+      "action": "docs:Get",
+      "caller": {
+        "kind": "user",
+        "id": "arn:aws:iam::111111111111:user/acloud-fixture-no-role-v1",
+        "account": "111111111111"
+      },
+      "checks": [
+        {
+          "action": "docs:Get",
+          "resource": "arn:jaco:docs:::bucket/lab-fixture/public/report",
+          "resource_type": "object",
+          "resource_account": "111111111111"
+        }
+      ]
+    }
+  },
+  "wildcard-allow": {
+    "expect": "allow",
+    "request": {
+      "action": "docs:Get",
+      "caller": {
+        "kind": "user",
+        "id": "arn:aws:iam::111111111111:user/acloud-fixture-reader-v1",
+        "account": "111111111111"
+      },
+      "checks": [
+        {
+          "action": "docs:Get",
+          "resource": "arn:jaco:docs:::bucket/lab-fixture/team/ops/reports/q4-final.csv",
+          "resource_type": "object",
+          "resource_account": "111111111111",
+          "attributes": {
+            "lab:department": "OPS",
+            "lab:mfa": true
+          }
+        }
+      ]
+    }
+  },
+  "wildcard-miss": {
+    "expect": "implicit_deny",
+    "request": {
+      "action": "docs:Get",
+      "caller": {
+        "kind": "user",
+        "id": "arn:aws:iam::111111111111:user/acloud-fixture-reader-v1",
+        "account": "111111111111"
+      },
+      "checks": [
+        {
+          "action": "docs:Get",
+          "resource": "arn:jaco:docs:::bucket/lab-fixture/team/ops/reports/q4-draft.csv",
+          "resource_type": "object",
+          "resource_account": "111111111111",
+          "attributes": {
+            "lab:department": "OPS",
+            "lab:mfa": true
+          }
+        }
+      ]
+    }
+  },
+  "mfa-missing": {
+    "expect": "implicit_deny",
+    "request": {
+      "action": "docs:Get",
+      "caller": {
+        "kind": "user",
+        "id": "arn:aws:iam::111111111111:user/acloud-fixture-reader-v1",
+        "account": "111111111111"
+      },
+      "checks": [
+        {
+          "action": "docs:Get",
+          "resource": "arn:jaco:docs:::bucket/lab-fixture/team/ops/reports/q4-final.csv",
+          "resource_type": "object",
+          "resource_account": "111111111111",
+          "attributes": {
+            "lab:department": "OPS"
+          }
+        }
+      ]
+    }
+  },
+  "explicit-overrides-allow": {
+    "expect": "explicit_deny",
+    "request": {
+      "action": "docs:Get",
+      "caller": {
+        "kind": "user",
+        "id": "arn:aws:iam::111111111111:user/acloud-fixture-reader-v1",
+        "account": "111111111111"
+      },
+      "checks": [
+        {
+          "action": "docs:Get",
+          "resource": "arn:jaco:docs:::bucket/lab-fixture/team/private/reports/q4-final.csv",
+          "resource_type": "object",
+          "resource_account": "111111111111",
+          "attributes": {
+            "lab:department": "OPS",
+            "lab:mfa": true
+          }
+        }
+      ]
+    }
+  },
+  "numeric-boundary": {
+    "expect": "allow",
+    "request": {
+      "action": "docs:Get",
+      "caller": {
+        "kind": "user",
+        "id": "arn:aws:iam::111111111111:user/acloud-fixture-reader-v1",
+        "account": "111111111111"
+      },
+      "checks": [
+        {
+          "action": "docs:Get",
+          "resource": "arn:jaco:docs:::bucket/lab-fixture/quota",
+          "resource_type": "object",
+          "resource_account": "111111111111",
+          "attributes": {
+            "lab:size": 100,
+            "lab:time": "2029-12-31T23:59:59Z"
+          }
+        }
+      ]
+    }
+  },
+  "numeric-over": {
+    "expect": "implicit_deny",
+    "request": {
+      "action": "docs:Get",
+      "caller": {
+        "kind": "user",
+        "id": "arn:aws:iam::111111111111:user/acloud-fixture-reader-v1",
+        "account": "111111111111"
+      },
+      "checks": [
+        {
+          "action": "docs:Get",
+          "resource": "arn:jaco:docs:::bucket/lab-fixture/quota",
+          "resource_type": "object",
+          "resource_account": "111111111111",
+          "attributes": {
+            "lab:size": 101,
+            "lab:time": "2029-12-31T23:59:59Z"
+          }
+        }
+      ]
+    }
+  },
+  "date-boundary": {
+    "expect": "implicit_deny",
+    "request": {
+      "action": "docs:Get",
+      "caller": {
+        "kind": "user",
+        "id": "arn:aws:iam::111111111111:user/acloud-fixture-reader-v1",
+        "account": "111111111111"
+      },
+      "checks": [
+        {
+          "action": "docs:Get",
+          "resource": "arn:jaco:docs:::bucket/lab-fixture/quota",
+          "resource_type": "object",
+          "resource_account": "111111111111",
+          "attributes": {
+            "lab:size": 100,
+            "lab:time": "2030-01-01T00:00:00Z"
+          }
+        }
+      ]
+    }
+  },
+  "ip-allow": {
+    "expect": "allow",
+    "request": {
+      "action": "docs:Get",
+      "caller": {
+        "kind": "user",
+        "id": "arn:aws:iam::111111111111:user/acloud-fixture-reader-v1",
+        "account": "111111111111"
+      },
+      "checks": [
+        {
+          "action": "docs:Get",
+          "resource": "arn:jaco:docs:::bucket/lab-fixture/network",
+          "resource_type": "object",
+          "resource_account": "111111111111",
+          "attributes": {
+            "aws:SourceIp": "192.0.2.127"
+          }
+        }
+      ]
+    }
+  },
+  "ip-deny": {
+    "expect": "explicit_deny",
+    "request": {
+      "action": "docs:Get",
+      "caller": {
+        "kind": "user",
+        "id": "arn:aws:iam::111111111111:user/acloud-fixture-reader-v1",
+        "account": "111111111111"
+      },
+      "checks": [
+        {
+          "action": "docs:Get",
+          "resource": "arn:jaco:docs:::bucket/lab-fixture/network",
+          "resource_type": "object",
+          "resource_account": "111111111111",
+          "attributes": {
+            "aws:SourceIp": "192.0.2.128"
+          }
+        }
+      ]
+    }
+  },
+  "ip-outside": {
+    "expect": "implicit_deny",
+    "request": {
+      "action": "docs:Get",
+      "caller": {
+        "kind": "user",
+        "id": "arn:aws:iam::111111111111:user/acloud-fixture-reader-v1",
+        "account": "111111111111"
+      },
+      "checks": [
+        {
+          "action": "docs:Get",
+          "resource": "arn:jaco:docs:::bucket/lab-fixture/network",
+          "resource_type": "object",
+          "resource_account": "111111111111",
+          "attributes": {
+            "aws:SourceIp": "198.51.100.1"
+          }
+        }
+      ]
+    }
+  },
+  "tags-any": {
+    "expect": "allow",
+    "request": {
+      "action": "docs:Get",
+      "caller": {
+        "kind": "user",
+        "id": "arn:aws:iam::111111111111:user/acloud-fixture-reader-v1",
+        "account": "111111111111"
+      },
+      "checks": [
+        {
+          "action": "docs:Get",
+          "resource": "arn:jaco:docs:::bucket/lab-fixture/tagged",
+          "resource_type": "object",
+          "resource_account": "111111111111",
+          "attributes": {
+            "lab:tags": [
+              "owner:ops",
+              "team:dev"
+            ]
+          }
+        }
+      ]
+    }
+  },
+  "tags-missing": {
+    "expect": "implicit_deny",
+    "request": {
+      "action": "docs:Get",
+      "caller": {
+        "kind": "user",
+        "id": "arn:aws:iam::111111111111:user/acloud-fixture-reader-v1",
+        "account": "111111111111"
+      },
+      "checks": [
+        {
+          "action": "docs:Get",
+          "resource": "arn:jaco:docs:::bucket/lab-fixture/tagged",
+          "resource_type": "object",
+          "resource_account": "111111111111"
+        }
+      ]
+    }
+  }
+}

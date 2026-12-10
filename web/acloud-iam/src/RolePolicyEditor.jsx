@@ -1,0 +1,147 @@
+import React,{useState} from 'react';
+import '@arco-design/web-react/es/Modal/style/css.js';
+import {Alert,Button,Card,Modal} from '@arco-design/web-react';
+import {api,errorText} from './api.mjs';
+import {RemoteOptions} from './GrantScopeForm.jsx';
+import {useItem,usePage} from './IamCatalogue.jsx';
+import {LinkedPolicyTable} from './LinkedPolicyTable.jsx';
+import {IAM_LIST_PAGE_SIZE,IamListPager,IamListSearch} from './IamList.jsx';
+
+export function RolePolicySelect({scope,activeRole,selected,pick,busy,label='关联策略',testId,placeholder='搜索可引用策略',excludeRole}){
+  return <RemoteOptions endpoint="/scoped/catalog-page" queryParam="search" label={label}
+    testId={testId} placeholder={placeholder} disabled={busy} selected={selected} pick={pick} multiple
+    params={{workspace:{scope,all_projects:false,active_role:activeRole??null},kind:'policy',assignable:true,...(excludeRole?{exclude_linked_role:excludeRole}:{})}}
+    format={p=>p.name+' · '+p.id}/>;
+}
+
+const previewChange=(change,revision,activeRole)=>api('/scoped/role-policy-preview',{
+  method:'POST',body:JSON.stringify({expected_revision:revision,change,...(activeRole?{active_role:activeRole}:{})})
+});
+export function RoleQuickAction({kind,role,revision,activeRole,submit,close,deleted}){
+  const [selected,setSelected]=useState([]);
+  const [review,setReview]=useState(null);
+  const [busy,setBusy]=useState(false);
+  const [error,setError]=useState('');
+  const [attempt,setAttempt]=useState(0);
+  const deleting=kind==='delete';
+  async function confirm(){
+    if(busy)return;
+    setBusy(true);setError('');
+    try{
+      if(deleting){
+        await submit({kind:'delete_role',role:role.id},revision);
+        close();deleted?.();return;
+      }
+      if(review){
+        await submit(review.change,review.data.revision);
+        close();return;
+      }
+      const selectedRevision=selected[0]?.revision;
+      if(!selectedRevision||selected.some(p=>p.revision!==selectedRevision)){
+        setSelected([]);setAttempt(n=>n+1);setError('策略列表已变化，请重新选择。');return;
+      }
+      const change={kind:'role_policy_delta',role:role.id,attach:selected.map(p=>p.id),detach:[]};
+      setReview({change,data:await previewChange(change,selectedRevision,activeRole)});
+    }catch(e){
+      if(!deleting&&e.status===409){
+        setReview(null);setSelected([]);setAttempt(n=>n+1);
+        setError('策略关联或权限版本已更新，请重新选择并确认。');
+      }else setError(errorText(e));
+    }finally{setBusy(false);}
+  }
+  return <Modal title={deleting?'删除角色':'新增授权'} visible maskClosable={false}
+    style={{maxWidth:'calc(100vw - 32px)'}} onCancel={()=>{if(!busy)close();}}
+    onOk={confirm} confirmLoading={busy}
+    okButtonProps={deleting?{status:'danger',disabled:!revision}:{disabled:!selected.length}}
+    okText={deleting?'确认删除':review?'确认授权':'预览授权'} cancelText="取消">
+    <p><strong>{role.name}</strong></p>
+    <p className="scope-ownership-hint" style={{overflowWrap:'anywhere'}}>{role.arn}</p>
+    {deleting?<p>请先撤销授予用户或用户组的角色，并解除关联的策略。删除角色不会删除策略本身。</p>:
+      review?<><h4>将关联以下策略</h4><ul>{review.data.attach.map(item=><li key={item.id}>{item.name}</li>)}</ul>
+        <p>变更会影响已获授这个角色的用户和用户组。</p>
+        <Button type="text" size="mini" disabled={busy} onClick={()=>setReview(null)}>返回修改</Button></>:
+        <RolePolicySelect key={attempt} scope={role.owner} activeRole={activeRole} excludeRole={role.id}
+          testId="quick-role-policies" selected={selected} pick={setSelected} busy={busy} label="选择策略"/>}
+    {error&&<Alert type="error" content={error}/>}
+  </Modal>;
+}
+
+function Editor({workspace,role,onChange,refresh,close,showOwner}){
+  const [selected,setSelected]=useState([]);
+  const [error,setError]=useState('');
+  const [preview,setPreview]=useState(null);
+  const [busy,setBusy]=useState(false);
+  const [attempt,setAttempt]=useState(0);
+  const page=usePage(workspace,'policy',{refresh:JSON.stringify([refresh,attempt]),linkedRole:role.id,view:role.view,initialLimit:IAM_LIST_PAGE_SIZE});
+  function fail(e){
+    if(e.status===409){
+      setSelected([]);setAttempt(n=>n+1);page.applySearch(page.search);
+      setError('策略关联或权限版本已更新，请重新确认。');
+    }else setError(errorText(e));
+  }
+  async function prepare(attach,detach,revision){
+    if(busy||!revision)return;
+    setBusy(true);setError('');
+    const change={kind:'role_policy_delta',role:role.id,attach,detach};
+    try{
+      const review=await previewChange(change,revision,workspace.active_role);
+      setPreview({change,review});
+    }catch(e){fail(e);}finally{setBusy(false);}
+  }
+  async function publish(){
+    if(busy||!preview)return;
+    setBusy(true);setError('');
+    try{
+      await onChange(preview.change,preview.review.revision);
+      setSelected([]);setAttempt(n=>n+1);
+    }catch(e){fail(e);}finally{setPreview(null);setBusy(false);}
+  }
+  function attach(){
+    const revision=selected[0]?.revision;
+    if(!revision||selected.some(p=>p.revision!==revision)){
+      setSelected([]);setAttempt(n=>n+1);setError('策略选项已更新，请重新选择。');return;
+    }
+    prepare(selected.map(p=>p.id),[],revision);
+  }
+  return <>
+    <p className="scope-ownership-hint">仅关联或解除明确选中的策略；其它分页和不可见策略不变。变更会影响获授此角色的身份。</p>
+    {role.managed?<p>该角色的策略由系统维护，不可修改。</p>:<div className="scope-actions">
+      <RolePolicySelect key={attempt} scope={role.owner} activeRole={workspace.active_role}
+        selected={selected} pick={setSelected} busy={busy} testId="edit-role-policies"/>
+      <Button type="primary" disabled={!selected.length||busy} onClick={attach}>关联选中策略</Button>
+    </div>}
+    <h3>已关联策略</h3>
+    <section className="iam-list-panel">
+      <IamListSearch name="搜索已关联策略" placeholder="搜索策略名称或 ID" value={page.text}
+        onChange={page.setText} onSearch={page.applySearch}/>
+      {page.failure?<Alert type="error" content={page.failure}/>:
+        <LinkedPolicyTable items={page.items} loading={!page.result} showOwner={showOwner}
+          actions={role.managed?undefined:p=>!p.managed&&
+            <Button type="text" status="danger" size="mini" disabled={busy||!page.result?.revision}
+              aria-label={'解除关联 '+p.name} onClick={()=>prepare([],[p.id],page.result?.revision)}>解除关联</Button>}/>}
+      <IamListPager label="已关联策略分页" number={page.number} count={page.items.length} hasPage={Boolean(page.result)}
+        hasNext={Boolean(page.result?.next_cursor)} limit={page.limit} limitLabel="已关联策略每页条数"
+        onLimit={page.size} onPrevious={page.previous} onNext={page.next}/>
+    </section>
+    {preview&&<Modal title="确认策略关联变更" style={{maxWidth:"calc(100vw - 32px)"}} visible onCancel={()=>{if(!busy)setPreview(null);}}
+      onOk={publish} confirmLoading={busy} okText="确认变更" cancelText="取消">
+      <p><strong>{preview.review.role.name}</strong></p>
+      <p className="scope-ownership-hint" style={{overflowWrap:"anywhere"}}>{preview.review.role.arn||preview.review.role.scope}</p>
+      {[[preview.review.attach,'新增关联'],[preview.review.detach,'解除关联']].map(([items,label])=>items.length>0&&
+        <div key={label}><h4>{label}</h4><ul>{items.map(item=>
+          <li key={item.id} style={{overflowWrap:"anywhere"}}>{item.name} <small>{item.arn||item.id}</small></li>)}</ul></div>)}
+      <p>变更可能影响直接获授此角色的用户，以及通过用户组继承此角色的用户。其他策略关联不变。</p>
+    </Modal>}
+    {error&&<Alert type="error" content={error}/>}
+    <div className="scope-actions"><Button onClick={close} disabled={busy}>关闭</Button></div>
+  </>;
+}
+
+export function RolePolicyEditor({selection,workspace,refresh,onChange,close,showOwner}){
+  const {item,error}=useItem(workspace,'role',selection.id,selection.view);
+  return <Card className="scope-form" title={item?.name} data-testid="manage-relation-role">
+    {error?<><Alert type="error" content={error}/><Button onClick={close}>关闭</Button></>
+      :item?<Editor role={item} workspace={workspace} onChange={onChange} refresh={refresh} close={close} showOwner={showOwner}/>
+      :<p role="status">正在加载角色…</p>}
+  </Card>;
+}

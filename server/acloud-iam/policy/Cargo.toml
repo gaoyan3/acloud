@@ -1,0 +1,14 @@
+[package]
+name = "acloud-iam-policy"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+acloud-iam-core = {path="../core",features=["scoped-policy"]}
+libc.workspace=true
+reqwest.workspace=true
+serde.workspace=true
+serde_json.workspace=true
+tempfile.workspace=true
+tokio.workspace=true

@@ -1,0 +1,47 @@
+# Directory-only lab service. This deployment needs no Kubernetes API credentials.
+apiVersion: v1
+kind: Service
+metadata:
+  name: acloud-kubernetes-server
+  namespace: acloud
+spec:
+  selector: {app: acloud-kubernetes-server}
+  ports: [{name: http, port: 8093, targetPort: http}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: acloud-kubernetes-server
+  namespace: acloud
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: acloud-kubernetes-server}
+  template:
+    metadata:
+      labels: {app: acloud-kubernetes-server}
+      annotations: {acloud.dev/console-generation: "service-database-2"}
+    spec:
+      automountServiceAccountToken: false
+      containers:
+        - name: server
+          image: registry.cn-beijing.aliyuncs.com/gaoyan-public/acloud-iam-api:latest
+          imagePullPolicy: Always
+          command: ["/usr/local/bin/acloud-iam-api"]
+          args: [kubernetes-console, "0.0.0.0:8093", "http://acloud-iam-server.acloud.svc.dev.k8s.example.test:8091"]
+          ports: [{name: http, containerPort: 8093}]
+          env:
+            - {name: POLICY_MYSQL_HOST, value: acloud-mysql.acloud.svc.dev.k8s.example.test}
+            - {name: POLICY_MYSQL_DB, value: acloud-kubernetes}
+            - {name: POLICY_MYSQL_USER, value: acloud-kubernetes}
+            - name: POLICY_MYSQL_PASSWORD
+              valueFrom:
+                secretKeyRef: {name: acloud-lab-credentials, key: kubernetes-db-password}
+            - name: ACLOUD_KUBE_IAM_TOKEN
+              valueFrom:
+                secretKeyRef: {name: acloud-lab-credentials, key: kube-iam-token}
+            - name: ACLOUD_KUBE_LIFECYCLE_TOKEN
+              valueFrom:
+                secretKeyRef: {name: acloud-lab-credentials, key: kube-lifecycle-token}
+          readinessProbe:
+            httpGet: {path: /api/kubernetes/health, port: http}
