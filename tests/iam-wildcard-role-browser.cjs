@@ -20,7 +20,7 @@ const {chromium}=require(process.env.PLAYWRIGHT_MODULE||'playwright-core');
     // Represent a binding created before the console hid the wildcard choice.
     await change({kind:'grant_targets',account:scope,target:{kind:'all_projects'},subject_kind:'user',subject:'admin',role});
     await page.goto(origin+'/iam/users?account=default&project=&role=');
-    await page.getByRole('link',{name:'查看权限 admin',exact:true}).click();
+    await page.locator('.iam-members-name').getByRole('link',{name:'admin',exact:true}).click();
     const region=page.getByTestId('permission-summary');
     const row=region.getByRole('row').filter({has:page.getByRole('link',{name,exact:true})});
     const historical=row.filter({hasText:'全部项目（*） · default'});

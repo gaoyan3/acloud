@@ -447,11 +447,10 @@ const missing='arn:jaco:docs:::bucket/workflow/unregistered';
       assert.equal(before[2],'rgba(0, 0, 0, 0)');
       assert.equal(before[3],'0px');
     }
-    const viewPermission=admin.getByRole('link',{name:'查看权限 monitor-reader',exact:true});
-    const userName=viewPermission.locator('xpath=ancestor::tr').locator('.iam-members-name a');
+    const userName=admin.locator('.iam-members-table tbody tr')
+      .filter({has:admin.getByText('monitor-reader',{exact:true})}).locator('.iam-members-name a');
     await checkPlainText(userName);
-    await checkPlainText(viewPermission);
-    await viewPermission.click();
+    await userName.click();
     const panel=admin.getByTestId('permission-summary');
     const detailsTabs=panel.getByRole('tab');
     assert.deepEqual(await detailsTabs.allTextContents(),['角色','用户组']);
@@ -497,7 +496,7 @@ const missing='arn:jaco:docs:::bucket/workflow/unregistered';
     await admin.getByRole('link',{name:'返回用户权限',exact:true}).click();
     await panel.getByRole('tabpanel').getByRole('heading',{name:'所属用户组',exact:true}).waitFor();
     await panel.getByRole('link',{name:'返回用户列表',exact:true}).click();
-    await admin.getByRole('link',{name:'查看权限 monitor-reader',exact:true}).waitFor();
+    await userName.waitFor();
     await admin.goBack();
     await panel.getByRole('tabpanel').getByRole('heading',{name:'所属用户组',exact:true}).waitFor();
     console.log('Master-compatible user details: policy provenance, group links and refresh/return verified');

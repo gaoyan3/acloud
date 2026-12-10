@@ -17,7 +17,7 @@ const scope='a/default';
     }
     const at=(tab,project='')=>origin+'/iam/'+tab+'?account=default&project='+project+'&role=';
     await page.goto(at('users'));
-    const admin=page.getByRole('link',{name:'查看权限 admin',exact:true});
+    const admin=page.locator('.iam-members-name').getByRole('link',{name:'admin',exact:true});
     const user=new URL(await admin.getAttribute('href'),origin).searchParams.get('user');
     const detail=async()=>await admin.click();
     const relation='Relation smoke role';

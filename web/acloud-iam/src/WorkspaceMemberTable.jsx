@@ -4,7 +4,6 @@ import {IconMore} from '@arco-design/web-react/icon';
 import './WorkspaceMemberTable.css';
 import {IAM_LIST_PAGE_SIZE,IamListPager,IamListSearch,IamListText,IamTableTextAction,iamResourceColumn,useIamColumnSettings} from './IamList.jsx';
 import {api,errorText} from './api.mjs';
-import {ResourceName} from './ResourceName.jsx';
 import {userPermissionHref} from './workspace.mjs';
 
 export function WorkspaceMemberTable({scope,scopeKind,role,activeRole,refresh,onView,onManage,onMutate,toolbarActions}){
@@ -49,10 +48,8 @@ export function WorkspaceMemberTable({scope,scopeKind,role,activeRole,refresh,on
     }finally{setBusy(false);}
   }
   function moreActions(u,key){
-    if(key==='view'){onView(u);return;}
     if(key==='manage'){onManage(u);return;}
     setDialogError('');
-    if(key==='arn'){setDialog({title:'资源名 · '+u.name,arn:u.arn});return;}
     const revision=page?.revision;
     if(revision==null)return;
     if(key==='toggle')setDialog({
@@ -84,19 +81,15 @@ export function WorkspaceMemberTable({scope,scopeKind,role,activeRole,refresh,on
       {...iamResourceColumn(),width:undefined}]:[]),
     {title:'状态',dataIndex:'status',width:compact?68:106,render:(_,u)=>
       <Tag size="small" bordered={false} color={u.disabled?'red':'green'}>{u.disabled?'已禁用':'正常'}</Tag>},
-    {title:'操作',dataIndex:'actions',width:compact?60:188,align:'left',render:(_,u)=>{
+    {title:'操作',dataIndex:'actions',width:compact?60:116,align:'left',render:(_,u)=>{
       const accountActions=scopeKind==='account'&&u.can_manage_account_access;
       const projectActions=scopeKind==='project'&&u.can_remove_project_member;
       return <div className="iam-members-actions">
-        {!compact&&<><IamTableTextAction aria-label={'查看权限 '+u.username}
-          href={userPermissionHref(scope,u.id,role)} onClick={event=>onView(u,event)}>查看权限</IamTableTextAction>
-        <IamTableTextAction aria-label={'管理角色 '+u.username} onClick={()=>onManage(u)}>管理角色</IamTableTextAction></>}
-        <span className="iam-members-more">
-          {(compact||u.arn||accountActions||projectActions)&&<Dropdown trigger="click" position="br"
+        {!compact&&<IamTableTextAction aria-label={'管理角色 '+u.username} onClick={()=>onManage(u)}>管理角色</IamTableTextAction>}
+        {(compact||accountActions||projectActions)&&<span className="iam-members-more">
+          <Dropdown trigger="click" position="br"
             droplist={<Menu onClickMenuItem={key=>moreActions(u,key)}>
-              {compact&&<Menu.Item key="view">查看权限</Menu.Item>}
               {compact&&<Menu.Item key="manage">管理角色</Menu.Item>}
-              {u.arn&&<Menu.Item key="arn">查看资源名</Menu.Item>}
               {accountActions&&<>
                 <Menu.Item key="toggle">{u.disabled?'恢复访问':'禁用账号访问'}</Menu.Item>
                 <Menu.Item key="account-remove" className="iam-members-danger">移除账号权限</Menu.Item>
@@ -104,8 +97,8 @@ export function WorkspaceMemberTable({scope,scopeKind,role,activeRole,refresh,on
               {projectActions&&<Menu.Item key="project-remove" className="iam-members-danger">移除项目成员</Menu.Item>}
             </Menu>}>
             <Button type="text" size="mini" icon={<IconMore/>} aria-label={'更多操作 '+u.username} disabled={busy}/>
-          </Dropdown>}
-        </span>
+          </Dropdown>
+        </span>}
       </div>;
     }},
   ];
@@ -125,13 +118,10 @@ export function WorkspaceMemberTable({scope,scopeKind,role,activeRole,refresh,on
       onNext={()=>setTrail(t=>[...t,page.next_cursor])}/>
     {dialog&&<Modal visible title={dialog.title} onCancel={()=>{if(!busy)setDialog(null);}}
       closable={!busy} maskClosable={false} escToExit={!busy}
-      footer={dialog.arn?<Button onClick={()=>setDialog(null)}>关闭</Button>:undefined}
       focusLock onOk={confirm} confirmLoading={busy} cancelButtonProps={{disabled:busy}}
       okText={dialog.danger?'确认':'确定'} okButtonProps={{status:dialog.danger?'danger':'default'}}>
-      {dialog.arn?<ResourceName arn={dialog.arn} initiallyOpen/>:<>
-        <p><strong>{dialog.user}</strong></p><p>{dialog.content}</p>
-        {dialogError&&<Alert type="error" role="alert" content={dialogError}/>}
-      </>}
+      <p><strong>{dialog.user}</strong></p><p>{dialog.content}</p>
+      {dialogError&&<Alert type="error" role="alert" content={dialogError}/>}
     </Modal>}
   </section>;
 }

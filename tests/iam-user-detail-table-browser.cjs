@@ -18,7 +18,7 @@ const scope='a/default';
     }
     const list=slug=>page.goto(origin+'/iam/'+slug+'?account=default&project=&role=');
     await list('users');
-    const link=page.getByRole('link',{name:'查看权限 admin',exact:true});
+    const link=page.locator('.iam-members-name').getByRole('link',{name:'admin',exact:true});
     await link.waitFor();
     const user=new URL(await link.getAttribute('href'),origin).searchParams.get('user');
     assert.ok(user);
@@ -41,7 +41,7 @@ const scope='a/default';
     const endpoint='/api/scoped/user-permissions-page';
     const reads=[];
     page.on('request',r=>{if(new URL(r.url()).pathname===endpoint)reads.push(r.postDataJSON());});
-    await page.getByRole('link',{name:'查看权限 admin',exact:true}).click();
+    await page.locator('.iam-members-name').getByRole('link',{name:'admin',exact:true}).click();
     const region=page.getByTestId('permission-summary');
     for(const [kind,tab,pagerName,searchName] of [
       ['roles','角色','关联角色分页','搜索角色授权'],
