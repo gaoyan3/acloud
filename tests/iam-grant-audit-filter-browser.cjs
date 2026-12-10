@@ -36,8 +36,8 @@ const initialRow={revision:307,operation:'grant',actor_username:'admin',subject_
     let row=initialRow;
     if(dist){
       await page.route('**/api/scoped/workspace-context',route=>route.fulfill({json:{
-        session_view:'workspace-v1',user:{id:'fixture-user',username:'admin'},account,selected:project,
-        role_account:account.id,selected_role:{id:activeRole,name:'账号管理员'}}}));
+        revision:307,session_view:'workspace-v1',user:{id:'fixture-user',username:'admin'},account,selected:project,
+        role_account:account.id,selected_role:route.request().postDataJSON().role?{id:activeRole,name:'账号管理员'}:null}}));
       await page.route('**'+endpoint,route=>{
         const filter=route.request().postDataJSON().filter;
         const key={role:'role',actor:'actor_username',subject:'subject'}[filter?.field];
@@ -95,6 +95,52 @@ const initialRow={revision:307,operation:'grant',actor_username:'admin',subject_
     assert.equal(url.searchParams.get('view'),'audit');
     assert.equal(url.searchParams.get('role'),activeRole);
     console.log('Audit inline filters use historical IDs/login, reset cursor, and preserve exact workspace.');
+    // Exercise the ordinary (not wildcard) binding's revoke from the main list.
+    // This is a distinct synthetic grant in the real MySQL-backed test as well.
+    if(dist){
+      let present=true;
+      await page.route('**/api/scoped/grants-page',route=>route.fulfill({json:{revision:307,items:present?[{
+        kind:'group',subject:row.subject,subject_name:subjectName,role:row.role,role_name:roleName,
+        scope:project.id,scope_name:project.name,scope_kind:'project',can_revoke:true,
+      }]:[],next_cursor:null}}));
+      await page.route('**/api/scoped/changes',route=>{
+        present=false;
+        return route.fulfill({status:201,json:{revision:308}});
+      });
+    }
+    const writes=[];
+    page.on('request',req=>{
+      if(new URL(req.url()).pathname==='/api/scoped/changes')writes.push(req.postDataJSON());
+    });
+    // The backend does not expose generic revoke while narrowed to one role.
+    await page.goto(origin+'/iam/grants?account=default&project=default&role=');
+    assert.equal(new URL(page.url()).searchParams.get('project'),'default');
+    const list=page.getByRole('region',{name:'授权绑定列表',exact:true});
+    const revoke=list.getByRole('button',{name:'撤销 '+subjectName+' 的 '+roleName,exact:true});
+    const confirmation=page.getByText('撤销用户组「'+subjectName+'」在「'+project.name+'」的角色「'+roleName+'」授权？',{exact:true});
+    await revoke.click();
+    await confirmation.waitFor();
+    assert.equal(writes.length,0);
+    await page.keyboard.press('Escape');
+    await confirmation.waitFor({state:'hidden'});
+    assert.equal(writes.length,0);
+    await revoke.click();
+    await confirmation.waitFor();
+    const changeResponse=page.waitForResponse(r=>new URL(r.url()).pathname==='/api/scoped/changes');
+    const refreshed=page.waitForResponse(r=>new URL(r.url()).pathname==='/api/scoped/grants-page');
+    await page.getByRole('button',{name:'确定',exact:true}).click();
+    const result=await changeResponse;
+    assert.equal(result.status(),201,await result.text());
+    const refreshedList=await refreshed;
+    assert.equal(refreshedList.status(),200,await refreshedList.text());
+    assert.ok(!(await refreshedList.json()).items.some(item=>item.role===row.role&&item.subject===row.subject));
+    await revoke.waitFor({state:'hidden'});
+    assert.equal(writes.length,1);
+    assert.deepEqual(writes[0].change,{kind:'revoke',scope:project.id,subject_kind:'group',subject:row.subject,role:row.role});
+    assert.equal(writes[0].active_role,undefined);
+    assert.ok(Number.isSafeInteger(writes[0].expected_revision));
+    console.log('Ordinary grant revoke waits for confirmation, Escape cancels without a write, and confirm revokes only the displayed binding.');
+
   }finally{
     if(browser)await browser.close();
     if(server)server.close();

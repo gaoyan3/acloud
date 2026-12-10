@@ -33,6 +33,10 @@ export function GrantPage({scope,accountScope,accountName,activeRole,byScope,ref
       .catch(e=>{if(!abort.signal.aborted)setFailure({key:requestKey,message:errorText(e)});});
     return()=>abort.abort();
   },[requestKey]);
+  const targetScope=r=>r.all_projects?'全部项目（*） · '+(r.scope_name??r.scope):
+    r.scope===scope&&accountScope?'账号：'+(r.scope_name??accountName??byScope?.get(r.scope)?.name??r.scope):
+    r.scope_kind==='project'&&accountScope?'项目：'+(r.scope_name??r.scope):
+    byScope?.get(r.scope)?.name??r.scope_name??r.scope;
   const rowKey=r=>JSON.stringify([r.scope,r.kind,r.subject,r.role,Boolean(r.all_projects)]);
   useEffect(()=>{setExpanded([]);},[requestKey]);
   useEffect(()=>{
@@ -77,12 +81,15 @@ export function GrantPage({scope,accountScope,accountName,activeRole,byScope,ref
         {title:'角色',dataIndex:'role_name',render:(v,r)=>roleHref?
           <IamTableTextAction href={roleHref(r)} onClick={follow} title={v}>{v}</IamTableTextAction>:<IamListText value={v}/> },
         ...(!compact||groupPermissions?[{title:'角色归属',dataIndex:'role_owner_kind',render:(_,r)=><IamListText value={roleOwnerLabel(r.role_owner_kind,r.role_owner_name)||'—'}/>}]:[]),
-        ...(!compact||groupPermissions||accountScope?[{title:'生效范围',dataIndex:'scope',render:(_,r)=><IamListText value={r.all_projects?'全部项目（*） · '+r.scope_name:r.scope===scope&&accountScope?'账号：'+(r.scope_name??accountName??byScope?.get(r.scope)?.name??r.scope):r.scope_kind==='project'&&accountScope?'项目：'+r.scope_name:byScope?.get(r.scope)?.name??r.scope_name??r.scope}/>}]:[]),
-        ...(onRevoke?[{title:'操作',dataIndex:'actions',width:groupPermissions?130:80,align:groupPermissions?'left':'right',render:(_,r)=>r.can_revoke?(compact||r.all_projects?
-          <Popconfirm title={'撤销角色「'+r.role_name+'」'+(accountScope||r.all_projects?'在「'+((r.all_projects?'全部项目（*） · ':'')+(r.scope_name??r.scope))+'」的授权':'')+'？'} onOk={()=>revoke(r)}>
-            <Button type="text" status="danger" size="mini" disabled={pending} aria-label={'撤销角色 '+r.role_name}>{groupPermissions?'移除权限':'撤销'}</Button>
-          </Popconfirm>:<Button type="text" size="mini"
-            aria-label={'撤销 '+r.subject_name+' 的 '+r.role_name} disabled={pending} onClick={()=>revoke(r)}>撤销</Button>):null}]:[]),
+        ...(!compact||groupPermissions||accountScope?[{title:'生效范围',dataIndex:'scope',render:(_,r)=><IamListText value={targetScope(r)}/>}]:[]),
+        ...(onRevoke?[{title:'操作',dataIndex:'actions',width:groupPermissions?130:80,align:groupPermissions?'left':'right',render:(_,r)=>r.can_revoke?
+          <Popconfirm title={compact||r.all_projects
+            ?'撤销角色「'+r.role_name+'」'+(accountScope||r.all_projects?'在「'+targetScope(r)+'」的授权':'')+'？'
+            :'撤销'+(r.kind==='group'?'用户组':'用户')+'「'+r.subject_name+'」在「'+targetScope(r)+'」的角色「'+r.role_name+'」授权？'}
+            onOk={()=>revoke(r)}>
+            <Button type="text" status="danger" size="mini" disabled={pending}
+              aria-label={compact||r.all_projects?'撤销角色 '+r.role_name:'撤销 '+r.subject_name+' 的 '+r.role_name}>{groupPermissions?'移除权限':'撤销'}</Button>
+          </Popconfirm>:null}]:[]),
       ]}/>
     <IamListPager label="授权绑定分页" number={trail.length} hasPage={Boolean(data)} hasNext={Boolean(data?.next_cursor)}
       count={data?.items.length} limit={limit} onLimit={v=>{setLimit(v);setTrail([null]);}}
