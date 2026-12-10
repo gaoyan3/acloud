@@ -2,43 +2,9 @@ import React,{useEffect,useMemo,useRef,useState} from 'react';
 import {Select} from '@arco-design/web-react';
 import {RemoteAccountMenu} from './RemoteAccountMenu.jsx';
 import {RemoteWorkspaceSelect} from './RemoteWorkspaceSelect.jsx';
-import {workspaceReturnTarget,writeWorkspaceQuery} from './workspace-url.mjs';
-
-const consoleHosts={home:'acloud.example.test',iam:'iam.acloud.example.test',kubernetes:'kubernetes.acloud.example.test',account:'account.acloud.example.test',dns:'dns.acloud.example.test'};
-export function deployedConsoleLinks(current=location.href) {
-  const url=new URL(current);
-  if (!Object.values(consoleHosts).includes(url.hostname)||!['http:','https:'].includes(url.protocol)) return null;
-  return Object.fromEntries(Object.entries(consoleHosts).map(([key,hostname])=>{
-    const target=new URL("/",url.origin);
-    target.hostname=hostname;
-    return [key,target.href];
-  }));
-}
-export function consoleHomeHref(){return deployedConsoleLinks()?.home??'/';}
-
-export function consoleLoginHref(product,current=location.href){
-  const from=new URL(current);
-  const links=deployedConsoleLinks(from.href);
-  if(!links)return '/';
-  const home=new URL(links.home);
-  if(!Object.hasOwn(links,product)||new URL(links[product]).origin!==from.origin)return home.href;
-  const target=workspaceReturnTarget(product,links[product],from.pathname+from.search);
-  if(target){
-    const entry=new URL(target);
-    home.searchParams.set('entry_product',product);
-    home.searchParams.set('entry_page',entry.pathname+entry.search);
-  }
-  return home.href;
-}
-export function consoleResumeHref(current=location.href){
-  const home=new URL(current);
-  const links=deployedConsoleLinks(home.href);
-  const product=home.searchParams.getAll('entry_product');
-  const page=home.searchParams.getAll('entry_page');
-  if(!links||home.origin!==new URL(links.home).origin||product.length!==1||page.length!==1||
-      !Object.hasOwn(links,product[0]))return null;
-  return workspaceReturnTarget(product[0],links[product[0]],page[0]);
-}
+import {writeWorkspaceQuery} from './workspace-url.mjs';
+import {consoleHomeHref,productMenuHref} from './product-links.mjs';
+export {consoleHomeHref,consoleLoginHref,consoleResumeHref,deployedConsoleLinks} from './product-links.mjs';
 
 const productName={iam:'身份与访问管理',kubernetes:'Kubernetes',account:'账号管理',dns:'DNS 解析'};
 const productHint={iam:'用户、角色与策略',kubernetes:'集群和工作负载',account:'账号和个人身份',dns:'域名与解析记录'};
@@ -55,22 +21,6 @@ const glyphs={
 function Mark({name,size=18}){
   return <svg aria-hidden="true" width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor"
     strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round"><path d={glyphs[name]??glyphs.home}/></svg>;
-}
-function linkFor(origin,context,key){
-  try {
-    const url=new URL(origin,location.origin);
-    if(!origin||url.username||url.password||url.search||url.hash)return null;
-    if(!['/','/iam/','/kubernetes/','/account/','/dns/'].includes(url.pathname))return null;
-    const local=url.hostname==='127.0.0.1'||url.hostname==='127.0.0.2'||url.hostname==='localhost'||url.hostname.endsWith('.localhost');
-    const consoleLink=deployedConsoleLinks()?.[key];
-    const configured=consoleLink&&new URL(consoleLink).origin===url.origin;
-    if(url.protocol!=='https:'&&!(url.protocol==='http:'&&(local||url.origin===location.origin||configured)))return null;
-    if(configured)url.pathname='/';
-    else if(key==='iam')url.pathname='/iam/';
-    else if(key==='account')url.pathname='/account/';
-    if(key!=='account'&&context)writeWorkspaceQuery(url.searchParams,context,{omitSystem:true});
-    return url.href;
-  } catch {return null;}
 }
 function useDisclosure(){
   const menu=useRef(null),trigger=useRef(null);
@@ -92,7 +42,7 @@ function useDisclosure(){
 export function ConsoleProductSwitcher({product,products,context,children}){
   const {menu,trigger,close}=useDisclosure();
   const links=Object.keys(productName).flatMap(key=>{
-    const url=linkFor(products?.[key],context,key);
+    const url=productMenuHref(products?.[key],context,key);
     return url?[{key,url}]:[];
   });
   if(!links.some(x=>x.key!==product))return children??null;

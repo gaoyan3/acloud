@@ -92,7 +92,7 @@ kubectl apply -f deploy/k3s/httproute/
 
 产品入口用各自域名根路径。IAM 各菜单由独立路径区分，例如 `/users`、`/roles` 和 `/policies`；已选工作区（含登录后的默认值）始终保留 `account`、`project`、`role` 三个查询参数。例如 `/roles?account=engineering&project=&role=` 表示该账号下的全部项目、全部已分配角色；具体项目填英文标识，具体角色填角色 ID。没有可访问账号时不填虚构值。链接只记录选择，查看和操作仍由 IAM Policy 鉴权。 项目新建和编辑使用 `/projects/new` 与 `/projects/edit`；用户、用户组的角色管理及其它列表编辑操作走各自的 `/actions` 页面，可刷新或返回列表。三个域名的 `/api/` 统一使用首页服务转发到同一个页面后端，保留原始 Host。一次登录后三个产品域名共用会话。不需要重部署 MySQL 或更改集群内部 Service 域名。
 
-把三个内网 DNS 记录指向 `eg` 的入口地址；HTTPRoute 不自带 DNS。Gateway listener 需允许 `acloud` 命名空间挂载，通过 `kubectl get httproute -n acloud -o yaml` 查看 `Accepted` 与 `ResolvedRefs`。内网开发不要把其他服务放到 `*.acloud.example.test`（这里共享登录 Cookie），也不要把本配置直接对公网暴露。
+把三个内网 DNS 记录指向 `eg` 的入口地址；HTTPRoute 不自带 DNS。 使用自定义后缀时，保持 `acloud.<域名后缀>` 与 `{iam,kubernetes,account,dns}.acloud.<域名后缀>` 的命名结构，同步修改 HTTPRoute、DNS 记录和 Home Web 的 `PORTAL_COOKIE_DOMAIN`（填首页域名）。前端从当前域名推导产品入口，不需要为不同后缀重新构建镜像。Gateway listener 需允许 `acloud` 命名空间挂载，通过 `kubectl get httproute -n acloud -o yaml` 查看 `Accepted` 与 `ResolvedRefs`。内网开发不要把其他服务放到 `*.acloud.example.test`（这里共享登录 Cookie），也不要把本配置直接对公网暴露。
 
 集群服务命名统一为 `<service>.acloud.svc.dev.k8s.example.test`。策略鉴权入口示例：`http://acloud-iam-policy.acloud.svc.dev.k8s.example.test/v1/iam/check-user`，仍需可信网关凭据。
 
