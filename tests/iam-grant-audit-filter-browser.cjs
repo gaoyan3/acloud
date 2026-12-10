@@ -33,18 +33,21 @@ const initialRow={revision:307,operation:'grant',actor_username:'admin',subject_
     browser=await chromium.launch({executablePath:process.env.CHROMIUM_EXECUTABLE,args:['--no-sandbox','--disable-dev-shm-usage']});
     const page=await browser.newPage();
     page.setDefaultTimeout(12000);
+    const post=(uri,data)=>page.request.post(origin+uri,{data,headers:{Origin:origin}});
     let row=initialRow;
+    let auditEvents=[row];
     if(dist){
       await page.route('**/api/scoped/workspace-context',route=>route.fulfill({json:{
         revision:307,session_view:'workspace-v1',user:{id:'fixture-user',username:'admin'},account,selected:project,
         role_account:account.id,selected_role:route.request().postDataJSON().role?{id:activeRole,name:'账号管理员'}:null}}));
       await page.route('**'+endpoint,route=>{
-        const filter=route.request().postDataJSON().filter;
+        const {scope,filter,operation}=route.request().postDataJSON();
         const key={role:'role',actor:'actor_username',subject:'subject'}[filter?.field];
-        return route.fulfill({json:{items:!filter||row[key]===filter.value?[row]:[],next_cursor:null}});
+        const items=auditEvents.filter(event=>event.scope===scope&&(!operation||event.operation===operation)
+          &&(!filter||event[key]===filter.value));
+        return route.fulfill({json:{items,next_cursor:null}});
       });
     }else{
-      const post=(uri,data)=>page.request.post(origin+uri,{data,headers:{Origin:origin}});
       assert.equal((await post('/api/login',{username:'admin',password:process.env.ACLOUD_CONSOLE_BROWSER_PASSWORD})).status(),200);
       let rev=(await (await page.request.get(origin+'/api/session')).json()).revision;
       async function change(change){
@@ -55,7 +58,7 @@ const initialRow={revision:307,operation:'grant',actor_username:'admin',subject_
       const role=await change({kind:'role',scope:project.id,name:roleName,policies:[]});
       const group=await change({kind:'group',scope:project.id,code:'audit-filter-smoke',name:subjectName});
       await change({kind:'grant',scope:project.id,subject_kind:'group',subject:group,role});
-      row={...initialRow,role,subject:group};
+      row={...initialRow,role,subject:group,revision:rev};
     }
     await page.goto(origin+'/iam/grants?account=default&project=default&view=audit&role='+encodeURIComponent(activeRole));
     const region=page.getByRole('region',{name:'授权变更记录',exact:true});
@@ -105,6 +108,7 @@ const initialRow={revision:307,operation:'grant',actor_username:'admin',subject_
       }]:[],next_cursor:null}}));
       await page.route('**/api/scoped/changes',route=>{
         present=false;
+        auditEvents=[{...row,revision:308,operation:'revoke'},row];
         return route.fulfill({status:201,json:{revision:308}});
       });
     }
@@ -140,6 +144,43 @@ const initialRow={revision:307,operation:'grant',actor_username:'admin',subject_
     assert.equal(writes[0].active_role,undefined);
     assert.ok(Number.isSafeInteger(writes[0].expected_revision));
     console.log('Ordinary grant revoke waits for confirmation, Escape cancels without a write, and confirm revokes only the displayed binding.');
+
+    const revokeRevision=(await result.json()).revision;
+    const historyQuery={scope:project.id,limit:10,filter:{field:'role',value:row.role}};
+    const readHistory=async q=>{
+      const reply=await post(endpoint,q);
+      assert.equal(reply.status(),200,await reply.text());
+      return (await reply.json()).items;
+    };
+    const assertHistory=events=>{
+      assert.deepEqual(events.map(({operation,revision,scope,subject_kind,subject,subject_name,role,role_name})=>
+        ({operation,revision,scope,subject_kind,subject,subject_name,role,role_name})),
+      ['revoke','grant'].map((operation,index)=>({operation,revision:index?row.revision:revokeRevision,
+        scope:project.id,subject_kind:'group',subject:row.subject,subject_name:subjectName,role:row.role,role_name:roleName})));
+    };
+    if(!dist){
+      const before=await readHistory(historyQuery);
+      assertHistory(before);
+      let revision=revokeRevision;
+      // These are disposable objects created by this test, with no other links.
+      for(const change of [{kind:'delete_role',role:row.role},{kind:'delete_group',group:row.subject}]){
+        const deleted=await post('/api/scoped/changes',{expected_revision:revision,change});
+        assert.equal(deleted.status(),201,await deleted.text());
+        revision=(await deleted.json()).revision;
+      }
+      assert.deepEqual(await readHistory(historyQuery),before,'deleting objects must not rewrite audit records');
+      assert.deepEqual(await readHistory({...historyQuery,scope:account.id}),[],'project history must not roll up to its account');
+    }
+    await page.goto(origin+'/iam/grants?account=default&project=default&view=audit&role=');
+    const revokeRow=region.getByRole('row').filter({has:page.getByText('撤销授权',{exact:true})})
+      .filter({has:page.getByRole('button',{name:'筛选角色 '+roleName,exact:true})});
+    const historyResponse=waitAudit(historyQuery.filter);
+    await revokeRow.getByRole('button',{name:'筛选角色 '+roleName,exact:true}).click();
+    const history=await historyResponse;
+    assert.equal(history.status(),200,await history.text());
+    assertHistory((await history.json()).items);
+    console.log('The revocation and original grant remain independently filterable in the exact project history.');
+
 
   }finally{
     if(browser)await browser.close();

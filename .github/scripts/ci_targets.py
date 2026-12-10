@@ -78,13 +78,15 @@ def browser_smoke(paths, force=False):
              ".github/workflows/ci.yml", ".github/scripts/ci_targets.py",
              # The disposable console fixture reads the inline action registry from this manifest.
              "deploy/k3s/server/acloud-iam-server.yaml",
-             "tests/iam-browser-smoke.py", "tests/iam-create-owner-account-browser.cjs",
-             "tests/iam-save-refresh-browser.cjs", "tests/iam-user-detail-table-browser.cjs",
-             "tests/iam-entitlements-tabs-browser.cjs", "tests/iam-user-detail-relations-browser.cjs", "tests/iam-wildcard-role-browser.cjs", "tests/iam-group-wildcard-browser.cjs", "tests/iam-wildcard-role-local.py",
+             "tests/iam-browser-smoke.py", "tests/iam-wildcard-role-local.py",
              "tests/four-service-console-local.py",
              "tests/four-service-isolation-local.py", "tests/test_four_mysql_harness.py"}
-    return force or any(p in files or (p.startswith(prefixes + (".cargo/",)) and not p.lower().endswith(".md"))
-                        for p in paths)
+    return force or any(
+        p in files
+        or (p.startswith("tests/iam-") and p.endswith("-browser.cjs") and p.count("/")==1)
+        or (p.startswith(prefixes + (".cargo/",)) and not p.lower().endswith(".md"))
+        for p in paths
+    )
 
 
 def matrix(names):
