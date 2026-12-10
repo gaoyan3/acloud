@@ -284,6 +284,8 @@ export function ScopedConsole({session,logout}) {
   const [data,setData]=useState(null);
   const [error,setError]=useState('');
   const [result,setResult]=useState(null);
+  const [checking,setChecking]=useState(false);
+  const checkRequest=useRef(null);
   const [refresh,setRefresh]=useState(0);
   const locKey=entryKey(loc);
   const entryReady=identity.entryKey===locKey;
@@ -376,6 +378,9 @@ export function ScopedConsole({session,logout}) {
     {detail_tab:'roles',from_account:detailQuery.get('from_group_account'),from_project:detailQuery.get('from_group_project')}):null;
   const projectBack=fromProject?projectDetailHref(scope,currentTab,role):null;
   function updateLocation(){
+    checkRequest.current?.abort();
+    checkRequest.current=null;
+    setChecking(false);
     setLoc(readWorkspace());setError('');setResult(null);setQuickRole(null);setQuickGroup(null);setDeleting(null);
   }
   function navigate(path,{replace=false,state=null}={}){
@@ -396,7 +401,11 @@ export function ScopedConsole({session,logout}) {
     else navigate(userPermissionHref(scope,u.id,role),userHistory(u));
   }
   useEffect(()=>{
-    window.addEventListener('popstate',updateLocation);return()=>window.removeEventListener('popstate',updateLocation);
+    window.addEventListener('popstate',updateLocation);
+    return()=>{
+      window.removeEventListener('popstate',updateLocation);
+      checkRequest.current?.abort();
+    };
   },[]);
   useEffect(()=>{
     if(entryReady)return;
@@ -455,11 +464,21 @@ export function ScopedConsole({session,logout}) {
       change.kind==='delete_policy'?'策略已删除':change.kind==='delete_group'?'用户组已删除':'组员已移除');
   }
   async function check(f){
-    setError('');setResult(null);
+    checkRequest.current?.abort();
+    const request=new AbortController();
+    checkRequest.current=request;
+    setChecking(true);setError('');setResult(null);
     const body={action:f.action,resources:f.resources.split(/\r?\n/).map(s=>s.trim()).filter(Boolean)};
     if(f.user)body.user=f.user;
     if(activeRole)body.active_role=activeRole;
-    try{setResult(await api('/scoped/check',{method:'POST',body:JSON.stringify(body)}));}catch(e){setError(errorText(e));}
+    try{
+      const outcome=await api('/scoped/check',{method:'POST',body:JSON.stringify(body),signal:request.signal});
+      if(!request.signal.aborted)setResult(outcome);
+    }catch(e){
+      if(!request.signal.aborted)setError(errorText(e));
+    }finally{
+      if(!request.signal.aborted){checkRequest.current=null;setChecking(false);}
+    }
   }
   const title=sections.find(([k])=>k===currentTab)?.[1];
   function openAction(kind,id=null,view=null,tab=currentTab){
@@ -668,7 +687,7 @@ export function ScopedConsole({session,logout}) {
                   <Input.TextArea name="resources" rows={3} placeholder="arn:jaco:docs:::bucket/example"/>
                 </Form.Item>
               </div>
-              <div className="scope-form-footer"><Button type="primary" htmlType="submit" icon={<Glyph name="checks" size={16}/>}>运行鉴权验证</Button></div>
+              <div className="scope-form-footer"><Button type="primary" htmlType="submit" loading={checking} icon={<Glyph name="checks" size={16}/>}>运行鉴权验证</Button></div>
             </Form>
           </Card>
           {result&&<section className="scope-section" data-testid="check-results">

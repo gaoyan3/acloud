@@ -1,0 +1,111 @@
+// Browser state regression. The check replies are controlled so delivery
+// order is deterministic, independent of Policy response times.
+const assert=require('node:assert/strict');
+const {createServer}=require('node:http');
+const {readFile}=require('node:fs/promises');
+const path=require('node:path');
+const {chromium}=require(process.env.PLAYWRIGHT_MODULE||'playwright-core');
+const dist=process.env.ACLOUD_CHECK_TEST_DIST;
+const account={kind:'account',id:'a/default',name:'default'};
+const project={kind:'project',id:'a/default/default',name:'default',parent:account.id};
+const roleId='a/default/account-admin';
+const resource='arn:jaco:docs:::bucket/browser-check';
+
+(async()=>{
+  let server, browser;
+  try{
+    let origin=process.env.ACLOUD_SCOPE_UI;
+    if(dist){
+      server=createServer(async(req,res)=>{
+        const pathname=new URL(req.url,'http://localhost').pathname;
+        const asset=pathname.match(/^\/iam\/assets\/([\w.-]+\.(?:js|css))$/)?.[1];
+        try{
+          const data=await readFile(path.join(dist,asset?'assets/'+asset:'index.html'));
+          res.writeHead(200,{'Content-Type':!asset?'text/html':asset.endsWith('.js')?'text/javascript':'text/css'}).end(data);
+        }catch{res.writeHead(404).end();}
+      });
+      await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+      origin='http://127.0.0.1:'+server.address().port;
+    }
+    browser=await chromium.launch({executablePath:process.env.CHROMIUM_EXECUTABLE,args:['--no-sandbox','--disable-dev-shm-usage']});
+    const page=await browser.newPage();
+    page.setDefaultTimeout(12000);
+    if(dist){
+      let selected=account;
+      await page.route('**/api/scoped/workspace-context',route=>{
+        const q=route.request().postDataJSON();
+        selected=q.scope===project.id?project:account;
+        return route.fulfill({json:{session_view:'workspace-v1',user:{id:'fixture-user',username:'fixture'},
+          selected,account,role_account:account.id,selected_role:q.role?{id:q.role,name:'账号管理员'}:null}});
+      });
+      await page.route('**/api/scoped/catalog/**',route=>route.fulfill({json:{scope:selected}}));
+    }else{
+      const login=await page.request.post(origin+'/api/login',{headers:{Origin:origin},
+        data:{username:'admin',password:process.env.ACLOUD_CONSOLE_BROWSER_PASSWORD}});
+      assert.equal(login.status(),200,await login.text());
+    }
+    const earlier=[], sendReply=[];
+    await page.route('**/api/scoped/check',async route=>{
+      const q=route.request().postDataJSON();
+      earlier.push(q);
+      const reply=await new Promise(resolve=>{sendReply.push(resolve);});
+      await route.fulfill(reply).catch(()=>{}); // A fixed client can abort.
+    });
+    const begin=async()=>{
+      const i=earlier.length;
+      const received=page.waitForRequest(req=>new URL(req.url()).pathname==='/api/scoped/check');
+      await page.locator('textarea[name=resources]').fill(resource);
+      await page.getByRole('button',{name:'运行鉴权验证'}).click();
+      await received;
+      assert.deepEqual(earlier[i].resources,[resource]);
+      return i;
+    };
+    const result=(decision)=>({status:200,json:{checks:[{resource,decision,scope:project.id}]}});
+    const navigate=async(projectQuery,role='')=>{
+      const entered=page.waitForResponse(res=>new URL(res.url()).pathname==='/api/scoped/workspace-context'&&
+        res.request().postDataJSON().role===(role||null)&&res.request().postDataJSON().scope===project.id);
+      await page.evaluate(({projectQuery,role})=>{
+        history.pushState({},'', '/iam/checks?'+new URLSearchParams({account:'default',project:projectQuery,role}));
+        window.dispatchEvent(new PopStateEvent('popstate'));
+      },{projectQuery,role});
+      assert.equal((await entered).status(),200);
+      await page.locator('textarea[name=resources]').waitFor();
+    };
+    const panel=page.getByTestId('check-results');
+    await page.goto(origin+'/iam/checks?account=default&project=&role=');
+    const first=await begin();
+    await navigate('default');
+    const second=await begin();
+    sendReply[second](result('explicit_deny'));
+    await panel.getByText('明确拒绝',{exact:true}).waitFor();
+    sendReply[first](result('allow'));
+    // With the fixed client, fulfillment fails after its fetch is canceled.
+    // Give a non-canceling client enough time to process the released response.
+    await page.waitForTimeout(250);
+    assert.equal(await panel.getByText('允许',{exact:true}).count(),0,'previous workspace must not overwrite results');
+    assert.equal(await panel.getByText('明确拒绝',{exact:true}).count(),1);
+
+    const third=await begin();
+    await navigate('default',roleId);
+    const fourth=await begin();
+    assert.deepEqual(earlier[fourth].active_role,{account:account.id,role:roleId});
+    sendReply[fourth](result('allow'));
+    await panel.getByText('允许',{exact:true}).waitFor();
+    sendReply[third]({status:503,json:{error:'旧工作区测试错误'}});
+    await page.waitForTimeout(250);
+    assert.equal(await page.getByText('旧工作区测试错误',{exact:true}).count(),0,'previous role must not display an error');
+    assert.equal(await panel.getByText('允许',{exact:true}).count(),1);
+    const fifth=await begin();
+    sendReply[fifth]({status:503,json:{error:'当前鉴权请求暂不可用'}});
+    await page.getByText('当前鉴权请求暂不可用',{exact:true}).waitFor();
+    assert.equal(await panel.count(),0);
+    const retry=await begin();
+    sendReply[retry](result('implicit_deny'));
+    await panel.getByText('隐式拒绝',{exact:true}).waitFor();
+    assert.equal(await page.getByText('当前鉴权请求暂不可用',{exact:true}).count(),0);
+    console.log('Prior workspace/role responses are discarded; the latest failure remains visible and can be retried.');
+  }finally{
+    if(browser)await browser.close();
+    if(server)server.close();
+  }
+})().catch(error=>{console.error(error);process.exitCode=1;});
