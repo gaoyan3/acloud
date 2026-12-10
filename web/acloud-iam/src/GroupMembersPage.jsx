@@ -1,5 +1,6 @@
 import React,{useEffect,useId,useState} from 'react';
-import {Alert,Button,Checkbox,Dropdown,Input,Menu,Popover,Table,Tabs} from '@arco-design/web-react';
+import {Alert,Button,Checkbox,Input,Menu,Table,Tabs} from '@arco-design/web-react';
+import {EscapeDropdown as Dropdown,EscapePopover as Popover} from '@acloud/console-shell';
 import {IconEdit,IconLeft,IconMore,IconRefresh,IconSearch,IconSettings} from '@arco-design/web-react/icon';
 import {api,errorText} from './api.mjs';
 import {ResourceName} from './ResourceName.jsx';

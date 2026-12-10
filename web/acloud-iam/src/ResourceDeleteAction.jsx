@@ -1,6 +1,7 @@
 import React,{useState} from 'react';
 import '@arco-design/web-react/es/Modal/style/css.js';
-import {Alert,Modal} from '@arco-design/web-react';
+import {Alert} from '@arco-design/web-react';
+import {EscapeModal as Modal} from '@acloud/console-shell';
 import {errorText} from './api.mjs';
 
 const copy={

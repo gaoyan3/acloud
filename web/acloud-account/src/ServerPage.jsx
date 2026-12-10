@@ -1,5 +1,6 @@
 import React,{useEffect,useState} from 'react';
-import {Button,Select} from '@arco-design/web-react';
+import {Button} from '@arco-design/web-react';
+import {EscapeSelect as Select} from '@acloud/console-shell';
 import {api,errorText} from './api.mjs';
 
 export function useServerPage(path,{userId,account,tab,roleId,available=false,initialLimit=15}={}){

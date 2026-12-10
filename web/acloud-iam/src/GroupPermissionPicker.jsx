@@ -1,5 +1,6 @@
 import React,{useEffect,useState} from 'react';
-import {Alert,Button,Drawer,Input,Select,Table} from '@arco-design/web-react';
+import {Alert,Button,Input,Table} from '@arco-design/web-react';
+import {EscapeDrawer as Drawer,EscapeSelect as Select} from '@acloud/console-shell';
 import {IconClose,IconRefresh,IconSearch} from '@arco-design/web-react/icon';
 import '@arco-design/web-react/es/Drawer/style/css.js';
 import {api,errorText} from './api.mjs';

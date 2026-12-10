@@ -1,5 +1,6 @@
 import React,{useEffect,useMemo,useState} from 'react';
-import {Alert,Button,Empty,Form,Input,Message,Popconfirm,Table,Tag} from '@arco-design/web-react';
+import {Alert,Button,Empty,Form,Input,Message,Table,Tag} from '@arco-design/web-react';
+import {EscapePopconfirm as Popconfirm} from '@acloud/console-shell';
 import {IconPlus} from '@arco-design/web-react/icon';
 import '@arco-design/web-react/es/Popconfirm/style/css.js';
 import {api,errorText} from './api.mjs';

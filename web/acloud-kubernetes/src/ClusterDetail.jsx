@@ -1,5 +1,6 @@
 import React, { useRef } from 'react';
-import { Button, Drawer } from '@arco-design/web-react';
+import {Button} from '@arco-design/web-react';
+import {EscapeDrawer as Drawer} from '@acloud/console-shell';
 import '@arco-design/web-react/es/Drawer/style/css.js';
 import { KubeMark, StatusTag, nodeCount, value } from './presentation.jsx';
 

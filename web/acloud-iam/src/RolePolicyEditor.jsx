@@ -1,6 +1,7 @@
 import React,{useState} from 'react';
 import '@arco-design/web-react/es/Modal/style/css.js';
-import {Alert,Button,Card,Modal} from '@arco-design/web-react';
+import {Alert,Button,Card} from '@arco-design/web-react';
+import {EscapeModal as Modal} from '@acloud/console-shell';
 import {api,errorText} from './api.mjs';
 import {RemoteOptions} from './GrantScopeForm.jsx';
 import {useItem,usePage} from './IamCatalogue.jsx';

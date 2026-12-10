@@ -1,5 +1,6 @@
-import React,{useEffect,useState} from 'react';
-import {Alert,Button,Card,Form,Input,Modal,Select} from '@arco-design/web-react';
+import React,{useEffect,useRef,useState} from 'react';
+import {Alert,Button,Card,Form,Input} from '@arco-design/web-react';
+import {EscapeModal as Modal,EscapeSelect as Select} from '@acloud/console-shell';
 import {api,errorText} from './api.mjs';
 
 export function roleOwnerLabel(kind,name){
@@ -65,9 +66,16 @@ export function RemoteOptions({endpoint,params,label,testId,placeholder,selected
 }
 
 export function UserGrantDialog({user,account,scope,scopes,activeRole,submit,close}){
-  return <Modal title="授予角色" visible footer={null} closable={false} maskClosable={false} escToExit={false}
+  const pending=useRef(false);
+  async function commit(...args){
+    pending.current=true;
+    try{return await submit(...args);}
+    finally{pending.current=false;}
+  }
+  return <Modal title="授予角色" visible footer={null} closable={false} maskClosable={false}
+    onCancel={()=>{if(!pending.current)close();}}
     style={{width:640,maxWidth:'calc(100vw - 32px)'}}>
-    <GrantScopeForm {...{account,scope,scopes,activeRole,submit,close}} subjectUser={user}/>
+    <GrantScopeForm {...{account,scope,scopes,activeRole,submit:commit,close}} subjectUser={user}/>
   </Modal>;
 }
 

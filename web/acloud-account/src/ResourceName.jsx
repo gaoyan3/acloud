@@ -1,5 +1,6 @@
 import React,{useRef,useState} from 'react';
-import {Button,Modal} from '@arco-design/web-react';
+import {Button} from '@arco-design/web-react';
+import {EscapeModal as Modal} from '@acloud/console-shell';
 import '@arco-design/web-react/es/Modal/style/css.js';
 
 export function ResourceName({arn}){

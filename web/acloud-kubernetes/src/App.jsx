@@ -1,7 +1,8 @@
 import React, { lazy, Suspense, useEffect, useMemo, useState } from 'react';
 import { ConsoleHeader, RemoteWorkspaceSelect, consoleHomeHref, consoleLoginHref, deployedConsoleLinks } from '@acloud/console-shell';
 import {syncWorkspaceLocation} from '@acloud/console-shell/workspace-url';
-import { Alert, Button, ConfigProvider, Input, Modal, Popconfirm, Select, Spin, Table, Tag } from '@arco-design/web-react';
+import {Alert,Button,ConfigProvider,Input,Spin,Table,Tag} from '@arco-design/web-react';
+import {EscapeModal as Modal,EscapePopconfirm as Popconfirm,EscapeSelect as Select} from '@acloud/console-shell';
 import zhCN from '@arco-design/web-react/es/locale/zh-CN';
 import { clusterHref, getJson, loginHref, mutateCluster, registerCluster } from './api.mjs';
 import { parseWorkspace, resolveWorkspace, validOrigin, workspaceHref } from './workspace.mjs';

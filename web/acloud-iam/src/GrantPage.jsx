@@ -1,5 +1,6 @@
 import React,{useEffect,useState} from 'react';
-import {Alert,Button,Input,Popconfirm,Table} from '@arco-design/web-react';
+import {Alert,Button,Input,Table} from '@arco-design/web-react';
+import {EscapePopconfirm as Popconfirm} from '@acloud/console-shell';
 import {IAM_LIST_PAGE_SIZE,IamListPager,IamListSearch,IamListToolbar,IamListText,IamTableTextAction} from './IamList.jsx';
 import {api,errorText} from './api.mjs';
 import {IconMinus,IconPlus,IconSearch} from '@arco-design/web-react/icon';

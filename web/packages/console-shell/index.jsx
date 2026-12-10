@@ -1,9 +1,10 @@
 import React,{useEffect,useMemo,useRef,useState} from 'react';
-import {Select} from '@arco-design/web-react';
+import {EscapeSelect as Select,useEscapeLayer} from './escape-layers.jsx';
 import {RemoteAccountMenu} from './RemoteAccountMenu.jsx';
 import {RemoteWorkspaceSelect} from './RemoteWorkspaceSelect.jsx';
 import {writeWorkspaceQuery} from './workspace-url.mjs';
 import {consoleHomeHref,productMenuHref} from './product-links.mjs';
+export {EscapeDrawer,EscapeDropdown,EscapeModal,EscapePopover,EscapePopconfirm,EscapeSelect} from './escape-layers.jsx';
 export {consoleHomeHref,consoleLoginHref,consoleResumeHref,deployedConsoleLinks} from './product-links.mjs';
 
 const productName={iam:'身份与访问管理',kubernetes:'Kubernetes',account:'账号管理',dns:'DNS 解析'};
@@ -22,31 +23,32 @@ function Mark({name,size=18}){
   return <svg aria-hidden="true" width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor"
     strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round"><path d={glyphs[name]??glyphs.home}/></svg>;
 }
-function useDisclosure(){
+function useDisclosure(onEscape){
+  const [open,setOpen]=useState(false);
   const menu=useRef(null),trigger=useRef(null);
   function close(focus=false){
     if(menu.current?.open){menu.current.open=false;if(focus)trigger.current?.focus();}
   }
   useEffect(()=>{
     const outside=e=>{if(menu.current?.open&&!menu.current.contains(e.target))close();};
-    const escape=e=>{if(e.key==='Escape')close(true);};
     document.addEventListener('pointerdown',outside);
-    document.addEventListener('keydown',escape);
     return()=>{
       document.removeEventListener('pointerdown',outside);
-      document.removeEventListener('keydown',escape);
     };
   },[]);
-  return {menu,trigger,close};
+  useEscapeLayer(open,event=>{
+    if(menu.current?.open&&onEscape?.(event)!==true)close(true);
+  });
+  return {menu,trigger,close,onToggle:event=>setOpen(event.currentTarget.open)};
 }
 export function ConsoleProductSwitcher({product,products,context,children}){
-  const {menu,trigger,close}=useDisclosure();
+  const {menu,trigger,close,onToggle}=useDisclosure();
   const links=Object.keys(productName).flatMap(key=>{
     const url=productMenuHref(products?.[key],context,key);
     return url?[{key,url}]:[];
   });
   if(!links.some(x=>x.key!==product))return children??null;
-  return <details ref={menu} className="ac-disclosure ac-products">
+  return <details ref={menu} className="ac-disclosure ac-products" onToggle={onToggle}>
     <summary ref={trigger} data-testid="product-menu" aria-label="切换产品" title="切换产品">
       {children??<Mark name="menu" size={21}/>}
     </summary>
@@ -107,8 +109,10 @@ function AccountPicker({account,accounts,onBack,onChoose}){
 }
 
 function Person({user,account,accounts,loadAccounts,onAccount,logout,workspacePending}){
-  const {menu,trigger,close}=useDisclosure();
   const [picking,setPicking]=useState(false);
+  const {menu,trigger,close,onToggle}=useDisclosure(event=>{
+    if(picking&&event.target.closest?.('[data-testid="account-picker"]')){back();return true;}
+  });
   const returnFocus=useRef(false);
   const switchButton=useRef(null);
   const legal=user?.display_name||user?.username||user?.id||'个人账号';
@@ -122,7 +126,7 @@ function Person({user,account,accounts,loadAccounts,onAccount,logout,workspacePe
   },[picking]);
   const back=()=>{returnFocus.current=true;setPicking(false);};
   const choose=id=>{setPicking(false);close(true);if(!workspacePending&&id!==account?.id)onAccount?.(id);};
-  return <details className="ac-disclosure ac-person" ref={menu} onToggle={e=>{if(!e.currentTarget.open)setPicking(false);}}>
+  return <details className="ac-disclosure ac-person" ref={menu} onToggle={e=>{onToggle(e);if(!e.currentTarget.open)setPicking(false);}}>
     <summary ref={trigger} data-testid="person-menu" aria-label={'个人菜单：'+(accountName?legal+'，当前账号：'+accountName:legal)} title={identity}>
       <span className="ac-avatar" aria-hidden="true"><Mark name="account" size={15}/></span>
       <span className="ac-person-label">

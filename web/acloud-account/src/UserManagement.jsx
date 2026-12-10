@@ -1,5 +1,6 @@
 import React,{useEffect,useState} from 'react';
-import {Alert,Button,Card,Empty,Form,Input,Select,Table,Tag} from '@arco-design/web-react';
+import {Alert,Button,Card,Empty,Form,Input,Table,Tag} from '@arco-design/web-react';
+import {EscapeSelect as Select} from '@acloud/console-shell';
 import {api,errorText} from './api.mjs';
 import {personDetailsHref} from './PersonDetails.jsx';
 import './UserManagement.css';

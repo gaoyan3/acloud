@@ -1,5 +1,6 @@
 import React,{useState} from 'react';
-import {Alert,Button,Checkbox,Input,Modal,Popover,Select,Space} from '@arco-design/web-react';
+import {Alert,Button,Checkbox,Input,Space} from '@arco-design/web-react';
+import {EscapeModal as Modal,EscapePopover as Popover,EscapeSelect as Select} from '@acloud/console-shell';
 import {IconLeft,IconRefresh,IconRight,IconSettings} from '@arco-design/web-react/icon';
 import {ResourceName} from './ResourceName.jsx';
 import './IamList.css';

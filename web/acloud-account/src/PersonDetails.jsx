@@ -1,5 +1,6 @@
 import React,{useEffect,useState} from 'react';
-import {Alert,Button,Empty,Input,Modal,Table,Tabs,Tag} from '@arco-design/web-react';
+import {Alert,Button,Empty,Input,Table,Tabs,Tag} from '@arco-design/web-react';
+import {EscapeModal as Modal} from '@acloud/console-shell';
 import '@arco-design/web-react/es/Tabs/style/css.js';
 import '@arco-design/web-react/es/Tag/style/css.js';
 import {ServerPager,useServerPage} from './ServerPage.jsx';
@@ -89,16 +90,20 @@ function PersonTab({id,tab,onUser}){
   const user=page.data?.user;
   useEffect(()=>{if(user||page.error)onUser(user??null);},[user,page.error,onUser]);
   const rows=(accounts?page.data?.accounts:page.data?.items)??[],label=tabs[tab];
-  function revoke(row){
-    Modal.confirm({title:'撤销系统角色',content:'撤销 '+(user?.username??id)+' 的「'+row.name+'」系统角色？账号和项目的独立授权不受影响。',onOk:async()=>{
-      setWriteError('');
-      try{await changeSystemRole('revoke',page.data.revision,id,row.id);page.refresh();}
-      catch(e){setWriteError(errorText(e));}
-    }});
+  const [revocation,setRevocation]=useState(null);
+  const [revoking,setRevoking]=useState(false);
+  async function revoke(){
+    if(revoking||!revocation)return;
+    setRevoking(true);setWriteError('');
+    try{
+      await changeSystemRole('revoke',revocation.revision,id,revocation.role.id);
+      setRevocation(null);page.refresh();
+    }catch(e){setRevocation(null);setWriteError(errorText(e));}
+    finally{setRevoking(false);}
   }
   const fields=columns(tab);
   if(tab==='roles')fields.push({title:'操作',width:85,render:(_,row)=>row.scope_kind==='system'&&row.source==='user'?
-    <Button type="text" size="mini" status="danger" onClick={()=>revoke(row)}>撤销</Button>:'—'});
+    <Button type="text" size="mini" status="danger" onClick={()=>setRevocation({role:row,revision:page.data.revision})}>撤销</Button>:'—'});
   return <section className="account-user-directory" aria-label={label+'列表'}>
     <div className="account-user-toolbar">
       <Input aria-label={accounts?'搜索可访问账号':'搜索'+label} placeholder={accounts?'搜索账号名称或 ID':'搜索'+label+'名称或范围'}
@@ -107,6 +112,10 @@ function PersonTab({id,tab,onUser}){
       {tab==='roles'&&user&&<Button type="primary" onClick={()=>setPicker(true)}>授予系统角色</Button>}
     </div>
     {writeError&&<Alert type="error" content={writeError}/>}
+    {revocation&&<Modal title="撤销系统角色" visible focusLock maskClosable={false} confirmLoading={revoking}
+      onCancel={()=>{if(!revoking)setRevocation(null);}} onOk={revoke}>
+      撤销 {user?.username??id} 的「{revocation.role.name}」系统角色？账号和项目的独立授权不受影响。
+    </Modal>}
     {picker&&user&&<SystemRolePicker userId={id} username={user.username} onChanged={page.refresh} onClose={()=>setPicker(false)}/>}
     {page.error?<div className="ac-account-detail-error"><Alert type="error" content={page.error}/></div>:
       <Table columns={fields} data={rows} rowKey={row=>JSON.stringify([row.id,row.scope,row.source,row.source_id,Boolean(row.all_projects)])}

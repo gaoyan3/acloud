@@ -1,5 +1,6 @@
 import React,{useEffect,useState} from 'react';
-import {Alert,Button,Dropdown,Input,Menu,Table} from '@arco-design/web-react';
+import {Alert,Button,Input,Menu,Table} from '@arco-design/web-react';
+import {EscapeDropdown as Dropdown} from '@acloud/console-shell';
 import {IconMore,IconSearch} from '@arco-design/web-react/icon';
 import {api,errorText} from './api.mjs';
 import {IAM_LIST_PAGE_SIZE,IamColumnSettings,IamListToolbar,IamListPager,IamListText,IamTableTextAction,iamResourceColumn} from './IamList.jsx';

@@ -1,6 +1,7 @@
 import React,{useEffect,useState} from 'react';
 import '@arco-design/web-react/es/Tabs/style/css.js';
-import {Alert,Button,Empty,Form,Input,Modal,Select,Table,Tabs,Tag} from '@arco-design/web-react';
+import {Alert,Button,Empty,Form,Input,Table,Tabs,Tag} from '@arco-design/web-react';
+import {EscapeModal as Modal,EscapeSelect as Select} from '@acloud/console-shell';
 import {IconSearch} from '@arco-design/web-react/icon';
 import {api,errorText} from './api.mjs';
 import {grantScopes,permissionFilterHref,permissionTraceHref,readPermissionFilters,readPermissionView} from './permission-trace.mjs';

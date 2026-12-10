@@ -1,5 +1,6 @@
 import React,{useState} from 'react';
-import {Alert,Button,Empty,Input,Modal,Table,Tag} from '@arco-design/web-react';
+import {Alert,Button,Empty,Input,Table,Tag} from '@arco-design/web-react';
+import {EscapeModal as Modal} from '@acloud/console-shell';
 import '@arco-design/web-react/es/Modal/style/css.js';
 import '@arco-design/web-react/es/Tag/style/css.js';
 import {useServerPage,ServerPager} from './ServerPage.jsx';

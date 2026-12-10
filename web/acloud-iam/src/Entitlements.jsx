@@ -1,7 +1,8 @@
 import {IamListToolbar} from './IamList.jsx';
 import React,{useEffect,useState} from 'react';
 import '@arco-design/web-react/es/Tabs/style/css.js';
-import {Alert,Button,Empty,Input,Modal,Table,Tabs,Tag} from '@arco-design/web-react';
+import {Alert,Button,Empty,Input,Table,Tabs,Tag} from '@arco-design/web-react';
+import {EscapeModal as Modal} from '@acloud/console-shell';
 import {api,errorText} from './api.mjs';
 import {RemoteOptions} from './GrantScopeForm.jsx';
 import {ResourceName} from './ResourceName.jsx';

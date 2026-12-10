@@ -1,5 +1,5 @@
 import React,{useState} from 'react';
-import {Select} from '@arco-design/web-react';
+import {EscapeSelect as Select} from '@acloud/console-shell';
 import {ServerPager,useServerPage} from './ServerPage.jsx';
 
 export function OwnerSelect({value,onChange,...props}){

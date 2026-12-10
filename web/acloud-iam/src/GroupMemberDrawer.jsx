@@ -1,5 +1,6 @@
 import React,{useEffect,useState} from 'react';
-import {Alert,Button,Drawer,Input,Table} from '@arco-design/web-react';
+import {Alert,Button,Input,Table} from '@arco-design/web-react';
+import {EscapeDrawer as Drawer} from '@acloud/console-shell';
 import {IconClose,IconDelete,IconRefresh,IconSearch} from '@arco-design/web-react/icon';
 import {api,errorText} from './api.mjs';
 import {IAM_LIST_PAGE_SIZE,IamListPager,IamListText} from './IamList.jsx';

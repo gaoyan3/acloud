@@ -1,5 +1,6 @@
 import React,{useEffect,useState} from 'react';
-import {Alert,Avatar,Button,Dropdown,Empty,Menu,Modal,Table,Tag} from '@arco-design/web-react';
+import {Alert,Avatar,Button,Empty,Menu,Table,Tag} from '@arco-design/web-react';
+import {EscapeModal as Modal,EscapeDropdown as Dropdown} from '@acloud/console-shell';
 import {IconMore} from '@arco-design/web-react/icon';
 import './WorkspaceMemberTable.css';
 import {IAM_LIST_PAGE_SIZE,IamListPager,IamListSearch,IamListText,IamTableTextAction,iamResourceColumn,useIamColumnSettings} from './IamList.jsx';

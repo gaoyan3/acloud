@@ -1,5 +1,6 @@
 import React,{useState} from 'react';
-import {Alert,Button,Input,Popconfirm,Select,Spin,Table,Tag} from '@arco-design/web-react';
+import {Alert,Button,Input,Spin,Table,Tag} from '@arco-design/web-react';
+import {EscapePopconfirm as Popconfirm,EscapeSelect as Select} from '@acloud/console-shell';
 import {clusterHref,inventoryHref,mutateNodeScheduling} from './api.mjs';
 import {KubeMark,StatusTag,value} from './presentation.jsx';
 import {PageFooter,useServerPages} from './serverPages.jsx';

@@ -1,5 +1,6 @@
 import React,{useState} from 'react';
-import {Alert,Button,Select,Tabs} from '@arco-design/web-react';
+import {Alert,Button,Tabs} from '@arco-design/web-react';
+import {EscapeSelect as Select} from '@acloud/console-shell';
 import {useItem,usePage} from './IamCatalogue.jsx';
 import {IamListPager} from './IamList.jsx';
 import {PolicyRules} from './PolicyDetails.jsx';

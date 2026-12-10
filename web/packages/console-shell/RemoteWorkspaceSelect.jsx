@@ -1,5 +1,5 @@
 import React,{useEffect,useState} from 'react';
-import {Select} from '@arco-design/web-react';
+import {EscapeSelect as Select} from './escape-layers.jsx';
 import {IconSearch} from '@arco-design/web-react/icon';
 
 const details={
