@@ -459,7 +459,7 @@ const missing='arn:jaco:docs:::bucket/workflow/unregistered';
     await firstPanel.getByRole('heading',{name:'关联角色',exact:true}).waitFor();
     await firstPanel.getByRole('link',{name:'监控文档只读',exact:true}).first().waitFor();
 
-    await panel.getByText('直接授权',{exact:true}).first().waitFor();
+    await panel.getByText('用户授权',{exact:true}).first().waitFor();
     assert.equal(await panel.getByText(/数据版本/).count(),0);
     await panel.getByText('用户组授权',{exact:true}).waitFor();
     assert.equal(await panel.getByText('监控文档规则',{exact:true}).count(),0); // Loaded only when opening the role.
@@ -467,7 +467,7 @@ const missing='arn:jaco:docs:::bucket/workflow/unregistered';
     const currentDetail=new URL(admin.url());
     assert.match(currentDetail.pathname,/\/users\/permissions$/);
     assert.equal(urlScope(currentDetail),project);
-    const roleRow=panel.getByRole('row').filter({hasText:'直接授权'}).filter({hasText:'监控文档只读'});
+    const roleRow=panel.getByRole('row').filter({hasText:'用户授权'}).filter({hasText:'监控文档只读'});
     assert.equal(await roleRow.getByRole('button',{name:/查看策略/}).count(),0);
     const roleName=roleRow.getByRole('link',{name:'监控文档只读',exact:true});
     await checkPlainText(roleName);

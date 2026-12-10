@@ -78,7 +78,7 @@ const scope='a/default';
     await press(add,'取消');
 
     await tab('角色');
-    const direct=row(relation,'直接授权'),inherited=row(relation,'用户组授权');
+    const direct=row(relation,'用户授权'),inherited=row(relation,'用户组授权');
     await inherited.waitFor();
     assert.equal(await inherited.getByRole('button',{name:/撤销授权/}).count(),0);
     await press(direct,'撤销授权 '+relation);

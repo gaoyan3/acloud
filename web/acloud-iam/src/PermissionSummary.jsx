@@ -196,7 +196,7 @@ export function PermissionSummary({user,scope,scopeName,scopeKind,role,account,b
   const bindingLabel=r=>r.all_projects?'全部项目（*） · '+r.scope_name:scopeLabel(r.scope_kind,r.scope_name);
   const permissionColumns=[
     {title:'角色',render:(_,r)=>trace('roles',r.role,r.role_name,allProjects&&r.scope_kind==='project'?r.scope:null)},
-    {title:'授权来源',render:(_,r)=><div className="permission-source"><Tag color={r.source==='group'?'arcoblue':'gray'}>{r.source==='group'?'用户组授权':'直接授权'}</Tag>{r.source==='group'&&<IamListText value={r.source_name}/>}</div>},
+    {title:'授权来源',render:(_,r)=><div className="permission-source"><Tag color={r.source==='group'?'arcoblue':'gray'}>{r.source==='group'?'用户组授权':'用户授权'}</Tag>{r.source==='group'&&<IamListText value={r.source_name}/>}</div>},
     {title:'生效范围',render:(_,r)=><span title={r.scope}>{bindingLabel(r)}</span>},
     ...(manageHere?[{title:'操作',width:110,render:(_,r)=>r.source==='user'&&(
       r.scope===scope||(allProjects&&r.scope_kind==='project'&&r.scope.startsWith(scope+'/'))
@@ -230,7 +230,7 @@ export function PermissionSummary({user,scope,scopeName,scopeKind,role,account,b
               <Input className="iam-group-search" prefix={<IconSearch/>} value={filters.q} allowClear placeholder="搜索角色、用户组或策略" aria-label="搜索角色授权" maxLength={128}
                 onChange={q=>updateFilters({...filters,q})}/>
               <Select value={filters.source} aria-label="授权来源筛选"
-                options={[{value:'',label:'全部来源'},{value:'user',label:'直接授权'},{value:'group',label:'用户组授权'}]}
+                options={[{value:'',label:'全部来源'},{value:'user',label:'用户授权'},{value:'group',label:'用户组授权'}]}
                 onChange={source=>updateFilters({...filters,source})}/>
               <Select value={filters.grant_scope} aria-label="生效范围筛选"
                 options={[{value:'',label:'全部生效范围'},...choices.values()]}
