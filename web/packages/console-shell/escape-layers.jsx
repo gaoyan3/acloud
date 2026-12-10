@@ -3,14 +3,16 @@ import {Modal,Drawer,Dropdown,Popover,Popconfirm,Select} from '@arco-design/web-
 import {createEscapeStack} from './escape-stack.mjs';
 
 const stacks=new WeakMap();
+export function registerEscapeLayer(close){
+  let stack=stacks.get(document);
+  if(!stack){stack=createEscapeStack(document);stacks.set(document,stack);}
+  return stack.add(close);
+}
 export function useEscapeLayer(open,close){
   const current=useRef(close);
   useLayoutEffect(()=>{current.current=close;});
   useLayoutEffect(()=>{
-    if(!open)return;
-    let stack=stacks.get(document);
-    if(!stack){stack=createEscapeStack(document);stacks.set(document,stack);}
-    return stack.add(event=>current.current?.(event));
+    if(open)return registerEscapeLayer(event=>current.current?.(event));
   },[open]);
 }
 

@@ -74,6 +74,42 @@ const resource='arn:jaco:docs:::bucket/browser-check';
     };
     const panel=page.getByTestId('check-results');
     await page.goto(origin+'/iam/checks?account=default&project=&role=');
+    // Open the native disclosures and hit Escape before the asynchronous
+    // toggle event can run. Focus must return to the most recent trigger.
+    const disclosure=await page.getByTestId('person-menu').evaluate(person=>{
+      const product=document.querySelector('[data-testid="product-menu"]');
+      const open=el=>el.parentElement.open;
+      const escape=()=>document.activeElement.dispatchEvent(new KeyboardEvent('keydown',
+        {key:'Escape',bubbles:true,cancelable:true}));
+      person.focus();person.click();
+      product.focus();product.click();
+      const both=open(person)&&open(product);
+      escape();
+      const productOnly=!open(product)&&open(person)&&document.activeElement===product;
+      escape();
+      return {both,productOnly,personClosed:!open(person)&&document.activeElement===person};
+    });
+    assert.deepEqual(disclosure,{both:true,productOnly:true,personClosed:true},'Escape must work before toggle dispatch');
+    const person=page.getByTestId('person-menu');
+    const personal=page.getByTestId('person-accounts');
+    for(const key of ['Enter','Space']){
+      await person.press(key);
+      await personal.waitFor({state:'visible'});
+      await page.keyboard.press('Escape');
+      await personal.waitFor({state:'hidden'});
+      assert.equal(await person.evaluate(el=>el===document.activeElement),true);
+    }
+    await person.click();
+    const switchAccount=page.getByTestId('open-account-picker');
+    await switchAccount.click();
+    const search=page.getByRole('searchbox',{name:'搜索账号'});
+    await search.press('Escape');
+    await search.waitFor({state:'hidden'});
+    await personal.waitFor({state:'visible'});
+    assert.equal(await switchAccount.evaluate(el=>el===document.activeElement),true);
+    await page.keyboard.press('Escape');
+    await personal.waitFor({state:'hidden'});
+
     const first=await begin();
     await navigate('default');
     const second=await begin('docs:Put');

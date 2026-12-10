@@ -1,5 +1,5 @@
-import React,{useEffect,useMemo,useRef,useState} from 'react';
-import {EscapeSelect as Select,useEscapeLayer} from './escape-layers.jsx';
+import React,{useEffect,useLayoutEffect,useMemo,useRef,useState} from 'react';
+import {EscapeSelect as Select,registerEscapeLayer} from './escape-layers.jsx';
 import {RemoteAccountMenu} from './RemoteAccountMenu.jsx';
 import {RemoteWorkspaceSelect} from './RemoteWorkspaceSelect.jsx';
 import {writeWorkspaceQuery} from './workspace-url.mjs';
@@ -24,32 +24,53 @@ function Mark({name,size=18}){
     strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round"><path d={glyphs[name]??glyphs.home}/></svg>;
 }
 function useDisclosure(onEscape){
-  const [open,setOpen]=useState(false);
-  const menu=useRef(null),trigger=useRef(null);
-  function close(focus=false){
-    if(menu.current?.open){menu.current.open=false;if(focus)trigger.current?.focus();}
+  const menu=useRef(null),trigger=useRef(null),detach=useRef(null);
+  const escape=useRef(onEscape);
+  useLayoutEffect(()=>{escape.current=onEscape;});
+  function sync(open){
+    if(open){
+      detach.current??=registerEscapeLayer(event=>{
+        if(menu.current?.open&&escape.current?.(event)!==true)close(true);
+      });
+    }else{
+      detach.current?.();
+      detach.current=null;
+    }
   }
-  useEffect(()=>{
+  function close(focus=false){
+    if(menu.current?.open){
+      menu.current.open=false;
+      sync(false);
+      if(focus)trigger.current?.focus({preventScroll:true});
+    }
+  }
+  function onTrigger(event){
+    if(event.defaultPrevented||!menu.current)return;
+    // Native summary activation (mouse, Enter, Space) emits click. An
+    // asynchronous toggle event alone leaves an open, unregistered menu.
+    event.preventDefault();
+    if(menu.current.open)close();
+    else{menu.current.open=true;sync(true);}
+  }
+  useLayoutEffect(()=>{
     const outside=e=>{if(menu.current?.open&&!menu.current.contains(e.target))close();};
     document.addEventListener('pointerdown',outside);
     return()=>{
       document.removeEventListener('pointerdown',outside);
+      sync(false);
     };
   },[]);
-  useEscapeLayer(open,event=>{
-    if(menu.current?.open&&onEscape?.(event)!==true)close(true);
-  });
-  return {menu,trigger,close,onToggle:event=>setOpen(event.currentTarget.open)};
+  return {menu,trigger,close,onTrigger,onToggle:event=>sync(event.currentTarget.open)};
 }
 export function ConsoleProductSwitcher({product,products,context,children}){
-  const {menu,trigger,close,onToggle}=useDisclosure();
+  const {menu,trigger,close,onTrigger,onToggle}=useDisclosure();
   const links=Object.keys(productName).flatMap(key=>{
     const url=productMenuHref(products?.[key],context,key);
     return url?[{key,url}]:[];
   });
   if(!links.some(x=>x.key!==product))return children??null;
   return <details ref={menu} className="ac-disclosure ac-products" onToggle={onToggle}>
-    <summary ref={trigger} data-testid="product-menu" aria-label="切换产品" title="切换产品">
+    <summary ref={trigger} onClick={onTrigger} data-testid="product-menu" aria-label="切换产品" title="切换产品">
       {children??<Mark name="menu" size={21}/>}
     </summary>
     <nav className="ac-popup ac-product-popup" aria-label="ACloud 产品" data-testid="product-options">
@@ -110,7 +131,7 @@ function AccountPicker({account,accounts,onBack,onChoose}){
 
 function Person({user,account,accounts,loadAccounts,onAccount,logout,workspacePending}){
   const [picking,setPicking]=useState(false);
-  const {menu,trigger,close,onToggle}=useDisclosure(event=>{
+  const {menu,trigger,close,onTrigger,onToggle}=useDisclosure(event=>{
     if(picking&&event.target.closest?.('[data-testid="account-picker"]')){back();return true;}
   });
   const returnFocus=useRef(false);
@@ -127,7 +148,7 @@ function Person({user,account,accounts,loadAccounts,onAccount,logout,workspacePe
   const back=()=>{returnFocus.current=true;setPicking(false);};
   const choose=id=>{setPicking(false);close(true);if(!workspacePending&&id!==account?.id)onAccount?.(id);};
   return <details className="ac-disclosure ac-person" ref={menu} onToggle={e=>{onToggle(e);if(!e.currentTarget.open)setPicking(false);}}>
-    <summary ref={trigger} data-testid="person-menu" aria-label={'个人菜单：'+(accountName?legal+'，当前账号：'+accountName:legal)} title={identity}>
+    <summary ref={trigger} onClick={onTrigger} data-testid="person-menu" aria-label={'个人菜单：'+(accountName?legal+'，当前账号：'+accountName:legal)} title={identity}>
       <span className="ac-avatar" aria-hidden="true"><Mark name="account" size={15}/></span>
       <span className="ac-person-label">
         <strong data-testid="person-trigger-name">{legal}</strong>
