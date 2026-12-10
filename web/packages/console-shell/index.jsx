@@ -112,6 +112,8 @@ function Person({user,account,accounts,loadAccounts,onAccount,logout,workspacePe
   const returnFocus=useRef(false);
   const switchButton=useRef(null);
   const legal=user?.display_name||user?.username||user?.id||'个人账号';
+  const accountName=account?.name;
+  const identity=accountName?legal+' · '+accountName:legal;
   useEffect(()=>{
     if(!picking&&returnFocus.current){
       returnFocus.current=false;
@@ -121,8 +123,12 @@ function Person({user,account,accounts,loadAccounts,onAccount,logout,workspacePe
   const back=()=>{returnFocus.current=true;setPicking(false);};
   const choose=id=>{setPicking(false);close(true);if(!workspacePending&&id!==account?.id)onAccount?.(id);};
   return <details className="ac-disclosure ac-person" ref={menu} onToggle={e=>{if(!e.currentTarget.open)setPicking(false);}}>
-    <summary ref={trigger} data-testid="person-menu" aria-label={'个人菜单：'+legal} title={account?.name?legal+' · '+account.name:legal}>
+    <summary ref={trigger} data-testid="person-menu" aria-label={'个人菜单：'+(accountName?legal+'，当前账号：'+accountName:legal)} title={identity}>
       <span className="ac-avatar" aria-hidden="true"><Mark name="account" size={15}/></span>
+      <span className="ac-person-label">
+        <strong data-testid="person-trigger-name">{legal}</strong>
+        {accountName&&<span data-testid="person-trigger-account">{accountName}</span>}
+      </span>
     </summary>
     <div className="ac-popup ac-person-popup" data-testid="person-accounts">
       {picking?(loadAccounts?<RemoteAccountMenu account={account} load={loadAccounts} onBack={back} onChoose={choose}/>
