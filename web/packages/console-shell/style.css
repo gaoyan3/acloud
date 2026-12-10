@@ -98,3 +98,9 @@ a.ac-product-title:hover{color:var(--ac-blue)}
 .ac-account-pages button{width:auto}
 .ac-account-pages button:disabled{opacity:.45;cursor:default;background:transparent}
 .ac-account-pages span{font-size:11px;color:var(--ac-muted)}
+
+/* Keep role rows compact so the existing virtual scroll stays single-line. */
+.ac-role-option{display:flex;align-items:center;gap:8px;min-width:0}
+.ac-role-option>span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+.ac-role-option>span:first-child{flex:none;max-width:55%}
+.ac-role-option-scope{color:var(--color-text-2);font-size:12px}

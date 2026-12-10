@@ -127,7 +127,7 @@ def run(ports, unavailable, password, relay, baseline):
         role = change({"kind": "role", "scope": project, "id": f"pager-{suffix}", "name": f"pager-{suffix}"})["id"]
         roles.append(role)
         change({"kind": "grant", "scope": project, "subject_kind": "user", "subject": ACTOR, "role": role})
-    allow = ["iam:GetRole"]
+    allow = ["iam:GetProject", "iam:GetRole"]
     policy_id = change({"kind": "policy", "scope": project, "id": "picker-read", "name": "Picker read",
                         "document_json": json.dumps({"Version": "2012-10-17", "Statement": [
                             {"Effect": "Allow", "Action": allow, "Resource": "*"}]})})["id"]

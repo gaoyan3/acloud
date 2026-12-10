@@ -47,6 +47,34 @@ pub(super) fn visible(g:&Graph,actor:&str,at:&Scope,role:&Entry,bindings:&BTreeS
     Ok(false)
 }
 
+fn matches_scope(scope:&Scope,query:&str)->bool{
+    [&scope.name,&scope.slug,&scope.id].into_iter().map(String::as_str)
+        .chain(scope.public_id.as_deref())
+        .any(|value|value.to_lowercase().contains(query))
+}
+
+#[derive(Default)]
+struct GrantSummary<'a>{
+    total:usize,
+    matched_scope:Option<&'a Scope>,
+    preview:Vec<&'a Scope>,
+}
+impl<'a> GrantSummary<'a>{
+    fn add(&mut self,scope:&'a Scope,query:&str){
+        self.total+=1;
+        if self.matched_scope.is_none()&&!query.is_empty()&&matches_scope(scope,query){
+            self.matched_scope=Some(scope);
+        }
+        // Keep account and system bindings before projects; project IDs
+        // already have stable seek order within an account.
+        if scope.kind!="project" || self.preview.len()<3{
+            let index=if scope.kind=="project"{self.preview.len()}else{0};
+            self.preview.insert(index,scope);
+            self.preview.truncate(3);
+        }
+    }
+}
+
 pub(super) fn page(g:&Graph,actor:&str,q:&Query)->R<Value>{
     if !(1..=100).contains(&q.limit)||q.query.len()>256
         ||q.selected_role.as_ref().is_some_and(|r|r.len()>512){return Err(bad("分页或搜索参数无效"));}
@@ -82,35 +110,69 @@ pub(super) fn page(g:&Graph,actor:&str,q:&Query)->R<Value>{
     let mut next=None;
     let mut last=None;
     let mut items=Vec::with_capacity(q.limit);
+    let summarize=at.kind=="account";
     let mut roles=candidates.range::<&str,_>((Excluded(after.as_str()),Unbounded)).filter_map(|(&id,bindings)|{
         let role=&g.roles[id];
-        (query.is_empty()||[role.name.as_str(),id].into_iter().any(|v|v.to_lowercase().contains(&query)))
-            .then_some((id,role,bindings))
+        let role_matches=query.is_empty()||[role.name.as_str(),id].into_iter().any(|v|v.to_lowercase().contains(&query));
+        (role_matches||summarize&&bindings.iter().any(|binding|matches_scope(&g.scopes[*binding],&query)))
+            .then_some((id,role,bindings,role_matches))
     });
     'pages:loop{
         let chunk:Vec<_>=roles.by_ref().take((q.limit-items.len()+1).clamp(16,64)).collect();
         if chunk.is_empty(){break;}
         let is_selected=|id:&str|q.selected_role.as_deref()==Some(id)&&selected.is_some();
-        let checks=chunk.iter().filter(|(id,_,_)|!is_selected(id)).flat_map(|&(id,role,bindings)|{
+        let bindings=||chunk.iter().filter(|(id,_,_,_)|summarize||!is_selected(id)).flat_map(|&(id,role,bindings,_)|{
             bindings.iter().copied().filter(move|binding|
                 (at.kind!="project"||g.contains(binding,&at.id))&&g.can_reference(role,binding))
                 .map(move|binding|(id,role,binding))
-        }).filter_map(|(id,role,binding)| (||->R<_>{
-            let view=match scope_cache.get(binding){
-                Some(view)=>*view,
-                None=>{let view=read_scope(g,actor,&g.scopes[binding])?;
-                    scope_cache.insert(binding.to_owned(),view);view},
+        });
+        let missing=bindings().map(|(_,_,binding)|binding).filter(|b|!scope_cache.contains_key(*b))
+            .collect::<BTreeSet<_>>();
+        let mut scope_checks=Vec::new();
+        for binding in missing{
+            let scope=&g.scopes[binding];
+            scope_cache.insert(binding.to_owned(),false);
+            let kind=match scope.kind.as_str(){
+                "project"=>IamKind::Project,"account"=>IamKind::Account,
+                "system"=>{scope_cache.insert(binding.to_owned(),g.access(actor,binding));continue;},
+                _=>continue,
             };
-            Ok(view.then(||(id,read_batch::Check::entry(g,binding,IamKind::Role,role))))
-        })().transpose());
-        let allows=read_batch::rows(g,actor,None,63,checks).collect::<R<BTreeSet<_>>>()?;
-        for (id,role,_) in chunk{
-            if !is_selected(id)&&!allows.contains(id){continue;}
+            if g.access(actor,binding){scope_checks.push(Ok((binding,read_batch::Check::one(binding,kind,g.scope_arn(scope)))));}
+        }
+        for binding in read_batch::rows(g,actor,None,63,scope_checks.into_iter()){
+            scope_cache.insert(binding?.to_owned(),true);
+        }
+        let checks=bindings().filter(|(_,_,binding)|scope_cache.get(*binding)==Some(&true))
+            .map(|(id,role,binding)|Ok(((id,binding),read_batch::Check::entry(g,binding,IamKind::Role,role))));
+        let mut allows=BTreeMap::<_,GrantSummary>::new();
+        for allow in read_batch::collection_rows(g,actor,None,63,checks){
+            let (id,binding)=allow?;
+            let summary=allows.entry(id).or_default();
+            if summarize{summary.add(&g.scopes[binding],&query);}
+        }
+        for (id,role,_,role_matches) in chunk{
+            let proof=allows.remove(id);
+            if !role_matches&&!proof.as_ref().is_some_and(|p|p.matched_scope.is_some()){continue;}
+            if proof.is_none()&&(!is_selected(id)||summarize){continue;}
             if items.len()==q.limit{
                 let token=serde_json::to_vec(&(&context,last.take().unwrap())).map_err(|_|bad("分页位置无效"))?;
                 next=Some(URL_SAFE_NO_PAD.encode(token));break 'pages;
             }
-            items.push(row(id,role));
+            let mut item=row(id,role);
+            if let Some(mut proof)=proof.filter(|_|summarize){
+                // If the matched project is beyond the preview, show it so
+                // the user can tell why the role matched the search.
+                if let Some(matched)=proof.matched_scope{
+                    if !proof.preview.iter().any(|scope|scope.id==matched.id){
+                        proof.preview.pop();
+                        proof.preview.push(matched);
+                    }
+                }
+                item["grant_scope_count"]=json!(proof.total);
+                item["grant_scope_preview"]=json!(proof.preview.iter().map(|scope|
+                    json!({"id":scope.id,"kind":scope.kind,"name":scope.name})).collect::<Vec<_>>());
+            }
+            items.push(item);
             last=Some(id);
         }
     }

@@ -1,4 +1,5 @@
 import React,{useEffect,useState} from 'react';
+import {Select as ArcoSelect} from '@arco-design/web-react';
 import {EscapeSelect as Select} from './escape-layers.jsx';
 import {IconSearch} from '@arco-design/web-react/icon';
 
@@ -9,6 +10,14 @@ const details={
 const pageSize=10;
 const virtualList={threshold:0,height:220};
 const idleRows=[];
+const grantScopeName={system:'系统',account:'账号',project:'项目'};
+function grantScopeText(item){
+  const scopes=item.grant_scope_preview??[];
+  const parts=scopes.map(scope=>scope.kind==='system'?'系统':(grantScopeName[scope.kind]??'范围')+'：'+scope.name);
+  const more=item.grant_scope_count-parts.length;
+  if(more>0)parts.push('另 '+more+' 个范围');
+  return parts.join(' · ');
+}
 export function RemoteWorkspaceSelect({kind,account,scope,value,displayName,onChange,load,onChecked,ui}){
   const config={...details[kind],...ui};
   const [visible,setVisible]=useState(false),[entry,setEntry]=useState(0);
@@ -56,21 +65,32 @@ export function RemoteWorkspaceSelect({kind,account,scope,value,displayName,onCh
       setCursor(state.next);
     }
   }
+  const showGrantScopes=kind==='role'&&scope===account;
+  const options=rows.map(item=>{
+    const summary=showGrantScopes?grantScopeText(item):'';
+    return <ArcoSelect.Option key={item.id} value={item.id} aria-description={summary||undefined}>
+      {summary?<span className="ac-role-option"><span title={item.name}>{item.name}</span>
+        <span className="ac-role-option-scope" title={summary} aria-hidden="true">{summary}</span></span>:item.name}
+    </ArcoSelect.Option>;
+  });
   const showProjectSearch=kind==='project'&&visible;
   const loadingText='正在加载'+config.label+'…';
   return <Select aria-label={config.aria} data-testid={config.testId} triggerProps={{zIndex:30}} value={value||''}
     getPopupContainer={container} onChange={id=>onChange(id,rows.find(row=>row.id===id))} onVisibleChange={open}
+    dropdownMenuStyle={showGrantScopes?{minWidth:'min(340px, 80vw)'}:undefined}
     showSearch placeholder={config.placeholder} onSearch={setQuery} filterOption={false}
     prefix={showProjectSearch?<IconSearch aria-hidden="true"/>:undefined}
     virtualListProps={virtualList} onPopupScroll={nearEnd} loading={pending&&!rows.length}
     renderFormat={(option,id)=>showProjectSearch?config.placeholder:id===''?(config.triggerDefaultLabel??config.defaultLabel):
-      (checked?selected:option?.children??selected)}
-    options={[{value:'',label:config.defaultLabel},...rows.map(item=>({value:item.id,label:item.name}))]}
+      (checked||showGrantScopes?selected:option?.children??selected)}
     dropdownRender={menu=><>{menu}
       <div onMouseDown={e=>e.preventDefault()}>
         <p className="ac-caption" role="status">{pending?loadingText:state?.error||
           (rows.length?(state?.next?'继续滚动加载':'已显示全部 '+rows.length+' 项'):'没有匹配的'+config.label)}</p>
         {!pending&&state?.error&&<button type="button" onClick={()=>setRetry(x=>x+1)}>重试</button>}
       </div>
-    </>}/>;
+    </>}>
+    <ArcoSelect.Option value="">{config.defaultLabel}</ArcoSelect.Option>
+    {options}
+  </Select>;
 }

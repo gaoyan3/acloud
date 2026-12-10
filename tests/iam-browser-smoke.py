@@ -22,7 +22,8 @@ SPEC.loader.exec_module(console)
 fixture = console.fixture
 BROWSER_PACKAGE = ROOT / "tests/iam-browser"
 CASES = ("iam-create-owner-account-browser.cjs", "iam-save-refresh-browser.cjs", "iam-user-detail-table-browser.cjs",
-         "iam-entitlements-tabs-browser.cjs", "iam-user-detail-relations-browser.cjs", "iam-wildcard-role-browser.cjs", "iam-group-wildcard-browser.cjs")
+         "iam-entitlements-tabs-browser.cjs", "iam-user-detail-relations-browser.cjs", "iam-wildcard-role-browser.cjs", "iam-group-wildcard-browser.cjs",
+         "iam-role-picker-scope-browser.cjs")
 
 
 @contextmanager
