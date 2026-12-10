@@ -1,10 +1,12 @@
 import React,{useEffect,useState} from 'react';
-import {Alert,Table,Tag} from '@arco-design/web-react';
+import {Alert,Button,Table,Tag} from '@arco-design/web-react';
 import {EscapeSelect as Select} from '@acloud/console-shell';
-import {IAM_LIST_PAGE_SIZE,IamListPager,IamListSearch,IamListText} from './IamList.jsx';
+import {IAM_LIST_PAGE_SIZE,IamListPager,IamListSearch,IamListText,IamTableTextAction} from './IamList.jsx';
 import {errorText} from './api.mjs';
 import {readGrantAuditPage} from './grant-audit-read.mjs';
 import {grantAuditScopeLabel} from './grant-audit-scope.mjs';
+
+const fieldNames={role:'角色',subject:'授权主体',actor:'操作者'};
 
 export function GrantAuditPage({scope,scopeKind,scopeName,activeRole,toolbarActions}){
   const [operation,setOperation]=useState('');
@@ -26,26 +28,41 @@ export function GrantAuditPage({scope,scopeKind,scopeName,activeRole,toolbarActi
       .catch(e=>{if(!abort.signal.aborted)setReply({key,error:e.status===403?'当前角色没有查看此范围授权记录的权限。':errorText(e)});});
     return()=>abort.abort();
   },[request,key]);
+  function apply(nextField,value){
+    setField(nextField);
+    setDraft(value);
+    setFilter(value?{field:nextField,value}:null);
+    setTrail([null]);
+  }
+  function matchingCell(nextField,text,value){
+    if(!value)return <IamListText value={text}/>;
+    return <IamTableTextAction title={text} aria-label={'筛选'+fieldNames[nextField]+' '+text}
+      onClick={()=>apply(nextField,value)}><IamListText value={text}/></IamTableTextAction>;
+  }
   return <section className="iam-list-panel" aria-label="授权变更记录">
     <IamListSearch name="搜索授权变更记录" value={draft} onChange={setDraft}
       placeholder={field==='actor'?'完整登录名':'完整名称、ID 或 ARN'}
-      onSearch={value=>{setFilter(value?{field,value}:null);setTrail([null]);}}
+      onSearch={value=>apply(field,value)}
       refresh={()=>{setTrail([null]);setRetry(n=>n+1);}} refreshLabel="刷新授权变更记录" actions={toolbarActions}>
       <Select aria-label="搜索字段" value={field} options={[
-        {value:'role',label:'角色'},{value:'subject',label:'授权主体'},{value:'actor',label:'操作者'},
-      ]} onChange={value=>{setField(value);setDraft('');setFilter(null);setTrail([null]);}}/>
+        ...Object.entries(fieldNames).map(([value,label])=>({value,label})),
+      ]} onChange={value=>apply(value,'')}/>
       <Select aria-label="筛选变更类型" value={operation} options={[
         {value:'',label:'全部变更'},{value:'grant',label:'新增授权'},{value:'revoke',label:'撤销授权'},
       ]} onChange={value=>{setOperation(value);setTrail([null]);}}/>
     </IamListSearch>
+    {filter&&<div className="iam-grant-audit-filter" role="status">
+      <span>已筛选：</span><IamListText value={fieldNames[filter.field]+' · '+filter.value}/>
+      <Button type="text" size="small" onClick={()=>apply(field,'')}>清除搜索条件</Button>
+    </div>}
     {current?.error?<Alert type="error" content={current.error}/>:
       <Table className="iam-list-table" tableLayoutFixed size="small" border={false}
         loading={!current} data={items} pagination={false} scroll={{x:910}} rowKey="revision" columns={[
           {title:'时间（UTC）',dataIndex:'created_at',width:186,render:v=><span title={v}>{v?.slice(0,19).replace("T"," ")??"—"}</span>},
           {title:'变更',dataIndex:'operation',width:105,render:v=><Tag color={v==='grant'?'green':'orange'}>{v==='grant'?'新增授权':'撤销授权'}</Tag>},
-          {title:'操作者',dataIndex:'actor_username',width:138,render:v=><IamListText value={v}/>},
-          {title:'授权主体',dataIndex:'subject_name',render:(v,r)=><IamListText value={(r.subject_kind==='group'?'用户组 ':'用户 ')+v}/>},
-          {title:'角色',dataIndex:'role_name',render:v=><IamListText value={v}/>},
+          {title:'操作者',dataIndex:'actor_username',width:138,render:v=>matchingCell('actor',v,v)},
+          {title:'授权主体',dataIndex:'subject_name',render:(v,r)=>matchingCell('subject',(r.subject_kind==='group'?'用户组 ':'用户 ')+v,r.subject||r.subject_arn)},
+          {title:'角色',dataIndex:'role_name',render:(v,r)=>matchingCell('role',v,r.role||r.role_arn)},
           {title:'生效范围',width:218,render:(_,r)=><IamListText value={grantAuditScopeLabel(r,{id:scope,kind:scopeKind,name:scopeName})}/>},
         ]}/>}
     <IamListPager label="授权记录分页" number={trail.length} count={items.length} hasPage={Boolean(current?.page)}

@@ -115,3 +115,7 @@
   .iam-list-toolbar-split{gap:8px}
   .iam-list-controls{flex-basis:100%}
 }
+
+.iam-grant-audit-filter{display:flex;align-items:center;gap:6px;padding:4px 14px 8px;font-size:12px}
+.iam-grant-audit-filter>span:first-child,.iam-grant-audit-filter>.arco-btn{flex:none}
+.iam-list-panel[aria-label="授权变更记录"] .iam-table-text-action{width:100%}
