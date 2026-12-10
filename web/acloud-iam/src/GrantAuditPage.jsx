@@ -3,8 +3,9 @@ import {Alert,Select,Table,Tag} from '@arco-design/web-react';
 import {IAM_LIST_PAGE_SIZE,IamListPager,IamListSearch,IamListText} from './IamList.jsx';
 import {errorText} from './api.mjs';
 import {readGrantAuditPage} from './grant-audit-read.mjs';
+import {grantAuditScopeLabel} from './grant-audit-scope.mjs';
 
-export function GrantAuditPage({scope,activeRole,toolbarActions}){
+export function GrantAuditPage({scope,scopeKind,scopeName,activeRole,toolbarActions}){
   const [operation,setOperation]=useState('');
   const [field,setField]=useState('role');
   const [draft,setDraft]=useState('');
@@ -38,13 +39,13 @@ export function GrantAuditPage({scope,activeRole,toolbarActions}){
     </IamListSearch>
     {current?.error?<Alert type="error" content={current.error}/>:
       <Table className="iam-list-table" tableLayoutFixed size="small" border={false}
-        loading={!current} data={items} pagination={false} scroll={{x:830}} rowKey="revision" columns={[
+        loading={!current} data={items} pagination={false} scroll={{x:910}} rowKey="revision" columns={[
           {title:'时间（UTC）',dataIndex:'created_at',width:186,render:v=><span title={v}>{v?.slice(0,19).replace("T"," ")??"—"}</span>},
           {title:'变更',dataIndex:'operation',width:105,render:v=><Tag color={v==='grant'?'green':'orange'}>{v==='grant'?'新增授权':'撤销授权'}</Tag>},
           {title:'操作者',dataIndex:'actor_username',width:138,render:v=><IamListText value={v}/>},
           {title:'授权主体',dataIndex:'subject_name',render:(v,r)=><IamListText value={(r.subject_kind==='group'?'用户组 ':'用户 ')+v}/>},
           {title:'角色',dataIndex:'role_name',render:v=><IamListText value={v}/>},
-          {title:'生效范围',width:140,render:(_,r)=>r.all_projects?'全部项目（*）':'当前范围'},
+          {title:'生效范围',width:218,render:(_,r)=><IamListText value={grantAuditScopeLabel(r,{id:scope,kind:scopeKind,name:scopeName})}/>},
         ]}/>}
     <IamListPager label="授权记录分页" number={trail.length} count={items.length} hasPage={Boolean(current?.page)}
       hasNext={Boolean(current?.page?.next_cursor)} limit={limit} onLimit={value=>{setLimit(value);setTrail([null]);}}

@@ -577,7 +577,7 @@ export function ScopedConsole({session,logout}) {
           <Entitlements key={contextKey} scope={scope} scopes={scopes} activeRole={activeRole}/>
         </>:grantPage&&scope?<><IamListHeading title={showGrantAudit?'授权变更记录':title} description={showGrantAudit?'只显示当前账号或项目内的新授权与撤销，不合并下级项目或上线前的记录。':hint}/>
         {error&&<p role="alert" className="scope-error">{error}</p>}
-        {showGrantAudit?<GrantAuditPage key={contextKey} scope={scope} activeRole={activeRole}
+        {showGrantAudit?<GrantAuditPage key={contextKey} scope={scope} scopeKind={selected?.kind} scopeName={ownerText(selected,byScope)} activeRole={activeRole}
           toolbarActions={<Button onClick={()=>navigate(href(scope,'grants',role))}>返回授权绑定</Button>}/>:
           <GrantPage key={contextKey} scope={scope} accountScope={selected?.kind==='account'} activeRole={activeRole}
             byScope={byScope} refresh={refresh} toolbarActions={<>
