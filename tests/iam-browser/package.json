@@ -1,9 +1,0 @@
-{
-  "name": "acloud-iam-browser-smoke",
-  "version": "1.0.0",
-  "private": true,
-  "devDependencies": {
-    "@sparticuz/chromium": "152.0.0",
-    "playwright-core": "1.62.1"
-  }
-}

@@ -1,9 +1,0 @@
-.iam-catalogue-detail-tabs{margin-top:16px;min-width:0}
-.iam-catalogue-detail-tabs .arco-tabs-content{padding-top:14px}
-.iam-catalogue-detail-tabs .arco-tabs-pane{min-width:0}
-.iam-catalogue-object-name{margin:0 0 12px;font-size:20px;overflow-wrap:anywhere}
-
-.iam-detail-scope{display:grid;gap:8px;margin:8px 0 12px;color:var(--color-text-2)}
-.iam-detail-scope>div{display:grid;grid-template-columns:7em minmax(0,1fr);gap:8px;align-items:baseline}
-.iam-detail-scope dt{font-weight:500;color:var(--color-text-1)}
-.iam-detail-scope dd{margin:0;overflow-wrap:anywhere}

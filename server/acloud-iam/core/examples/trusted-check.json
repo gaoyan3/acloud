@@ -1,1 +1,0 @@
-{"action":"docs:Get","caller":{"kind":"user","id":"arn:aws:iam::111111111111:user/alice","account":"111111111111","identity_scopes":["alice"]},"checks":[{"action":"docs:Get","resource":"arn:jaco:docs:::bucket/report","resource_type":"object","resource_account":"111111111111"}]}
