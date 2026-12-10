@@ -1,7 +1,8 @@
 import React,{useEffect,useState} from 'react';
 import {Alert,Select,Table,Tag} from '@arco-design/web-react';
 import {IAM_LIST_PAGE_SIZE,IamListPager,IamListSearch,IamListText} from './IamList.jsx';
-import {api,errorText} from './api.mjs';
+import {errorText} from './api.mjs';
+import {readGrantAuditPage} from './grant-audit-read.mjs';
 
 export function GrantAuditPage({scope,activeRole,toolbarActions}){
   const [operation,setOperation]=useState('');
@@ -18,7 +19,7 @@ export function GrantAuditPage({scope,activeRole,toolbarActions}){
   const items=current?.page?.items??[];
   useEffect(()=>{
     const abort=new AbortController();
-    api('/scoped/grant-audit-page',{method:'POST',body:request,signal:abort.signal})
+    readGrantAuditPage(request,abort.signal)
       .then(page=>{if(!abort.signal.aborted)setReply({key,page});})
       .catch(e=>{if(!abort.signal.aborted)setReply({key,error:e.status===403?'当前角色没有查看此范围授权记录的权限。':errorText(e)});});
     return()=>abort.abort();
