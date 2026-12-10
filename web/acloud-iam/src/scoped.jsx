@@ -664,7 +664,8 @@ export function ScopedConsole({session,logout}) {
                 <FieldInput name="action" label="操作"/>
                 <FieldInput name="user" label="以用户验证（可选）" placeholder={identity.user.username??identity.user.id} optional/>
                 <Form.Item className="scope-wide" label="资源 ARN，每行一个" field="resources" rules={rule()}>
-                  <Input.TextArea name="resources" autoSize={{minRows:3,maxRows:7}} placeholder="arn:jaco:docs:::bucket/example"/>
+                  {/* Arco autoSize appends a persistent measurement textarea to document.body. */}
+                  <Input.TextArea name="resources" rows={3} placeholder="arn:jaco:docs:::bucket/example"/>
                 </Form.Item>
               </div>
               <div className="scope-form-footer"><Button type="primary" htmlType="submit" icon={<Glyph name="checks" size={16}/>}>运行鉴权验证</Button></div>
