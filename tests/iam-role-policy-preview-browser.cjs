@@ -138,6 +138,58 @@ const mockRole={id:'preview-fixture-role',owner:account.id,owner_kind:'account',
       assert.equal(attempts,1,'verifying only reads the linked policies');
       assert.equal(page.url(),url);
       console.log('Lost policy association reply: one real mutation, exact linked policies refreshed in place.');
+
+      await page.unroute('**/api/scoped/changes');
+      await page.goto(origin+'/iam/roles?account=default&project=&role=');
+      await page.getByRole('button',{name:'管理策略 '+roleName,exact:true}).click();
+      const editor=page.getByTestId('manage-relation-role');
+      await editor.getByRole('button',{name:'解除关联 '+secondName,exact:true}).click();
+      const review=page.getByRole('dialog',{name:'确认策略关联变更',exact:true});
+      const detach={kind:'role_policy_delta',role,attach:[],detach:[secondId]};
+      await review.getByRole('list',{name:'解除关联',exact:true}).getByText(secondName,{exact:true}).waitFor();
+      let detachAttempts=0,detachRevision;
+      await page.route('**/api/scoped/changes',async route=>{
+        detachAttempts++;
+        assert.deepEqual(route.request().postDataJSON(),{expected_revision:committed,change:detach});
+        const res=await route.fetch({maxRetries:0});
+        assert.equal(res.status(),201,await res.text());
+        detachRevision=(await res.json()).revision;
+        await route.abort('connectionreset');
+      });
+      const confirmDetach=review.getByRole('button',{name:'确认变更',exact:true});
+      const editUrl=page.url();
+      await confirmDetach.click();
+      await page.getByText(/提交结果未知/).waitFor();
+      assert.equal(await review.isVisible(),true,'a lost detach reply must retain the reviewed change');
+      assert.equal(await confirmDetach.isDisabled(),true,'the lost reply must not enable a second write');
+      let recoveryReads=0;
+      await page.route('**/api/scoped/catalog-page',async route=>{
+        if(route.request().postDataJSON()?.linked_role===role&&++recoveryReads===1)
+          return route.fulfill({status:503,json:{error:'测试：关联列表暂不可用'}});
+        return route.continue();
+      });
+      await page.keyboard.press('Escape');
+      await review.waitFor({state:'hidden'});
+      const retry=editor.getByRole('button',{name:'重新读取关联',exact:true});
+      await retry.waitFor();
+      const editPicker=editor.getByTestId('edit-role-policies');
+      assert.equal(await editPicker.isDisabled(),true);
+      assert.equal(await editor.getByRole('button',{name:'关联选中策略',exact:true}).isDisabled(),true);
+      const checked=page.waitForResponse(r=>new URL(r.url()).pathname==='/api/scoped/catalog-page'
+        &&r.request().postDataJSON()?.linked_role===role&&r.status()===200);
+      await retry.click();
+      const fetched=await (await checked).json();
+      assert.equal(fetched.revision,detachRevision);
+      assert.deepEqual(fetched.items.map(p=>p.id),expected);
+      const retained=editor.getByRole('button',{name:'解除关联 '+policyName,exact:true});
+      await retained.waitFor();
+      await editor.locator('[data-testid="edit-role-policies"][aria-disabled="false"]').waitFor();
+      assert.equal(await retained.isEnabled(),true);
+      assert.equal(await editor.getByRole('button',{name:'解除关联 '+secondName,exact:true}).count(),0);
+      assert.equal(detachAttempts,1);
+      assert.equal(recoveryReads,2);
+      assert.equal(page.url(),editUrl);
+      console.log('Lost detach reply: one real mutation, failed verification stays locked, retry reads exact remaining policies.');
     }
     console.log('Role policy preview names exact policies by ARN/ID before one confirmed write.');
   }finally{

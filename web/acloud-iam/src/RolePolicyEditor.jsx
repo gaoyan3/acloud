@@ -1,4 +1,4 @@
-import React,{useState} from 'react';
+import React,{useEffect,useState} from 'react';
 import '@arco-design/web-react/es/Modal/style/css.js';
 import {Alert,Button,Card} from '@arco-design/web-react';
 import {EscapeModal as Modal} from '@acloud/console-shell';
@@ -81,7 +81,20 @@ function Editor({workspace,role,onChange,refresh,close,showOwner}){
   const [preview,setPreview]=useState(null);
   const [busy,setBusy]=useState(false);
   const [attempt,setAttempt]=useState(0);
+  const [uncertain,setUncertain]=useState(false);
+  const [verifying,setVerifying]=useState(false);
   const page=usePage(workspace,'policy',{refresh:JSON.stringify([refresh,attempt]),linkedRole:role.id,view:role.view,initialLimit:IAM_LIST_PAGE_SIZE});
+  const locked=busy||uncertain||verifying;
+  useEffect(()=>{
+    if(verifying&&page.result?.revision)setVerifying(false);
+  },[verifying,page.result?.revision]);
+  function closePreview(){
+    if(busy)return;
+    setPreview(null);
+    if(!uncertain)return;
+    setUncertain(false);setVerifying(true);setError('');
+    setSelected([]);setAttempt(n=>n+1);page.applySearch(page.search);
+  }
   function fail(e){
     if(e.status===409){
       setSelected([]);setAttempt(n=>n+1);page.applySearch(page.search);
@@ -89,7 +102,7 @@ function Editor({workspace,role,onChange,refresh,close,showOwner}){
     }else setError(errorText(e));
   }
   async function prepare(attach,detach,revision){
-    if(busy||!revision)return;
+    if(locked||!revision)return;
     setBusy(true);setError('');
     const change={kind:'role_policy_delta',role:role.id,attach,detach};
     try{
@@ -98,14 +111,18 @@ function Editor({workspace,role,onChange,refresh,close,showOwner}){
     }catch(e){fail(e);}finally{setBusy(false);}
   }
   async function publish(){
-    if(busy||!preview)return;
+    if(locked||!preview)return;
     setBusy(true);setError('');
     try{
       await onChange(preview.change,preview.review.revision);
-      setSelected([]);setAttempt(n=>n+1);
-    }catch(e){fail(e);}finally{setPreview(null);setBusy(false);}
+      setSelected([]);setAttempt(n=>n+1);setPreview(null);
+    }catch(e){
+      if(e.uncertain){setUncertain(true);setError(errorText(e));}
+      else{setPreview(null);fail(e);}
+    }finally{setBusy(false);}
   }
   function attach(){
+    if(locked)return;
     const revision=selected[0]?.revision;
     if(!revision||selected.some(p=>p.revision!==revision)){
       setSelected([]);setAttempt(n=>n+1);setError('策略选项已更新，请重新选择。');return;
@@ -116,31 +133,34 @@ function Editor({workspace,role,onChange,refresh,close,showOwner}){
     <p className="scope-ownership-hint">仅关联或解除明确选中的策略；其它分页和不可见策略不变。变更会影响获授此角色的身份。</p>
     {role.managed?<p>该角色的策略由系统维护，不可修改。</p>:<div className="scope-actions">
       <RolePolicySelect key={attempt} scope={role.owner} activeRole={workspace.active_role}
-        selected={selected} pick={setSelected} busy={busy} testId="edit-role-policies"/>
-      <Button type="primary" disabled={!selected.length||busy} onClick={attach}>关联选中策略</Button>
+        selected={selected} pick={setSelected} busy={locked} testId="edit-role-policies"/>
+      <Button type="primary" disabled={!selected.length||locked} onClick={attach}>关联选中策略</Button>
     </div>}
+    {verifying&&<Alert type="warning" content="提交结果未知，读取最新关联后才能继续修改。"/>}
     <h3>已关联策略</h3>
     <section className="iam-list-panel">
       <IamListSearch name="搜索已关联策略" placeholder="搜索策略名称或 ID" value={page.text}
         onChange={page.setText} onSearch={page.applySearch}/>
-      {page.failure?<Alert type="error" content={page.failure}/>:
+      {page.failure?<Alert type="error" content={<>{page.failure} <Button size="mini" onClick={page.retry}>重新读取关联</Button></>}/>:
         <LinkedPolicyTable items={page.items} loading={!page.result} showOwner={showOwner}
           actions={role.managed?undefined:p=>!p.managed&&
-            <Button type="text" status="danger" size="mini" disabled={busy||!page.result?.revision}
+            <Button type="text" status="danger" size="mini" disabled={locked||!page.result?.revision}
               aria-label={'解除关联 '+p.name} onClick={()=>prepare([],[p.id],page.result?.revision)}>解除关联</Button>}/>}
       <IamListPager label="已关联策略分页" number={page.number} count={page.items.length} hasPage={Boolean(page.result)}
         hasNext={Boolean(page.result?.next_cursor)} limit={page.limit} limitLabel="已关联策略每页条数"
         onLimit={page.size} onPrevious={page.previous} onNext={page.next}/>
     </section>
-    {preview&&<Modal title="确认策略关联变更" style={{maxWidth:"calc(100vw - 32px)"}} visible onCancel={()=>{if(!busy)setPreview(null);}}
-      onOk={publish} confirmLoading={busy} okText="确认变更" cancelText="取消">
+    {preview&&<Modal title="确认策略关联变更" style={{maxWidth:"calc(100vw - 32px)"}} visible onCancel={closePreview}
+      onOk={publish} confirmLoading={busy} okButtonProps={{disabled:locked}} okText="确认变更"
+      cancelText={uncertain?'关闭并核对关联':'取消'}>
       <p><strong>{preview.review.role.name}</strong></p>
       <p className="scope-ownership-hint" style={{overflowWrap:"anywhere"}}>{preview.review.role.arn||preview.review.role.scope}</p>
       <PolicyPreviewList label="新增关联" items={preview.review.attach}/>
       <PolicyPreviewList label="解除关联" items={preview.review.detach}/>
       <p>变更可能影响直接获授此角色的用户，以及通过用户组继承此角色的用户。其他策略关联不变。</p>
+      {uncertain&&<Alert type="warning" content={error}/>}
     </Modal>}
-    {error&&<Alert type="error" content={error}/>}
+    {error&&!uncertain&&<Alert type="error" content={error}/>}
     <div className="scope-actions"><Button onClick={close} disabled={busy}>关闭</Button></div>
   </>;
 }
