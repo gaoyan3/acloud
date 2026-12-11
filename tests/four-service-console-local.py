@@ -5,6 +5,7 @@ Requires MySQL 8.4 client/server and argon2-cffi (or ACLOUD_TEST_ARGON_HASHER).
 See four-service-isolation-local.py for MySQL environment overrides.
 """
 import argparse
+import hashlib
 from contextlib import ExitStack, contextmanager
 import http.client
 import json
@@ -13,6 +14,7 @@ from pathlib import Path
 import re
 import secrets
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -112,7 +114,7 @@ def emit_failure_evidence(output, names, secrets_to_redact, stream=None):
 
 
 @contextmanager
-def serve(binaries, dbs, credentials, output, *, fixture_password, policy_proxy=None):
+def serve(binaries, dbs, credentials, output, *, fixture_password, policy_proxy=None, previous_binaries=None):
     names = ("iam", "account", "dns", "kubernetes", "policy")
     port = dict(zip(names, fixture.ports(len(names))))
     addr = {name: f"127.0.0.1:{number}" for name, number in port.items()}
@@ -126,11 +128,13 @@ def serve(binaries, dbs, credentials, output, *, fixture_password, policy_proxy=
         registry = registry_file(directory / "actions.jsonl")
         api = str(binaries / "acloud-iam-api")
         command = {
-            "iam": [api, "scoped-console", addr["iam"], str(registry)],
+            "iam": [str((previous_binaries or binaries) / "acloud-iam-api"),
+                    "scoped-console", addr["iam"], str(registry)],
             "account": [api, "account-console", addr["account"], origin["iam"]],
             "dns": [str(binaries / "acloud-dns-server")],
             "kubernetes": [api, "kubernetes-console", addr["kubernetes"], origin["iam"]],
-            "policy": [str(binaries / "acloud-iam-policy"), "scoped-policy", addr["policy"],
+            "policy": [str((previous_binaries or binaries) / "acloud-iam-policy"),
+                       "scoped-policy", addr["policy"],
                        origin["iam"], str(directory / "policy.sqlite")],
         }
         tls = ("ACLOUD_SCOPED_COOKIE_SECURE", "POLICY_MYSQL_SOCKET", "POLICY_MYSQL_TLS_MODE",
@@ -179,12 +183,44 @@ def serve(binaries, dbs, credentials, output, *, fixture_password, policy_proxy=
                 time.sleep(.1)
             raise RuntimeError(f"{service}: not ready; see its local fixture log")
 
+        def cached_bundle():
+            with sqlite3.connect((directory / "policy.sqlite").as_uri()+"?mode=ro",uri=True) as connection:
+                version, document = connection.execute(
+                    "SELECT version,document FROM scoped_review_cache WHERE id=1").fetchone()
+            bundle = json.loads(document)
+            fixture.need(bundle["revision"] == version, "cached revision and bundle differ")
+            return version, hashlib.sha256(document.encode()).hexdigest(), bundle
+
         @contextmanager
-        def unavailable(service):
+        def unavailable(service, *, upgrade_iam=False):
+            if upgrade_iam:
+                fixture.need(service == "iam" and previous_binaries is not None, "upgrade needs a previous IAM binary")
+                edge = processes["policy"]
+                revision, old_fingerprint, old_bundle = cached_bundle()
+                fixture.need("iam:ListRolePolicyAudit" not in old_bundle["registry"]["actions"],
+                             "previous Policy bundle already knows the new history action")
             fixture.stop(processes[service])
             yield
+            if upgrade_iam:
+                command[service][0] = api
             start(service)
             wait(service)
+            if upgrade_iam:
+                deadline = time.monotonic()+30
+                while True:
+                    new_revision, new_fingerprint, new_bundle = cached_bundle()
+                    fixture.need(new_revision == revision, "registry-only update advanced the database revision")
+                    if new_fingerprint != old_fingerprint:
+                        fixture.need("iam:ListRolePolicyAudit" in new_bundle["registry"]["actions"],
+                                     "new bundle lacks the expected history action")
+                        fixture.need(new_bundle["policies"] == old_bundle["policies"],
+                                     "registry-only update changed policy documents")
+                        break
+                    if time.monotonic() >= deadline:
+                        raise AssertionError("Policy did not persist the new fingerprint at the same revision")
+                    time.sleep(.1)
+                fixture.need(processes["policy"] is edge and edge.poll() is None,
+                             "Policy was restarted during the IAM-only upgrade")
 
         try:
             for service in ("account", "dns", "kubernetes", "iam", "policy"):
@@ -713,6 +749,61 @@ def workflows(ports, unavailable, nodes, password, *, role_policy_details=True):
             "workspace_removal": "occupied denied; empty removed; DNS outage denied then recovered"}
 
 
+def role_policy_registry_upgrade(ports, unavailable, nodes, password):
+    """Upgrade IAM only while the previous Policy binary and SQLite keep running."""
+    iam = ports["iam"]
+    history = "/api/scoped/role-policy-audit-page"
+    scope = "a/default"
+    reader = "system/builtin-account-reader"
+
+    def login():
+        data, headers = expect(request(iam, "/api/login", method="POST",
+                                       payload={"username":"admin","password":password}),
+                               {200}, "admin login")
+        fixture.need(data["authenticated"], "missing temporary admin session")
+        return headers["set-cookie"].split(";",1)[0]
+
+    admin = login()
+    revision = expect(request(iam,"/api/session",cookie=admin),{200},"old IAM session")[0]["revision"]
+
+    def change(payload):
+        nonlocal revision
+        data, _ = expect(request(iam, "/api/scoped/changes", method="POST", cookie=admin,
+                                 payload={"expected_revision":revision,"change":payload}),
+                         {201}, "old IAM fixture change")
+        revision = data["revision"]
+        wait_policy_revision(ports["policy"], revision)
+        return data.get("id")
+
+    change({"kind":"grant","scope":scope,"subject_kind":"user","subject":"admin","role":reader})
+    policy = change({"kind":"policy","scope":scope,"name":"Upgrade fixture policy",
+                     "document_json":json.dumps({"Version":"2012-10-17","Statement":[
+                         {"Effect":"Allow","Action":"docs:Get","Resource":"*"}]})})
+    role = change({"kind":"role","scope":scope,"name":"Upgrade fixture role","policies":[policy]})
+    payload = {"scope":scope,"role":role,"limit":1}
+    expect(request(iam, history, method="POST", cookie=admin, payload=payload),
+           {404}, "old IAM should not have role-policy history")
+    sql = "SELECT revision FROM `acloud-iam`.scoped_revision WHERE id=1;"
+    before = nodes["iam"].root(sql)
+    start = time.monotonic()
+    with unavailable("iam",upgrade_iam=True):
+        pass
+    elapsed_ms = round((time.monotonic()-start)*1000)
+    admin = login()
+    page, _ = expect(request(iam, history, method="POST", cookie=admin, payload=payload),
+                     {200}, "new history through the old Policy edge")
+    fixture.need(page["revision"] == revision and page["available"] and len(page["items"]) == 1
+                 and page["items"][0]["attached"][0]["id"] == policy,
+                 "the new history endpoint did not return the pre-upgrade change")
+    expect(request(iam, history, method="POST", cookie=admin,
+                   payload={**payload,"active_role":{"account":scope,"role":reader}}),
+           {403}, "the selected read-only role must still be denied after the update")
+    fixture.need(nodes["iam"].root(sql) == before, "read or registry update wrote a revision")
+    return {"registry_update_same_revision": revision, "policy_restarted":False,
+            "history_admin_status":200,"history_selected_reader_status":403,
+            "local_restart_and_sync_ms":elapsed_ms}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bin-dir", type=Path, required=True)
@@ -724,6 +815,8 @@ def main():
     mysql_mode.add_argument("--compose-mysql", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--without-role-policy-audit", action="store_true",
                         help="Test compatibility with a disposable pre-detail IAM schema")
+    parser.add_argument("--previous-bin-dir", type=Path,
+                        help="Run only the IAM upgrade check with previous IAM API and Policy binaries")
     args = parser.parse_args()
     if not (args.mysql_image or args.compose_mysql) and (not args.mysql or not args.mysqld):
         parser.error("install MySQL 8.4 client and server or set ACLOUD_REVIEW_MYSQL{,D}")
@@ -731,6 +824,13 @@ def main():
     for name in ("acloud-iam-api", "acloud-iam-policy", "acloud-dns-server"):
         if not os.access(args.bin_dir / name, os.X_OK):
             parser.error(f"build {name} first")
+    if args.previous_bin_dir:
+        args.previous_bin_dir = args.previous_bin_dir.resolve()
+        if any(not os.access(args.previous_bin_dir / name,os.X_OK)
+               for name in ("acloud-iam-api","acloud-iam-policy")):
+            parser.error("build previous IAM API and Policy binaries first")
+        if args.without_role_policy_audit:
+            parser.error("the IAM upgrade fixture needs the role-policy audit table")
     args.out.mkdir(parents=True, exist_ok=True)
     password = secrets.token_urlsafe(24)
     if args.compose_mysql:
@@ -772,9 +872,13 @@ def main():
         summary = fixture.audit(nodes, credentials)
         if args.without_role_policy_audit:
             nodes["iam"].root("DROP TABLE `acloud-iam`.scoped_role_policy_audit;")
-        with serve(args.bin_dir, nodes, credentials, args.out, fixture_password=password) as (ports, unavailable):
-            summary.update(workflows(ports, unavailable, nodes, password,
-                                     role_policy_details=not args.without_role_policy_audit))
+        with serve(args.bin_dir, nodes, credentials, args.out, fixture_password=password,
+                   previous_binaries=args.previous_bin_dir) as (ports, unavailable):
+            if args.previous_bin_dir:
+                summary.update(role_policy_registry_upgrade(ports, unavailable, nodes, password))
+            else:
+                summary.update(workflows(ports, unavailable, nodes, password,
+                                         role_policy_details=not args.without_role_policy_audit))
     (args.out / "summary.json").write_text(json.dumps(summary, indent=2, sort_keys=True) + "\n")
     print(json.dumps(summary, sort_keys=True))
 

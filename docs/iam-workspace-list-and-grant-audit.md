@@ -31,3 +31,9 @@ IAM 用户目录以当前登录用户和账号或项目为范围，使用 `iam:L
 `POST /api/scoped/role-policy-audit-page` 接收角色的实际归属 `scope`、`role`、`limit`（1–30），可带 `active_role` 和 `cursor`。IAM 用一次 Policy 批请求检查这个角色 ARN 的 `iam:GetRole` 和独立的 `iam:ListRolePolicyAudit`；只读角色没有自动获得历史权限。账号、项目和所选角色都参与授权；账号范围不汇总项目记录。当前只支持查询仍存在的角色。
 
 事件按修订号倒序，仅返回操作者 ID、操作、时间和实际变更引用。历史权限可查看同归属范围的策略 ID 与 ARN，即使策略后来删除；不返回其他范围的策略标识、策略正文或条件。引用过多时每类最多返回 100 条，或因跨范围省略引用时，以 `details_omitted: true` 标记。游标只在同一登录用户、角色和选择范围内使用。旧库未启用明细时，授权成功后返回 `available: false`，不把它误读为没有变更。
+
+### 更新服务与本地回归
+
+用独立 K3s 清单部署时，后端先更新 Deployment `acloud-iam-server` 的 `server` 容器（镜像仓库名为 `acloud-iam-api`）。不要只更新另一个同名镜像对应的 Deployment `acloud-iam-api`。等前者的新版副本全部就绪并验证历史接口，再更新 Deployment `acloud-iam-web` 的 `web` 容器。已有明细表不用再执行 SQL。
+
+本地混版本回归用 `python3 tests/four-service-console-local.py --previous-bin-dir <旧版二进制目录> --bin-dir <新版二进制目录> --out <输出目录>`。旧版取 `0f995f9`（已写明细但还没有历史查询）；旧 Policy 保持运行，只替换 IAM Server。回归验证同一数据库修订号下 Policy 能按新指纹同步、历史可查、选中只读角色仍被拒绝。它不验证多副本同时服务的混合状态，不保证升级期间零中断。
