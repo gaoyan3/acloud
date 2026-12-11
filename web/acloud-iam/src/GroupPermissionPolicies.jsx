@@ -7,6 +7,8 @@ import {PolicyRules} from './PolicyDetails.jsx';
 import {PolicyJson} from './PolicyJson.jsx';
 import {formatPolicyJson} from './policy-json-tokens.mjs';
 
+const policyResourceName=p=>p.arn||p.id;
+
 function PolicyPreview({workspace,policy,refresh}){
   const {item,error}=useItem(workspace,'policy',policy.id,policy.view??null,refresh);
   const [tab,setTab]=useState('json');
@@ -39,8 +41,10 @@ export function GroupPermissionPolicies({row,activeRole,refresh}){
         <div className="iam-group-policy-selector">
           <label>关联策略</label>
           <Select aria-label="选择要预览的策略" value={policy.id} onChange={setChosen}
-            options={page.items.map(p=>({value:p.id,label:p.name}))}/>
+            options={page.items.map(p=>({value:p.id,label:p.name+' · '+policyResourceName(p)}))}
+            dropdownMenuClassName="iam-group-policy-options" renderFormat={()=>policy.name}/>
         </div>
+        <p className="iam-group-policy-resource" aria-label="当前策略资源名"><code>{policyResourceName(policy)}</code></p>
         {policy.description&&<p className="scope-ownership-hint">{policy.description}</p>}
         <PolicyPreview key={policy.id} {...{workspace,policy,refresh}}/>
       </>}
