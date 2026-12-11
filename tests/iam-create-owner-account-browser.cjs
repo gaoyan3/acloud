@@ -51,6 +51,12 @@ const peer = 'a/peer-owner-demo';
       const response = await searched;
       assert.equal(response.status(), 200, await response.text());
       assert.deepEqual((await response.json()).items, []);
+      if(kind==="policy"){
+        const editor=page.locator("textarea[name=document_json]");
+        await editor.fill(JSON.stringify({Version:"2012-10-17",Statement:[{Effect:"Allow",Action:"docs:Get",Resource:"*"}]}));
+        assert.match(await editor.inputValue(),/docs:Get/);
+        assert.equal(await page.locator("body > textarea").count(),0,"no detached measurement input on policy creation");
+      }
     }
     const [, peerIds] = await open('role', 'roles', peer+'/default', peer);
     assert.deepEqual(new Set(peerIds), new Set([peer, peer+'/default', peer+'/scope-lab']));

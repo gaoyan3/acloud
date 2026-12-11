@@ -62,32 +62,29 @@ export function useItem(workspace,kind,id,view,attempt=0){
   return {item:data?.key===key?data.item:null,revision:data?.key===key?data.revision:null,error:error?.key===key?error.message:''};
 }
 
-function LinkedPolicies({workspace,role,refresh,policyHref,onPolicyClick,initialPage,showOwner}){
+function LinkedPolicies({workspace,role,refresh,policyHref,onPolicyClick,initialPage,showOwner,actions}){
   const page=usePage(workspace,'policy',{linkedRole:role.id,view:role.view,refresh,initialLimit:IAM_LIST_PAGE_SIZE,initialPage});
-  return <>
-    <h3>已关联策略</h3>
-    <section className="iam-list-panel">
+  return <section className="iam-list-panel" aria-label="关联策略列表">
       <IamListSearch name="搜索关联策略" placeholder="搜索策略名称或 ID" value={page.text}
-        onChange={page.setText} onSearch={page.applySearch}/>
+        onChange={page.setText} onSearch={page.applySearch} actions={actions}/>
       {page.failure?<div className="iam-list-error"><ErrorState page={page}/></div>:
         <LinkedPolicyTable items={page.items} loading={!page.result} showOwner={showOwner}
           policyHref={policyHref} onPolicyClick={event=>onPolicyClick(event,page.snapshot)}/>}
       <IamListPager label="关联策略分页" number={page.number} count={page.items.length} hasPage={Boolean(page.result)}
         hasNext={Boolean(page.result?.next_cursor)} limit={page.limit} limitLabel="关联策略每页条数"
         onLimit={page.size} onPrevious={page.previous} onNext={page.next}/>
-    </section>
-  </>;
+  </section>;
 }
 
 const relationLabels={users:'用户',groups:'用户组',roles:'角色'};
 
-function CatalogueRelations({workspace,kind,item,relation,refresh,enabled}){
+function CatalogueRelations({workspace,kind,item,relation,refresh,enabled,actions}){
   const page=usePage(workspace,kind,{target:item.id,view:item.view,relation,refresh,enabled});
   const label=relationLabels[relation];
   const isRole=relation==='roles';
   return <section className="iam-list-panel" aria-label={'关联'+label+'列表'}>
     <IamListSearch name={'搜索关联'+label} placeholder={'搜索'+label+'名称或 ID'} value={page.text}
-      onChange={page.setText} onSearch={page.applySearch}/>
+      onChange={page.setText} onSearch={page.applySearch} actions={actions}/>
     {page.failure?<div className="iam-list-error"><ErrorState page={page}/></div>:
       <Table className="iam-list-table" tableLayoutFixed data={page.items} columns={[
         {title:label+'名称',dataIndex:'name',render:v=><IamListText value={v}/>},
@@ -101,20 +98,20 @@ function CatalogueRelations({workspace,kind,item,relation,refresh,enabled}){
   </section>;
 }
 
-function CatalogueDetailTabs({workspace,kind,item,showOwner,refresh,policyHref,onPolicyClick,initialPage}){
+function CatalogueDetailTabs({workspace,kind,item,showOwner,refresh,policyHref,onPolicyClick,initialPage,actions}){
   const role=kind==='role';
   const main=role?'policies':'document';
   const [tab,setTab]=useState(main);
   return <Tabs className="iam-catalogue-detail-tabs" activeTab={tab} onChange={setTab} lazyload>
     <Tabs.TabPane key={main} title={role?'关联策略':'策略内容'}>
       {role?<LinkedPolicies workspace={workspace} role={item} showOwner={showOwner} refresh={refresh}
-        policyHref={policyHref} onPolicyClick={onPolicyClick} initialPage={initialPage}/>:
+        policyHref={policyHref} onPolicyClick={onPolicyClick} initialPage={initialPage} actions={tab===main?actions:null}/>:
         <PolicyRules document={item.document} scopedResourceLabel/>}
     </Tabs.TabPane>
     {(role?['users','groups']:['roles']).map(relation=>
       <Tabs.TabPane key={relation} title={'关联'+relationLabels[relation]}>
         <CatalogueRelations workspace={workspace} kind={kind} item={item} relation={relation}
-          refresh={refresh} enabled={tab===relation}/>
+          refresh={refresh} enabled={tab===relation} actions={tab===relation?actions:null}/>
       </Tabs.TabPane>)}
   </Tabs>;
 }
@@ -125,7 +122,7 @@ const grantLevelLabels={
   project:['项目级','每条授权只覆盖绑定的项目，不覆盖其所属账号或其他项目。'],
 };
 
-function DetailScope({item,kind,showOwner}){
+function DetailScope({item,kind,showOwner,includeIdentity=false}){
   const level=Object.hasOwn(grantLevelLabels,item.required_grant_level)?grantLevelLabels[item.required_grant_level]:null;
   return <dl className="iam-detail-scope" aria-label="归属与授权范围">
     <div><dt>{kind==='policy'?'策略归属':'角色归属'}</dt><dd>{showOwner(item)}</dd></div>
@@ -133,28 +130,40 @@ function DetailScope({item,kind,showOwner}){
       {level?<><Tag color="arcoblue">{level[0]}</Tag> <span>{level[1]}</span></>:
         <span>由角色的实际授权绑定决定，与当前浏览范围无关。</span>}
     </dd></div>
+    {includeIdentity&&item.arn&&<div><dt>资源名</dt><dd><code className="iam-role-arn">{item.arn}</code></dd></div>}
+    {includeIdentity&&item.description&&<div><dt>说明</dt><dd>{item.description}</dd></div>}
   </dl>;
 }
 
 export function PagedPolicyDetail({workspace,kind,id,view,showOwner,refresh,showName=false,policyHref,onPolicyClick,initialPage,onRoleAction,onMetadata,onDelete}){
   const {item,revision,error}=useItem(workspace,kind,id,view,refresh);
+  const roleActions=kind==='role'&&item&&!item.metadata_protected&&(onMetadata||onRoleAction)?<>
+    {onMetadata&&<Button type="outline" onClick={()=>onMetadata(item)}>编辑</Button>}
+    {onRoleAction&&<>
+      <Button type="primary" onClick={()=>onRoleAction('attach',item,revision)}>新增授权</Button>
+      <Button type="text" status="danger" aria-label={'删除角色 '+item.name}
+        onClick={()=>onRoleAction('delete',item,revision)}>删除</Button>
+    </>}
+  </>:null;
   return <div className="scope-section policy-inspector" data-testid={kind==='role'?'role-policy-details':'policy-details'}>
     {error?<Alert type="error" content={error}/>:!item?<p role="status">正在加载详情…</p>:<>
+      {kind==='role'?<section className="iam-role-summary" aria-label="角色基本信息">
+        {showName&&<h2 className="iam-catalogue-object-name">{item.name}</h2>}
+        <DetailScope item={item} kind={kind} showOwner={showOwner} includeIdentity/>
+      </section>:<>
       <div className="scope-actions">
         {showName&&<h2 className="iam-catalogue-object-name">{item.name}</h2>}
-        {!item.metadata_protected&&onMetadata&&<Button type="text" size="mini" onClick={()=>onMetadata(item)}>编辑</Button>}
-        {!item.metadata_protected&&kind==='role'&&onRoleAction&&<Button type="text" size="mini"
-          onClick={()=>onRoleAction('attach',item,revision)}>新增授权</Button>}
-        {!item.metadata_protected&&(kind==='role'?onRoleAction:onDelete)&&<Button type="text" status="danger" size="mini"
-          aria-label={'删除'+(kind==='role'?'角色':'策略')+' '+item.name}
-          onClick={()=>kind==='role'?onRoleAction('delete',item,revision):onDelete(item,revision)}>删除</Button>}
+        {kind==='policy'&&!item.metadata_protected&&onMetadata&&<Button type="text" size="mini" onClick={()=>onMetadata(item)}>编辑</Button>}
+        {kind==='policy'&&!item.metadata_protected&&onDelete&&<Button type="text" status="danger" size="mini"
+          aria-label={'删除策略 '+item.name} onClick={()=>onDelete(item,revision)}>删除</Button>}
       </div>
       <DetailScope item={item} kind={kind} showOwner={showOwner}/>
       {item.description&&<p>{item.description}</p>}
       <ResourceName arn={item.arn}/>
+      </>}
       <CatalogueDetailTabs key={JSON.stringify([workspace,kind,item.id,item.view])} workspace={workspace}
         kind={kind} item={item} showOwner={showOwner} refresh={refresh}
-        policyHref={policyHref} onPolicyClick={onPolicyClick} initialPage={initialPage}/>
+        policyHref={policyHref} onPolicyClick={onPolicyClick} initialPage={initialPage} actions={roleActions}/>
     </>}
   </div>;
 }

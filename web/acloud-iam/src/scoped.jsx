@@ -205,7 +205,8 @@ function FormBox({kind,scope,account,data,scopes,submit,close,activeRole,recover
         </>}
         {kind==='group_member'&&<><FieldSelect label="用户组" name="group" items={data.groups}/><FieldInput label="现有用户名" name="user"/></>}
         {kind==='policy'&&<Form.Item className="scope-wide" label="IAM 策略 JSON" field="document_json" rules={rule()}>
-          <Input.TextArea name="document_json" autoSize={{minRows:4,maxRows:10}}/>
+          {/* Fixed rows do not append an Arco measurement textarea to document.body. */}
+          <Input.TextArea name="document_json" rows={8}/>
         </Form.Item>}
         {kind==='role'&&owner&&<Form.Item label="关联策略（可选）" className="scope-wide">
           <RolePolicySelect key={owner+':'+policyReload} scope={owner} activeRole={activeRole} selected={policies}
@@ -657,7 +658,7 @@ export function ScopedConsole({session,logout}) {
             onRoleEdit={g=>openAction('manage_roles',g.id,selected?.kind==='account'&&g.owner?.startsWith(scope+'/')?g.owner:null,'groups')}
             onEdit={editGroup} onDelete={deleteGroup}/>
         </>:isPolicyCatalogue&&scope?(operation?<OperationPage key={JSON.stringify([contextKey,operation.id])}
-          title={catalogueKind==='role'?'角色详情':'策略详情'} scopeKind={selected?.kind} scopeName={ownerText(selected,byScope)}
+          title={catalogueKind==='role'?'角色详情':'策略详情'} scopeKind={selected?.kind} scopeName={catalogueKind==='role'?null:ownerText(selected,byScope)}
           backLabel={roleBack?'返回角色详情':traceBack?'返回用户权限':groupBack?'返回用户组':projectBack?'返回项目详情':catalogueKind==='role'?'返回角色列表':'返回策略列表'}
           backHref={catalogueBack} follow={follow}>
           <PagedPolicyDetail workspace={catalogueWorkspace} kind={catalogueKind} id={operation.id}

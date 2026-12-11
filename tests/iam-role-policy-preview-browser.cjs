@@ -103,7 +103,43 @@ const mockRole={id:'preview-fixture-role',owner:account.id,owner_kind:'account',
       await page.getByRole('link',{name:roleName,exact:true}).click();
       const details=page.getByTestId('role-policy-details');
       const url=page.url();
-      await details.getByRole('button',{name:'新增授权',exact:true}).click();
+      let tableToolbar;
+      for(const [tab,searchName] of [['关联策略','搜索关联策略'],['关联用户','搜索关联用户'],
+        ['关联用户组','搜索关联用户组'],['关联策略','搜索关联策略']]){
+        await details.getByRole('tab',{name:tab,exact:true}).click();
+        const search=details.getByRole('textbox',{name:searchName,exact:true});
+        const toolbar=details.locator('.iam-list-toolbar').filter({has:page.getByRole('textbox',{name:searchName,exact:true})});
+        tableToolbar=toolbar.getByRole('group',{name:'列表操作'});
+        const buttons=tableToolbar.getByRole('button');
+        await tableToolbar.getByRole('button',{name:'新增授权',exact:true}).waitFor();
+        assert.deepEqual(await buttons.allTextContents(),['编辑','新增授权','删除']);
+        assert.equal(await details.locator('.scope-actions').getByRole('button',{name:'新增授权',exact:true}).count(),0);
+        const [left,right]=await Promise.all([search.boundingBox(),tableToolbar.boundingBox()]);
+        assert.ok(left&&right&&right.x>=left.x+left.width,'role actions stay to the right of search');
+        assert.ok(Math.abs((right.y+right.height/2)-(left.y+left.height/2))<8,'role actions align with search');
+      }
+      assert.equal(page.url(),url);
+      const summary=details.getByRole('region',{name:'角色基本信息'});
+      await summary.getByRole('heading',{name:roleName,exact:true}).waitFor();
+      await summary.getByText('角色归属',{exact:true}).waitFor();
+      await summary.getByText('授权范围',{exact:true}).waitFor();
+      assert.equal(await details.getByRole('heading',{name:'已关联策略',exact:true}).count(),0);
+      const labels=summary.locator("dt");
+      assert.deepEqual((await labels.allTextContents()).slice(0,3),["角色归属","授权范围","资源名"]);
+      const fullArn=summary.locator("dd code");
+      await fullArn.waitFor();
+      assert.match(await fullArn.textContent(),/^arn:acloud:iam:/);
+      assert.equal(await summary.getByRole("button",{name:"复制 ARN",exact:true}).count(),0);
+      for(const label of await labels.all()){
+        const [key,value]=await Promise.all([label.boundingBox(),label.locator("xpath=following-sibling::dd").boundingBox()]);
+        assert.ok(key&&value&&value.x>=key.x+key.width&&Math.abs(key.y-value.y)<12,"each role label and value share a line");
+      }
+      if(process.env.ROLE_DETAIL_SCREENSHOT){
+        await details.getByText(policyName,{exact:true}).first().waitFor();
+        await page.getByText('已保存',{exact:true}).waitFor({state:'hidden'});
+        await page.screenshot({path:process.env.ROLE_DETAIL_SCREENSHOT,fullPage:true,animations:'disabled'});
+      }
+      await tableToolbar.getByRole('button',{name:'新增授权',exact:true}).click();
       await picker.click();
       await picker.locator('input').fill(secondName);
       await page.getByRole('option',{name:secondName+' · '+secondId,exact:true}).click();
