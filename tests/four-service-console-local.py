@@ -471,6 +471,47 @@ def workflows(ports, unavailable, nodes, password):
     change(dict(link_policy,kind="grant"))
     narrowed=zone_path+"&"+urlencode(selected_dns)
     expect(request(dns,narrowed,cookie=reader),{403},"explicit deny applies across role selection")
+
+    # Policy links change what a granted role can do; they are not grants
+    # or revocations of the role itself. Verify both audit surfaces.
+    role_id = update_role["id"]
+    iam_db = nodes["iam"]
+    role_literal = "0x" + role_id.encode("ascii").hex()
+    def role_policy_audit():
+        return iam_db.root("SELECT revision, actor, operation, target FROM `acloud-iam`.scoped_audit "
+                           f"WHERE target={role_literal} AND operation='role_policies' ORDER BY revision;")
+    def policy_links():
+        return iam_db.root("SELECT policy_id FROM `acloud-iam`.scoped_role_policy "
+                           f"WHERE role_id={role_literal} ORDER BY policy_id;")
+    def grant_history():
+        return expect(request(iam, audit, method="POST", cookie=admin, payload={
+            "scope": project, "limit": 10, "filter": {"field": "role", "value": role_id, "match_kind": "id"},
+        }), {200}, "role grant history")[0]["items"]
+
+    actor_id = iam_db.root("SELECT user_id FROM `acloud-iam`.scoped_user_login WHERE username='admin'")[0][0]
+    prior_events = grant_history()
+    fixture.need(len(prior_events) == 1 and prior_events[0]["operation"] == "grant",
+                 "fixture needs one real subject-to-role grant")
+    detach = {"kind": "role_policy_delta", "role": role_id, "attach": [], "detach": [policy_id]}
+    reattach = {"kind": "role_policies", "role": role_id, "policies": [policy_id]}
+    pre_revision = expect(request(iam, "/api/session", cookie=admin), {200}, "pre-link revision")[0]["revision"]
+    expect(request(iam, "/api/scoped/role-policy-preview", method="POST", cookie=admin,
+                   payload={"change": detach, "expected_revision": pre_revision}), {200}, "preview policy detachment")
+    change(detach, {403}, actor=reader)
+    fixture.need(role_policy_audit() == [] and policy_links() == [(policy_id,)] and grant_history() == prior_events,
+                 "preview or denied update changed policy links or audit history")
+    removed, _ = change(detach)
+    expect(request(dns,narrowed,cookie=reader), {200}, "same-session detach removes the Deny")
+    restored, _ = change(reattach)
+    expect(request(dns,narrowed,cookie=reader), {403}, "same-session reattach restores the Deny")
+    expect(request(iam, "/api/scoped/changes", method="POST", cookie=admin,
+                   payload={"change": detach, "expected_revision": removed["revision"]}),
+           {409}, "stale policy detachment")
+    fixture.need(role_policy_audit() == [(str(rev), actor_id, "role_policies", role_id)
+                 for rev in (removed["revision"], restored["revision"])],
+                 "successful link changes must record exact actor, role and revision exactly once")
+    fixture.need(policy_links() == [(policy_id,)] and grant_history() == prior_events,
+                 "policy changes or stale write changed the binding history")
     for effect,status in (("Allow",200),("Deny",403),("Allow",200)):
         change({"kind":"edit_policy","policy":policy_id,"name":"DNS revision policy","description":"fixture","document_json":dns_rule(effect)})
         doc, _ = expect(request(dns,narrowed,cookie=reader),{status},f"same-session policy document {effect}")
@@ -563,6 +604,7 @@ def workflows(ports, unavailable, nodes, password):
     change(operation)
     return {"five_processes_started": True, "account_login": "passed", "scoped_reader": "passed",
             "unrelated_invalid_policy_edit_rolled_back": True, "same_session_document_deny_allow": True,
+            "role_policy_link_audit": "commit and revision verified; preview, denial and stale write leave grant history unchanged",
             "real_owner_persistence": True, "same_session_revoke": "passed",
             "membership_without_implicit_roles": "account/project joins denied resource reads; explicit grant and revoke verified",
             "default_account_owned_role": "editable, grants to user and group, scoped and revocable",
