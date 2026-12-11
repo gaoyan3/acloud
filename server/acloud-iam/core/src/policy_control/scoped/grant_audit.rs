@@ -56,25 +56,35 @@ pub(super) struct Query {
 #[serde(rename_all="snake_case")]
 enum Field { Actor, Subject, Role }
 
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all="snake_case")]
+enum MatchKind { Id, Arn }
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Filter { field:Field, value:String }
+struct Filter { field:Field, value:String, match_kind:Option<MatchKind> }
 
 impl Field {
     // The caller selects a typed field, never a column or SQL expression.
-    fn columns(self)->&'static [&'static str]{
-        match self{
-            Self::Actor=>&["actor_username"],
-            Self::Subject=>&["subject_name","subject_id","subject_arn"],
-            Self::Role=>&["role_name","role_id","role_arn"],
-        }
+    fn columns(self,kind:Option<MatchKind>)->R<&'static [&'static str]>{
+        Ok(match (self,kind){
+            (Self::Actor,None)=>&["actor_username"],
+            (Self::Actor,Some(_))=>return Err(bad("操作者仅支持按登录名筛选")),
+            (Self::Subject,None)=>&["subject_name","subject_id","subject_arn"],
+            (Self::Subject,Some(MatchKind::Id))=>&["subject_id"],
+            (Self::Subject,Some(MatchKind::Arn))=>&["subject_arn"],
+            (Self::Role,None)=>&["role_name","role_id","role_arn"],
+            (Self::Role,Some(MatchKind::Id))=>&["role_id"],
+            (Self::Role,Some(MatchKind::Arn))=>&["role_arn"],
+        })
     }
 }
 
-fn cursor_key(actor:&str,number:&str,q:&Query,filter:Option<(Field,&str)>)->String{
+fn cursor_key(actor:&str,number:&str,q:&Query,filter:Option<(Field,&str,Option<MatchKind>)>)->String{
     let role=q.active_role.as_ref().map(|r|[&r.account,&r.role]);
     let shape=match filter{
-        Some((field,value))=>json!([actor,number,role,q.operation.map(Operation::label),field,value]),
+        Some((field,value,Some(kind)))=>json!([actor,number,role,q.operation.map(Operation::label),field,value,kind]),
+        Some((field,value,None))=>json!([actor,number,role,q.operation.map(Operation::label),field,value]),
         None=>json!([actor,number,role,q.operation.map(Operation::label)]),
     };
     crate::scoped_policy::fingerprint(shape.to_string().as_bytes())
@@ -100,16 +110,16 @@ pub(super) fn read(s:&App,actor:&str,q:Query)->R<Value>{
         if value.is_empty()||value.len()>600||value.chars().any(char::is_control){
             return Err(bad("无效的授权记录筛选值"));
         }
-        Ok((f.field,value))
+        Ok((f.field,value,f.match_kind))
     }).transpose()?;
     let key=cursor_key(actor,number,&q,filter);
     let before=q.cursor.as_deref().map(|v|decode_cursor(v,&key)).transpose()?;
     let mut filters=format!("scope_number={}",bin(number));
     if let Some(marker)=before{filters.push_str(&format!(" AND revision<{marker}"));}
     if let Some(operation)=q.operation{filters.push_str(&format!(" AND operation={}",bin(operation.label())));}
-    if let Some((field,value))=filter{
+    if let Some((field,value,kind))=filter{
         let literal=bin(value);
-        let matches=field.columns().iter().map(|col|format!("CAST({col} AS BINARY)={literal}")).collect::<Vec<_>>().join(" OR ");
+        let matches=field.columns(kind)?.iter().map(|col|format!("CAST({col} AS BINARY)={literal}")).collect::<Vec<_>>().join(" OR ");
         // ASCII equality narrows the actor index range, including on older
         // collations. The existing binary comparison remains authoritative
         // for case and padding; non-ASCII inputs keep the original path.

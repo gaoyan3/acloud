@@ -42,9 +42,11 @@ const initialRow={revision:307,operation:'grant',actor_username:'admin',subject_
         role_account:account.id,selected_role:route.request().postDataJSON().role?{id:activeRole,name:'账号管理员'}:null}}));
       await page.route('**'+endpoint,route=>{
         const {scope,filter,operation}=route.request().postDataJSON();
-        const key={role:'role',actor:'actor_username',subject:'subject'}[filter?.field];
+        const keys=filter?.field==='actor'?['actor_username']:
+          filter?.match_kind==='id'?[filter.field]:filter?.match_kind==='arn'?[filter.field+'_arn']:
+          filter?[filter.field,filter.field+'_name',filter.field+'_arn']:[];
         const items=auditEvents.filter(event=>event.scope===scope&&(!operation||event.operation===operation)
-          &&(!filter||event[key]===filter.value));
+          &&(!filter||keys.some(key=>event[key]===filter.value)));
         return route.fulfill({json:{items,next_cursor:null}});
       });
     }else{
@@ -76,7 +78,7 @@ const initialRow={revision:307,operation:'grant',actor_username:'admin',subject_
       ['筛选操作者 admin','actor','admin'],
     ]){
       const roleRow=region.getByRole('row').filter({has:page.getByRole('button',{name:'筛选角色 '+roleName,exact:true})});
-      const outcome=waitAudit({field,value});
+      const outcome=waitAudit({field,value,...(field!=='actor'?{match_kind:'id'}:{})});
       await roleRow.getByRole('button',{name,exact:true}).click();
       const reply=await outcome;
       assert.equal(reply.status(),200,await reply.text());
@@ -195,7 +197,7 @@ const initialRow={revision:307,operation:'grant',actor_username:'admin',subject_
     await page.goto(origin+'/iam/grants?account=default&project=default&view=audit&role=');
     const revokeRow=region.getByRole('row').filter({has:page.getByText('撤销授权',{exact:true})})
       .filter({has:page.getByRole('button',{name:'筛选角色 '+currentRoleName,exact:true})});
-    const historyResponse=waitAudit(historyQuery.filter);
+    const historyResponse=waitAudit({...historyQuery.filter,match_kind:'id'});
     await revokeRow.getByRole('button',{name:'筛选角色 '+currentRoleName,exact:true}).click();
     const history=await historyResponse;
     assert.equal(history.status(),200,await history.text());
@@ -233,7 +235,7 @@ const initialRow={revision:307,operation:'grant',actor_username:'admin',subject_
           assert.equal(await button.getAttribute('aria-description'),description);
           assert.ok((await button.getAttribute('title')).endsWith(description));
         }
-        const filtered=waitAudit({field,value:twins[1][fieldId]});
+        const filtered=waitAudit({field,value:twins[1][fieldId],match_kind:'id'});
         await buttons.nth(1).focus();
         await page.keyboard.press('Enter');
         const response=await filtered;
@@ -244,6 +246,40 @@ const initialRow={revision:307,operation:'grant',actor_username:'admin',subject_
         assert.equal((await cleared).status(),200);
       }
       console.log('Same-name historical role and group cells disclose the recorded ARN/ID and keyboard filtering still targets one ID.');
+      // A literal entered into the search field still matches the recorded
+      // name, ID or ARN. A clicked identity cannot pick up a namesake ID.
+      const mixedRole=await addNameTwin({kind:'role',scope:project.id,name:row.role,policies:[]});
+      const mixedGroup=await addNameTwin({kind:'group',scope:project.id,code:'audit-id-as-name',name:row.subject});
+      await addNameTwin({kind:'grant',scope:project.id,subject_kind:'group',subject:mixedGroup,role:mixedRole});
+      await page.goto(origin+'/iam/grants?account=default&project=default&view=audit&role=');
+      const event=region.getByRole('row').filter({has:page.getByRole('button',{name:'筛选角色 '+currentRoleName,exact:true})});
+      for(const [field,name,original,collision] of [
+        ['role','筛选角色 '+currentRoleName,row.role,mixedRole],
+        ['subject','筛选授权主体 用户组 '+currentSubjectName,row.subject,mixedGroup],
+      ]){
+        const direct={field,value:original,match_kind:'id'};
+        const clicked=waitAudit(direct);
+        await event.getByRole('button',{name,exact:true}).click();
+        const response=await clicked;
+        assert.equal(response.status(),200,await response.text());
+        assert.deepEqual((await response.json()).items.map(item=>item[field]),[original,original]);
+        const exactPage=await post(endpoint,{scope:project.id,limit:1,filter:direct});
+        assert.equal(exactPage.status(),200,await exactPage.text());
+        const cursor=(await exactPage.json()).next_cursor;
+        assert.ok(cursor);
+        const manual={field,value:original};
+        assert.equal((await post(endpoint,{scope:project.id,limit:1,filter:manual,cursor})).status(),400);
+        assert.deepEqual((await readHistory({scope:project.id,limit:1,filter:direct,cursor})).map(item=>item[field]),[original]);
+        const typed=waitAudit(manual);
+        await search.press('Enter');
+        const typedResponse=await typed;
+        assert.equal(typedResponse.status(),200,await typedResponse.text());
+        assert.deepEqual((await typedResponse.json()).items.map(item=>item[field]),[collision,original,original]);
+        const cleared=waitAudit(null);
+        await region.getByRole('button',{name:'清除搜索条件',exact:true}).click();
+        assert.equal((await cleared).status(),200);
+      }
+      console.log('Exact identity filters distinguish a recorded ID from display names; manual search and scoped cursor behavior are unchanged.');
     }
     // A revoke can commit while its response is lost. Never retry the write
     // to discover whether it succeeded; reload the list at the same scope.

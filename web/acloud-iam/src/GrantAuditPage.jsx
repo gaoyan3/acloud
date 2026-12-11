@@ -28,10 +28,10 @@ export function GrantAuditPage({scope,scopeKind,scopeName,activeRole,toolbarActi
       .catch(e=>{if(!abort.signal.aborted)setReply({key,error:e.status===403?'当前角色没有查看此范围授权记录的权限。':errorText(e)});});
     return()=>abort.abort();
   },[request,key]);
-  function apply(nextField,value){
+  function apply(nextField,value,kind){
     setField(nextField);
     setDraft(value);
-    setFilter(value?{field:nextField,value}:null);
+    setFilter(value?{field:nextField,value,...(kind?{match_kind:kind}:{})}:null);
     setTrail([null]);
   }
   function matchingCell(nextField,text,value,identity){
@@ -39,7 +39,7 @@ export function GrantAuditPage({scope,scopeKind,scopeName,activeRole,toolbarActi
     const description=identity&&[identity.arn&&'资源名：'+identity.arn,identity.id&&'ID：'+identity.id].filter(Boolean).join(' · ');
     return <IamTableTextAction title={description?text+' · '+description:text}
       aria-label={'筛选'+fieldNames[nextField]+' '+text} aria-description={description||undefined}
-      onClick={()=>apply(nextField,value)}>{description?<span className="iam-list-text">{text}</span>:<IamListText value={text}/>}</IamTableTextAction>;
+      onClick={()=>apply(nextField,value,identity?(identity.id?'id':'arn'):undefined)}>{description?<span className="iam-list-text">{text}</span>:<IamListText value={text}/>}</IamTableTextAction>;
   }
   return <section className="iam-list-panel" aria-label="授权变更记录">
     <IamListSearch name="搜索授权变更记录" value={draft} onChange={setDraft}
@@ -54,7 +54,7 @@ export function GrantAuditPage({scope,scopeKind,scopeName,activeRole,toolbarActi
       ]} onChange={value=>{setOperation(value);setTrail([null]);}}/>
     </IamListSearch>
     {filter&&<div className="iam-grant-audit-filter" role="status">
-      <span>已筛选：</span><IamListText value={fieldNames[filter.field]+' · '+filter.value}/>
+      <span>已筛选：</span><IamListText value={fieldNames[filter.field]+(filter.match_kind==='id'?' ID':filter.match_kind==='arn'?' ARN':'')+' · '+filter.value}/>
       <Button type="text" size="small" onClick={()=>apply(field,'')}>清除搜索条件</Button>
     </div>}
     {current?.error?<Alert type="error" content={current.error}/>:
