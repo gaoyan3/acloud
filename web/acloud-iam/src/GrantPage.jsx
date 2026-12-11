@@ -14,6 +14,7 @@ export function GrantPage({scope,accountScope,accountName,activeRole,byScope,ref
   const [trail,setTrail]=useState([null]);
   const [state,setState]=useState(null);
   const [failure,setFailure]=useState(null);
+  const [recovery,setRecovery]=useState(null);
   const [pending,setPending]=useState(false);
   const [retry,setRetry]=useState(0);
   const [expanded,setExpanded]=useState([]);
@@ -29,7 +30,13 @@ export function GrantPage({scope,accountScope,accountName,activeRole,byScope,ref
       ...(user?{user}:{}),
       ...(group?{group}:{}),
       ...(role?{active_role:{account:roleAccount,role}}:{})
-    })}).then(data=>{if(!abort.signal.aborted){setState({key:requestKey,data});onSubject?.(data.subject_name??null);}})
+    })}).then(data=>{
+      if(abort.signal.aborted)return;
+      setState({key:requestKey,data});onSubject?.(data.subject_name??null);
+      // A successful read requested after a lost write reply is the only
+      // thing that clears verification. An older or failed read cannot.
+      setRecovery(current=>current?.requestedRetry!=null&&retry>=current.requestedRetry?null:current);
+    })
       .catch(e=>{if(!abort.signal.aborted)setFailure({key:requestKey,message:errorText(e)});});
     return()=>abort.abort();
   },[requestKey]);
@@ -47,28 +54,38 @@ export function GrantPage({scope,accountScope,accountName,activeRole,byScope,ref
     },250);
     return()=>clearTimeout(timer);
   },[text,query,Boolean(groupPermissions)]);
+  function reload(){
+    setTrail([null]);
+    setFailure(null);
+    if(recovery)setRecovery({...recovery,requestedRetry:retry+1});
+    setRetry(retry+1);
+  }
   async function revoke(row){
-    if(!data||pending)return;
+    if(!data||pending||recovery)return;
     setPending(true);
     setFailure(null);
     try{await onRevoke(row,data.revision);setTrail([null]);}
     catch(e){
-      if(e.status===409){
+      if(e.uncertain)setRecovery({message:errorText(e),requestedRetry:null});
+      else if(e.status===409){
         setTrail([null]);setRetry(n=>n+1);
         setFailure({key:'mutation',message:'数据已更新，请重新查看后再撤销。'});
       }else setFailure({key:'mutation',message:errorText(e)});
     }finally{setPending(false);}
   }
   return <section className={'iam-list-panel'+(groupPermissions?' iam-group-list iam-group-detail-members':'')} aria-label="授权绑定列表">
-    {groupPermissions?<IamListToolbar className="iam-group-toolbar" refreshLabel="刷新权限" refresh={()=>{setTrail([null]);setRetry(n=>n+1);}}
+    {groupPermissions?<IamListToolbar className="iam-group-toolbar" refreshLabel="刷新权限" refresh={reload}
       actions={<Button type="primary" disabled={!groupPermissions.canAdd} onClick={groupPermissions.onAdd}>添加权限</Button>}>
       <Input className="iam-group-search" prefix={<IconSearch/>} aria-label="搜索角色授权" placeholder="搜索角色或生效范围"
         value={text} onChange={setText} onPressEnter={()=>{setQuery(text.trim());setTrail([null]);}} allowClear/>
     </IamListToolbar>:<IamListSearch name="搜索授权绑定" placeholder="搜索主体、角色或生效范围" value={text}
-      onChange={setText} onSearch={q=>{setQuery(q);setTrail([null]);}} refresh={()=>{setTrail([null]);setRetry(n=>n+1);}}
+      onChange={setText} onSearch={q=>{setQuery(q);setTrail([null]);}} refresh={reload}
       refreshLabel="刷新授权绑定" actions={toolbarActions}/>}
     {(error||failure?.key==='mutation')&&<Alert className="iam-list-error" type="error" content={error??failure.message}
-      action={error?<Button size="small" onClick={()=>setRetry(n=>n+1)}>重试</Button>:null}/>}
+      action={error&&!recovery?<Button size="small" onClick={()=>setRetry(n=>n+1)}>重试</Button>:null}/>}
+    {recovery&&<Alert className="iam-list-error" type="warning" content={recovery.message}
+      action={<Button size="small" onClick={reload}
+        loading={recovery.requestedRetry===retry&&!data&&!error}>刷新并核对授权</Button>}/>}
     <Table className="iam-list-table" tableLayoutFixed size="small" border={false} loading={!data&&!error} data={data?.items??[]} pagination={false} scroll={compact?undefined:{x:520}}
       rowKey={rowKey} {...(groupPermissions?{
         expandedRowKeys:expanded,
@@ -87,7 +104,7 @@ export function GrantPage({scope,accountScope,accountName,activeRole,byScope,ref
             ?'撤销角色「'+r.role_name+'」'+(accountScope||r.all_projects?'在「'+targetScope(r)+'」的授权':'')+'？'
             :'撤销'+(r.kind==='group'?'用户组':'用户')+'「'+r.subject_name+'」在「'+targetScope(r)+'」的角色「'+r.role_name+'」授权？'}
             onOk={()=>revoke(r)}>
-            <Button type="text" status="danger" size="mini" disabled={pending}
+            <Button type="text" status="danger" size="mini" disabled={pending||Boolean(recovery)}
               aria-label={compact||r.all_projects?'撤销角色 '+r.role_name:'撤销 '+r.subject_name+' 的 '+r.role_name}>{groupPermissions?'移除权限':'撤销'}</Button>
           </Popconfirm>:null}]:[]),
       ]}/>

@@ -180,6 +180,82 @@ const initialRow={revision:307,operation:'grant',actor_username:'admin',subject_
     assert.equal(history.status(),200,await history.text());
     assertHistory((await history.json()).items);
     console.log('The revocation and original grant remain independently filterable in the exact project history.');
+    // A revoke can commit while its response is lost. Never retry the write
+    // to discover whether it succeeded; reload the list at the same scope.
+    const uncertainRoleName='Lost-response fixture role';
+    let uncertainRole='lost-response-role', uncertainGroup='lost-response-group', revision=900;
+    let actualCommit=null, attempts=0, failRead=false, readFailures=0;
+    if(!dist){
+      const setup=async change=>{
+        const r=await post('/api/scoped/changes',{expected_revision:revision,change});
+        assert.equal(r.status(),201,await r.text());
+        const body=await r.json();revision=body.revision;return body.id;
+      };
+      revision=(await (await page.request.get(origin+'/api/session')).json()).revision;
+      uncertainRole=await setup({kind:'role',scope:project.id,name:uncertainRoleName,policies:[]});
+      uncertainGroup=await setup({kind:'group',scope:project.id,code:'lost-response-group',name:'Lost-response group'});
+      await setup({kind:'grant',scope:project.id,subject_kind:'group',subject:uncertainGroup,role:uncertainRole});
+    }
+    const uncertainChange={kind:'revoke',scope:project.id,subject_kind:'group',subject:uncertainGroup,role:uncertainRole};
+    const uncertainEndpoint='**/api/scoped/grants-page';
+    await page.unroute(uncertainEndpoint);
+    await page.route(uncertainEndpoint,route=>{
+      const q=route.request().postDataJSON();
+      assert.equal(q.scope,project.id);
+      assert.equal(q.active_role,undefined);
+      if(failRead){
+        failRead=false;readFailures++;
+        return route.fulfill({status:503,json:{error:'fixture list read unavailable'}});
+      }
+      if(!dist)return route.continue();
+      return route.fulfill({json:{revision:actualCommit??revision,next_cursor:null,items:actualCommit?[]:[{
+        kind:'group',scope:project.id,scope_name:project.name,scope_kind:'project',can_revoke:true,
+        subject:uncertainGroup,subject_name:'Lost-response group',role:uncertainRole,role_name:uncertainRoleName,
+      }] }});
+    });
+    await page.unroute('**/api/scoped/changes');
+    await page.route('**/api/scoped/changes',async route=>{
+      attempts++;
+      const body=route.request().postDataJSON();
+      assert.deepEqual(body,{expected_revision:revision,change:uncertainChange});
+      if(!dist){
+        const committed=await route.fetch({maxRetries:0});
+        assert.equal(committed.status(),201,await committed.text());
+        actualCommit=(await committed.json()).revision;
+      }else actualCommit=revision+1;
+      await route.abort('connectionreset');
+    });
+    await page.goto(origin+'/iam/grants?account=default&project=default&role=');
+    const uncertainButton=list.getByRole('button',{name:'撤销 Lost-response group 的 '+uncertainRoleName,exact:true});
+    const initialUrl=page.url();
+    await uncertainButton.click();
+    await page.getByRole('button',{name:'确定',exact:true}).click();
+    const unknown=list.getByText(/提交结果未知/);
+    await unknown.waitFor();
+    assert.equal(await uncertainButton.isDisabled(),true,'the stale list must not allow retrying a revoke');
+    failRead=true;
+    await list.getByRole('button',{name:'刷新并核对授权',exact:true}).click();
+    await list.getByText('fixture list read unavailable',{exact:true}).waitFor();
+    await unknown.waitFor();
+    assert.equal(readFailures,1);
+    assert.equal(attempts,1);
+    const recovered=page.waitForResponse(r=>new URL(r.url()).pathname==='/api/scoped/grants-page'&&r.status()===200);
+    await list.getByRole('button',{name:'刷新并核对授权',exact:true}).click();
+    const recoveredRows=(await (await recovered).json()).items;
+    assert.ok(!recoveredRows.some(item=>item.role===uncertainRole&&item.subject===uncertainGroup));
+    await unknown.waitFor({state:'hidden'});
+    await uncertainButton.waitFor({state:'hidden'});
+    assert.equal(attempts,1,'recovery only reads');
+    assert.equal(page.url(),initialUrl);
+    if(!dist){
+      const records=await readHistory({...historyQuery,filter:{field:'role',value:uncertainRole}});
+      assert.deepEqual(records.map(item=>[item.operation,item.scope,item.subject]),[
+        ['revoke',project.id,uncertainGroup],['grant',project.id,uncertainGroup],
+      ]);
+      assert.equal(records[0].revision,actualCommit);
+    }
+    console.log('Lost revoke reply: unknown result blocks resubmission, failed reads keep the warning, and successful reload confirms the exact scope without retrying the write.');
+
 
 
   }finally{
