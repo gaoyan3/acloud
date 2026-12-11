@@ -92,6 +92,52 @@ const mockRole={id:'preview-fixture-role',owner:account.id,owner_kind:'account',
       const linked=await post('/scoped/catalog-page',{workspace:{scope:account.id},kind:'policy',linked_role:role,limit:15});
       assert.equal(linked.status(),200);
       assert.deepEqual((await linked.json()).items.map(p=>p.id),expected);
+
+      const secondName='Policy lost association response fixture';
+      const created=await post('/scoped/changes',{expected_revision:(await (await page.request.get(origin+'/api/session')).json()).revision,
+        change:{kind:'policy',scope:account.id,name:secondName,document_json:JSON.stringify({
+          Version:'2012-10-17',Statement:[{Effect:'Allow',Action:'docs:Get',Resource:'*'}],
+        })}});
+      assert.equal(created.status(),201,await created.text());
+      const {id:secondId,revision:secondRevision}=await created.json();
+      await page.getByRole('link',{name:roleName,exact:true}).click();
+      const details=page.getByTestId('role-policy-details');
+      const url=page.url();
+      await details.getByRole('button',{name:'新增授权',exact:true}).click();
+      await picker.click();
+      await picker.locator('input').fill(secondName);
+      await page.getByRole('option',{name:secondName+' · '+secondId,exact:true}).click();
+      await dialog.getByText(roleName,{exact:true}).click();
+      await dialog.getByRole('button',{name:'预览授权',exact:true}).click();
+      await dialog.getByRole('list',{name:'将关联以下策略'}).getByText(secondName,{exact:true}).waitFor();
+      const target={kind:'role_policy_delta',role,attach:[secondId],detach:[]};
+      let attempts=0,committed;
+      await page.route('**/api/scoped/changes',async route=>{
+        attempts++;
+        assert.deepEqual(route.request().postDataJSON(),{expected_revision:secondRevision,change:target});
+        const res=await route.fetch({maxRetries:0});
+        assert.equal(res.status(),201,await res.text());
+        committed=(await res.json()).revision;
+        await route.abort('connectionreset');
+      });
+      const confirm=dialog.getByRole('button',{name:'确认授权',exact:true});
+      await confirm.click();
+      await dialog.getByText(/提交结果未知/).waitFor();
+      assert.equal(await confirm.isDisabled(),true,'a lost reply must not allow resubmitting the association');
+      assert.equal(await dialog.getByRole('button',{name:'返回修改',exact:true}).isDisabled(),true);
+      const reloaded=page.waitForResponse(r=>new URL(r.url()).pathname==='/api/scoped/catalog-page'
+        &&r.request().postDataJSON()?.linked_role===role);
+      await dialog.getByRole('button',{name:'关闭并核对关联',exact:true}).click();
+      await dialog.waitFor({state:'hidden'});
+      const listReply=await reloaded;
+      assert.equal(listReply.status(),200);
+      const bindings=await listReply.json();
+      assert.equal(bindings.revision,committed);
+      assert.deepEqual(bindings.items.map(p=>p.id).sort(),[...expected,secondId].sort());
+      await details.getByRole('link',{name:'查看策略 '+secondName,exact:true}).waitFor();
+      assert.equal(attempts,1,'verifying only reads the linked policies');
+      assert.equal(page.url(),url);
+      console.log('Lost policy association reply: one real mutation, exact linked policies refreshed in place.');
     }
     console.log('Role policy preview names exact policies by ARN/ID before one confirmed write.');
   }finally{

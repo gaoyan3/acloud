@@ -29,11 +29,11 @@ export function RoleQuickAction({kind,role,revision,activeRole,submit,close,dele
   const [selected,setSelected]=useState([]);
   const [review,setReview]=useState(null);
   const [busy,setBusy]=useState(false);
-  const [error,setError]=useState('');
+  const [error,setError]=useState(''),[uncertain,setUncertain]=useState(false);
   const [attempt,setAttempt]=useState(0);
   const deleting=kind==='delete';
   async function confirm(){
-    if(busy)return;
+    if(busy||uncertain)return;
     setBusy(true);setError('');
     try{
       if(deleting){
@@ -51,26 +51,27 @@ export function RoleQuickAction({kind,role,revision,activeRole,submit,close,dele
       const change={kind:'role_policy_delta',role:role.id,attach:selected.map(p=>p.id),detach:[]};
       setReview({change,data:await previewChange(change,selectedRevision,activeRole)});
     }catch(e){
-      if(!deleting&&e.status===409){
+      if(!deleting&&review&&e.uncertain){setUncertain(true);setError(errorText(e));}
+      else if(!deleting&&e.status===409){
         setReview(null);setSelected([]);setAttempt(n=>n+1);
         setError('策略关联或权限版本已更新，请重新选择并确认。');
       }else setError(errorText(e));
     }finally{setBusy(false);}
   }
   return <Modal title={deleting?'删除角色':'新增授权'} visible maskClosable={false}
-    style={{maxWidth:'calc(100vw - 32px)'}} onCancel={()=>{if(!busy)close();}}
+    style={{maxWidth:'calc(100vw - 32px)'}} onCancel={()=>{if(!busy)close(uncertain);}}
     onOk={confirm} confirmLoading={busy}
-    okButtonProps={deleting?{status:'danger',disabled:!revision}:{disabled:!selected.length}}
-    okText={deleting?'确认删除':review?'确认授权':'预览授权'} cancelText="取消">
+    okButtonProps={deleting?{status:'danger',disabled:!revision}:{disabled:uncertain||!selected.length}}
+    okText={deleting?'确认删除':review?'确认授权':'预览授权'} cancelText={uncertain?'关闭并核对关联':'取消'}>
     <p><strong>{role.name}</strong></p>
     <p className="scope-ownership-hint" style={{overflowWrap:'anywhere'}}>{role.arn}</p>
     {deleting?<p>请先撤销授予用户或用户组的角色，并解除关联的策略。删除角色不会删除策略本身。</p>:
       review?<><PolicyPreviewList label="将关联以下策略" items={review.data.attach}/>
         <p>变更会影响已获授这个角色的用户和用户组。</p>
-        <Button type="text" size="mini" disabled={busy} onClick={()=>setReview(null)}>返回修改</Button></>:
+        <Button type="text" size="mini" disabled={busy||uncertain} onClick={()=>setReview(null)}>返回修改</Button></>:
         <RolePolicySelect key={attempt} scope={role.owner} activeRole={activeRole} excludeRole={role.id}
           testId="quick-role-policies" selected={selected} pick={setSelected} busy={busy} label="选择策略"/>}
-    {error&&<Alert type="error" content={error}/>}
+    {error&&<Alert type={uncertain?"warning":"error"} content={error}/>}
   </Modal>;
 }
 
