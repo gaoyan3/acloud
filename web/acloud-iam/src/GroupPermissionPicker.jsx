@@ -13,6 +13,8 @@ export function GroupPermissionPicker({group,scope,scopeName,account,activeRole,
   const [text,setText]=useState(''),[query,setQuery]=useState(''),[limit,setLimit]=useState(IAM_LIST_PAGE_SIZE);
   const [trail,setTrail]=useState([null]),[attempt,retry]=useState(0),[state,setState]=useState(null);
   const [selected,setSelected]=useState(null),[pending,setPending]=useState(false),[error,setError]=useState('');
+  const [uncertain,setUncertain]=useState(false);
+  const locked=pending||uncertain;
   const accountGroup=Boolean(account?.id&&scope===account.id&&group.owner===account.id);
   const [mode,setMode]=useState(null);
   const [projects,setProjects]=useState([]);
@@ -26,7 +28,7 @@ export function GroupPermissionPicker({group,scope,scopeName,account,activeRole,
   const current=state?.key===key?state:null;
   const data=current?.data;
   const changed=selected&&data&&selected.revision!==data.revision;
-  const canSubmit=groupGrantCanSubmit({pending,target,selected,data});
+  const canSubmit=groupGrantCanSubmit({pending:locked,target,selected,data});
   useEffect(()=>{
     const timer=setTimeout(()=>search(text),250);
     return()=>clearTimeout(timer);
@@ -55,19 +57,23 @@ export function GroupPermissionPicker({group,scope,scopeName,account,activeRole,
       await submit(change,selected.revision);
       close();
     }
-    catch(e){if(e.status===409){reset();setError('授权数据已更新，请重新选择角色。');}else setError(errorText(e));}
+    catch(e){
+      if(e.uncertain){setUncertain(true);setError(errorText(e));}
+      else if(e.status===409){reset();setError('授权数据已更新，请重新选择角色。');}
+      else setError(errorText(e));
+    }
     finally{setPending(false);}
   }
   return <Drawer role="dialog" aria-label="授予角色" aria-modal="true" title="添加权限" visible
     className="iam-group-member-drawer" placement="right" width="min(920px, 100vw)" maskClosable={false}
-    closable={!pending} escToExit={!pending} focusLock autoFocus onCancel={()=>{if(!pending)close();}}
-    footer={<><Button disabled={pending} onClick={close}>取消</Button>
+    closable={!pending} escToExit={!pending} focusLock autoFocus onCancel={()=>{if(!pending)close(uncertain);}}
+    footer={<><Button disabled={pending} onClick={()=>close(uncertain)}>{uncertain?'关闭并核对授权':'取消'}</Button>
       <Button type="primary" loading={pending} disabled={!canSubmit} onClick={save}>确认授权</Button></>}>
     <div className="iam-group-picker-heading"><div><strong>授权给用户组</strong><p>{group.name} · {scopeName}</p></div>
-      <Button type="outline" disabled={pending} icon={<IconRefresh/>} aria-label="刷新可授予角色" onClick={reset}/></div>
+      <Button type="outline" disabled={locked} icon={<IconRefresh/>} aria-label="刷新可授予角色" onClick={reset}/></div>
     {accountGroup&&<div className="scope-actions">
       <label htmlFor="group-permission-scope">生效范围</label>
-      <Select data-testid="group-permission-scope" id="group-permission-scope" aria-label="生效范围" value={mode??undefined} placeholder="选择账号或项目范围" disabled={pending}
+      <Select data-testid="group-permission-scope" id="group-permission-scope" aria-label="生效范围" value={mode??undefined} placeholder="选择账号或项目范围" disabled={locked}
         style={{width:224}} options={[{value:'account',label:'账号：'+(account.name??account.id)},
           {value:'projects',label:'指定项目（可多选）'}]}
         onChange={value=>{setMode(value);setProjects([]);reset();}}/>
@@ -79,30 +85,30 @@ export function GroupPermissionPicker({group,scope,scopeName,account,activeRole,
         selected={projects} pick={items=>{
           if(items.length>50){setError('一次最多选择 50 个项目，可分批授权。');return;}
           setProjects(items);reset();
-        }} multiple format={item=>item.name+(item.slug?' · '+item.slug:'')} disabled={pending} placeholder="搜索并选择项目"/>
+        }} multiple format={item=>item.name+(item.slug?' · '+item.slug:'')} disabled={locked} placeholder="搜索并选择项目"/>
       </div>
     </div>}
     <p className="scope-ownership-hint">{groupGrantHint(accountGroup,mode)}</p>
-    {(error||current?.error||changed)&&<Alert type="error" content={error||current?.error||'数据已更新，请刷新后重新选择。'}/>}
+    {(error||current?.error||changed)&&<Alert type={uncertain?"warning":"error"} content={error||current?.error||'数据已更新，请刷新后重新选择。'}/>}
     {target&&<div className="iam-group-picker-grid">
       <section className="iam-group-picker-candidates" aria-label="可授予角色">
         <Input prefix={<IconSearch/>} allowClear aria-label="搜索可授予角色" placeholder="搜索角色名称或 ID"
-          value={text} onChange={setText} onPressEnter={()=>search(text)} disabled={pending}/>
+          value={text} onChange={setText} onPressEnter={()=>search(text)} disabled={locked}/>
         <Table size="small" tableLayoutFixed pagination={false} rowKey="id" border={false} data={data?.items??[]} loading={!current}
           noDataElement={current?.error?'无法加载角色选项，请刷新重试。':data?(query?'没有匹配的可授予角色，请换个关键词。':'没有可授予的角色。'):undefined}
           rowSelection={{type:'radio',selectedRowKeys:selected?[selected.id]:[],
-            checkboxProps:()=>({disabled:pending||Boolean(changed)}),
+            checkboxProps:()=>({disabled:locked||Boolean(changed)}),
             onChange:keys=>{const row=data?.items.find(r=>r.id===keys[0]);if(row)setSelected({...row,revision:data.revision});}}}
           columns={[{title:'角色名称',dataIndex:'name',render:v=><IamListText value={v}/>},
             {title:'角色归属',dataIndex:'owner_kind',render:(_,r)=><IamListText value={roleOwnerLabel(r.owner_kind,r.owner_name)||'—'}/>},
             {title:'角色 ID',dataIndex:'id',render:v=><IamListText value={v}/>}]} />
         <IamListPager label="可授予角色分页" number={trail.length} hasPage={Boolean(data)} count={data?.items.length}
-          hasNext={Boolean(data?.next_cursor)&&!pending} limit={limit} onLimit={v=>{setLimit(v);setTrail([null]);}}
-          onPrevious={()=>{if(!pending)setTrail(t=>t.slice(0,-1));}} onNext={()=>setTrail(t=>[...t,data.next_cursor])}/>
+          hasNext={Boolean(data?.next_cursor)&&!locked} limit={limit} onLimit={v=>{if(!locked){setLimit(v);setTrail([null]);}}}
+          onPrevious={()=>{if(!locked)setTrail(t=>t.slice(0,-1));}} onNext={()=>setTrail(t=>[...t,data.next_cursor])}/>
       </section>
       <aside className="iam-group-picker-selected" aria-label="已选角色"><div><strong aria-live="polite">已选 {selected?1:0} 项</strong></div>
         {selected&&<div><IamListText value={selected.name}/><Button type="text" size="small" icon={<IconClose/>}
-          aria-label="清除已选角色" disabled={pending} onClick={()=>setSelected(null)}/></div>}</aside>
+          aria-label="清除已选角色" disabled={locked} onClick={()=>setSelected(null)}/></div>}</aside>
     </div>}
   </Drawer>;
 }

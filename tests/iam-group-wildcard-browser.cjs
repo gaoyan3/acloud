@@ -154,8 +154,43 @@ const {chromium}=require(process.env.PLAYWRIGHT_MODULE||'playwright-core');
     assert.equal(await drawer.getByRole('button',{name:'确认授权',exact:true}).isDisabled(),true);
     await rowBy('Shared group project role').locator('label').click();
     const target={kind:'projects',ids:[peerProject,peerOther].sort()};
-    assert.deepEqual(await save(),{kind:'grant_targets',account:peer,target,subject_kind:'group',subject:peerGroup,role:peerReusable});
+    // Drop the browser's response only after the real, atomic grant commits.
+    const changeEndpoint='**/api/scoped/changes';
+    let attempts=0, committedRevision;
+    await page.route(changeEndpoint,async route=>{
+      attempts++;
+      assert.deepEqual(route.request().postDataJSON().change,
+        {kind:'grant_targets',account:peer,target,subject_kind:'group',subject:peerGroup,role:peerReusable});
+      const result=await route.fetch({maxRetries:0});
+      assert.equal(result.status(),201,await result.text());
+      committedRevision=(await result.json()).revision;
+      await route.abort('connectionreset');
+    });
+    const confirm=drawer.getByRole('button',{name:'确认授权',exact:true});
+    await confirm.click();
+    await drawer.getByText(/提交结果未知/).waitFor();
+    assert.equal(await confirm.isDisabled(),true,'a lost reply must not allow the batch to be resubmitted');
+    await drawer.getByRole('button',{name:'关闭并核对授权',exact:true}).waitFor();
+    const reloaded=expectResponse(r=>new URL(r.url()).pathname==='/api/scoped/grants-page'
+      &&r.request().postDataJSON()?.group===peerGroup);
+    await page.keyboard.press('Escape');
+    await drawer.waitFor({state:'hidden'});
+    const list=await reloaded;
+    assert.equal(list.status(),200,await list.text());
+    const bindings=(await list.json()).items.filter(item=>item.role===peerReusable&&item.subject===peerGroup);
+    assert.deepEqual(bindings.map(item=>item.scope).sort(),target.ids);
+    assert.equal(attempts,1,'verification only reads');
+    assert.ok(Number.isSafeInteger(committedRevision));
+    await page.unroute(changeEndpoint);
+    for(const scope of target.ids){
+      const audit=await post('/scoped/grant-audit-page',{scope,limit:10,filter:{field:'role',value:peerReusable}});
+      assert.equal(audit.status(),200,await audit.text());
+      const rows=(await audit.json()).items;
+      assert.deepEqual(rows.map(row=>[row.revision,row.operation,row.scope,row.subject]),
+        [[committedRevision,'grant',scope,peerGroup]]);
+    }
     assert.equal(page.url(),location);
+    console.log('Lost multi-project grant reply: one commit, exact bindings and audit in both projects, Escape only refreshes.');
 
     const read=(target)=>post('/scoped/grant-options-page',{account:peer,target,group:peerGroup,kind:'role',for_group:true,limit:100});
     const duplicateMulti=await read(target);

@@ -244,7 +244,7 @@ function SubjectRoleEditor({kind,id,userHint,scope,scopeName,account,scopes,acti
       accountScope={scope===account.id} accountName={account.name} activeRole={activeRole}
       refresh={refresh+verification} compact onRevoke={(r,revision)=>submit(revokeChange(r,kind,id),revision)}/>
     {open&&(kind==='user'?<UserGrantDialog user={{id,name:subjectName??userHint?.name}} {...{account,scope,scopes,activeRole,submit}} close={(_message,verify)=>{setOpen(false);if(verify)setVerification(n=>n+1);}}/>
-      :<GroupPermissionPicker group={{id,name:subjectName??id,owner:scope}} {...{scope,scopeName,account,activeRole,submit}} close={()=>setOpen(false)}/>)}
+      :<GroupPermissionPicker group={{id,name:subjectName??id,owner:scope}} {...{scope,scopeName,account,activeRole,submit}} close={verify=>{setOpen(false);if(verify)setVerification(n=>n+1);}}/>)}
   </Card>;
 }
 
@@ -734,7 +734,7 @@ export function ScopedConsole({session,logout}) {
         submit={submit} close={()=>setQuickGroup(null)}/>:
       <GroupPermissionPicker group={quickGroup.group} scope={quickGroup.scope}
         scopeName={ownerText(byScope.get(quickGroup.scope),byScope)||quickGroup.scope}
-        account={account} activeRole={activeRole} submit={submit} close={()=>setQuickGroup(null)}/>)}
+        account={account} activeRole={activeRole} submit={submit} close={verify=>{setQuickGroup(null);if(verify)setRefresh(n=>n+1);}}/>)}
     {entryReady&&quickRole?.context===deletionContext()&&<RoleQuickAction {...quickRole} activeRole={activeRole}
       submit={quickRole.kind==='delete'?submitDelete:submit} close={()=>setQuickRole(null)} deleted={()=>{
         if(quickRole.context===deletionContext()&&quickRole.backHref){
