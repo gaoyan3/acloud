@@ -82,8 +82,8 @@ impl<'a> View<'a> {
         let scope=q.scope.as_str();
         if !graph.scopes.contains_key(scope)||!graph.access(viewer,scope){return Err(forbidden());}
         let actor=graph.user_id(&q.user).ok_or_else(forbidden)?;
-        if q.all_projects&&(graph.scopes[scope].kind!="account"||q.collection!=Collection::Roles){
-            return Err(bad("全部项目筛选仅适用于账号角色列表"));
+        if q.all_projects&&(graph.scopes[scope].kind!="account"||!matches!(q.collection,Collection::Roles|Collection::Groups)){
+            return Err(bad("全部项目筛选仅适用于账号角色或用户组列表"));
         }
         let active=q.active_role.as_ref();
         if let Some(selected)=active{graph.selected_at(viewer,selected,scope)?;}
@@ -100,13 +100,21 @@ impl<'a> View<'a> {
         let user=graph.users.get(actor).ok_or_else(not_found)?;
         let mut projects=BTreeSet::new();
         if q.all_projects{
-            let groups=graph.user_groups.get(actor).into_iter().flatten().map(|id|("group",id.as_str()));
-            let targets:BTreeSet<_>=std::iter::once(("user",actor)).chain(groups)
-                .flat_map(|(kind,id)|graph.grants.get(&(kind.to_owned(),id.to_owned())).into_iter().flatten())
-                .map(|(_,bound)|bound.as_str())
-                .filter(|&bound|graph.scopes.get(bound).is_some_and(|p|p.kind=="project"&&p.parent==scope)
-                    &&q.grant_scope.as_deref().is_none_or(|s|s==bound)
-                    &&graph.access(viewer,bound)&&graph.member_scope_for_inspection(viewer,actor,bound)).collect();
+            let membership=graph.user_groups.get(actor);
+            let target_allowed=|bound:&str|graph.scopes.get(bound).is_some_and(|p|p.kind=="project"&&p.parent==scope)
+                &&q.grant_scope.as_deref().is_none_or(|s|s==bound)
+                &&graph.access(viewer,bound)&&graph.member_scope_for_inspection(viewer,actor,bound);
+            // Check only the target user's actual group owners, not every project.
+            // A project group without any attached role still counts as membership.
+            let targets:BTreeSet<&str>=if q.collection==Collection::Groups{
+                membership.into_iter().flatten().filter_map(|id|graph.groups.get(id))
+                    .map(|group|group.owner.as_str()).filter(|bound|target_allowed(bound)).collect()
+            }else{
+                let groups=membership.into_iter().flatten().map(|id|("group",id.as_str()));
+                std::iter::once(("user",actor)).chain(groups)
+                    .flat_map(|(kind,id)|graph.grants.get(&(kind.to_owned(),id.to_owned())).into_iter().flatten())
+                    .map(|(_,bound)|bound.as_str()).filter(|bound|target_allowed(bound)).collect()
+            };
             let targets:Vec<_>=targets.into_iter().collect();
             for batch in targets.chunks(16){
                 let checks:Vec<_>=batch.iter().flat_map(|&target|{
@@ -362,16 +370,22 @@ impl<'a> View<'a> {
         if let Some(groups)=self.graph.user_groups.get(self.actor){
             let bound=after.as_deref().map(Excluded).unwrap_or(Unbounded);
             let candidates=groups.range::<str,_>((bound,Unbounded)).filter_map(|id|{
-                let group=self.group_structural(id)?;
-                contains(&tokens,&[&group.name,&group.id,&group.owner]).then(||
-                    Ok(((id,group),read_batch::Check::entry(self.graph,&self.request.scope,IamKind::Group,group))))
+                let group=self.graph.groups.get(id)?;
+                let child=self.projects.contains(group.owner.as_str());
+                if !child&&self.group_structural(id).is_none(){return None;}
+                let checked_scope=if child{group.owner.as_str()}else{self.request.scope.as_str()};
+                let owner_name=if child{self.graph.scopes[&group.owner].name.as_str()}else{""};
+                contains(&tokens,&[&group.name,&group.id,&group.owner,owner_name]).then(||
+                    Ok(((id,group,child),read_batch::Check::entry(self.graph,checked_scope,IamKind::Group,group))))
             });
             for row in read_batch::rows(self.graph,self.viewer,self.request.active_role.as_ref(),limit,candidates){
-                let (id,group)=row?;
+                let (id,group,child)=row?;
                 if items.len()==limit{next=last.take().map(Position::Group);break;}
-                let owner_name=self.graph.members.get(self.actor).is_some_and(|m|m.contains_key(&group.owner))
-                    .then(||self.graph.scopes[&group.owner].name.as_str()).unwrap_or(&group.owner);
-                items.push(json!({"id":id,"name":group.name,"owner":group.owner,"owner_name":owner_name}));
+                let owner=&self.graph.scopes[&group.owner];
+                let owner_name=if child||self.graph.members.get(self.actor).is_some_and(|m|m.contains_key(&group.owner)){
+                    &owner.name
+                }else{&group.owner};
+                items.push(json!({"id":id,"name":group.name,"owner":group.owner,"owner_name":owner_name,"owner_kind":owner.kind}));
                 last=Some(id.clone());
             }
         }

@@ -65,6 +65,65 @@ const scope='a/default';
     await row(groupName).waitFor();
     assert.deepEqual(writes.at(-1).change,{kind:'group_members',group,users:[user]});
 
+    // The full suite shares its database with earlier browser fixtures.
+    const accountMemberships=(await relations('groups')).map(x=>x.id);
+    assert.ok(accountMemberships.includes(group));
+
+    // A project group without any role bindings still belongs in the user's
+    // account-wide membership list. The scoped detail link keeps the header.
+    const childGroupName='Relation project membership';
+    const {id:childGroup}=await change({kind:'group',scope:project,code:'relation-project-members',name:childGroupName});
+    await change({kind:'group_members',group:childGroup,users:[user]});
+    const {id:sibling}=await change({kind:'project',account:scope,code:'relation-sibling',name:'Relation sibling project'});
+    const siblingGroupName='Relation sibling membership';
+    const {id:siblingGroup}=await change({kind:'group',scope:sibling,code:'relation-sibling-members',name:siblingGroupName});
+    await change({kind:'group_members',group:siblingGroup,users:[user]});
+    await press(panel(),'刷新所属用户组');
+    const projectMembership=row(childGroupName);
+    await projectMembership.getByText('项目：Relation smoke project',{exact:true}).waitFor();
+    await row(siblingGroupName).getByText('项目：Relation sibling project',{exact:true}).waitFor();
+    await row(groupName).getByText('账号：default',{exact:true}).waitFor();
+    const groupHref=new URL(await projectMembership.getByRole('link',{name:childGroupName,exact:true}).getAttribute('href'),origin);
+    assert.equal(groupHref.searchParams.get('project'),'');
+    assert.equal(groupHref.searchParams.get('resource_view'),project);
+    let cursor=null;const memberships=[];
+    do{
+      const result=await post('/scoped/user-permissions-page',{scope,user,collection:'groups',all_projects:true,limit:1,cursor});
+      assert.equal(result.status(),200,await result.text());
+      const slice=await result.json();
+      assert.ok(slice.items.length<=1);
+      memberships.push(...slice.items.map(x=>x.id));cursor=slice.next_cursor;
+      assert.ok(memberships.length<20);
+    }while(cursor);
+    assert.deepEqual(new Set(memberships),new Set([...accountMemberships,childGroup,siblingGroup]));
+    assert.equal(memberships.length,new Set(memberships).size);
+    for(const [scopeHere,expected] of [[project,childGroup],[sibling,siblingGroup]]){
+      const result=await post('/scoped/user-permissions-page',{scope:scopeHere,user,collection:'groups',limit:30});
+      assert.equal(result.status(),200,await result.text());
+      assert.deepEqual(new Set((await result.json()).items.map(x=>x.id)),new Set([...accountMemberships,expected]));
+    }
+    const accountOnly=await relations('groups');
+    assert.ok(!accountOnly.some(x=>x.id===childGroup));
+    const found=await post('/scoped/user-permissions-page',{scope,user,collection:'groups',all_projects:true,query:'Relation smoke project',limit:30});
+    assert.equal(found.status(),200,await found.text());
+    assert.deepEqual((await found.json()).items.map(x=>x.id),[childGroup]);
+    await projectMembership.getByRole('link',{name:childGroupName,exact:true}).click();
+    await page.getByRole('heading',{name:'用户组详情',exact:true}).waitFor();
+    await page.getByRole('link',{name:'返回用户权限'}).click();
+    await projectMembership.waitFor();
+    const {id:denyProject}=await change({kind:'policy',scope,name:'Relation hide project metadata',
+      document_json:JSON.stringify({Version:'2012-10-17',Statement:[
+        {Effect:'Allow',Action:'*',Resource:'*'},
+        {Effect:'Deny',Action:'iam:GetProject',Resource:'*'}
+      ]})});
+    const {id:limited}=await change({kind:'role',scope,name:'Relation without project visibility',policies:[denyProject]});
+    await change({kind:'grant',scope,role:limited,subject:user,subject_kind:'user'});
+    const narrowed=await post('/scoped/user-permissions-page',{scope,user,collection:'groups',all_projects:true,
+      active_role:{account:scope,role:limited},limit:30});
+    assert.equal(narrowed.status(),200,await narrowed.text());
+    assert.deepEqual(new Set((await narrowed.json()).items.map(x=>x.id)),new Set(accountMemberships));
+    await change({kind:'revoke',scope,role:limited,subject:user,subject_kind:'user'});
+
     // Reopening and choosing the same group cannot create a duplicate.
     await press(panel(),'添加到用户组');
     await picker.click();

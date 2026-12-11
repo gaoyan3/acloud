@@ -632,8 +632,8 @@ export function ScopedConsole({session,logout}) {
               {action('add_member','添加用户')}</>}
             onView={viewUser} onManage={u=>navigate(operationHref(scope,'members','manage_roles',u.id,role),userHistory(u))} onMutate={submit}/>}
         </>
-        :groupDetail?<GroupMembersPage key={JSON.stringify([contextKey,operation.id])}
-          scope={scope} group={operation.id} activeRole={activeRole}
+        :groupDetail?(!validGroupScope?<Alert type="warning" content="请选择当前账号下的用户组。"/>:<GroupMembersPage key={JSON.stringify([contextKey,editingGroupScope,operation.id])}
+          scope={editingGroupScope} group={operation.id} activeRole={activeRole}
           scopeName={ownerText(selected,byScope)} backLabel={traceBack?'返回用户权限':projectBack?'返回项目详情':'返回用户组列表'}
           backHref={groupDetailBack} follow={follow} refresh={refresh}
           onEdit={editGroup}
@@ -645,7 +645,7 @@ export function ScopedConsole({session,logout}) {
           onAddMember={g=>setQuickGroup({type:'member',group:g,scope:g.owner??scope,context:deletionContext()})}
           onRemoveMembers={(users,revision,after)=>openDelete('members',{users},revision,{group:operation.id,after})}
           onRemoveMember={(entry,revision,after)=>openDelete('member',entry,revision,{group:operation.id,after})}
-          roleHref={row=>roleDetailHref(row.role,null,{from_group:operation.id,from_group_account:detailQuery.get('from_account'),from_group_project:projectBack?'1':null})}/>
+          roleHref={row=>roleDetailHref(row.role,validGroupScope&&editingGroupScope!==scope?editingGroupScope:null,{from_group:operation.id,from_group_account:detailQuery.get('from_account'),from_group_project:projectBack?'1':null})}/>)
         :groupDirectory&&scope?<><IamListHeading title={title} description="用户添加到用户组后，将继承该用户组在相应范围内通过角色授予的权限。可将权限相同的用户归入同一组，统一管理。"/>
           {error&&<p className="scope-error" role="alert">{error}</p>}
           <GroupDirectory key={JSON.stringify([contextKey,refresh])} scope={scope} allProjects={selected?.kind==='account'}

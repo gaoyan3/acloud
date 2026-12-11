@@ -35,7 +35,7 @@ export function permissionTraceHref({scope,user,role,tab,id,filters,view,resourc
   const kind=tab==='groups'?'members':'detail';
   const target=new URL(operationHref(scope,tab,kind,id,role,url),url);
   target.searchParams.set('from_user',user);
-  if(resourceView&&tab==='roles')target.searchParams.set('resource_view',resourceView);
+  if(resourceView&&['roles','groups'].includes(tab))target.searchParams.set('resource_view',resourceView);
   return withPermissionView(withFilters(target.href,url,filters),url,view??readPermissionView(url));
 }
 export function permissionTraceBack(scope,role,tab,operation,url=new URL(location.href)){

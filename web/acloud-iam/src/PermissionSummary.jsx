@@ -156,7 +156,7 @@ export function PermissionSummary({user,scope,scopeName,scopeKind,role,account,b
   const roles=useDetailPage({...base,collection:'roles',...(allProjects?{all_projects:true}:{}),query:grantQuery,limit:roleLimit,
       ...(filters.source?{source:filters.source}:{}),...(filters.grant_scope?{grant_scope:filters.grant_scope}:{})},
     Boolean(scope&&!groupsTab));
-  const groups=useDetailPage({...base,collection:'groups',query:groupQuery,limit:groupLimit},Boolean(scope&&groupsTab));
+  const groups=useDetailPage({...base,collection:'groups',...(allProjects?{all_projects:true}:{}),query:groupQuery,limit:groupLimit},Boolean(scope&&groupsTab));
   const page=groupsTab?groups:roles;
   useEffect(()=>{
     if(page.data?.user)setIdentity({context,user:page.data.user});
@@ -249,15 +249,15 @@ export function PermissionSummary({user,scope,scopeName,scopeKind,role,account,b
         <Tabs.TabPane key="groups" title="用户组">
           <div className="iam-user-detail-tab iam-user-detail-list">
             <h2>所属用户组</h2>
-            <p>查看用户在当前范围内可见的用户组。点击组名可打开详情。</p>
+            <p>{allProjects?'显示该账号及你有权查看的项目中的用户组。':'显示当前范围内可见的用户组。'}点击组名可打开详情。</p>
             <IamListToolbar className="iam-group-toolbar" refresh={groups.reload} refreshLabel="刷新所属用户组"
               actions={manageHere&&<Button type="primary" disabled={!groups.data?.user?.id} onClick={()=>setGroupOpen(true)}>添加到用户组</Button>}>
               <Input className="iam-group-search" prefix={<IconSearch/>} value={groupDraft} allowClear onChange={setGroupDraft} placeholder="搜索用户组或范围" aria-label="搜索所属用户组" maxLength={128}/>
             </IamListToolbar>
             {groups.error?<ErrorBox request={groups}/>:<>
               <DetailTable columns={[
-                {title:'用户组',render:(_,g)=>trace('groups',g.id,g.name)},
-                {title:'归属范围',render:(_,g)=><IamListText value={g.owner_name||g.owner}/>},
+                {title:'用户组',render:(_,g)=>trace('groups',g.id,g.name,allProjects&&g.owner_kind==='project'?g.owner:null)},
+                {title:'归属范围',render:(_,g)=><IamListText value={scopeLabel(g.owner_kind,g.owner_name||g.owner)}/>},
                 ...(manageHere?[{title:'操作',width:120,render:(_,g)=>g.owner===scope?
                   <Button type="text" status="danger" size="mini" aria-label={'移出用户组 '+g.name}
                     onClick={()=>setRemoval({kind:'group',name:g.name,revision:groups.data.revision,

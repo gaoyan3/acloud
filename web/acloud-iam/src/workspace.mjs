@@ -30,7 +30,7 @@ export function readWorkspace(url = new URL(location.href)) {
   const target=url.searchParams.get('id');
   const operation=actionTab&&Object.hasOwn(actions[actionTab],kind)&&(!actions[actionTab][kind]||target)
     ? {kind,id:actions[actionTab][kind]?target:null,
-      ...(['detail','manage_policies','manage_roles','edit_group','edit_policy','edit_role'].includes(kind)&&url.searchParams.get('resource_view')?{view:url.searchParams.get('resource_view')}: {})} : null;
+      ...(['detail','members','manage_policies','manage_roles','edit_group','edit_policy','edit_role'].includes(kind)&&url.searchParams.get('resource_view')?{view:url.searchParams.get('resource_view')}: {})} : null;
   return { tab: permissionUser ? 'members' : (projectMode||projectDetail?'projects':actionTab) || tabs.get(slug) || 'members',
     ...(operation ? {operation} : {}),
     ...(projectMode ? {projectMode} : {}),
