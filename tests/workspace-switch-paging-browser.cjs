@@ -3,6 +3,7 @@ const assert=require('node:assert/strict');
 const {chromium}=require(process.env.PLAYWRIGHT_MODULE||'playwright-core');
 const path=require('node:path');
 const home=new URL(process.env.ACLOUD_IAM_TEST);
+const loginName=process.env.ACLOUD_TEST_ACCESS_BOOTSTRAP==='1'?'admin':'gaoyan';
 const host=product=>{const u=new URL(home);u.hostname=product+'.acloud.example.test';return u;};
 const account='a/switch-fixture', projects='/api/scoped/projects-page', roles='/api/scoped/workspace-roles-page';
 const projectId=n=>account+'/project-'+String(n).padStart(2,'0');
@@ -31,14 +32,14 @@ const showName=n=>'分页项目 '+String(n).padStart(2,'0');
       return result.data;
     }
     await admin.goto(home.href);
-    await admin.getByTestId('login-username').fill('gaoyan');
+    await admin.getByTestId('login-username').fill(loginName);
     await admin.getByLabel('密码',{exact:true}).fill(process.env.ACLOUD_CONSOLE_BROWSER_PASSWORD);
     await admin.getByTestId('login-submit').click();
     await admin.getByTestId('home-iam').waitFor();
     let rev=(await request(admin,'/api/session')).revision;
     await admin.goto(host('account').href);
     rev=(await request(admin,'/api/account/changes',{expected_revision:rev,change:{
-      kind:'account',code:'switch-fixture',name:'切换分页账号',owner_user:'gaoyan',
+      kind:'account',code:'switch-fixture',name:'切换分页账号',owner_user:loginName,
     }},201,true)).revision;
     await admin.goto(host('iam').href);
     async function edit(change){
@@ -52,10 +53,10 @@ const showName=n=>'分页项目 '+String(n).padStart(2,'0');
     const shared=await edit({kind:'policy',scope:account,name:'切换目录只读',document_json});
     for(let i=0;i<12;i++){
       const role=await edit({kind:'role',scope:account,name:'分页角色 '+String(i).padStart(2,'0'),policies:[shared]});
-      await edit({kind:'grant',scope:account,subject_kind:'user',subject:'gaoyan',role});
+      await edit({kind:'grant',scope:account,subject_kind:'user',subject:loginName,role});
     }
     const projectOnly=await edit({kind:'role',scope:projectId(11),name:'单项目角色'});
-    await edit({kind:'grant',scope:projectId(11),subject_kind:'user',subject:'gaoyan',role:projectOnly});
+    await edit({kind:'grant',scope:projectId(11),subject_kind:'user',subject:loginName,role:projectOnly});
     const pq={account,query:'分页项目',limit:10};
     const pp=await request(admin,projects,pq);
     assert.equal(pp.items.length,10);
@@ -106,14 +107,20 @@ const showName=n=>'分页项目 '+String(n).padStart(2,'0');
       await page.getByRole('option',{name:showName(0),exact:true}).waitFor();
       assert.equal(await page.getByRole('option',{name:showName(12),exact:true}).count(),0);
       const list=await nextOnScroll(projects,'分页项目');
-      await page.getByText('已显示全部 13 项',{exact:true}).waitFor();
+      await list.hover();await page.mouse.wheel(0,900);
+      await page.getByRole('option',{name:showName(12),exact:true}).waitFor();
+      assert.equal(await page.getByText(/^已显示全部 /).count(),0);
       await list.hover();await page.mouse.wheel(0,-900);
       await page.getByRole('option',{name:showName(0),exact:true}).waitFor();
       const rendered=await list.getByRole('option').count();
       assert(rendered<14,'already loaded options should still be virtualized');
-      await search.fill(product==='iam'?lastProject.public_id:showName(12));
-      await page.getByText('已显示全部 1 项',{exact:true}).waitFor();
+      const term=product==='iam'?lastProject.public_id:showName(12);
+      const exact=page.waitForResponse(r=>new URL(r.url()).pathname===projects&&
+        r.request().postDataJSON()?.query===term&&r.ok());
+      await search.fill(term);
+      await exact;
       await page.getByRole('option',{name:showName(12),exact:true}).waitFor();
+      assert.equal(await page.getByText(/^已显示全部 /).count(),0);
       if(product==='iam'){
         await page.screenshot({path:path.join(process.env.ACLOUD_CONSOLE_OUT,'iam-project-switch-search.png'),animations:'disabled'});
       }
@@ -134,9 +141,11 @@ const showName=n=>'分页项目 '+String(n).padStart(2,'0');
       assert.equal(await page.getByRole('navigation',{name:'角色分页'}).count(),0);
       await page.getByRole('option',{name:first.items[0].name,exact:true}).waitFor();
       const list=await nextOnScroll(roles,'分页角色');
-      await page.getByText('已显示全部 12 项',{exact:true}).waitFor();
       await list.hover();await page.mouse.wheel(0,900);
-      await page.getByRole('option',{name:deep.name,exact:true}).click();
+      const option=page.getByRole('option',{name:deep.name,exact:true});
+      await option.waitFor();
+      assert.equal(await page.getByText(/^已显示全部 /).count(),0);
+      await option.click();
       await page.waitForURL(url=>url.searchParams.get('role')===deep.id);
       await page.getByTestId('active-role').getByText(deep.name,{exact:true}).waitFor();
     }
@@ -145,7 +154,7 @@ const showName=n=>'分页项目 '+String(n).padStart(2,'0');
     await verifyRoleMenu('iam');
     await verifyRoleMenu('kubernetes');
 
-    await edit({kind:'revoke',scope:account,subject_kind:'user',subject:'gaoyan',role:deep.id});
+    await edit({kind:'revoke',scope:account,subject_kind:'user',subject:loginName,role:deep.id});
     const after=await request(admin,roles,{...q,selected_role:deep.id});
     assert.equal(after.selected_role,null);
     assert.equal(after.items.some(r=>r.id===deep.id),false);

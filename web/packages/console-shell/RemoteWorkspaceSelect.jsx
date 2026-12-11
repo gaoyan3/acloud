@@ -74,7 +74,8 @@ export function RemoteWorkspaceSelect({kind,account,scope,value,displayName,onCh
     </ArcoSelect.Option>;
   });
   const showProjectSearch=kind==='project'&&visible;
-  const loadingText='正在加载'+config.label+'…';
+  const menuStatus=pending?'正在加载'+config.label+'…':state?.error||
+    (!rows.length?'没有匹配的'+config.label:state?.next?'继续滚动加载':null);
   return <Select aria-label={config.aria} data-testid={config.testId} triggerProps={{zIndex:30}} value={value||''}
     getPopupContainer={container} onChange={id=>onChange(id,rows.find(row=>row.id===id))} onVisibleChange={open}
     dropdownMenuStyle={showGrantScopes?{minWidth:'min(340px, 80vw)'}:undefined}
@@ -84,11 +85,10 @@ export function RemoteWorkspaceSelect({kind,account,scope,value,displayName,onCh
     renderFormat={(option,id)=>showProjectSearch?config.placeholder:id===''?(config.triggerDefaultLabel??config.defaultLabel):
       (checked||showGrantScopes?selected:option?.children??selected)}
     dropdownRender={menu=><>{menu}
-      <div onMouseDown={e=>e.preventDefault()}>
-        <p className="ac-caption" role="status">{pending?loadingText:state?.error||
-          (rows.length?(state?.next?'继续滚动加载':'已显示全部 '+rows.length+' 项'):'没有匹配的'+config.label)}</p>
+      {menuStatus&&<div onMouseDown={e=>e.preventDefault()}>
+        <p className="ac-caption" role="status">{menuStatus}</p>
         {!pending&&state?.error&&<button type="button" onClick={()=>setRetry(x=>x+1)}>重试</button>}
-      </div>
+      </div>}
     </>}>
     <ArcoSelect.Option value="">{config.defaultLabel}</ArcoSelect.Option>
     {options}
