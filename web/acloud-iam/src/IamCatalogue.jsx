@@ -6,6 +6,7 @@ import {api,errorText} from './api.mjs';
 import {PolicyRules} from './PolicyDetails.jsx';
 import {LinkedPolicyTable} from './LinkedPolicyTable.jsx';
 import {ResourceName} from './ResourceName.jsx';
+import {RolePolicyHistory} from './RolePolicyHistory.jsx';
 import './CatalogueDetail.css';
 
 import {IAM_LIST_PAGE_SIZE,IamListPager,IamListSearch,IamListText,IamTableTextAction,iamResourceColumn,useIamColumnSettings} from './IamList.jsx';
@@ -98,11 +99,18 @@ function CatalogueRelations({workspace,kind,item,relation,refresh,enabled,action
   </section>;
 }
 
-function CatalogueDetailTabs({workspace,kind,item,showOwner,refresh,policyHref,onPolicyClick,initialPage,actions}){
+function CatalogueDetailTabs({workspace,kind,item,showOwner,refresh,policyHref,onPolicyClick,initialPage,actions,historyOpen,onHistoryOpen}){
   const role=kind==='role';
   const main=role?'policies':'document';
-  const [tab,setTab]=useState(main);
-  return <Tabs className="iam-catalogue-detail-tabs" activeTab={tab} onChange={setTab} lazyload>
+  const [localTab,setTab]=useState(main);
+  const historyTab="policy_history";
+  const tab=role&&historyOpen?historyTab:localTab;
+  function changeTab(next){
+    if(next===historyTab){onHistoryOpen?.(true);return;}
+    setTab(next);
+    if(historyOpen)onHistoryOpen?.(false);
+  }
+  return <Tabs className="iam-catalogue-detail-tabs" activeTab={tab} onChange={changeTab} lazyload>
     <Tabs.TabPane key={main} title={role?'关联策略':'策略内容'}>
       {role?<LinkedPolicies workspace={workspace} role={item} showOwner={showOwner} refresh={refresh}
         policyHref={policyHref} onPolicyClick={onPolicyClick} initialPage={initialPage} actions={tab===main?actions:null}/>:
@@ -113,6 +121,10 @@ function CatalogueDetailTabs({workspace,kind,item,showOwner,refresh,policyHref,o
         <CatalogueRelations workspace={workspace} kind={kind} item={item} relation={relation}
           refresh={refresh} enabled={tab===relation} actions={tab===relation?actions:null}/>
       </Tabs.TabPane>)}
+    {role&&onHistoryOpen&&<Tabs.TabPane key={historyTab} title="策略变更记录">
+      {tab===historyTab&&<RolePolicyHistory scope={item.owner} role={item.id}
+        activeRole={workspace.active_role} refresh={refresh}/>}
+    </Tabs.TabPane>}
   </Tabs>;
 }
 
@@ -135,7 +147,7 @@ function DetailScope({item,kind,showOwner,includeIdentity=false}){
   </dl>;
 }
 
-export function PagedPolicyDetail({workspace,kind,id,view,showOwner,refresh,showName=false,policyHref,onPolicyClick,initialPage,onRoleAction,onMetadata,onDelete}){
+export function PagedPolicyDetail({workspace,kind,id,view,showOwner,refresh,showName=false,policyHref,onPolicyClick,initialPage,onRoleAction,onMetadata,onDelete,historyOpen,onHistoryOpen}){
   const {item,revision,error}=useItem(workspace,kind,id,view,refresh);
   const roleActions=kind==='role'&&item&&!item.metadata_protected&&(onMetadata||onRoleAction)?<>
     {onMetadata&&<Button type="outline" onClick={()=>onMetadata(item)}>编辑</Button>}
@@ -163,7 +175,8 @@ export function PagedPolicyDetail({workspace,kind,id,view,showOwner,refresh,show
       </>}
       <CatalogueDetailTabs key={JSON.stringify([workspace,kind,item.id,item.view])} workspace={workspace}
         kind={kind} item={item} showOwner={showOwner} refresh={refresh}
-        policyHref={policyHref} onPolicyClick={onPolicyClick} initialPage={initialPage} actions={roleActions}/>
+        policyHref={policyHref} onPolicyClick={onPolicyClick} initialPage={initialPage} actions={roleActions}
+        historyOpen={historyOpen} onHistoryOpen={onHistoryOpen}/>
     </>}
   </div>;
 }

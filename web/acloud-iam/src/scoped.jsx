@@ -671,7 +671,14 @@ export function ScopedConsole({session,logout}) {
               rolePolicyPage.current={path:detailPath,page};
               follow(event);
             }}
-            initialPage={rolePolicyPage.current?.path===detailPath?rolePolicyPage.current.page:null}/>
+            initialPage={rolePolicyPage.current?.path===detailPath?rolePolicyPage.current.page:null}
+            historyOpen={catalogueKind==='role'&&detailQuery.get('detail_tab')==='policy_history'}
+            onHistoryOpen={open=>{
+              const url=new URL(location.href);
+              if(open)url.searchParams.set('detail_tab','policy_history');
+              else url.searchParams.delete('detail_tab');
+              navigate(url.pathname+url.search+url.hash,{state:history.state});
+            }}/>
         </OperationPage>:<>
           <IamListHeading title={title} description={hint}/>
           {error&&<p className="scope-error" role="alert">{error}</p>}

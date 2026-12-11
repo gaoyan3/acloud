@@ -24,7 +24,8 @@ BROWSER_PACKAGE = ROOT / "tests/iam-browser"
 CASES = ("iam-create-owner-account-browser.cjs", "iam-save-refresh-browser.cjs", "iam-user-detail-table-browser.cjs",
          "iam-entitlements-tabs-browser.cjs", "iam-user-detail-relations-browser.cjs", "iam-wildcard-role-browser.cjs", "iam-group-wildcard-browser.cjs",
          "iam-role-picker-scope-browser.cjs", "iam-check-context-browser.cjs", "iam-grant-audit-filter-browser.cjs",
-         "iam-role-policy-preview-browser.cjs", "iam-group-policy-preview-browser.cjs")
+         "iam-role-policy-preview-browser.cjs", "iam-group-policy-preview-browser.cjs",
+         "iam-role-policy-history-browser.cjs")
 
 
 @contextmanager
