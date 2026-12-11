@@ -3,7 +3,7 @@ import {Alert,Button,Input,Table} from '@arco-design/web-react';
 import {EscapePopconfirm as Popconfirm} from '@acloud/console-shell';
 import {IAM_LIST_PAGE_SIZE,IamListPager,IamListSearch,IamListToolbar,IamListText,IamTableTextAction} from './IamList.jsx';
 import {api,errorText} from './api.mjs';
-import {IconMinus,IconPlus,IconSearch} from '@arco-design/web-react/icon';
+import {IconRight,IconSearch} from '@arco-design/web-react/icon';
 import {roleOwnerLabel} from './GrantScopeForm.jsx';
 import {GroupPermissionPolicies} from './GroupPermissionPolicies.jsx';
 
@@ -90,8 +90,11 @@ export function GrantPage({scope,accountScope,accountName,activeRole,byScope,ref
       rowKey={rowKey} {...(groupPermissions?{
         expandedRowKeys:expanded,
         onExpandedRowsChange:setExpanded,
-        expandProps:{width:50,rowExpandable:()=>true,icon:({expanded,record})=><button type="button" aria-expanded={expanded}
-          aria-label={(expanded?'收起策略 ':'展开策略 ')+record.role_name}>{expanded?<IconMinus/>:<IconPlus/>}</button>},
+        expandProps:{width:116,rowExpandable:()=>true,icon:({expanded,record})=><Button type="text" size="small"
+          className="iam-group-policy-toggle" aria-expanded={expanded}
+          aria-label={(expanded?'收起策略 ':'展开策略 ')+record.role_name}>
+          <IconRight aria-hidden="true"/>{expanded?'收起策略':'关联策略'}
+        </Button>},
         expandedRowRender:r=>expanded.includes(rowKey(r))?<GroupPermissionPolicies row={r} activeRole={activeRole} refresh={refresh}/>:null,
       }:{})} columns={[
         ...(!compact?[{title:'授权主体',dataIndex:'subject_name',render:(_,r)=><IamListText value={(r.kind==='group'?'用户组 ':'用户 ')+r.subject_name}/>}]:[]),

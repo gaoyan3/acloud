@@ -14,12 +14,15 @@
 .iam-group-detail-pager .iam-list-pager{margin-left:auto}
 @media(max-width:680px){.iam-group-detail-basic dl{grid-template-columns:repeat(2,minmax(0,1fr));}}
 .iam-group-policy-preview{min-width:0;padding:8px 12px}
-.iam-group-policy-selector{display:flex;align-items:center;gap:10px;margin-bottom:12px}
-.iam-group-policy-selector>.arco-select{width:min(620px,75%)}
+.iam-group-detail-members .arco-table-expand-icon-cell .iam-group-policy-toggle{width:auto;height:28px;padding:0 6px;gap:4px;background:transparent;color:rgb(var(--primary-6));white-space:nowrap}
+.iam-group-detail-members .arco-table-expand-icon-cell .iam-group-policy-toggle:hover{background:var(--color-fill-2)}
+.iam-group-detail-members .arco-table-expand-icon-cell .iam-group-policy-toggle:focus-visible{outline:2px solid rgb(var(--primary-6));outline-offset:1px}
+.iam-group-policy-toggle[aria-expanded=true] .arco-icon{transform:rotate(90deg)}
+.iam-group-detail-members .iam-group-policy-preview>.iam-list-table.arco-table{margin:0}
+.iam-group-policy-arn{white-space:normal;overflow-wrap:anywhere}
 .iam-group-policy-json{margin-bottom:4px}
 .iam-group-policy-json>.arco-btn{display:block;margin-left:auto}
 
-.iam-group-policy-options .arco-select-option{white-space:normal;overflow-wrap:anywhere}
 .iam-group-policy-resource{margin:0 0 12px;color:var(--color-text-2);overflow-wrap:anywhere}
 .iam-group-detail-resource{grid-column:1/-1;display:grid;grid-template-columns:5.5em minmax(0,1fr);gap:8px;align-items:baseline}
 .iam-group-detail-resource dt{margin:0}
