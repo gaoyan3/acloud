@@ -84,6 +84,7 @@
 .scope-check-context>div{display:flex;gap:6px;min-width:0}
 .scope-check-context dt{color:var(--color-text-2);white-space:nowrap}
 .scope-check-context dd{margin:0;min-width:0;overflow-wrap:anywhere}
+.scope-check-boundary{margin:0;padding:0 17px 12px;color:var(--color-text-2);font-size:12px}
 .scope-check-notes{margin:0;padding:10px 17px;border-top:1px solid var(--sc-soft-line);font-size:12px}
 .scope-check-notes>div{display:flex;gap:4px;margin:4px 0}
 .scope-check-notes dt{flex:none;font-weight:600}

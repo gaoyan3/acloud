@@ -483,6 +483,9 @@ export function ScopedConsole({session,logout}) {
       action:body.action,
       subject:body.user||identity.user.username||identity.user.id,
       role:activeRole?(pickedRole?.name??activeRole.role):'全部角色',
+      narrowed:Boolean(activeRole),
+      browsingAccount:account?.name||account?.id||'未选择',
+      browsingProject:selected?.kind==='project'?(selected.name||selected.id):selected?.kind==='account'?'全部项目':'未选择',
     };
     try{
       const outcome=await api('/scoped/check',{method:'POST',body:JSON.stringify(body),signal:request.signal});
@@ -709,7 +712,13 @@ export function ScopedConsole({session,logout}) {
               <div><dt>操作</dt><dd><code>{result.context.action}</code></dd></div>
               <div><dt>验证用户</dt><dd>{result.context.subject}</dd></div>
               <div><dt>角色</dt><dd>{result.context.role}</dd></div>
+              <div><dt>浏览账号</dt><dd>{result.context.browsingAccount}</dd></div>
+              <div><dt>浏览项目</dt><dd>{result.context.browsingProject}</dd></div>
             </dl>
+            <p className="scope-check-boundary">
+              <span>浏览项目不限制鉴权范围；每条结果按资源的实际归属判定。</span>
+              {result.context.narrowed&&<> <span>所选角色只能缩小权限，不能覆盖拒绝。</span></>}
+            </p>
             <Table titles={['资源','实际归属','结论']} rows={result.checks.map(c=>{
               const verdict=checkDecision(c.decision);
               return [
