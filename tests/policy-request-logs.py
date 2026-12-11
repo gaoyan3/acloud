@@ -49,6 +49,34 @@ class Control(http.server.BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(bundle)))
             self.end_headers()
             self.wfile.write(bundle)
+        elif modes := getattr(self.server, "sync_modes", None):
+            assert self.path == f"/internal/policy/bundle/{revision}?fingerprint={fingerprint}"
+            mode = modes.pop(0)
+            if mode == "before_headers":
+                self.close_connection = True
+                return
+            if mode == "http_error":
+                self.send_response(401)
+                data = private_body.encode()
+            elif mode == "truncated":
+                self.send_response(200)
+                data = b"incomplete"
+            else:
+                self.send_response(200)
+                candidate = json.loads(bundle)
+                if mode == "invalid":
+                    candidate["policies"]["alice"] = private_body
+                elif mode == "regressed":
+                    candidate["revision"] -= 1
+                else:
+                    assert mode == "recovery"
+                    self.server.recovery_pending.set()
+                    assert self.server.recovery_allowed.wait(timeout=8)
+                    candidate["revision"] += 1
+                data = json.dumps(candidate).encode()
+            self.send_header("Content-Length", str(len(data) + (100 if mode == "truncated" else 0)))
+            self.end_headers()
+            self.wfile.write(data)
         else:
             # Avoid a spin and mirror the production server's long poll.
             time.sleep(0.05)
@@ -226,6 +254,52 @@ with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as stack:
     assert "policy_decision" not in quiet_log.read_text() and alternate_fingerprint not in quiet_log.read_text()
     assert_redacted(quiet_log)
 
+    sync_control = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Control)
+    sync_control.sync_modes = ["http_error", "truncated", "invalid", "regressed", "before_headers", "recovery"]
+    sync_control.recovery_pending = threading.Event()
+    sync_control.recovery_allowed = threading.Event()
+    stack.callback(sync_control.server_close)
+    threading.Thread(target=sync_control.serve_forever, daemon=True).start()
+    stack.callback(sync_control.shutdown)
+    sync_edge = address()
+    sync_log = tmp / "scoped-sync.log"
+    start(stack, ["scoped-policy", f"127.0.0.1:{sync_edge}",
+                  f"http://127.0.0.1:{sync_control.server_port}", tmp / "cache-sync.sqlite"],
+          {"ACLOUD_SCOPED_SYNC_TOKEN": sync_token, "ACLOUD_SCOPED_CHECK_TOKEN": check_token,
+           "ACLOUD_POLICY_DECISION_LOG": "0"}, sync_log)
+
+    def active_revision():
+        code, data = call(sync_edge, "/ready")
+        return json.loads(data)["revision"] if code == 200 else None
+
+    until(lambda: active_revision() == revision)
+    assert sync_control.recovery_pending.wait(timeout=8)
+    assert active_revision() == revision
+    assert call(sync_edge, evaluate, json.dumps(checks).encode(), check_token)[0] == 200
+    sync_control.recovery_allowed.set()
+    until(lambda: active_revision() == revision + 1)
+    recovered = json.loads(bundle)
+    recovered["revision"] += 1
+    after = {**checks, "revision": revision + 1,
+             "fingerprint": hashlib.sha256(json.dumps(recovered).encode()).hexdigest()}
+    status, data = call(sync_edge, evaluate, json.dumps(after).encode(), check_token)
+    assert status == 200 and json.loads(data)["decisions"] == ["allow", "explicit_deny", "implicit_deny"]
+
+    sync_failures = [json.loads(line) for line in sync_log.read_text().splitlines() if line.startswith("{")]
+    sync_failures = [event for event in sync_failures if event["event"] == "policy_sync"]
+    assert [(event["phase"], event["reason"], event["http_status"]) for event in sync_failures] == [
+        ("headers", "upstream_http_error", 401),
+        ("body", "io_error", None),
+        ("validate", "invalid_snapshot", None),
+        ("validate", "revision_regressed", None),
+        ("request", "io_error", None),
+    ], sync_failures
+    assert all(event["active_revision"] == revision and event["status"] == "unavailable" for event in sync_failures)
+    assert all(set(event) == {"event", "service", "status", "phase", "reason", "http_status", "active_revision"}
+               for event in sync_failures)
+    assert after["fingerprint"] not in sync_log.read_text() and "/internal/policy/bundle/" not in sync_log.read_text()
+    assert_redacted(sync_log)
+
     legacy = address()
     legacy_log = tmp / "legacy.log"
     start(stack, ["iam-serve", fixtures / "initial.jsonl", f"127.0.0.1:{legacy}"],
@@ -238,4 +312,4 @@ with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as stack:
     assert entry["revision"] == revision and entry["allow"] == 1, entry
     assert_redacted(legacy_log)
 
-print("Scoped and legacy Policy logs: service, identity, role, ARN, verdict, revision and fingerprint mismatch reasons, redaction, summary-only opt-out and health silence passed")
+print("Scoped and legacy Policy logs: service, identity, role, ARN, verdict, revision and fingerprint mismatch reasons, redaction, summary-only opt-out, health silence and sync failure/recovery passed")

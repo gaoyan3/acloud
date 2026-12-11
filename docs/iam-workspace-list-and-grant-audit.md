@@ -47,3 +47,5 @@ IAM 用户目录以当前登录用户和账号或项目为范围，使用 `iam:L
 - 若请求根本未到达 Policy（例如连接失败），Policy 不会有这一行；应转查调用方与网络路径。
 
 这些字段只用于服务日志，不改变 503 响应、重试或鉴权结果。
+
+如果是 **Policy 拉取快照** 失败，查看 `event=policy_sync status=unavailable`。先看 `phase` 再看 `reason`：`request` 的 `connect_failed` / `timeout` 表示上游连接或等待失败；`headers` 的 `upstream_http_error` 带 HTTP 状态码（如 401）；`body` 表示读取失败或包过大；`validate`、`persist` 分别指快照无效或降版本、SQLite 写入失败。日志保留当前已装载的 `active_revision`（未装载时为 null），不记录 URL、指纹、令牌、响应正文或编译错误原文。失败不会替换现有快照；原有重试和请求鉴权不变。

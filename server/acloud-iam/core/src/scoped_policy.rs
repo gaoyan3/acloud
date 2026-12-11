@@ -318,38 +318,78 @@ async fn handler(State(s):State<Arc<Edge>>,req:Request)->Response {
     response
 }
 
+// The worker must not display reqwest errors (which can include a URL
+// fingerprint) or bundle compiler errors (which can contain policy data).
+#[derive(Debug)]
+enum SyncError {
+    InvalidBundleUrl,
+    RequestFailed(&'static str),
+    UpstreamStatus(u16),
+    BodyReadFailed(&'static str),
+    SnapshotTooLarge,
+    InvalidSnapshot,
+    RevisionRegressed,
+    CacheWriteFailed,
+    WorkerFailed,
+}
+
+fn transport_reason(error:&reqwest::Error)->&'static str {
+    if error.is_timeout(){"timeout"}
+    else if error.is_connect(){"connect_failed"}
+    else {"io_error"}
+}
+
+impl SyncError {
+    fn log_fields(&self)->(&'static str,&'static str,Option<u16>) {
+        match self {
+            Self::InvalidBundleUrl=>("request","invalid_bundle_url",None),
+            Self::RequestFailed(reason)=>("request",reason,None),
+            Self::UpstreamStatus(status)=>("headers","upstream_http_error",Some(*status)),
+            Self::BodyReadFailed(reason)=>("body",reason,None),
+            Self::SnapshotTooLarge=>("body","snapshot_too_large",None),
+            Self::InvalidSnapshot=>("validate","invalid_snapshot",None),
+            Self::RevisionRegressed=>("validate","revision_regressed",None),
+            Self::CacheWriteFailed=>("persist","cache_write_failed",None),
+            Self::WorkerFailed=>("install","worker_failed",None),
+        }
+    }
+}
+
 async fn sync(http:&reqwest::Client,upstream:&reqwest::Url,token:&str,edge:&Arc<Edge>,
-              inputs:&mut Option<Arc<Bundle>>)->Result<(),String>{
+              inputs:&mut Option<Arc<Bundle>>)->Result<(),SyncError>{
     let prior=edge.active.load_full();
     let rev=prior.as_ref().map_or(0,|g|g.revision);
-    let mut url=upstream.join(&format!("/internal/policy/bundle/{rev}")).map_err(|e|e.to_string())?;
+    let mut url=upstream.join(&format!("/internal/policy/bundle/{rev}")).map_err(|_|SyncError::InvalidBundleUrl)?;
     if let Some(v)=&prior{url.query_pairs_mut().append_pair("fingerprint",&v.fingerprint);}
-    let mut r=http.get(url).bearer_auth(token).send().await.map_err(|e|e.to_string())?;
+    let mut r=http.get(url).bearer_auth(token).send().await.map_err(|e|SyncError::RequestFailed(transport_reason(&e)))?;
     if r.status()==StatusCode::NO_CONTENT{return Ok(());}
-    r=r.error_for_status().map_err(|e|e.to_string())?;
+    r=r.error_for_status().map_err(|e|match e.status(){
+        Some(status)=>SyncError::UpstreamStatus(status.as_u16()),
+        None=>SyncError::RequestFailed(transport_reason(&e)),
+    })?;
     let mut raw=Vec::new();
-    while let Some(chunk)=r.chunk().await.map_err(|e|e.to_string())?{
-        if raw.len().saturating_add(chunk.len())>64*1024*1024{return Err("Policy snapshot too large to accept".into());}
+    while let Some(chunk)=r.chunk().await.map_err(|e|SyncError::BodyReadFailed(transport_reason(&e)))?{
+        if raw.len().saturating_add(chunk.len())>64*1024*1024{return Err(SyncError::SnapshotTooLarge);}
         raw.extend_from_slice(&chunk);
     }
     let edge=edge.clone();
     let previous=inputs.clone();
-    let changed=tokio::task::spawn_blocking(move||->Result<Option<Option<Arc<Bundle>>>,String>{
+    let changed=tokio::task::spawn_blocking(move||->Result<Option<Option<Arc<Bundle>>>,SyncError>{
         let hash=fingerprint(&raw);
         if prior.as_ref().is_some_and(|v|v.fingerprint==hash){return Ok(None);}
-        let (next,parsed)=compile(&raw,hash,prior.as_deref().zip(previous.as_deref()))?;
-        if next.revision<rev{return Err("Policy revision regressed".into());}
+        let (next,parsed)=compile(&raw,hash,prior.as_deref().zip(previous.as_deref())).map_err(|_|SyncError::InvalidSnapshot)?;
+        if next.revision<rev{return Err(SyncError::RevisionRegressed);}
         let version=next.revision;
         let first=prior.is_none();
-        let json=std::str::from_utf8(&raw).map_err(|e|e.to_string())?;
+        let json=std::str::from_utf8(&raw).map_err(|_|SyncError::InvalidSnapshot)?;
         activate(&edge,next,||edge.cache.lock().map_err(|_|"Policy cache unavailable")?
-            .save_console_policy(version,json))?;
+            .save_console_policy(version,json)).map_err(|_|SyncError::CacheWriteFailed)?;
         if first {
             eprintln!("{}", serde_json::json!({"event":"startup","service":"acloud-iam-policy",
                                                "phase":"snapshot","status":"active","revision":version}));
         }
         Ok(Some(parsed))
-    }).await.map_err(|e|e.to_string())??;
+    }).await.map_err(|_|SyncError::WorkerFailed)??;
     if let Some(parsed)=changed{*inputs=parsed;}
     Ok(())
 }
@@ -394,7 +434,12 @@ pub(crate) fn serve(addr:&str,upstream:&str,path:&str)->Result<(),String>{
             let mut inputs=inputs;
             loop{
                 if let Err(err)=sync(&http,&upstream,&token,&state,&mut inputs).await{
-                    eprintln!("scoped Policy sync unavailable: {err}");
+                    let (phase,reason,http_status)=err.log_fields();
+                    let active_revision=state.active.load().as_ref().map(|v|v.revision);
+                    eprintln!("{}",json!({
+                        "event":"policy_sync","service":"acloud-iam-policy","status":"unavailable",
+                        "phase":phase,"reason":reason,"http_status":http_status,"active_revision":active_revision,
+                    }));
                     tokio::time::sleep(Duration::from_millis(300)).await;
                 }
             }
