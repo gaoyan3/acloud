@@ -21,3 +21,7 @@
 
 .iam-group-policy-options .arco-select-option{white-space:normal;overflow-wrap:anywhere}
 .iam-group-policy-resource{margin:0 0 12px;color:var(--color-text-2);overflow-wrap:anywhere}
+.iam-group-detail-resource{grid-column:1/-1;display:grid;grid-template-columns:5.5em minmax(0,1fr);gap:8px;align-items:baseline}
+.iam-group-detail-resource dt{margin:0}
+.iam-group-detail-resource dd{min-width:0}
+.iam-group-detail-resource code{min-width:0;padding:3px 6px;border-radius:4px;background:var(--color-fill-1);overflow-wrap:anywhere}

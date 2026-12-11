@@ -3,7 +3,6 @@ import {Alert,Button,Checkbox,Input,Menu,Table,Tabs} from '@arco-design/web-reac
 import {EscapeDropdown as Dropdown,EscapePopover as Popover} from '@acloud/console-shell';
 import {IconEdit,IconLeft,IconMore,IconRefresh,IconSearch,IconSettings} from '@arco-design/web-react/icon';
 import {api,errorText} from './api.mjs';
-import {ResourceName} from './ResourceName.jsx';
 import {GrantPage} from './GrantPage.jsx';
 import {IAM_LIST_PAGE_SIZE,IamListPager,IamListText,IamTableTextAction} from './IamList.jsx';
 import './GroupMembersPage.css';
@@ -93,8 +92,8 @@ export function GroupMembersPage({scope,group,activeRole,scopeName,backLabel,bac
         <div><dt>显示名称</dt><dd><IamListText value={meta.name}/>{onEdit&&edit('显示名称')}</dd></div>
         <div><dt>创建时间</dt><dd>{toDate(meta.created_at)}</dd></div>
         <div><dt>备注</dt><dd><IamListText value={meta.description}/>{onEdit&&edit('备注')}</dd></div>
+        {meta.arn&&<div className="iam-group-detail-resource"><dt>资源名</dt><dd><code>{meta.arn}</code></dd></div>}
       </dl>
-      {meta.arn&&<ResourceName arn={meta.arn}/>}
     </section>}
     <Tabs className="iam-catalogue-detail-tabs" activeTab={tab} onChange={changeTab} lazyload>
       <Tabs.TabPane key="members" title="用户">

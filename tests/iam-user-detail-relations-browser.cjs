@@ -107,10 +107,25 @@ const scope='a/default';
     const found=await post('/scoped/user-permissions-page',{scope,user,collection:'groups',all_projects:true,query:'Relation smoke project',limit:30});
     assert.equal(found.status(),200,await found.text());
     assert.deepEqual((await found.json()).items.map(x=>x.id),[childGroup]);
-    await projectMembership.getByRole('link',{name:childGroupName,exact:true}).click();
-    await page.getByRole('heading',{name:'用户组详情',exact:true}).waitFor();
-    await page.getByRole('link',{name:'返回用户权限'}).click();
-    await projectMembership.waitFor();
+    for(const [name,groupId,groupScope] of [[childGroupName,childGroup,project],[groupName,group,scope]]){
+      const loaded=page.waitForResponse(r=>new URL(r.url()).pathname==='/api/scoped/group-members-page'
+        &&r.request().postDataJSON()?.group===groupId);
+      await row(name).getByRole('link',{name,exact:true}).click();
+      const groupReply=await loaded;
+      assert.equal(groupReply.status(),200,await groupReply.text());
+      assert.equal(groupReply.request().postDataJSON()?.scope,groupScope);
+      const expectedArn=(await groupReply.json()).group.arn;
+      assert.match(expectedArn,/^arn:acloud:iam:/);
+      const basic=page.getByRole('region',{name:'基本信息',exact:true});
+      const arn=basic.getByText(expectedArn,{exact:true});
+      await arn.waitFor();
+      assert.equal(await basic.locator('details').count(),0,'resource name is not collapsed');
+      assert.equal(await basic.getByRole('button',{name:'复制 ARN',exact:true}).count(),0);
+      const [key,value]=await Promise.all([basic.getByText('资源名',{exact:true}).boundingBox(),arn.boundingBox()]);
+      assert.ok(key&&value&&value.x>=key.x+key.width&&Math.abs(key.y-value.y)<12,'resource label aligns with its full ARN');
+      await page.getByRole('link',{name:'返回用户权限'}).click();
+      await projectMembership.waitFor();
+    }
     const {id:denyProject}=await change({kind:'policy',scope,name:'Relation hide project metadata',
       document_json:JSON.stringify({Version:'2012-10-17',Statement:[
         {Effect:'Allow',Action:'*',Resource:'*'},
