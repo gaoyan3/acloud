@@ -2,6 +2,7 @@
 // order is deterministic, independent of Policy response times.
 const assert=require('node:assert/strict');
 const {createServer}=require('node:http');
+const {randomBytes}=require('node:crypto');
 const {readFile}=require('node:fs/promises');
 const path=require('node:path');
 const {chromium}=require(process.env.PLAYWRIGHT_MODULE||'playwright-core');
@@ -170,6 +171,48 @@ const resource='arn:jaco:docs:::bucket/browser-check';
     assert.equal(await page.getByText('当前鉴权请求暂不可用',{exact:true}).count(),0);
     assert.equal(earlier.length,7,'each submission sends one check; context uses existing workspace state');
     console.log('Prior workspace/role responses are discarded; the latest failure remains visible and can be retried.');
+
+    if(!dist){
+      await page.unroute('**/api/scoped/check');
+      const username='check-subject-peer';
+      const session=await (await page.request.get(origin+'/api/session')).json();
+      const peer=await page.request.post(origin+'/api/account/changes',{
+        headers:{Origin:origin,'X-ACloud-Intent':'account-admin'},
+        data:{expected_revision:session.revision,change:{kind:'user',username,
+          password:randomBytes(24).toString('base64url')}},
+      });
+      assert.equal(peer.status(),201,await peer.text());
+      const peerId=(await peer.json()).id;
+      const realChecks=[];
+      page.on('request',r=>{
+        if(new URL(r.url()).pathname==='/api/scoped/check')realChecks.push(r.postDataJSON());
+      });
+      const runReal=async who=>{
+        await page.locator('input[name=user]').fill(who);
+        const response=page.waitForResponse(r=>new URL(r.url()).pathname==='/api/scoped/check');
+        await page.getByRole('button',{name:'运行鉴权验证'}).click();
+        return response;
+      };
+      const active_role={account:account.id,role:roleId};
+      const self=await runReal('admin');
+      assert.equal(self.status(),200,await self.text());
+      assert.equal((await self.json()).user,session.user.id);
+      const roleUrl=page.url();
+      const denied=await runReal(username);
+      assert.equal(denied.status(),403,await denied.text());
+      const hint='选定角色时只能验证自己的权限。验证其他用户请先切换到「全部角色」，并且需要相应权限。';
+      assert.equal((await denied.json()).error,hint,'selected-role refusal must explain the manual next step');
+      await page.getByText(hint,{exact:true}).waitFor();
+      assert.equal(await panel.count(),0);
+      assert.equal(page.url(),roleUrl);
+      assert.deepEqual(realChecks,['admin',username].map(user=>({action:'docs:Get',resources:[resource],user,active_role})));
+      const permitted=await page.request.post(origin+'/api/scoped/check',{
+        headers:{Origin:origin},data:{action:'docs:Get',resources:[resource],user:username},
+      });
+      assert.equal(permitted.status(),200,await permitted.text());
+      assert.equal((await permitted.json()).user,peerId);
+      console.log('Actual API allows the same user with a selected role; other users receive 403 with manual guidance and no automatic role reset.');
+    }
   }finally{
     if(browser)await browser.close();
     if(server)server.close();

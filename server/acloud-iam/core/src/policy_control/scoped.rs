@@ -2653,7 +2653,9 @@ async fn core(s:&Arc<App>,req:Request)->R<Response>{
         let check:Check=body(req).await?;
         let g=s.live.load();
         if check.user.as_deref().is_some_and(|id|g.user_id(id)!=Some(actor.as_str())){
-            if check.active_role.is_some(){return Err(forbidden());}
+            if check.active_role.is_some(){
+                return Err(Fault(StatusCode::FORBIDDEN,"选定角色时只能验证自己的权限。验证其他用户请先切换到「全部角色」，并且需要相应权限。"));
+            }
             default_roles::require(&g,&actor,"system","iam:SimulateUserAccess",None,None)?;
         }else{
             default_roles::require_self(&g,&actor,"iam:SimulateOwnAccess")?;
