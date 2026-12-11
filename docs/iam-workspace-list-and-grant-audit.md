@@ -39,3 +39,11 @@ IAM 用户目录以当前登录用户和账号或项目为范围，使用 `iam:L
 本地混版本回归用 `python3 tests/four-service-console-local.py --previous-bin-dir <旧版二进制目录> --bin-dir <新版二进制目录> --out <输出目录>`。旧版取 `0f995f9`（已写明细但还没有历史查询）；旧 Policy 保持运行，只替换 IAM Server。回归验证同一数据库修订号下 Policy 能按新指纹同步、历史可查、选中只读角色仍被拒绝。另加 `--mixed-iam-replicas` 可令新旧副本同时运行，并在同一个 Policy 进程下切换同步来源，分别核对指纹匹配时的授权、不匹配时的响应和全部使用新版后的恢复。该测试不保证升级期间零中断。
 
 双副本本地实测：在数据库修订号不变时，Policy 跟随同步来源切换快照指纹。请求命中与当前快照不匹配的 IAM Server 时，旧版的角色详情接口或新版的策略历史接口都可能返回 503，不返回业务数据。旧副本退出、同步来源统一为新版后，无需重启 Policy，管理员查询恢复为 200，选中只读角色仍为 403。因此不要长时间保留混合版本；更新 Web 前，确认旧 Server 副本已退出且实际查询通过，而不只看 Pod Ready。
+
+排查 Policy 503 时，查 Policy 实例本身的 `http_request` 日志，筛选 `route="/v1/scoped/evaluate"`、`status=503`。即使关闭逐条鉴权日志，该行也会记录 `requested_revision`、当前 `revision`（有快照时）和 `policy_failure_reason`，不记录指纹：
+- `snapshot_fingerprint_mismatch`：修订号相同但快照内容不同，优先检查是否还有旧版 IAM Server 副本。
+- `snapshot_behind` / `no_active_snapshot`：快照还没追上或尚未加载，查看 Policy 同步日志；`snapshot_ahead`：Policy 比请求方更新。
+- `revision_floor_ahead`：某一项校验要求更高修订号；`snapshot_wait_expired`：等候已超时，记录时匹配快照刚到。
+- 若请求根本未到达 Policy（例如连接失败），Policy 不会有这一行；应转查调用方与网络路径。
+
+这些字段只用于服务日志，不改变 503 响应、重试或鉴权结果。

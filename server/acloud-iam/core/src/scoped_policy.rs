@@ -1,6 +1,6 @@
 //! Trusted console-to-PDP protocol. The console resolves identity and ownership;
 //! only the Policy process evaluates the supplied, version-bound policy inputs.
-use crate::{http_access::{AccessLog,PolicyLogDetails,PolicyLogRow,Route,access},iam_http::decision_counts,iam_runtime::{Decision,Request as EvalRequest,Snapshot}};
+use crate::{http_access::{AccessLog,DecisionCounts,PolicyFailure,PolicyFailureReason,PolicyLogDetails,PolicyLogRow,Route,access},iam_http::decision_counts,iam_runtime::{Decision,Request as EvalRequest,Snapshot}};
 use arc_swap::ArcSwapOption;
 use axum::{body::to_bytes,extract::{Request,State},http::{HeaderMap,Method,StatusCode,header},response::{Response,IntoResponse},Json,Router};
 use serde::{Deserialize,Serialize};
@@ -233,6 +233,21 @@ struct Edge{
     cache:Mutex<crate::sqlite_store::ScopedReviewCache>,
     detail_log:bool,
 }
+fn snapshot_failure(active:Option<&Installed>,requested:u64,hash:&str)->PolicyFailureReason {
+    use PolicyFailureReason::*;
+    match active {
+        None=>NoActiveSnapshot,
+        Some(active) if active.revision<requested=>SnapshotBehind,
+        Some(active) if active.revision>requested=>SnapshotAhead,
+        Some(active) if active.fingerprint!=hash=>SnapshotFingerprintMismatch,
+        // The exact snapshot may have arrived immediately after the deadline.
+        Some(_)=>SnapshotWaitExpired,
+    }
+}
+fn unavailability_counts(active_revision:Option<u64>,requested_revision:u64,policy_failure_reason:PolicyFailureReason)->DecisionCounts {
+    DecisionCounts{revision:active_revision,policy_failure:Some(PolicyFailure{requested_revision,policy_failure_reason}),..Default::default()}
+}
+
 async fn handler(State(s):State<Arc<Edge>>,req:Request)->Response {
     if req.method()==Method::GET&&req.uri().path()=="/ready"&&req.uri().query().is_none(){
         return match s.active.load().as_ref(){
@@ -269,8 +284,11 @@ async fn handler(State(s):State<Arc<Edge>>,req:Request)->Response {
     };
     let Some(v)=current else{
         let mut response=StatusCode::SERVICE_UNAVAILABLE.into_response();
-        if let Some(active)=s.active.load().as_ref(){
-            response.extensions_mut().insert(decision_counts(active.revision,[]));
+        let active=s.active.load_full();
+        response.extensions_mut().insert(unavailability_counts(
+            active.as_ref().map(|v|v.revision),q.revision,snapshot_failure(active.as_deref(),q.revision,&q.fingerprint),
+        ));
+        if let Some(active)=active.as_ref(){
             // Only the authenticated exact-revision evaluation path sends a hint.
             if active.revision>q.revision{
                 if let Ok(value)=header::HeaderValue::from_str(&active.revision.to_string()){
@@ -285,7 +303,7 @@ async fn handler(State(s):State<Arc<Edge>>,req:Request)->Response {
     for check in &mut q.checks{
         if check.revision_floor.is_some_and(|n|n>v.revision){
             let mut response=StatusCode::SERVICE_UNAVAILABLE.into_response();
-            response.extensions_mut().insert(decision_counts(v.revision,[]));
+            response.extensions_mut().insert(unavailability_counts(Some(v.revision),q.revision,PolicyFailureReason::RevisionFloorAhead));
             if let Some(details)=details{response.extensions_mut().insert(details);}
             return response;
         }
@@ -421,6 +439,66 @@ mod reuse_tests{
         assert!(traced>0);
         (result.revision,result.decision)
     }
+    #[tokio::test]
+    async fn unavailable_checks_log_bounded_reasons_without_changing_wire_response() {
+        let (installed,_)=built(bundle(40,ALLOW,PATTERN),None);
+        let hash=installed.fingerprint.clone();
+        let other_hash="a".repeat(64);
+        assert_ne!(hash,other_hash);
+        assert_eq!(snapshot_failure(Some(&installed),40,&hash),PolicyFailureReason::SnapshotWaitExpired);
+        let dir=std::env::temp_dir().join(format!("acloud-scoped-log-unit-{}",std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let (signal,_)=tokio::sync::watch::channel(40);
+        let edge=Arc::new(Edge{
+            active:ArcSwapOption::new(Some(Arc::new(installed))),
+            key:"test-only-credential".into(),signal,
+            cache:Mutex::new(crate::sqlite_store::ScopedReviewCache::open_console_policy(&dir.join("policy.sqlite")).unwrap()),
+            detail_log:false,
+        });
+        let call=|revision,fp:&str,checks:Value,key:&str|{
+            let req=Request::builder().method(Method::POST).uri("/v1/scoped/evaluate")
+                .header(header::AUTHORIZATION,format!("Bearer {key}"))
+                .body(axum::body::Body::from(json!({"revision":revision,"fingerprint":fp,"checks":checks}).to_string())).unwrap();
+            handler(State(edge.clone()),req)
+        };
+        for (revision,fp,checks,reason,hint) in [
+            (39,hash.as_str(),json!([]),"snapshot_ahead",Some("40")),
+            (41,hash.as_str(),json!([]),"snapshot_behind",None),
+            (40,other_hash.as_str(),json!([]),"snapshot_fingerprint_mismatch",None),
+            (40,hash.as_str(),json!([{"revision_floor":41,"caller":{
+                "kind":"user","id":"arn:aws:iam::111111111111:user/reader","account":"111111111111"
+            },"action":"s3:GetObject","checks":[]}]),"revision_floor_ahead",None),
+        ]{
+            let response=call(revision,fp,checks,"test-only-credential").await;
+            assert_eq!(response.status(),StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(response.headers().get(ACTIVE_REVISION).map(|v|v.to_str().unwrap()),hint);
+            let log=serde_json::to_value(response.extensions().get::<DecisionCounts>().unwrap()).unwrap();
+            assert_eq!(log["policy_failure_reason"],reason);
+            assert_eq!(log["requested_revision"],revision);
+            assert_eq!(log["revision"],40);
+            assert_eq!(log["allow"],0);
+            let line=log.to_string();
+            assert!(!line.contains(&hash) && !line.contains(&other_hash) && !line.contains("test-only-credential"));
+            assert!(to_bytes(response.into_body(),1024).await.unwrap().is_empty());
+        }
+
+        let ok=call(40,&hash,json!([]),"test-only-credential").await;
+        assert_eq!(ok.status(),StatusCode::OK);
+        assert!(serde_json::to_value(ok.extensions().get::<DecisionCounts>().unwrap()).unwrap().get("policy_failure_reason").is_none());
+        let denied=call(40,&other_hash,json!([]),"wrong-credential").await;
+        assert_eq!(denied.status(),StatusCode::UNAUTHORIZED);
+        assert!(denied.extensions().get::<DecisionCounts>().is_none());
+        edge.active.store(None);
+        let unavailable=call(40,&hash,json!([]),"test-only-credential").await;
+        assert_eq!(unavailable.status(),StatusCode::SERVICE_UNAVAILABLE);
+        assert!(!unavailable.headers().contains_key(ACTIVE_REVISION));
+        let log=serde_json::to_value(unavailable.extensions().get::<DecisionCounts>().unwrap()).unwrap();
+        assert_eq!(log["policy_failure_reason"],"no_active_snapshot");
+        assert!(log.get("revision").is_none());
+        drop(edge);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn identical_compiler_inputs_reuse_rules_but_keep_exact_new_revision(){
         let (first,input)=built(bundle(40,ALLOW,PATTERN),None);

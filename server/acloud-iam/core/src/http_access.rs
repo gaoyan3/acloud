@@ -61,6 +61,30 @@ pub struct DecisionCounts {
     pub stale: usize,
     #[serde(skip_serializing_if = "is_zero")]
     pub cancelled: usize,
+    #[cfg(feature = "scoped-policy")]
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    pub(crate) policy_failure: Option<PolicyFailure>,
+}
+
+/// Fixed codes from the authenticated Policy handler, carried only in local
+/// response extensions. No raw request values or snapshot fingerprints.
+#[cfg(feature = "scoped-policy")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum PolicyFailureReason {
+    NoActiveSnapshot,
+    SnapshotBehind,
+    SnapshotAhead,
+    SnapshotFingerprintMismatch,
+    SnapshotWaitExpired,
+    RevisionFloorAhead,
+}
+
+#[cfg(feature = "scoped-policy")]
+#[derive(Clone, Copy, Serialize)]
+pub(crate) struct PolicyFailure {
+    pub requested_revision: u64,
+    pub policy_failure_reason: PolicyFailureReason,
 }
 
 fn is_zero(n: &usize) -> bool {
@@ -368,6 +392,44 @@ mod tests {
             assert!(!line.contains(secret));
         }
         serving.abort();
+    }
+
+    #[cfg(feature = "scoped-policy")]
+    #[test]
+    fn policy_failure_is_in_the_summary_even_without_decision_rows() {
+        let (sender, receiver) = mpsc::sync_channel(1);
+        let log = AccessLog {
+            service: "acloud-iam-policy",
+            classify: |_| Route::named("/v1/scoped/evaluate"),
+            sender,
+            dropped: Arc::new(AtomicU64::new(0)),
+            queued_policy_rows: Arc::new(AtomicUsize::new(0)),
+        };
+        log.record(
+            "POST",
+            Route::named("/v1/scoped/evaluate"),
+            503,
+            7,
+            Some(DecisionCounts {
+                revision: Some(4),
+                policy_failure: Some(PolicyFailure {
+                    requested_revision: 4,
+                    policy_failure_reason: PolicyFailureReason::SnapshotFingerprintMismatch,
+                }),
+                ..Default::default()
+            }),
+            None,
+        );
+        let mut lines = Vec::new();
+        write_event(&mut lines, &receiver.try_recv().unwrap()).unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&lines).unwrap();
+        assert_eq!(json["event"], "http_request");
+        assert_eq!(json["status"], 503);
+        assert_eq!(json["revision"], 4);
+        assert_eq!(json["requested_revision"], 4);
+        assert_eq!(json["policy_failure_reason"], "snapshot_fingerprint_mismatch");
+        assert!(json.get("fingerprint").is_none());
+        assert!(json.get("policy_request_id").is_none());
     }
 
     #[test]

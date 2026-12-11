@@ -189,6 +189,7 @@ with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as stack:
     assert call(scoped, evaluate, json.dumps(outdated).encode(), check_token)[0] == 503
     stale = until(lambda: next((e for e in logs(scoped_log) if e["route"] == evaluate and e["status"] == 503), None))
     assert stale["revision"] == revision and stale["allow"] == 0
+    assert stale["policy_failure_reason"] == "snapshot_ahead" and stale["requested_revision"] == revision - 1
     stale_rows = until(lambda: rows_for(stale))
     assert all(row["outcome"] == "not_evaluated" and row["decision"] is None and
                row["requested_revision"] == revision - 1 and row["selected_role"] is None for row in stale_rows)
@@ -209,6 +210,20 @@ with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as stack:
     assert status == 200 and json.loads(body)["decisions"] == ["allow", "explicit_deny", "implicit_deny"]
     quiet = until(lambda: next((e for e in logs(quiet_log) if e["route"] == evaluate), None))
     assert "policy_request_id" not in quiet and "policy_decision" not in quiet_log.read_text()
+    alternate_fingerprint = hashlib.sha256(bundle + b" ").hexdigest()
+    for changes, reason in [
+        ({"fingerprint": alternate_fingerprint}, "snapshot_fingerprint_mismatch"),
+        ({"revision": revision + 1}, "snapshot_behind"),
+    ]:
+        request = {**checks, **changes}
+        status, body = call(quiet_edge, evaluate, json.dumps(request).encode(), check_token, hints)
+        assert (status, body) == (503, b"")
+        failure = until(lambda: next((e for e in logs(quiet_log)
+                                      if e.get("policy_failure_reason") == reason), None))
+        assert failure["route"] == evaluate and failure["status"] == 503
+        assert failure["revision"] == revision and failure["requested_revision"] == request["revision"]
+        assert failure["allow"] == 0 and "policy_request_id" not in failure
+    assert "policy_decision" not in quiet_log.read_text() and alternate_fingerprint not in quiet_log.read_text()
     assert_redacted(quiet_log)
 
     legacy = address()
@@ -223,4 +238,4 @@ with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as stack:
     assert entry["revision"] == revision and entry["allow"] == 1, entry
     assert_redacted(legacy_log)
 
-print("Scoped and legacy Policy logs: service, identity, role, ARN, verdict, stale revision, redaction, summary-only opt-out and health silence passed")
+print("Scoped and legacy Policy logs: service, identity, role, ARN, verdict, revision and fingerprint mismatch reasons, redaction, summary-only opt-out and health silence passed")
