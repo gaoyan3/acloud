@@ -27,8 +27,9 @@ const {chromium}=require(process.env.PLAYWRIGHT_MODULE||'playwright-core');
     await page.goto(origin+'/iam/groups?account=default&project=default&role=');
     await page.getByRole('link',{name:'preview-policy-fixture',exact:true}).click();
     await page.getByRole('tab',{name:'权限',exact:true}).click();
-    const toggle=page.getByRole('button',{name:'展开策略 '+roleName,exact:true});
-    assert.match(await toggle.textContent(),/关联策略/);
+    const toggle=page.getByRole('button',{name:'关联策略 '+roleName,exact:true});
+    assert.equal((await toggle.textContent()).trim(),'关联策略');
+    assert.equal(await toggle.getAttribute('aria-expanded'),'false');
     const details=[];
     page.on('request',r=>{if(new URL(r.url()).pathname==='/api/scoped/catalog-item')details.push(r.postDataJSON());});
     await toggle.click();
@@ -58,10 +59,11 @@ const {chromium}=require(process.env.PLAYWRIGHT_MODULE||'playwright-core');
       await row.waitFor();
     }
     assert.deepEqual(details.map(r=>[r.id,r.workspace.scope]),[[projectPolicy,project],[sharedPolicy,project]]);
-    const collapse=page.getByRole('button',{name:'收起策略 '+roleName,exact:true});
-    assert.equal(await collapse.getAttribute('aria-expanded'),'true');
-    await collapse.click();
+    assert.equal((await toggle.textContent()).trim(),'关联策略');
+    assert.equal(await toggle.getAttribute('aria-expanded'),'true');
+    await toggle.click();
     await preview.waitFor({state:'hidden'});
+    assert.equal(await toggle.getAttribute('aria-expanded'),'false');
     assert.deepEqual(writes,[]);
     console.log('Group permission policy table shows one row per policy; details load by exact ID, Escape preserves the expanded table, and no writes occur.');
   }finally{await browser.close();}

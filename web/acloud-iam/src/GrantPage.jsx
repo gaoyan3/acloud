@@ -92,8 +92,8 @@ export function GrantPage({scope,accountScope,accountName,activeRole,byScope,ref
         onExpandedRowsChange:setExpanded,
         expandProps:{width:116,rowExpandable:()=>true,icon:({expanded,record})=><Button type="text" size="small"
           className="iam-group-policy-toggle" aria-expanded={expanded}
-          aria-label={(expanded?'收起策略 ':'展开策略 ')+record.role_name}>
-          <IconRight aria-hidden="true"/>{expanded?'收起策略':'关联策略'}
+          aria-label={'关联策略 '+record.role_name}>
+          <IconRight aria-hidden="true"/>关联策略
         </Button>},
         expandedRowRender:r=>expanded.includes(rowKey(r))?<GroupPermissionPolicies row={r} activeRole={activeRole} refresh={refresh}/>:null,
       }:{})} columns={[
