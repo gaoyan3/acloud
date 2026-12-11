@@ -552,6 +552,71 @@ def workflows(ports, unavailable, nodes, password, *, role_policy_details=True):
             (restored["revision"], project, role_id, arn, added, []),
         ], "only real deltas should be recorded using exact historical resource identities")
 
+    history_path = "/api/scoped/role-policy-audit-page"
+    def history(payload=None, *, who=admin, status=200):
+        return expect(request(iam, history_path, method="POST", cookie=who,
+                              payload={"scope": project, "role": role_id, "limit": 2, **(payload or {})}),
+                      {status}, "role-policy audit page")[0]
+
+    expect(request(iam, history_path, method="POST", payload={"scope": project, "role": role_id, "limit": 1}),
+           {401}, "role policy audit requires a session")
+    history({"scope": scope}, status=403)
+    history({"scope": peer}, status=403)
+    history({"limit": 31}, status=400)
+    history(who=reader, status=403)
+    history(who=member, status=403)
+    first = history()
+    fixture.need(first["available"] == role_policy_details and first["scope"] == project
+                 and first["role"] == role_id, "history must report only the exact queried role")
+    if role_policy_details:
+        fixture.need([event["revision"] for event in first["items"]] == [restored["revision"], removed["revision"]]
+                     and first["items"][0]["attached"] == added and first["items"][1]["detached"] == added
+                     and all(event["actor"] == actor_id and event["created_at_ms"] > 0 for event in first["items"]),
+                     "history page mismatched committed deltas")
+        cursor = first["next_cursor"]
+        parsed = history({"cursor": cursor})
+        fixture.need([event["revision"] for event in parsed["items"]] == [created] and not parsed["next_cursor"],
+                     "history continuation started at the wrong revision")
+        history({"cursor": "invalid"}, status=400)
+        extra_role = change({"kind": "role", "scope": project, "name": "Audit unrelated role", "policies": []})[0]["id"]
+        history({"role": extra_role, "cursor": cursor}, status=400)
+        parent_policy = change({"kind": "policy", "scope": scope, "name": "Reusable parent",
+                                "reusable": True, "document_json": dns_rule("Allow")})[0]["id"]
+        changed = change({"kind": "role_policy_delta", "role": role_id,
+                          "attach": [parent_policy], "detach": []})[0]
+        redacted = history({"limit": 1})["items"][0]
+        fixture.need(redacted["revision"] == changed["revision"] and redacted["details_omitted"]
+                     and redacted["attached"] == [] and redacted["detached"] == []
+                     and parent_policy not in json.dumps(redacted),
+                     "audit must not disclose a different scope's policy reference")
+
+        # Verify a dedicated permission, independent of GetRole, and that
+        # narrowing to an assigned role cannot borrow GetRole from another.
+        def grant_history_action(action, suffix):
+            payload = json.dumps({"Version": "2012-10-17", "Statement": [
+                {"Effect": "Allow", "Action": action, "Resource": first["role_arn"]}]})
+            policy = change({"kind": "policy", "scope": project, "name": "History " + suffix,
+                             "document_json": payload})[0]["id"]
+            role = change({"kind": "role", "scope": project, "name": "History " + suffix,
+                           "policies": [policy]})[0]["id"]
+            change({"kind": "grant", "subject_kind": "user", "subject": reader_name,
+                    "scope": project, "role": role})
+            return role
+        audit_role = grant_history_action("iam:ListRolePolicyAudit", "auditor")
+        history(who=reader, status=403)
+        get_role = grant_history_action("iam:GetRole", "role reader")
+        allowed = history(who=reader)
+        fixture.need(allowed["items"] == history()["items"], "authorized history scope should be consistent")
+        history({"active_role": {"account": scope, "role": audit_role}}, who=reader, status=403)
+        history({"active_role": {"account": scope, "role": get_role}}, who=reader, status=403)
+        history({"role": extra_role}, who=reader, status=403)
+        history({"cursor": cursor}, who=reader, status=400)
+        with unavailable("policy"):
+            history(status=503)
+    else:
+        fixture.need(first["items"] == [] and first["next_cursor"] is None,
+                     "legacy schema must be distinguished from recorded events")
+
     # The existing authenticated session must lose product rights after revoke.
     # Restore them separately so the remainder can test Account/Policy outages.
     for role in ("system/dns-reader", "system/kubernetes-reader"):
@@ -640,6 +705,7 @@ def workflows(ports, unavailable, nodes, password, *, role_policy_details=True):
             "role_policy_link_audit": "commit and revision verified; preview, denial and stale write leave grant history unchanged",
             "role_policy_audit_details": ("exact create/detach/attach; no-op omitted; audit failure rolls back"
                                           if role_policy_details else "legacy schema keeps generic audit"),
+            "role_policy_audit_page": "permission, scope, cursor and reference boundary verified",
             "real_owner_persistence": True, "same_session_revoke": "passed",
             "membership_without_implicit_roles": "account/project joins denied resource reads; explicit grant and revoke verified",
             "default_account_owned_role": "editable, grants to user and group, scoped and revocable",

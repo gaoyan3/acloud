@@ -22,3 +22,10 @@ IAM 用户目录以当前登录用户和账号或项目为范围，使用 `iam:L
 授权变更记录只展示用户或用户组获得、撤销角色，不包含对角色所关联策略的修改。对已有角色新增、移除或替换关联策略，会在 MySQL 的 `scoped_audit` 与业务写入同一事务记一条 `role_policies` 记录，包含修订号、操作者 ID 和角色 ID。新装的 IAM 数据库另外在 `scoped_role_policy_audit` 保存实际新增和移除的策略 ID 与 ARN、角色 ID 与 ARN、角色归属范围和修订号。通过修订号可与通用审计记录关联。不保存策略正文，也不把关联变更混进授权绑定页。预览、拒绝和过期版本请求不产生已提交记录；没有实际增删时不记明细。
 
 旧版库没有明细表时，IAM 仍正常启动并保留通用审计，不会自行建表。启动日志 `role_policy_audit_status` 的 `legacy_schema` 表示未启用明细，`enabled` 表示启用。已有环境如要启用，只需从 `tools/sql/acloud-iam/ddl.sql` 对自己的 IAM schema 手动执行 `CREATE TABLE IF NOT EXISTS scoped_role_policy_audit (...)` 这一整条建表语句，再重启 IAM Server；不要重跑初始化。明细只覆盖新版且已启用的 IAM Server 提交的变更，滚动更新完成前可能不全；不补造旧历史。
+
+
+### 查询角色的策略关联历史
+
+`POST /api/scoped/role-policy-audit-page` 接收角色的实际归属 `scope`、`role`、`limit`（1–30），可带 `active_role` 和 `cursor`。IAM 用一次 Policy 批请求检查这个角色 ARN 的 `iam:GetRole` 和独立的 `iam:ListRolePolicyAudit`；只读角色没有自动获得历史权限。账号、项目和所选角色都参与授权；账号范围不汇总项目记录。当前只支持查询仍存在的角色。
+
+事件按修订号倒序，仅返回操作者 ID、操作、时间和实际变更引用。历史权限可查看同归属范围的策略 ID 与 ARN，即使策略后来删除；不返回其他范围的策略标识、策略正文或条件。引用过多时每类最多返回 100 条，或因跨范围省略引用时，以 `details_omitted: true` 标记。游标只在同一登录用户、角色和选择范围内使用。旧库未启用明细时，授权成功后返回 `available: false`，不把它误读为没有变更。

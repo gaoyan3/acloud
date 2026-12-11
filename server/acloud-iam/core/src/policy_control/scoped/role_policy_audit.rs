@@ -36,3 +36,103 @@ pub(super) fn record(db: &Db, before: &Graph, after: &Graph, role_id: &str) -> R
         after.revision, bin(&role.owner), bin(role_id), bin(role_arn), bin(attached), bin(detached)))?;
     Ok(())
 }
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Query {
+    scope: String,
+    role: String,
+    active_role: Option<ActiveRole>,
+    limit: usize,
+    cursor: Option<String>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct PolicyRef {
+    id: String,
+    arn: Option<String>,
+}
+
+fn invalid_stored_event() -> Fault {
+    Fault(StatusCode::SERVICE_UNAVAILABLE, "角色策略变更记录暂不可用")
+}
+
+fn scoped_refs(raw: &str, owner: &str, role_name: IamName<'_>) -> R<(Vec<PolicyRef>, bool)> {
+    let refs: Vec<PolicyRef> = serde_json::from_str(raw).map_err(|_|invalid_stored_event())?;
+    let mut omitted = false;
+    let mut visible = Vec::new();
+    for row in refs {
+        let visible_scope = row.arn.as_deref().and_then(IamName::parse).is_some_and(|name|
+            name.kind == IamKind::Policy && name.account == role_name.account &&
+            name.project == role_name.project &&
+            row.id.strip_prefix(owner).and_then(|path|path.strip_prefix('/')) == Some(name.id));
+        if visible_scope && visible.len() < 100 {
+            visible.push(row);
+        } else {
+            omitted = true;
+        }
+    }
+    Ok((visible, omitted))
+}
+
+pub(super) fn read(s: &App, actor: &str, q: Query) -> R<Value> {
+    if !(1..=30).contains(&q.limit) { return Err(bad("每页数量必须为 1 到 30")); }
+    let g = s.live.load_full();
+    let role = g.roles.get(&q.role).filter(|r|r.owner == q.scope && g.access(actor, &r.owner))
+        .ok_or_else(forbidden)?;
+    let active = q.active_role.as_ref();
+    if let Some(active) = active { g.selected_at(actor, active, &role.owner)?; }
+    let arn = g.entry_arn(IamKind::Role, role).ok_or_else(forbidden)?;
+    let role_name = IamName::parse(&arn).ok_or_else(forbidden)?;
+    let role_target = Resource { id: arn.clone(), owner:q.scope.clone(), name:String::new(), resource_type:"role".into() };
+    let history_target = Resource { resource_type:"iam-target".into(), ..role_target.clone() };
+    let decisions = evaluate_scoped_many(&g, actor, &[
+        ("iam:GetRole", &role_target), ("iam:ListRolePolicyAudit", &history_target)
+    ], active)?;
+    if decisions.contains(&Decision::Indeterminate) {
+        return Err(Fault(StatusCode::SERVICE_UNAVAILABLE,"Policy 未能完成权限判定"));
+    }
+    if decisions.as_slice() != [Decision::Allow, Decision::Allow] { return Err(forbidden()); }
+
+    let key = crate::scoped_policy::fingerprint(json!(["role-policy-audit",actor,q.scope,q.role,arn,
+        active.map(|r|[&r.account,&r.role])]).to_string().as_bytes());
+    let before = q.cursor.as_deref().map(|value|grant_audit::decode_cursor(value,&key)).transpose()?;
+    let db = Db::open(&s.db)?;
+    let (stored_revision, mut rows) = db.read_only(|| {
+        let current = revision(&db,false)?;
+        let mut rows = Vec::new();
+        if current == g.revision && s.role_policy_audit {
+            let upper = before.map(|value|format!(" AND d.revision<{value}")).unwrap_or_default();
+            each(&db, &format!(
+                "SELECT d.revision,a.actor,a.operation,CAST(UNIX_TIMESTAMP(a.created_at)*1000 AS UNSIGNED),d.attached,d.detached
+                 FROM scoped_role_policy_audit d JOIN scoped_audit a ON a.revision=d.revision
+                 WHERE d.scope_id={} AND d.role_id={} AND d.role_arn={}{upper}
+                 ORDER BY d.revision DESC LIMIT {}",bin(&q.scope),bin(&q.role),bin(&arn),q.limit+1),
+                 |row| {
+                     let row: [String;6] = row.try_into().map_err(|_|"role policy audit row shape")?;
+                     rows.push(row);
+                     Ok(())
+                 })?;
+        }
+        Ok((current, rows))
+    })?;
+    if stored_revision != g.revision || s.live.load().revision != g.revision { return Err(conflict()); }
+    let more = rows.len() > q.limit;
+    if more { rows.pop(); }
+    let mut items = Vec::with_capacity(rows.len());
+    let mut last = None;
+    for [revision,actor,operation,created_at_ms,attached,detached] in rows {
+        let revision = revision.parse::<u64>().map_err(|_|invalid_stored_event())?;
+        let created_at_ms = created_at_ms.parse::<u64>().map_err(|_|invalid_stored_event())?;
+        let (attached, a_omitted) = scoped_refs(&attached,&q.scope,role_name)?;
+        let (detached, d_omitted) = scoped_refs(&detached,&q.scope,role_name)?;
+        items.push(json!({"revision":revision,"actor":actor,"operation":operation,"created_at_ms":created_at_ms,
+            "attached":attached,"detached":detached,"details_omitted":a_omitted||d_omitted}));
+        last = Some(revision);
+    }
+    if s.live.load().revision != g.revision { return Err(conflict()); }
+    let next_cursor = if more { last.map(|rev|URL_SAFE_NO_PAD.encode(json!([key,rev]).to_string())) } else { None };
+    Ok(json!({"revision":g.revision,"available":s.role_policy_audit,"role":q.role,"role_arn":arn,
+        "scope":q.scope,"items":items,"next_cursor":next_cursor}))
+}

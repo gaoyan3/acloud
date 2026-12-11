@@ -2596,6 +2596,13 @@ async fn core(s:&Arc<App>,req:Request)->R<Response>{
             .map_err(|_|Fault(StatusCode::SERVICE_UNAVAILABLE,"用户组列表暂不可用"))??;
         return Ok(Json(value).into_response());
     }
+    if method==Method::POST&&path=="/api/scoped/role-policy-audit-page"{
+        let q=body(req).await?;
+        let s=s.clone();
+        let data=blocking_with_policy_entry(move||role_policy_audit::read(&s,&actor,q)).await
+            .map_err(|_|Fault(StatusCode::SERVICE_UNAVAILABLE,"角色策略变更记录暂不可用"))??;
+        return Ok(Json(data).into_response());
+    }
     if method==Method::POST&&path=="/api/scoped/grant-audit-page"{
         let q=body(req).await?;
         let s=s.clone();
@@ -2792,6 +2799,7 @@ fn scoped_log_route(path: &str) -> Route {
         "/api/scoped/workspace-members-page",
         "/api/scoped/grants-page",
         "/api/scoped/grant-audit-page",
+        "/api/scoped/role-policy-audit-page",
         "/api/scoped/groups-page",
         "/api/scoped/projects-page",
         "/api/scoped/workspace-accounts-page",

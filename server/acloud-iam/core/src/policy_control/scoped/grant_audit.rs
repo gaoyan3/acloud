@@ -89,7 +89,7 @@ fn cursor_key(actor:&str,number:&str,q:&Query,filter:Option<(Field,&str,Option<M
     };
     crate::scoped_policy::fingerprint(shape.to_string().as_bytes())
 }
-fn decode_cursor(value:&str,key:&str)->R<u64>{
+pub(super) fn decode_cursor(value:&str,key:&str)->R<u64>{
     let bad_cursor=||bad("无效的变更记录游标");
     if value.len()>180{return Err(bad_cursor());}
     let decoded=URL_SAFE_NO_PAD.decode(value).map_err(|_|bad_cursor())?;

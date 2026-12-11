@@ -38,7 +38,7 @@ pub(super) fn registry(registry:&mut Value)->Result<(),String>{
     }
     for action in ADMIN.iter().chain(ACCOUNT_ONLY).copied().filter(|a|!a.ends_with('*'))
         .chain(SELF.iter().copied())
-        .chain(["iam:GetResource","iam:ListWorkspace","iam:ListUsers","iam:ListRoleGrants","iam:ListGrantAudit","iam:ListPersonalUsers","iam:SimulateUserAccess",
+        .chain(["iam:GetResource","iam:ListWorkspace","iam:ListUsers","iam:ListRoleGrants","iam:ListGrantAudit","iam:ListRolePolicyAudit","iam:ListPersonalUsers","iam:SimulateUserAccess",
             "iam:CreateAccount","iam:DeleteAccount","iam:CreateUser","iam:UpdateUser"]){
         actions.insert(action.into(),json!({"resource_types":{"iam-target":"arn:acloud:iam::*:*"},"required_types":["iam-target"]}));
     }
