@@ -16,6 +16,7 @@ mod catalog_page;
 mod grant_options_page;
 mod grant_page;
 mod grant_audit;
+mod role_policy_audit;
 mod project_wildcard;
 mod project_page;
 mod group_page;
@@ -1692,7 +1693,7 @@ struct App {
     origin:String, host:String, dev_console:bool, sync_token:Option<String>, bridge:Option<ConsoleBridge>,
     identity:account_product::IdentityClient, lifecycle:workspace_lifecycle::Lifecycle,
     dns_iam_token:String, kube_iam_token:String,
-    remote:Remote, published:tokio::sync::watch::Sender<u64>,
+    remote:Remote, published:tokio::sync::watch::Sender<u64>, role_policy_audit:bool,
     auth:Mutex<HashMap<[u8;32],Session>>, fails:Mutex<(Instant,usize)>,
     passwords:tokio::sync::Semaphore,
 }
@@ -2700,9 +2701,12 @@ async fn core(s:&Arc<App>,req:Request)->R<Response>{
                     _=>None,
                 };
                 let rev=rev.checked_add(1).ok_or_else(conflict)?;
-                db.exec(&format!("INSERT INTO scoped_audit (revision,actor,operation,target) VALUES ({rev},{},{},{})",bin(actor),bin(op),bin(target)))?;
+                db.exec(&format!("INSERT INTO scoped_audit (revision,actor,operation,target) VALUES ({rev},{},{},{})",bin(actor),bin(op),bin(&target)))?;
                 db.exec(&format!("UPDATE scoped_revision SET revision={rev} WHERE id=1"))?;
                 let graph=load(&db,&s.registry,&s.remote).map_err(|_|bad("无法编译作用域或策略；整次写入已回滚"))?;
+                if s.role_policy_audit && matches!(op,"role"|"role_policies"){
+                    role_policy_audit::record(&db,&g,&graph,&target)?;
+                }
                 Ok((graph,id))
             })?;
             let rev=next.revision;s.live.store(Arc::new(next));s.published.send_replace(rev);Ok((rev,id))
@@ -2831,11 +2835,14 @@ fn serve_at(addr:SocketAddr,registry:&str,origin:String,host:String,dev_console:
     }
     let remote=Remote::from_env(check)?;
     startup.phase("mysql_schema");
-    let view=db.read_only(||{
+    let (view,role_policy_audit)=db.read_only(||{
         verify_schema(&db)?;
+        let role_policy_audit=role_policy_audit::available(&db)?;
         startup.phase("iam_snapshot");
-        load(&db,&registry,&remote)
+        Ok::<_,String>((load(&db,&registry,&remote)?,role_policy_audit))
     })?;
+    eprintln!("{}",json!({"event":"role_policy_audit_status","service":"acloud-iam-server",
+        "status":if role_policy_audit{"enabled"}else{"legacy_schema"}}));
     if view.users.is_empty(){return Err("initialize the ACloud administrator with tools/sql/acloud-iam/admin.sql first".into());}
     for role in [default_roles::PERSONAL,default_roles::ACCOUNT_ADMIN,default_roles::ACCOUNT_READER,
         default_roles::PROJECT_ADMIN,default_roles::PROJECT_READER] {
@@ -2845,7 +2852,7 @@ fn serve_at(addr:SocketAddr,registry:&str,origin:String,host:String,dev_console:
     }
     drop(db);
     let (published,_)=tokio::sync::watch::channel(view.revision);
-    let s=Arc::new(App{db:config,registry,live:ArcSwap::from_pointee(view),publisher:Mutex::new(()),origin,host,dev_console,sync_token,bridge,identity,lifecycle,dns_iam_token,kube_iam_token,remote,published,
+    let s=Arc::new(App{db:config,registry,live:ArcSwap::from_pointee(view),publisher:Mutex::new(()),origin,host,dev_console,sync_token,bridge,identity,lifecycle,dns_iam_token,kube_iam_token,remote,published,role_policy_audit,
         auth:Mutex::new(HashMap::new()),fails:Mutex::new((Instant::now(),0)),passwords:tokio::sync::Semaphore::new(4)});
     startup.phase("runtime");
     tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build().map_err(|e|e.to_string())?.block_on(async {

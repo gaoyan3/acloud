@@ -198,7 +198,7 @@ def serve(binaries, dbs, credentials, output, *, fixture_password, policy_proxy=
             raise
 
 
-def workflows(ports, unavailable, nodes, password):
+def workflows(ports, unavailable, nodes, password, *, role_policy_details=True):
     iam, account, dns, kube = (ports[key] for key in ("iam", "account", "dns", "kubernetes"))
 
     def login(username, pw):
@@ -480,6 +480,12 @@ def workflows(ports, unavailable, nodes, password):
     def role_policy_audit():
         return iam_db.root("SELECT revision, actor, operation, target FROM `acloud-iam`.scoped_audit "
                            f"WHERE target={role_literal} AND operation='role_policies' ORDER BY revision;")
+    def role_policy_detail():
+        rows = iam_db.root("SELECT revision, scope_id, role_id, role_arn, attached, detached "
+                           "FROM `acloud-iam`.scoped_role_policy_audit "
+                           f"WHERE role_id={role_literal} ORDER BY revision;")
+        return [(int(rev), owner, role, arn, json.loads(added), json.loads(removed))
+                for rev, owner, role, arn, added, removed in rows]
     def policy_links():
         return iam_db.root("SELECT policy_id FROM `acloud-iam`.scoped_role_policy "
                            f"WHERE role_id={role_literal} ORDER BY policy_id;")
@@ -500,6 +506,26 @@ def workflows(ports, unavailable, nodes, password):
     change(detach, {403}, actor=reader)
     fixture.need(role_policy_audit() == [] and policy_links() == [(policy_id,)] and grant_history() == prior_events,
                  "preview or denied update changed policy links or audit history")
+    if role_policy_details:
+        initial = role_policy_detail()
+        fixture.need(len(initial) == 1, "initial role policies need one detail row")
+        created, owner, recorded_role, arn, added, removed = initial[0]
+        fixture.need((created, owner, recorded_role) == (update_role["revision"], project, role_id)
+                     and arn.startswith("arn:acloud:iam:") and removed == []
+                     and len(added) == 1 and added[0]["id"] == policy_id
+                     and added[0]["arn"].startswith("arn:acloud:iam:"),
+                     "role-policy detail must use the actual owner and resource identities")
+        iam_db.root("ALTER TABLE `acloud-iam`.scoped_role_policy_audit "
+                    "ADD CONSTRAINT fixture_refuse_detach CHECK (JSON_LENGTH(detached)=0);")
+        try:
+            change(detach, {503})
+            fixture.need(role_policy_detail() == initial and role_policy_audit() == []
+                         and policy_links() == [(policy_id,)] and grant_history() == prior_events,
+                         "failed detail insert did not roll back the entire business transaction")
+            fixture.need(request(ports["policy"], "/ready")[1]["revision"] == pre_revision,
+                         "failed detail insert advanced the Policy edge")
+        finally:
+            iam_db.root("ALTER TABLE `acloud-iam`.scoped_role_policy_audit DROP CHECK fixture_refuse_detach;")
     removed, _ = change(detach)
     expect(request(dns,narrowed,cookie=reader), {200}, "same-session detach removes the Deny")
     restored, _ = change(reattach)
@@ -518,6 +544,13 @@ def workflows(ports, unavailable, nodes, password):
         if status==200:
             fixture.need([x["id"] for x in doc["items"]]==[zone["id"]],"policy document edit changed DNS row identity")
     change(dict(link_policy,kind="revoke"))
+
+    if role_policy_details:
+        change(reattach)
+        fixture.need(role_policy_detail() == initial + [
+            (removed["revision"], project, role_id, arn, [], added),
+            (restored["revision"], project, role_id, arn, added, []),
+        ], "only real deltas should be recorded using exact historical resource identities")
 
     # The existing authenticated session must lose product rights after revoke.
     # Restore them separately so the remainder can test Account/Policy outages.
@@ -605,6 +638,8 @@ def workflows(ports, unavailable, nodes, password):
     return {"five_processes_started": True, "account_login": "passed", "scoped_reader": "passed",
             "unrelated_invalid_policy_edit_rolled_back": True, "same_session_document_deny_allow": True,
             "role_policy_link_audit": "commit and revision verified; preview, denial and stale write leave grant history unchanged",
+            "role_policy_audit_details": ("exact create/detach/attach; no-op omitted; audit failure rolls back"
+                                          if role_policy_details else "legacy schema keeps generic audit"),
             "real_owner_persistence": True, "same_session_revoke": "passed",
             "membership_without_implicit_roles": "account/project joins denied resource reads; explicit grant and revoke verified",
             "default_account_owned_role": "editable, grants to user and group, scoped and revocable",
@@ -621,6 +656,8 @@ def main():
     mysql_mode = parser.add_mutually_exclusive_group()
     mysql_mode.add_argument("--mysql-image", help="Use one disposable Docker MySQL container with four schemas")
     mysql_mode.add_argument("--compose-mysql", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--without-role-policy-audit", action="store_true",
+                        help="Test compatibility with a disposable pre-detail IAM schema")
     args = parser.parse_args()
     if not (args.mysql_image or args.compose_mysql) and (not args.mysql or not args.mysqld):
         parser.error("install MySQL 8.4 client and server or set ACLOUD_REVIEW_MYSQL{,D}")
@@ -667,8 +704,11 @@ def main():
             rows.append(f"('a/default/shard-fixture-{i}','a/default','Synthetic {i}',FALSE,'{doc}')")
         nodes['iam'].root("INSERT INTO `acloud-iam`.scoped_policy (id,owner,name,reusable,doc) VALUES " + ",".join(rows) + ";")
         summary = fixture.audit(nodes, credentials)
+        if args.without_role_policy_audit:
+            nodes["iam"].root("DROP TABLE `acloud-iam`.scoped_role_policy_audit;")
         with serve(args.bin_dir, nodes, credentials, args.out, fixture_password=password) as (ports, unavailable):
-            summary.update(workflows(ports, unavailable, nodes, password))
+            summary.update(workflows(ports, unavailable, nodes, password,
+                                     role_policy_details=not args.without_role_policy_audit))
     (args.out / "summary.json").write_text(json.dumps(summary, indent=2, sort_keys=True) + "\n")
     print(json.dumps(summary, sort_keys=True))
 

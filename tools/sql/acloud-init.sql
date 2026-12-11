@@ -103,6 +103,15 @@ CREATE TABLE IF NOT EXISTS scoped_audit (
  operation VARCHAR(48) CHARACTER SET ascii NOT NULL, target VARCHAR(600) CHARACTER SET ascii NOT NULL,
  created_at TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6)
 ) ENGINE=InnoDB;
+CREATE TABLE IF NOT EXISTS scoped_role_policy_audit (
+ revision BIGINT UNSIGNED PRIMARY KEY,
+ scope_id VARCHAR(140) CHARACTER SET ascii NOT NULL,
+ role_id VARCHAR(200) CHARACTER SET ascii NOT NULL,
+ role_arn VARCHAR(600) CHARACTER SET ascii NOT NULL,
+ attached JSON NOT NULL, detached JSON NOT NULL,
+ KEY role_policy_audit_scope_role (scope_id,role_id,revision),
+ FOREIGN KEY (revision) REFERENCES scoped_audit(revision)
+) ENGINE=InnoDB;
 CREATE TABLE IF NOT EXISTS scoped_user_login (
  user_id VARCHAR(48) CHARACTER SET ascii PRIMARY KEY,
  username VARCHAR(48) CHARACTER SET ascii NOT NULL UNIQUE,
