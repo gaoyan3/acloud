@@ -51,7 +51,7 @@ export function RoleQuickAction({kind,role,revision,activeRole,submit,close,dele
       const change={kind:'role_policy_delta',role:role.id,attach:selected.map(p=>p.id),detach:[]};
       setReview({change,data:await previewChange(change,selectedRevision,activeRole)});
     }catch(e){
-      if(!deleting&&review&&e.uncertain){setUncertain(true);setError(errorText(e));}
+      if((deleting||review)&&e.uncertain){setUncertain(true);setError(errorText(e));}
       else if(!deleting&&e.status===409){
         setReview(null);setSelected([]);setAttempt(n=>n+1);
         setError('策略关联或权限版本已更新，请重新选择并确认。');
@@ -61,8 +61,8 @@ export function RoleQuickAction({kind,role,revision,activeRole,submit,close,dele
   return <Modal title={deleting?'删除角色':'新增授权'} visible maskClosable={false}
     style={{maxWidth:'calc(100vw - 32px)'}} onCancel={()=>{if(!busy)close(uncertain);}}
     onOk={confirm} confirmLoading={busy}
-    okButtonProps={deleting?{status:'danger',disabled:!revision}:{disabled:uncertain||!selected.length}}
-    okText={deleting?'确认删除':review?'确认授权':'预览授权'} cancelText={uncertain?'关闭并核对关联':'取消'}>
+    okButtonProps={deleting?{status:'danger',disabled:uncertain||!revision}:{disabled:uncertain||!selected.length}}
+    okText={deleting?'确认删除':review?'确认授权':'预览授权'} cancelText={uncertain?(deleting?'关闭并核对角色列表':'关闭并核对关联'):'取消'}>
     <p><strong>{role.name}</strong></p>
     <p className="scope-ownership-hint" style={{overflowWrap:'anywhere'}}>{role.arn}</p>
     {deleting?<p>请先撤销授予用户或用户组的角色，并解除关联的策略。删除角色不会删除策略本身。</p>:

@@ -190,6 +190,48 @@ const mockRole={id:'preview-fixture-role',owner:account.id,owner_kind:'account',
       assert.equal(recoveryReads,2);
       assert.equal(page.url(),editUrl);
       console.log('Lost detach reply: one real mutation, failed verification stays locked, retry reads exact remaining policies.');
+
+      await page.unroute('**/api/scoped/changes');
+      await page.unroute('**/api/scoped/catalog-page');
+      const deleteName='Role lost deletion response fixture';
+      const toDelete=await post('/scoped/changes',{expected_revision:detachRevision,
+        change:{kind:'role',scope:account.id,name:deleteName,policies:[]}});
+      assert.equal(toDelete.status(),201,await toDelete.text());
+      const {id:deleteId,revision:deleteAt}=await toDelete.json();
+      await page.goto(origin+'/iam/roles?account=default&project=&role=');
+      const listUrl=page.url();
+      await page.getByRole('link',{name:deleteName,exact:true}).click();
+      await page.getByTestId('role-policy-details').getByRole('button',{name:'删除角色 '+deleteName,exact:true}).click();
+      const deleteDialog=page.getByRole('dialog',{name:'删除角色',exact:true});
+      const confirmDelete=deleteDialog.getByRole('button',{name:'确认删除',exact:true});
+      let deleteAttempts=0,deletedAt;
+      await page.route('**/api/scoped/changes',async route=>{
+        deleteAttempts++;
+        assert.deepEqual(route.request().postDataJSON(),{expected_revision:deleteAt,
+          change:{kind:'delete_role',role:deleteId}});
+        const res=await route.fetch({maxRetries:0});
+        assert.equal(res.status(),201,await res.text());
+        deletedAt=(await res.json()).revision;
+        await route.abort('connectionreset');
+      });
+      await confirmDelete.click();
+      await deleteDialog.getByText(/提交结果未知/).waitFor();
+      assert.equal(await confirmDelete.isDisabled(),true,'uncertain role deletion must not permit a second delete');
+      assert.equal(await page.getByText('角色已删除',{exact:true}).count(),0);
+      const freshRoles=page.waitForResponse(r=>new URL(r.url()).pathname==='/api/scoped/catalog-page'
+        &&r.request().postDataJSON()?.kind==='role'&&r.status()===200);
+      await page.keyboard.press('Escape');
+      await deleteDialog.waitFor({state:'hidden'});
+      const roles=await (await freshRoles).json();
+      assert.equal(roles.revision,deletedAt);
+      assert.ok(!roles.items.some(r=>r.id===deleteId));
+      assert.ok(roles.items.some(r=>r.id===role));
+      await page.getByRole('link',{name:roleName,exact:true}).waitFor();
+      assert.equal(await page.getByRole('link',{name:deleteName,exact:true}).count(),0);
+      assert.equal(new URL(page.url()).pathname,new URL(listUrl).pathname);
+      assert.equal(new URL(page.url()).searchParams.get('account'),'default');
+      assert.equal(deleteAttempts,1);
+      console.log('Lost role delete reply: one real mutation; Escape checks same-account role list without a success claim.');
     }
     console.log('Role policy preview names exact policies by ARN/ID before one confirmed write.');
   }finally{

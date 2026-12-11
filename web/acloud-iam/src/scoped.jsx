@@ -736,7 +736,12 @@ export function ScopedConsole({session,logout}) {
         scopeName={ownerText(byScope.get(quickGroup.scope),byScope)||quickGroup.scope}
         account={account} activeRole={activeRole} submit={submit} close={verify=>{setQuickGroup(null);if(verify)setRefresh(n=>n+1);}}/>)}
     {entryReady&&quickRole?.context===deletionContext()&&<RoleQuickAction {...quickRole} activeRole={activeRole}
-      submit={quickRole.kind==='delete'?submitDelete:submit} close={verify=>{setQuickRole(null);if(verify)setRefresh(n=>n+1);}} deleted={()=>{
+      submit={quickRole.kind==='delete'?submitDelete:submit} close={verify=>{
+        setQuickRole(null);
+        if(!verify||quickRole.context!==deletionContext())return;
+        setRefresh(n=>n+1);
+        if(quickRole.kind==='delete'&&quickRole.backHref)navigate(quickRole.backHref,{replace:true});
+      }} deleted={()=>{
         if(quickRole.context===deletionContext()&&quickRole.backHref){
           navigate(quickRole.backHref,{replace:true});
         }
