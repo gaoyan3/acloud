@@ -8,6 +8,7 @@ import argparse
 import hashlib
 from contextlib import ExitStack, contextmanager
 import http.client
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
@@ -18,6 +19,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from urllib.parse import urlencode
 
@@ -114,8 +116,58 @@ def emit_failure_evidence(output, names, secrets_to_redact, stream=None):
 
 
 @contextmanager
-def serve(binaries, dbs, credentials, output, *, fixture_password, policy_proxy=None, previous_binaries=None):
+def registry_proxy(old, new):
+    """A loopback-only fixture router for Policy's read-only snapshot fetch."""
+    active = old
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+
+        def do_GET(self):
+            if not self.path.startswith("/internal/policy/bundle/"):
+                self.send_error(404)
+                return
+            auth = self.headers.get_all("Authorization", [])
+            if len(auth) != 1:
+                self.send_error(401)
+                return
+            connection = http.client.HTTPConnection("127.0.0.1", active, timeout=22)
+            try:
+                connection.request("GET", self.path, headers={"Authorization": auth[0]})
+                reply = connection.getresponse()
+                body = reply.read()
+                self.send_response(reply.status)
+                self.send_header("Content-Type", reply.getheader("Content-Type", "application/json"))
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            except (OSError, http.client.HTTPException):
+                # The sync worker may abandon a long poll while a replica exits.
+                self.close_connection = True
+            finally:
+                connection.close()
+
+    def choose(next_replica):
+        nonlocal active
+        active = {"old": old, "new": new}[next_replica]
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield f"http://127.0.0.1:{server.server_port}", choose
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+@contextmanager
+def serve(binaries, dbs, credentials, output, *, fixture_password, policy_proxy=None, previous_binaries=None, overlap=None):
     names = ("iam", "account", "dns", "kubernetes", "policy")
+    if overlap is not None:
+        fixture.need(previous_binaries is not None, "mixed replica fixture needs the previous binaries")
+        names += ("iam_next",)
     port = dict(zip(names, fixture.ports(len(names))))
     addr = {name: f"127.0.0.1:{number}" for name, number in port.items()}
     origin = {name: "http://" + listen for name, listen in addr.items()}
@@ -137,6 +189,11 @@ def serve(binaries, dbs, credentials, output, *, fixture_password, policy_proxy=
                        "scoped-policy", addr["policy"],
                        origin["iam"], str(directory / "policy.sqlite")],
         }
+        if overlap is not None:
+            upstream, choose = stack.enter_context(registry_proxy(port["iam"],port["iam_next"]))
+            command["iam_next"] = [api,"scoped-console",addr["iam_next"],str(registry)]
+            command["policy"][3] = upstream
+            health["iam_next"] = "/api/health"
         tls = ("ACLOUD_SCOPED_COOKIE_SECURE", "POLICY_MYSQL_SOCKET", "POLICY_MYSQL_TLS_MODE",
                "POLICY_MYSQL_SSL_MODE", "POLICY_MYSQL_SSL_CA")
         environment = {}
@@ -154,6 +211,8 @@ def serve(binaries, dbs, credentials, output, *, fixture_password, policy_proxy=
         environment["iam"].update(tokens, ACLOUD_SCOPED_POLICY_URL=evaluation_origin,
                                   ACLOUD_ACCOUNT_ORIGIN=origin["account"],
                                   ACLOUD_DNS_ORIGIN=origin["dns"], ACLOUD_KUBE_ORIGIN=origin["kubernetes"])
+        if overlap is not None:
+            environment["iam_next"] = environment["iam"].copy()
         environment["account"]["ACLOUD_ACCOUNT_IAM_TOKEN"] = tokens["ACLOUD_ACCOUNT_IAM_TOKEN"]
         environment["dns"].update(ACLOUD_DNS_LISTEN=addr["dns"], ACLOUD_DNS_IAM_ORIGIN=origin["iam"],
                                   **{key: value for key, value in tokens.items() if key.startswith("ACLOUD_DNS_")})
@@ -222,6 +281,13 @@ def serve(binaries, dbs, credentials, output, *, fixture_password, policy_proxy=
                 fixture.need(processes["policy"] is edge and edge.poll() is None,
                              "Policy was restarted during the IAM-only upgrade")
 
+        if overlap is not None:
+            def start_next():
+                start("iam_next")
+                wait("iam_next")
+            overlap.update(choose=choose,cached=cached_bundle,start_next=start_next,
+                           stop_old=lambda:fixture.stop(processes["iam"]),
+                           edge=lambda:processes["policy"])
         try:
             for service in ("account", "dns", "kubernetes", "iam", "policy"):
                 start(service)
@@ -749,15 +815,15 @@ def workflows(ports, unavailable, nodes, password, *, role_policy_details=True):
             "workspace_removal": "occupied denied; empty removed; DNS outage denied then recovered"}
 
 
-def role_policy_registry_upgrade(ports, unavailable, nodes, password):
+def role_policy_registry_upgrade(ports, unavailable, nodes, password, *, overlap=None):
     """Upgrade IAM only while the previous Policy binary and SQLite keep running."""
     iam = ports["iam"]
     history = "/api/scoped/role-policy-audit-page"
     scope = "a/default"
     reader = "system/builtin-account-reader"
 
-    def login():
-        data, headers = expect(request(iam, "/api/login", method="POST",
+    def login(server=iam):
+        data, headers = expect(request(server, "/api/login", method="POST",
                                        payload={"username":"admin","password":password}),
                                {200}, "admin login")
         fixture.need(data["authenticated"], "missing temporary admin session")
@@ -785,6 +851,57 @@ def role_policy_registry_upgrade(ports, unavailable, nodes, password):
            {404}, "old IAM should not have role-policy history")
     sql = "SELECT revision FROM `acloud-iam`.scoped_revision WHERE id=1;"
     before = nodes["iam"].root(sql)
+    if overlap is not None:
+        peer = ports["iam_next"]
+        original_edge = overlap["edge"]()
+        original_revision, old_hash, original = overlap["cached"]()
+        fixture.need(original_revision == revision and "iam:ListRolePolicyAudit" not in original["registry"]["actions"],
+                     "old bundle is not the expected baseline")
+        overlap["start_next"]()
+        old_cookie = admin
+        def select(replica):
+            overlap["choose"](replica)
+            deadline = time.monotonic()+32
+            while True:
+                rev, fingerprint, bundle = overlap["cached"]()
+                fixture.need(rev == revision and original["policies"] == bundle["policies"],
+                             "replica overlap altered revision or policy documents")
+                if (fingerprint == old_hash) == (replica == "old"):
+                    has_history = "iam:ListRolePolicyAudit" in bundle["registry"]["actions"]
+                    fixture.need(has_history == (replica == "new"), "unexpected registry for selected replica")
+                    return
+                if time.monotonic() >= deadline:
+                    raise AssertionError(f"Policy did not switch to {replica} registry")
+                time.sleep(.1)
+        def probe(server, route, cookie, body, status, label):
+            data, _ = expect(request(server,route,method="POST",cookie=cookie,payload=body),{status},label)
+            if status != 200:
+                fixture.need(isinstance(data,dict) and set(data) == {"error"},
+                             "an unsuccessful read must not contain history or catalogue rows")
+            return data
+        ordinary = {"workspace":{"scope":scope},"kind":"role","id":role}
+        narrowed = {**payload,"active_role":{"account":scope,"role":reader}}
+        probe(iam,"/api/scoped/catalog-item",old_cookie,ordinary,200,"old catalogue at old fingerprint")
+        select("new")
+        new_cookie = login(peer)
+        probe(peer,history,new_cookie,payload,200,"history at matching new fingerprint")
+        probe(peer,history,new_cookie,narrowed,403,"narrowed history at matching new fingerprint")
+        probe(iam,"/api/scoped/catalog-item",old_cookie,ordinary,503,"old catalogue at new fingerprint")
+        select("old")
+        probe(iam,"/api/scoped/catalog-item",old_cookie,ordinary,200,"old catalogue after source returns to old")
+        probe(peer,history,new_cookie,payload,503,"new history at old fingerprint")
+        probe(peer,history,new_cookie,narrowed,503,"narrowed new history at old fingerprint")
+        overlap["stop_old"]()
+        select("new")
+        restored = probe(peer,history,new_cookie,payload,200,"history once all serving replicas are new")
+        fixture.need(restored["items"][0]["attached"][0]["id"] == policy, "recovery did not return committed history")
+        probe(peer,history,new_cookie,narrowed,403,"narrowed history after recovery")
+        fixture.need(overlap["edge"]() is original_edge and original_edge.poll() is None,
+                     "mixed rollout restarted the Policy edge")
+        fixture.need(nodes["iam"].root(sql)==before, "mixed version test changed the IAM revision")
+        return {"same_revision":revision,"policy_restarted":False,
+                "old_catalogue_new_snapshot_status":503,"new_history_old_snapshot_status":503,
+                "history_recovered_status":200,"history_selected_reader_status":403}
     start = time.monotonic()
     with unavailable("iam",upgrade_iam=True):
         pass
@@ -817,7 +934,11 @@ def main():
                         help="Test compatibility with a disposable pre-detail IAM schema")
     parser.add_argument("--previous-bin-dir", type=Path,
                         help="Run only the IAM upgrade check with previous IAM API and Policy binaries")
+    parser.add_argument("--mixed-iam-replicas", action="store_true",
+                        help="Exercise simultaneous old/new IAM replicas; needs --previous-bin-dir")
     args = parser.parse_args()
+    if args.mixed_iam_replicas and not args.previous_bin_dir:
+        parser.error("--mixed-iam-replicas requires --previous-bin-dir")
     if not (args.mysql_image or args.compose_mysql) and (not args.mysql or not args.mysqld):
         parser.error("install MySQL 8.4 client and server or set ACLOUD_REVIEW_MYSQL{,D}")
     args.bin_dir, args.out = args.bin_dir.resolve(), args.out.resolve()
@@ -872,10 +993,11 @@ def main():
         summary = fixture.audit(nodes, credentials)
         if args.without_role_policy_audit:
             nodes["iam"].root("DROP TABLE `acloud-iam`.scoped_role_policy_audit;")
+        overlap = {} if args.mixed_iam_replicas else None
         with serve(args.bin_dir, nodes, credentials, args.out, fixture_password=password,
-                   previous_binaries=args.previous_bin_dir) as (ports, unavailable):
+                   previous_binaries=args.previous_bin_dir,overlap=overlap) as (ports, unavailable):
             if args.previous_bin_dir:
-                summary.update(role_policy_registry_upgrade(ports, unavailable, nodes, password))
+                summary.update(role_policy_registry_upgrade(ports, unavailable, nodes, password, overlap=overlap))
             else:
                 summary.update(workflows(ports, unavailable, nodes, password,
                                          role_policy_details=not args.without_role_policy_audit))

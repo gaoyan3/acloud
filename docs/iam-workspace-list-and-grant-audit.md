@@ -36,4 +36,6 @@ IAM 用户目录以当前登录用户和账号或项目为范围，使用 `iam:L
 
 用独立 K3s 清单部署时，后端先更新 Deployment `acloud-iam-server` 的 `server` 容器（镜像仓库名为 `acloud-iam-api`）。不要只更新另一个同名镜像对应的 Deployment `acloud-iam-api`。等前者的新版副本全部就绪并验证历史接口，再更新 Deployment `acloud-iam-web` 的 `web` 容器。已有明细表不用再执行 SQL。
 
-本地混版本回归用 `python3 tests/four-service-console-local.py --previous-bin-dir <旧版二进制目录> --bin-dir <新版二进制目录> --out <输出目录>`。旧版取 `0f995f9`（已写明细但还没有历史查询）；旧 Policy 保持运行，只替换 IAM Server。回归验证同一数据库修订号下 Policy 能按新指纹同步、历史可查、选中只读角色仍被拒绝。它不验证多副本同时服务的混合状态，不保证升级期间零中断。
+本地混版本回归用 `python3 tests/four-service-console-local.py --previous-bin-dir <旧版二进制目录> --bin-dir <新版二进制目录> --out <输出目录>`。旧版取 `0f995f9`（已写明细但还没有历史查询）；旧 Policy 保持运行，只替换 IAM Server。回归验证同一数据库修订号下 Policy 能按新指纹同步、历史可查、选中只读角色仍被拒绝。另加 `--mixed-iam-replicas` 可令新旧副本同时运行，并在同一个 Policy 进程下切换同步来源，分别核对指纹匹配时的授权、不匹配时的响应和全部使用新版后的恢复。该测试不保证升级期间零中断。
+
+双副本本地实测：在数据库修订号不变时，Policy 跟随同步来源切换快照指纹。请求命中与当前快照不匹配的 IAM Server 时，旧版的角色详情接口或新版的策略历史接口都可能返回 503，不返回业务数据。旧副本退出、同步来源统一为新版后，无需重启 Policy，管理员查询恢复为 200，选中只读角色仍为 403。因此不要长时间保留混合版本；更新 Web 前，确认旧 Server 副本已退出且实际查询通过，而不只看 Pod Ready。
