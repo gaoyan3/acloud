@@ -208,6 +208,42 @@ const initialRow={revision:307,operation:'grant',actor_username:'admin',subject_
       await originalGrant.getByRole('button',{name:'筛选授权主体 用户组 '+subjectName,exact:true}).waitFor();
       await revokeRow.getByRole('button',{name:'筛选授权主体 用户组 '+currentSubjectName,exact:true}).waitFor();
       console.log('Audit retains event-time role and group names through rename and deletion; stable IDs find both events.');
+      let latest=(await (await page.request.get(origin+'/api/session')).json()).revision;
+      async function addNameTwin(change){
+        const response=await post('/api/scoped/changes',{expected_revision:latest,change});
+        assert.equal(response.status(),201,await response.text());
+        const result=await response.json();latest=result.revision;return result.id;
+      }
+      const twinRole=await addNameTwin({kind:'role',scope:project.id,name:roleName,policies:[]});
+      const twinGroup=await addNameTwin({kind:'group',scope:project.id,code:'audit-filter-name-twin',name:subjectName});
+      await addNameTwin({kind:'grant',scope:project.id,subject_kind:'group',subject:twinGroup,role:twinRole});
+      const twins=await readHistory({scope:project.id,limit:10,filter:{field:'role',value:roleName}});
+      assert.deepEqual(twins.map(item=>[item.role,item.subject]),[[twinRole,twinGroup],[row.role,row.subject]]);
+      assert.ok(twins.every(item=>item.role_arn&&item.subject_arn));
+      await page.goto(origin+'/iam/grants?account=default&project=default&view=audit&role=');
+      for(const [field,name,fieldId,fieldArn] of [
+        ['role','筛选角色 '+roleName,'role','role_arn'],
+        ['subject','筛选授权主体 用户组 '+subjectName,'subject','subject_arn'],
+      ]){
+        const buttons=region.getByRole('button',{name,exact:true});
+        for(const [index,item] of twins.entries()){
+          const button=buttons.nth(index);
+          await button.waitFor();
+          const description='资源名：'+item[fieldArn]+' · ID：'+item[fieldId];
+          assert.equal(await button.getAttribute('aria-description'),description);
+          assert.ok((await button.getAttribute('title')).endsWith(description));
+        }
+        const filtered=waitAudit({field,value:twins[1][fieldId]});
+        await buttons.nth(1).focus();
+        await page.keyboard.press('Enter');
+        const response=await filtered;
+        assert.equal(response.status(),200,await response.text());
+        assert.deepEqual((await response.json()).items.map(item=>item[fieldId]),[twins[1][fieldId],twins[1][fieldId]]);
+        const cleared=waitAudit(null);
+        await region.getByRole('button',{name:'清除搜索条件',exact:true}).click();
+        assert.equal((await cleared).status(),200);
+      }
+      console.log('Same-name historical role and group cells disclose the recorded ARN/ID and keyboard filtering still targets one ID.');
     }
     // A revoke can commit while its response is lost. Never retry the write
     // to discover whether it succeeded; reload the list at the same scope.

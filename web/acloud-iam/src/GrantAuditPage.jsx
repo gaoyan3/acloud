@@ -34,10 +34,12 @@ export function GrantAuditPage({scope,scopeKind,scopeName,activeRole,toolbarActi
     setFilter(value?{field:nextField,value}:null);
     setTrail([null]);
   }
-  function matchingCell(nextField,text,value){
+  function matchingCell(nextField,text,value,identity){
     if(!value)return <IamListText value={text}/>;
-    return <IamTableTextAction title={text} aria-label={'筛选'+fieldNames[nextField]+' '+text}
-      onClick={()=>apply(nextField,value)}><IamListText value={text}/></IamTableTextAction>;
+    const description=identity&&[identity.arn&&'资源名：'+identity.arn,identity.id&&'ID：'+identity.id].filter(Boolean).join(' · ');
+    return <IamTableTextAction title={description?text+' · '+description:text}
+      aria-label={'筛选'+fieldNames[nextField]+' '+text} aria-description={description||undefined}
+      onClick={()=>apply(nextField,value)}>{description?<span className="iam-list-text">{text}</span>:<IamListText value={text}/>}</IamTableTextAction>;
   }
   return <section className="iam-list-panel" aria-label="授权变更记录">
     <IamListSearch name="搜索授权变更记录" value={draft} onChange={setDraft}
@@ -61,8 +63,8 @@ export function GrantAuditPage({scope,scopeKind,scopeName,activeRole,toolbarActi
           {title:'时间（UTC）',dataIndex:'created_at',width:186,render:v=><span title={v}>{v?.slice(0,19).replace("T"," ")??"—"}</span>},
           {title:'变更',dataIndex:'operation',width:105,render:v=><Tag color={v==='grant'?'green':'orange'}>{v==='grant'?'新增授权':'撤销授权'}</Tag>},
           {title:'操作者',dataIndex:'actor_username',width:138,render:v=>matchingCell('actor',v,v)},
-          {title:'授权主体',dataIndex:'subject_name',render:(v,r)=>matchingCell('subject',(r.subject_kind==='group'?'用户组 ':'用户 ')+v,r.subject||r.subject_arn)},
-          {title:'角色',dataIndex:'role_name',render:(v,r)=>matchingCell('role',v,r.role||r.role_arn)},
+          {title:'授权主体',dataIndex:'subject_name',render:(v,r)=>matchingCell('subject',(r.subject_kind==='group'?'用户组 ':'用户 ')+v,r.subject||r.subject_arn,{id:r.subject,arn:r.subject_arn})},
+          {title:'角色',dataIndex:'role_name',render:(v,r)=>matchingCell('role',v,r.role||r.role_arn,{id:r.role,arn:r.role_arn})},
           {title:'生效范围',width:218,render:(_,r)=><IamListText value={grantAuditScopeLabel(r,{id:scope,kind:scopeKind,name:scopeName})}/>},
         ]}/>}
     <IamListPager label="授权记录分页" number={trail.length} count={items.length} hasPage={Boolean(current?.page)}
