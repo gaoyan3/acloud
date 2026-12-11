@@ -275,6 +275,6 @@ export function PermissionSummary({user,scope,scopeName,scopeKind,role,account,b
     {removal&&manageHere&&<RemoveUserRelation relation={removal} person={person} user={user}
       submit={grantContext.submit} reload={removal.kind==='role'?roles.reload:groups.reload} close={()=>setRemoval(null)}/>}
     {grantOpen&&grantContext&&<UserGrantDialog {...grantContext} user={{id:user,name:person?.name}}
-      close={message=>{setGrantOpen(false);if(message)roles.reload();}}/>}
+      close={(message,verify)=>{setGrantOpen(false);if(message||verify)roles.reload();}}/>}
   </section>;
 }

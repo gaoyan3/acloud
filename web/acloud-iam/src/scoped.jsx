@@ -233,7 +233,7 @@ function revokeChange(r,subjectKind=r.kind,subject=r.subject){
 
 function SubjectRoleEditor({kind,id,userHint,scope,scopeName,account,scopes,activeRole,refresh,submit}){
   const [subjectName,setSubjectName]=useState(null);
-  const [open,setOpen]=useState(false);
+  const [open,setOpen]=useState(false),[verification,setVerification]=useState(0);
   return <Card className="scope-form" title={subjectName??userHint?.name??(kind==='group'?'用户组':'用户')}
     extra={<Button type="primary" onClick={()=>setOpen(true)}>授予角色</Button>}
     data-testid={'manage-relation-'+kind}>
@@ -242,8 +242,8 @@ function SubjectRoleEditor({kind,id,userHint,scope,scopeName,account,scopes,acti
       :<>当前列表仅显示「{scopeName}」内的直接绑定。继承的权限不在这里撤销。</>}</p>
     <GrantPage scope={scope} {...(kind==='group'?{group:id}:{user:id})} onSubject={setSubjectName}
       accountScope={scope===account.id} accountName={account.name} activeRole={activeRole}
-      refresh={refresh} compact onRevoke={(r,revision)=>submit(revokeChange(r,kind,id),revision)}/>
-    {open&&(kind==='user'?<UserGrantDialog user={{id,name:subjectName??userHint?.name}} {...{account,scope,scopes,activeRole,submit}} close={()=>setOpen(false)}/>
+      refresh={refresh+verification} compact onRevoke={(r,revision)=>submit(revokeChange(r,kind,id),revision)}/>
+    {open&&(kind==='user'?<UserGrantDialog user={{id,name:subjectName??userHint?.name}} {...{account,scope,scopes,activeRole,submit}} close={(_message,verify)=>{setOpen(false);if(verify)setVerification(n=>n+1);}}/>
       :<GroupPermissionPicker group={{id,name:subjectName??id,owner:scope}} {...{scope,scopeName,account,activeRole,submit}} close={()=>setOpen(false)}/>)}
   </Card>;
 }

@@ -130,6 +130,45 @@ const scope='a/default';
     await tab('角色');
     await row(relation).waitFor({state:'hidden'});
     assert.ok(!(await relations('roles')).some(x=>x.role===role));
+    const grantName='Lost user grant response fixture';
+    const {id:grantRole}=await change({kind:'role',scope,name:grantName,policies:[]});
+    const originUrl=page.url();
+    const changeEndpoint='**/api/scoped/changes';
+    let commits=0,attempts=0;
+    await page.route(changeEndpoint,async route=>{
+      attempts++;
+      const payload=route.request().postDataJSON();
+      assert.deepEqual(payload.change,{kind:'grant_targets',account:scope,target:{kind:'account'},
+        subject_kind:'user',subject:user,role:grantRole});
+      const real=await route.fetch({maxRetries:0});
+      assert.equal(real.status(),201,await real.text());
+      commits++;
+      await route.abort('connectionreset');
+    });
+    await press(panel(),'授予角色');
+    const grant=modal('授予角色');
+    await grant.getByTestId('grant-target-mode').click();
+    await page.getByRole('option',{name:'账号：default',exact:true}).click();
+    await grant.getByTestId('grant-subject-role').click();
+    await page.getByRole('option',{name:grantName,exact:true}).click();
+    await press(grant,'确认授权');
+    await grant.getByText(/提交结果未知/).waitFor();
+    assert.equal(await grant.getByRole('button',{name:'确认授权',exact:true}).isDisabled(),true);
+    const refreshed=page.waitForResponse(r=>new URL(r.url()).pathname==='/api/scoped/user-permissions-page'
+      &&r.request().postDataJSON()?.collection==='roles');
+    await press(grant,'关闭并核对授权');
+    await grant.waitFor({state:'hidden'});
+    assert.equal((await refreshed).status(),200);
+    await row(grantName,'用户授权').waitFor();
+    assert.equal(page.url(),originUrl);
+    assert.equal(attempts,1);
+    assert.equal(commits,1);
+    const history=await post('/scoped/grant-audit-page',{scope,limit:10,filter:{field:'role',value:grantRole}});
+    assert.equal(history.status(),200,await history.text());
+    assert.deepEqual((await history.json()).items.map(g=>[g.operation,g.scope,g.subject]),[['grant',scope,user]]);
+    await page.unroute(changeEndpoint);
+    console.log('Lost grant reply: user dialog blocks resubmission and reloads exact role list, with one real grant and one audit record.');
+
     await page.goto(at('groups'));
     await page.getByRole('link',{name:'relation-smoke',exact:true}).waitFor();
     console.log('Role revoke, Cancel, true project scope, inherited authorization, group add/duplicate/remove, stale revision, backend selected-role denial and intact group verified.');
