@@ -98,6 +98,20 @@ const initialRow={revision:307,operation:'grant',actor_username:'admin',subject_
     assert.equal(url.searchParams.get('view'),'audit');
     assert.equal(url.searchParams.get('role'),activeRole);
     console.log('Audit inline filters use historical IDs/login, reset cursor, and preserve exact workspace.');
+    // A later rename changes the live binding, not the event already recorded.
+    const currentRoleName=dist?roleName:'Renamed audit fixture role';
+    const currentSubjectName=dist?subjectName:'Renamed audit fixture group';
+    if(!dist){
+      let revision=(await (await page.request.get(origin+'/api/session')).json()).revision;
+      for(const change of [
+        {kind:'edit_role',role:row.role,name:currentRoleName,description:''},
+        {kind:'edit_group',group:row.subject,name:currentSubjectName,description:''},
+      ]){
+        const renamed=await post('/api/scoped/changes',{expected_revision:revision,change});
+        assert.equal(renamed.status(),201,await renamed.text());
+        revision=(await renamed.json()).revision;
+      }
+    }
     // Exercise the ordinary (not wildcard) binding's revoke from the main list.
     // This is a distinct synthetic grant in the real MySQL-backed test as well.
     if(dist){
@@ -120,8 +134,8 @@ const initialRow={revision:307,operation:'grant',actor_username:'admin',subject_
     await page.goto(origin+'/iam/grants?account=default&project=default&role=');
     assert.equal(new URL(page.url()).searchParams.get('project'),'default');
     const list=page.getByRole('region',{name:'授权绑定列表',exact:true});
-    const revoke=list.getByRole('button',{name:'撤销 '+subjectName+' 的 '+roleName,exact:true});
-    const confirmation=page.getByText('撤销用户组「'+subjectName+'」在「'+project.name+'」的角色「'+roleName+'」授权？',{exact:true});
+    const revoke=list.getByRole('button',{name:'撤销 '+currentSubjectName+' 的 '+currentRoleName,exact:true});
+    const confirmation=page.getByText('撤销用户组「'+currentSubjectName+'」在「'+project.name+'」的角色「'+currentRoleName+'」授权？',{exact:true});
     await revoke.click();
     await confirmation.waitFor();
     assert.equal(writes.length,0);
@@ -156,11 +170,18 @@ const initialRow={revision:307,operation:'grant',actor_username:'admin',subject_
       assert.deepEqual(events.map(({operation,revision,scope,subject_kind,subject,subject_name,role,role_name})=>
         ({operation,revision,scope,subject_kind,subject,subject_name,role,role_name})),
       ['revoke','grant'].map((operation,index)=>({operation,revision:index?row.revision:revokeRevision,
-        scope:project.id,subject_kind:'group',subject:row.subject,subject_name:subjectName,role:row.role,role_name:roleName})));
+        scope:project.id,subject_kind:'group',subject:row.subject,subject_name:index?subjectName:currentSubjectName,role:row.role,
+        role_name:index?roleName:currentRoleName})));
     };
     if(!dist){
       const before=await readHistory(historyQuery);
       assertHistory(before);
+      for(const [field,oldName,newName] of [
+        ['role',roleName,currentRoleName],['subject',subjectName,currentSubjectName],
+      ]){
+        assert.deepEqual(await readHistory({...historyQuery,filter:{field,value:oldName}}),[before[1]]);
+        assert.deepEqual(await readHistory({...historyQuery,filter:{field,value:newName}}),[before[0]]);
+      }
       let revision=revokeRevision;
       // These are disposable objects created by this test, with no other links.
       for(const change of [{kind:'delete_role',role:row.role},{kind:'delete_group',group:row.subject}]){
@@ -173,13 +194,21 @@ const initialRow={revision:307,operation:'grant',actor_username:'admin',subject_
     }
     await page.goto(origin+'/iam/grants?account=default&project=default&view=audit&role=');
     const revokeRow=region.getByRole('row').filter({has:page.getByText('撤销授权',{exact:true})})
-      .filter({has:page.getByRole('button',{name:'筛选角色 '+roleName,exact:true})});
+      .filter({has:page.getByRole('button',{name:'筛选角色 '+currentRoleName,exact:true})});
     const historyResponse=waitAudit(historyQuery.filter);
-    await revokeRow.getByRole('button',{name:'筛选角色 '+roleName,exact:true}).click();
+    await revokeRow.getByRole('button',{name:'筛选角色 '+currentRoleName,exact:true}).click();
     const history=await historyResponse;
     assert.equal(history.status(),200,await history.text());
     assertHistory((await history.json()).items);
     console.log('The revocation and original grant remain independently filterable in the exact project history.');
+    if(!dist){
+      const originalGrant=region.getByRole('row').filter({
+        has:page.getByRole('button',{name:'筛选角色 '+roleName,exact:true}),
+      });
+      await originalGrant.getByRole('button',{name:'筛选授权主体 用户组 '+subjectName,exact:true}).waitFor();
+      await revokeRow.getByRole('button',{name:'筛选授权主体 用户组 '+currentSubjectName,exact:true}).waitFor();
+      console.log('Audit retains event-time role and group names through rename and deletion; stable IDs find both events.');
+    }
     // A revoke can commit while its response is lost. Never retry the write
     // to discover whether it succeeded; reload the list at the same scope.
     const uncertainRoleName='Lost-response fixture role';
