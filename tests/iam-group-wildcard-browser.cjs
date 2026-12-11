@@ -138,9 +138,14 @@ const {chromium}=require(process.env.PLAYWRIGHT_MODULE||'playwright-core');
     await rowBy(peerRole).locator('label').click();
     assert.equal(await drawer.getByRole('button',{name:'确认授权',exact:true}).isEnabled(),true);
 
-    await picker.click();
+    const secondChoice=page.getByRole('option',{name:/Another group project/});
+    await secondChoice.waitFor({state:'hidden'});
+    // The control center can be the first selected chip's remove icon.
+    // Reopen from the search input with Enter without changing the selection.
+    await picker.locator('input').press('Enter');
+    await secondChoice.waitFor();
     options=expectResponse(r=>new URL(r.url()).pathname==='/api/scoped/grant-options-page'&&r.request().postDataJSON()?.target?.ids?.length===2);
-    await page.getByRole('option',{name:/Another group project/}).click();
+    await secondChoice.click();
     const multi=await options;
     assert.equal(multi.status(),200,await multi.text());
     const roleIds=(await multi.json()).items.map(r=>r.id);
