@@ -131,7 +131,7 @@ function RemoveUserRelation({relation,user,person,submit,reload,close}){
     onOk={remove} onCancel={close}>
     <p>{isRole
       ?<>撤销「{person?.name||user}」在「{relation.scope}」的「{relation.name}」直接授权？来自其他绑定的权限不受影响。</>
-      :<>将「{person?.name||user}」从「{relation.name}」移除？只取消该用户的成员关系，不会删除用户组或用户。</>}</p>
+      :<>将「{person?.name||user}」从「{relation.scope}」的「{relation.name}」移除？只取消该用户的成员关系，不会删除用户组或用户。</>}</p>
     {error&&<Alert type="error" content={error}/>}
   </Modal>;
 }
@@ -258,9 +258,9 @@ export function PermissionSummary({user,scope,scopeName,scopeKind,role,account,b
               <DetailTable columns={[
                 {title:'用户组',render:(_,g)=>trace('groups',g.id,g.name,allProjects&&g.owner_kind==='project'?g.owner:null)},
                 {title:'归属范围',render:(_,g)=><IamListText value={scopeLabel(g.owner_kind,g.owner_name||g.owner)}/>},
-                ...(manageHere?[{title:'操作',width:120,render:(_,g)=>g.owner===scope?
+                ...(manageHere?[{title:'操作',width:120,render:(_,g)=>(g.owner===scope||(allProjects&&g.owner_kind==='project'&&g.owner?.startsWith(scope+'/')))?
                   <Button type="text" status="danger" size="mini" aria-label={'移出用户组 '+g.name}
-                    onClick={()=>setRemoval({kind:'group',name:g.name,revision:groups.data.revision,
+                    onClick={()=>setRemoval({kind:'group',name:g.name,scope:scopeLabel(g.owner_kind,g.owner_name||g.owner),revision:groups.data.revision,
                       change:{kind:'remove_group_members',group:g.id,users:[groups.data.user.id]}})}>移出用户组</Button>:null}]:[]),
               ]} rows={groupRows.map(g=>({...g,key:g.id}))} busy={groups.busy||!settled}
                 empty="当前范围没有匹配的用户组"/>

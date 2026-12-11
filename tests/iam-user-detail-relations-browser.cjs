@@ -167,8 +167,34 @@ const scope='a/default';
     assert.ok(!(await relations('roles')).some(x=>x.role===childRole));
 
     await tab('用户组');
-    await press(row(groupName),'移出用户组 '+groupName);
     const remove=modal('移出用户组');
+    await projectMembership.waitFor();
+    const membershipUrl=page.url();
+    assert.equal(new URL(membershipUrl).searchParams.get('project'),'');
+    await press(projectMembership,'移出用户组 '+childGroupName);
+    await remove.getByText(/项目：Relation smoke project/).waitFor();
+    const beforeMembershipCancel=writes.length;
+    await page.keyboard.press('Escape');
+    await remove.waitFor({state:'hidden'});
+    assert.equal(writes.length,beforeMembershipCancel);
+    const projectRemoval={kind:'remove_group_members',group:childGroup,users:[user]};
+    await change(projectRemoval,403,readOnly);
+    await press(projectMembership,'移出用户组 '+childGroupName);
+    const projectRemoved=result();
+    await press(remove,'确认移除');
+    assert.equal((await projectRemoved).status(),201);
+    await projectMembership.waitFor({state:'hidden'});
+    await row(siblingGroupName).waitFor();
+    await row(groupName).waitFor();
+    assert.equal(page.url(),membershipUrl,'removing a member must not switch project');
+    assert.deepEqual(writes.at(-1).change,projectRemoval);
+    const actualRemaining=await post('/scoped/user-permissions-page',{scope,user,collection:'groups',all_projects:true,limit:30});
+    assert.equal(actualRemaining.status(),200,await actualRemaining.text());
+    const remainingIds=(await actualRemaining.json()).items.map(x=>x.id);
+    assert.ok(!remainingIds.includes(childGroup)&&remainingIds.includes(siblingGroup)&&remainingIds.includes(group));
+    console.log('All Projects can remove one project membership without switching scope, leaving account and sibling memberships intact; Policy denies an unauthorized role.');
+
+    await press(row(groupName),'移出用户组 '+groupName);
     // Simulate another administrator saving after this page was loaded.
     await change({kind:'group',scope,code:'relation-stale',name:'Relation stale'});
     res=result();
