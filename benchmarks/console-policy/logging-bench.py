@@ -3,7 +3,7 @@
 import argparse
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import hashlib
 import http.client
 import http.server
@@ -169,7 +169,36 @@ def metrics(path, flush=False):
             "messages_dropped": events["messages_dropped"]}
 
 
-def sample(binary, detail, width, clients, count, rate):
+@contextmanager
+def log_output(logs, stalled):
+    if not stalled:
+        yield logs, None
+        return
+    import fcntl
+    read_fd, write_fd = os.pipe()
+    with ExitStack() as stack:
+        reader = stack.enter_context(os.fdopen(read_fd, "rb", buffering=0))
+        writer = stack.enter_context(os.fdopen(write_fd, "wb", buffering=0))
+        # A deliberately small pipe makes the stall repeatable across hosts.
+        capacity = fcntl.fcntl(writer, fcntl.F_SETPIPE_SZ, 4096)
+        yield writer, (reader, capacity)
+
+
+def drain(reader, file):
+    while chunk := reader.read(65536):
+        file.write(chunk)
+
+
+def pipe_pending(reader):
+    import array
+    import fcntl
+    import termios
+    available = array.array("i", [0])
+    fcntl.ioctl(reader, termios.FIONREAD, available, True)
+    return available[0]
+
+
+def sample(binary, detail, width, clients, count, rate, stalled=False):
     rev, bundle, body, expected = fixture(width)
     check_token, sync_token = (secrets.token_hex(24) for _ in range(2))
     headers = {"Authorization": "Bearer " + check_token, "Content-Type": "application/json",
@@ -184,11 +213,14 @@ def sample(binary, detail, width, clients, count, rate):
             sock.bind(("127.0.0.1", 0))
             port = sock.getsockname()[1]
         path = folder / "policy.jsonl"
-        with path.open("wb") as logs:
+        with path.open("wb", buffering=0) as logs, log_output(logs, stalled) as (stderr, pipe):
             env = {**os.environ, "ACLOUD_SCOPED_SYNC_TOKEN": sync_token, "ACLOUD_SCOPED_CHECK_TOKEN": check_token,
                    "ACLOUD_POLICY_DECISION_LOG": str(int(detail))}
             proc = subprocess.Popen([binary, "scoped-policy", f"127.0.0.1:{port}", f"http://127.0.0.1:{origin}",
-                                     folder / "policy.sqlite"], env=env, stderr=logs, stdout=subprocess.DEVNULL)
+                                     folder / "policy.sqlite"], env=env, stderr=stderr, stdout=subprocess.DEVNULL)
+            drainer = None
+            if pipe:
+                stderr.close()  # Let EOF reach the collector when Policy exits.
             conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
             try:
                 def ready():
@@ -199,6 +231,15 @@ def sample(binary, detail, width, clients, count, rate):
 
                 await_call(ready)
                 results = load(port, body, headers, expected, count, clients, rate)
+                stall_stats = None
+                if pipe:
+                    reader, capacity = pipe
+                    queued_bytes = pipe_pending(reader)
+                    assert queued_bytes > 0 and path.stat().st_size == 0
+                    # Do not resume the collector until every authorization returned.
+                    drainer = threading.Thread(target=drain, args=(reader, logs), daemon=True)
+                    drainer.start()
+                    stall_stats = {"pipe_capacity_bytes": capacity, "bytes_before_resume": queued_bytes}
                 # All producers finished; a logged probe confirms the FIFO writer
                 # passed the measured requests (including reported drops).
                 def drained():
@@ -210,7 +251,20 @@ def sample(binary, detail, width, clients, count, rate):
                 assert records["http_summaries"] <= count, records
                 if not detail:
                     assert records["decision_rows"] == 0, records
-                return {"detailed": detail, "scenario": "steady" if rate else "burst", "clients": clients,
+                if pipe:
+                    missing = count-records["http_summaries"]
+                    assert missing > 0 and records["messages_dropped"] >= missing, records
+                    code, data = request(conn, "POST", EVALUATE, body, headers)
+                    assert code == 200 and json.loads(data) == expected
+
+                    def recovered():
+                        logs_now = metrics(path)
+                        return (logs_now["http_summaries"] == records["http_summaries"] + 1
+                                and logs_now["decision_rows"] == records["decision_rows"] + (width if detail else 0))
+                    await_call(recovered)
+                    stall_stats["collector_recovered"] = True
+                return {"detailed": detail, "scenario": "stalled" if pipe else "steady" if rate else "burst", "clients": clients,
+                        **({"stall": stall_stats} if pipe else {}),
                         "target_rps": rate or None, "checks_per_request": width, **results,
                         "logs": {**records, "missing_summaries": count-records["http_summaries"],
                                  "missing_decision_rows": (count*width-records["decision_rows"]) if detail else None}}
@@ -222,6 +276,10 @@ def sample(binary, detail, width, clients, count, rate):
                 except subprocess.TimeoutExpired:
                     proc.kill()
                     proc.wait()
+                if drainer:
+                    drainer.join(timeout=3)
+                    if drainer.is_alive():
+                        raise RuntimeError("Policy log collector did not reach EOF")
 
 
 def main():
@@ -231,15 +289,21 @@ def main():
     parser.add_argument("--rounds", type=int, default=2)
     parser.add_argument("--rate", type=int, default=400)
     parser.add_argument("--requests", type=int, default=1600)
+    parser.add_argument("--stall-log-reader", action="store_true",
+                        help="Linux-only: pause a bounded stderr reader until all burst requests finish")
     args = parser.parse_args()
     if not (1 <= args.checks <= 64 and 1 <= args.rounds <= 6 and 20 <= args.rate <= 3000
             and 32 <= args.requests <= 10000 and args.requests/args.rate <= 30):
         parser.error("checks: 1–64; rounds: 1–6; rate: 20–3000; requests: 32–10000; steady run at most 30s")
+    if args.stall_log_reader and args.requests < 1200:
+        parser.error("the stalled-reader test needs at least 1200 requests to exceed the event queue")
     binary = args.binary.resolve()
+    cases = [(32, None)] if args.stall_log_reader else [(8, args.rate), (32, None)]
     for run in range(args.rounds):
-        for clients, rate in [(8, args.rate), (32, None)]:
+        for clients, rate in cases:
             for detail in ([False, True] if run % 2 == 0 else [True, False]):
-                print(json.dumps({"round": run+1, **sample(binary, detail, args.checks, clients, args.requests, rate)}), flush=True)
+                result = sample(binary, detail, args.checks, clients, args.requests, rate, args.stall_log_reader)
+                print(json.dumps({"round": run+1, **result}), flush=True)
 
 
 if __name__ == "__main__":
