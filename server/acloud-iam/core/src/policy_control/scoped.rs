@@ -2589,6 +2589,13 @@ async fn core(s:&Arc<App>,req:Request)->R<Response>{
             .map_err(|_|Fault(StatusCode::SERVICE_UNAVAILABLE,"项目列表暂不可用"))??;
         return Ok(Json(value).into_response());
     }
+    if method==Method::POST&&path=="/api/scoped/group-item"{
+        let q=body(req).await?;
+        let g=s.live.load_full();
+        let value=blocking_with_policy_entry(move||group_page::item(&g,&actor,q)).await
+            .map_err(|_|Fault(StatusCode::SERVICE_UNAVAILABLE,"用户组详情暂不可用"))??;
+        return Ok(Json(value).into_response());
+    }
     if method==Method::POST&&path=="/api/scoped/groups-page"{
         let q=body(req).await?;
         let g=s.live.load_full();
@@ -2800,6 +2807,7 @@ fn scoped_log_route(path: &str) -> Route {
         "/api/scoped/grants-page",
         "/api/scoped/grant-audit-page",
         "/api/scoped/role-policy-audit-page",
+        "/api/scoped/group-item",
         "/api/scoped/groups-page",
         "/api/scoped/projects-page",
         "/api/scoped/workspace-accounts-page",

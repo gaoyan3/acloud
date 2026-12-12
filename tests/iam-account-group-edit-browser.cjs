@@ -1,0 +1,85 @@
+const assert=require('node:assert/strict');
+const {chromium}=require(process.env.PLAYWRIGHT_MODULE||'playwright-core');
+const origin=process.env.ACLOUD_SCOPE_UI,password=process.env.ACLOUD_CONSOLE_BROWSER_PASSWORD;
+const account='a/group-edit-lab',project=account+'/default';
+const username='group-edit-account-admin';
+const editRole='system/builtin-account-admin',readRole='system/builtin-account-reader';
+
+(async()=>{
+  const browser=await chromium.launch({executablePath:process.env.CHROMIUM_EXECUTABLE,args:['--no-sandbox','--disable-dev-shm-usage']});
+  try{
+    const platform=await browser.newPage();
+    const page=await browser.newPage({viewport:{width:1440,height:960}});
+    page.setDefaultTimeout(12000);
+    const post=(tab,path,data,intent)=>tab.request.post(origin+'/api'+path,{data,
+      headers:{Origin:origin,...(intent?{'X-ACloud-Intent':intent}:{})}});
+    const login=async (tab,user)=>{
+      const res=await post(tab,'/login',{username:user,password});
+      assert.equal(res.status(),200,await res.text());
+    };
+    await login(platform,'admin');
+    const rev=async tab=>(await (await tab.request.get(origin+'/api/session')).json()).revision;
+    async function change(tab,body,status=201,active=null){
+      const response=await post(tab,'/scoped/changes',{expected_revision:await rev(tab),change:body,
+        ...(active?{active_role:{account,role:active}}:{})});
+      assert.equal(response.status(),status,await response.text());
+      return response.json();
+    }
+    const person=await post(platform,'/account/changes',{expected_revision:await rev(platform),
+      change:{kind:'user',username,name:'Group edit account owner',password}},'account-admin');
+    assert.equal(person.status(),201,await person.text());
+    const user=(await person.json()).id;
+    await change(platform,{kind:'account',code:'group-edit-lab',name:'Group edit lab',owner_user:user});
+    await change(platform,{kind:'grant',scope:account,role:readRole,subject_kind:'user',subject:user});
+    const create=async(scope,code)=>(await change(platform,{kind:'group',scope,code,name:'Group edit sample',description:code})).id;
+    const accountGroup=await create(account,'account-sample');
+    const projectGroup=await create(project,'project-sample');
+    const foreignGroup=await create('a/default','foreign-sample');
+    await login(page,username);
+    const list=(p='',role='')=>origin+'/iam/groups?'+new URLSearchParams({account:'group-edit-lab',project:p,role});
+    const action=async code=>{
+      const row=page.getByRole('region',{name:'用户组列表'}).getByRole('row').filter({hasText:code});
+      await row.getByRole('button',{name:/更多操作/}).click();
+      await page.getByText('编辑用户组',{exact:true}).click();
+    };
+    await page.goto(list('default'));
+    const catalogRequests=[];
+    page.on('request',r=>{if(new URL(r.url()).pathname.startsWith('/api/scoped/catalog/'))catalogRequests.push(r.url());});
+    const read=(scope,group,role,tab=page)=>post(tab,'/scoped/group-item',{scope,group,
+      ...(role?{active_role:{account,role}}:{})});
+    const form=page.getByTestId('form-group-profile');
+    async function verifyEditor(code,scope,id,active,projectFilter,value){
+      const meta=page.waitForResponse(r=>new URL(r.url()).pathname==='/api/scoped/group-item');
+      await action(code);
+      const response=await meta;
+      assert.equal(response.status(),200,await response.text());
+      assert.deepEqual(response.request().postDataJSON(),{scope,group:id,...(active?{active_role:{account,role:active}}:{})});
+      const row=(await response.json()).group;
+      assert.equal(row.id,id);assert.equal(row.owner,scope);assert.equal(row.code,code);
+      assert.equal(new URL(page.url()).searchParams.get('project'),projectFilter);
+      await form.getByLabel('显示名称').fill(value);
+      await form.getByLabel('说明（可选）').fill('Updated description');
+      const saved=page.waitForResponse(r=>new URL(r.url()).pathname==='/api/scoped/changes');
+      await form.getByRole('button',{name:'保存',exact:true}).click();
+      const mutation=await saved;
+      assert.equal(mutation.status(),201,await mutation.text());
+      assert.equal(mutation.request().postDataJSON().change.group,id);
+      assert.equal(mutation.request().postDataJSON().expected_revision,(await response.json()).revision);
+      await page.waitForURL(list(projectFilter,active));
+      assert.equal((await (await read(scope,id,active)).json()).group.name,value);
+    }
+    await verifyEditor('account-sample',account,accountGroup,'','default','Account group from project');
+    await page.goto(list('',editRole));
+    await verifyEditor('account-sample',account,accountGroup,editRole,'','Account group from account');
+    await verifyEditor('project-sample',project,projectGroup,editRole,'','Project group from account');
+    assert.equal((await read(account,projectGroup,editRole)).status(),403);
+    assert.equal((await read('a/default',foreignGroup,null)).status(),403);
+    const readonly=await read(account,accountGroup,readRole);
+    assert.equal(readonly.status(),200);
+    const unchanged=await rev(page);
+    await change(page,{kind:'edit_group',group:accountGroup,name:'not authorized',description:''},403,readRole);
+    assert.equal(await rev(page),unchanged);
+    assert.deepEqual(catalogRequests,[]);
+    console.log('Account-admin group editing: inherited account group and native account/project rows, exact ownership, workspace preserved, foreign/mismatched targets and read-only mutation denied.');
+  }finally{await browser.close();}
+})().catch(e=>{console.error(e);process.exitCode=1;});

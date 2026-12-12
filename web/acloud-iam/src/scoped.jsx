@@ -275,6 +275,23 @@ function GroupProfileForm({group,save,close}){
   </Card>;
 }
 
+function GroupProfileEditor({scope,id,activeRole,save,close}){
+  const [result,setResult]=useState(null),[attempt,retry]=useState(0);
+  const account=activeRole?.account,role=activeRole?.role;
+  useEffect(()=>{
+    const controller=new AbortController();
+    api('/scoped/group-item',{method:'POST',signal:controller.signal,body:JSON.stringify({
+      scope,group:id,...(role?{active_role:{account,role}}:{})
+    })}).then(value=>{if(!controller.signal.aborted)setResult({value});})
+      .catch(e=>{if(!controller.signal.aborted)setResult({error:e.status===403?'当前权限无法查看这个用户组。':errorText(e)});});
+    return()=>controller.abort();
+  },[scope,id,account,role,attempt]);
+  if(!result)return <p role="status">正在加载用户组…</p>;
+  if(result.error)return <><Alert type="error" content={result.error}/>
+    <Button onClick={()=>{setResult(null);retry(n=>n+1);}}>重试</Button></>;
+  return <GroupProfileForm group={result.value.group} save={change=>save(change,result.value.revision)} close={close}/>;
+}
+
 const loadWorkspaceAccounts=({signal,...query})=>api('/scoped/workspace-accounts-page',{
   method:'POST',signal,body:JSON.stringify(query),
 });
@@ -314,7 +331,6 @@ export function ScopedConsole({session,logout}) {
   const contextKey=JSON.stringify([scope,account?.id,role]);
   const catalogKey=JSON.stringify([contextKey,editingAction(loc.operation)?loc.operation:null]);
   const catalog=data?.key===catalogKey&&data?.refresh===refresh?data.value:null;
-  const listed=key=>[...(catalog?.[key]??[]),...(catalog?.project_items?.[key]??[])];
   const currentTab=sections.some(([k])=>k===loc.tab)?loc.tab:'members';
   const projectPage=currentTab==='projects';
   const projectDetail=loc.projectDetail;
@@ -328,15 +344,15 @@ export function ScopedConsole({session,logout}) {
   const currentUserHint=userHint?.scope===scope&&userHint?.role===role?userHint:null;
   const groupDirectory=currentTab==='groups'&&!operation;
   const editing=editingAction(operation);
-  const needsGroupEditor=currentTab==='groups'&&editing&&operation.kind!=='manage_roles';
+  const needsLegacyGroupOptions=currentTab==='groups'&&operation?.kind==='group_member';
   const entitlementPage=currentTab==='entitlements';
   const needsLegacyGrantForm=grantPage&&operation?.kind==='grant'&&!account;
   const groupDetail=currentTab==='groups'&&operation?.kind==='members';
   const editingGroupScope=currentTab==='groups'&&operation?.view?operation.view:scope;
-  const validGroupScope=editingGroupScope===scope||Boolean(account&&scope===account.id
-    &&editingGroupScope?.startsWith(account.id+'/')&&/^[a-z0-9_-]{1,48}$/.test(editingGroupScope.slice(account.id.length+1)));
-  const catalogScope=operation?.kind==='edit_group'&&validGroupScope?editingGroupScope:scope;
-  const groupTarget=needsGroupEditor&&operation.id?listed('groups').find(g=>g.id===operation.id):null;
+  const validGroupScope=editingGroupScope===scope||Boolean(account&&(
+    (scope===account.id&&editingGroupScope?.startsWith(account.id+'/')&&/^[a-z0-9_-]{1,48}$/.test(editingGroupScope.slice(account.id.length+1)))||
+    (operation?.kind==='edit_group'&&selected?.kind==='project'&&selected.parent===account.id&&editingGroupScope===account.id)
+  ));
   const traceBack=permissionTraceBack(scope,role,currentTab,operation);
   const detailQuery=new URLSearchParams(location.search);
   const groupListScope=detailQuery.get('from_account')===account?.id&&scope?.startsWith(account.id+'/')?account.id:scope;
@@ -427,13 +443,13 @@ export function ScopedConsole({session,logout}) {
   useEffect(()=>{
     const ctrl=new AbortController();
     const params=new URLSearchParams(activeRole?{role_account:activeRole.account,role:activeRole.role}:{});
-    if(selected?.kind==='account'&&catalogScope===scope)params.set('projects','all');
+    if(selected?.kind==='account')params.set('projects','all');
     params.set('memberships','omit');
-    if(entryReady&&selected&&catalogScope&&validGroupScope&&!projectPage&&!permissionUser&&!memberPage&&!groupDetail&&!entitlementPage&&(currentTab!=='groups'||needsGroupEditor)&&(!grantPage||needsLegacyGrantForm)&&!isPolicyCatalogue)api('/scoped/catalog/'+catalogScope+(params.size?'?'+params:''),{signal:ctrl.signal})
+    if(entryReady&&selected&&scope&&validGroupScope&&!projectPage&&!permissionUser&&!memberPage&&!groupDetail&&!entitlementPage&&(currentTab!=='groups'||needsLegacyGroupOptions)&&(!grantPage||needsLegacyGrantForm)&&!isPolicyCatalogue)api('/scoped/catalog/'+scope+(params.size?'?'+params:''),{signal:ctrl.signal})
       .then(value=>{if(!ctrl.signal.aborted)setData({key:catalogKey,refresh,value});})
       .catch(e=>{if(!ctrl.signal.aborted){setData(d=>d?.key===catalogKey?null:d);setError(errorText(e));}});
     return()=>ctrl.abort();
-  },[catalogKey,entryReady,refresh,projectPage,Boolean(permissionUser),memberPage,groupDetail,entitlementPage,currentTab,needsGroupEditor,grantPage,needsLegacyGrantForm,isPolicyCatalogue,catalogScope,validGroupScope]);
+  },[catalogKey,entryReady,refresh,projectPage,Boolean(permissionUser),memberPage,groupDetail,entitlementPage,currentTab,needsLegacyGroupOptions,grantPage,needsLegacyGrantForm,isPolicyCatalogue,scope,validGroupScope]);
   async function refreshProjects(){
     const request=readWorkspace();
     const profile=await loadEntry(request);
@@ -506,7 +522,7 @@ export function ScopedConsole({session,logout}) {
   const listHref=href(scope,currentTab,role);
   const groupDetailBack=traceBack??projectBack??href(groupListScope,'groups',role);
   const catalogueBack=roleBack??traceBack??groupBack??projectBack??listHref;
-  const editGroup=entry=>openAction('edit_group',entry.id,scope===account?.id&&entry.owner?.startsWith(scope+'/')?entry.owner:null,'groups');
+  const editGroup=entry=>openAction('edit_group',entry.id,entry.owner===scope?null:entry.owner,'groups');
   const deleteGroup=(entry,revision)=>openDelete('group',entry,revision);
   const deletePolicy=(entry,revision)=>openDelete('policy',entry,revision);
   function finishAction(message){
@@ -519,7 +535,7 @@ export function ScopedConsole({session,logout}) {
   const hint=pageDescriptions[currentTab];
   const operationTitles={add_member:'添加用户',group:'新建用户组',group_member:'添加组员',edit_group:'编辑用户组',
     policy:'新建策略',role:'新建角色',grant:'新增授权',manage_roles:'管理角色',manage_policies:'管理关联策略',edit_policy:'编辑策略',edit_role:'编辑角色'};
-  const needsOptions=needsGroupEditor||needsLegacyGrantForm;
+  const needsOptions=needsLegacyGroupOptions||needsLegacyGrantForm;
   const projectEditorProps={account,save:changeProject,follow,backHref:listHref,
     onSaved:message=>{if(entryKey(readWorkspace())===locKey&&readWorkspace().projectTarget===loc.projectTarget){
       navigate(listHref,{replace:true});Message.success(message);
@@ -591,8 +607,8 @@ export function ScopedConsole({session,logout}) {
                 scopeName={ownerText(byScope.get(editingGroupScope),byScope)||editingGroupScope} account={account} activeRole={activeRole} refresh={refresh}
                 submit={submit}/>:<Alert type="warning" content="请先选择账号或项目。"/>):
             operation.kind==='edit_group'?
-              (groupTarget?<GroupProfileForm group={groupTarget} save={change=>submitForm(change,catalog.revision)} close={finishAction}/>
-                :<Alert type="warning" content="当前范围内无法查看这个用户组。"/>):
+              <GroupProfileEditor scope={editingGroupScope} id={operation.id} activeRole={activeRole}
+                save={submitForm} close={finishAction}/>:
             operation.kind==='edit_policy'||operation.kind==='edit_role'?
               <CatalogueMetadataEditor workspace={catalogueWorkspace} kind={catalogueKind} id={operation.id} view={operation.view}
                 save={submitForm} close={finishAction}/>:

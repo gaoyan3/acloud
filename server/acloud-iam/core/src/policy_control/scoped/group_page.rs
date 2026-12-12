@@ -17,6 +17,32 @@ pub(super) struct Query{
     cursor:Option<String>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ItemQuery{
+    scope:String,
+    group:String,
+    active_role:Option<ActiveRole>,
+}
+
+/// Read metadata for the exact group in its own workspace, without reading
+/// its members or enumerating its owner's catalogue.
+pub(super) fn item(g:&Graph,actor:&str,q:ItemQuery)->R<Value>{
+    let scope=g.scopes.get(&q.scope).ok_or_else(forbidden)?;
+    let group=g.groups.get(&q.group).filter(|group|group.owner==scope.id).ok_or_else(forbidden)?;
+    let active=q.active_role.as_ref();
+    if let Some(role)=active{g.selected_at(actor,role,&scope.id)?;}
+    read_batch::require_directory_workspace(g,actor,scope)?;
+    if !g.iam_entry_refs_read_checked(actor,&scope.id,active,IamKind::Group,group)?{
+        return Err(forbidden());
+    }
+    Ok(json!({"revision":g.revision,"group":{
+        "id":group.id,"owner":group.owner,"name":group.name,
+        "code":g.group_codes.get(&group.id),
+        "description":g.descriptions.get(&("group".into(),group.id.clone())),
+    }}))
+}
+
 fn gate(g:&Graph,actor:&str,view:&str,action:&str)->R<bool>{
     match default_roles::require(g,actor,view,action,None,None){
         Ok(())=>Ok(true),Err(Fault(StatusCode::FORBIDDEN|StatusCode::NOT_FOUND,_))=>Ok(false),Err(e)=>Err(e),
