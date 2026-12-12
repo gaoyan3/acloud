@@ -246,11 +246,10 @@ const route='/api/scoped/workspace-members-page';
     assert.equal(await owner.getByRole('menuitem',{name:/查看权限|查看资源名/}).count(),0);
     await owner.screenshot({path:path.join(process.env.ACLOUD_CONSOLE_OUT,'iam-users-menu.png'),animations:'disabled'});
     await owner.keyboard.press('Escape');
-    await owner.getByRole('row').filter({hasText:deep.username})
-      .getByRole('button',{name:'查看资源名 '+deep.name,exact:true}).click();
-    await owner.getByRole('textbox',{name:'资源名 ARN'}).waitFor();
-    assert.equal(await owner.getByRole('textbox',{name:'资源名 ARN'}).inputValue(),deep.arn);
-    await owner.getByRole('dialog').getByRole('button',{name:'关闭',exact:true}).last().click();
+    const resource=owner.getByRole('row').filter({hasText:deep.username}).getByTestId('iam-resource-name');
+    assert.equal(await resource.textContent(),deep.arn);
+    await resource.click();
+    assert.equal(await owner.getByRole('dialog').count(),0);
     await owner.setViewportSize({width:390,height:844});
     await owner.getByRole('columnheader',{name:'登录名',exact:true}).waitFor({state:'hidden'});
     await owner.getByRole('button',{name:'更多操作 '+deep.username,exact:true}).waitFor();

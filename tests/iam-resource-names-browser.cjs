@@ -122,13 +122,11 @@ const allowDocs=JSON.stringify({Version:'2012-10-17',Statement:[{Effect:'Allow',
     assert.equal(escalate.status,403);
 
     const visible=guest.getByRole('row').filter({hasText:'观测只读角色'});
-    const resource=visible.getByRole('button',{name:'查看资源名 观测只读角色',exact:true});
-    assert.equal(await resource.getAttribute('title'),targetArn);
+    const resource=visible.getByTestId('iam-resource-name');
+    assert.equal(await resource.textContent(),targetArn);
     await resource.click();
-    const dialog=guest.getByRole('dialog');
-    assert.equal(await dialog.getByRole('textbox',{name:'资源名 ARN'}).inputValue(),targetArn);
+    assert.equal(await guest.getByRole('dialog').count(),0);
     await guest.screenshot({path:path.join(out,'01-IAM-按策略查看角色和资源名.png'),animations:'disabled'});
-    await dialog.getByRole('button',{name:'关闭',exact:true}).last().click();
     await guest.getByRole('button',{name:'新建角色',exact:true}).waitFor();
 
     await write({kind:'edit_workspace',id:obsi,name:'观测平台',description:'只改显示名'});

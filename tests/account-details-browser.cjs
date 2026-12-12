@@ -200,11 +200,10 @@ const tabs={users:'用户',projects:'项目',groups:'用户组',roles:'角色',p
     assert.deepEqual(await frame(owner),await frame(actor));
     const accountTable=owner.getByRole('region',{name:'账号列表'});
     const accountRow=accountTable.getByRole('row').filter({hasText:'detail-fixture'});
-    await accountRow.getByRole('button',{name:'查看资源名',exact:true}).click();
-    const resource=owner.getByRole('dialog',{name:'资源名',exact:true});
-    assert.match(await resource.getByRole('textbox',{name:'资源名 ARN'}).inputValue(),/^arn:acloud:/);
-    await resource.getByRole('button',{name:'关闭',exact:true}).last().click();
-    await resource.waitFor({state:'hidden'});
+    const resource=accountRow.getByTestId('account-resource-name');
+    assert.match(await resource.textContent(),/^arn:acloud:/);
+    await resource.click();
+    assert.equal(await owner.getByRole('dialog').count(),0);
     await owner.screenshot({path:path.join(out,'account-iam-visual-list.png'),animations:'disabled'});
     await owner.getByRole('link',{name:'detail-fixture',exact:true}).click();
     await owner.waitForURL('**/accounts/detail/users?account=detail-fixture');

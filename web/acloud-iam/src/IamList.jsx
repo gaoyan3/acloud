@@ -1,6 +1,6 @@
 import React,{useState} from 'react';
 import {Alert,Button,Checkbox,Input,Space} from '@arco-design/web-react';
-import {EscapeModal as Modal,EscapePopover as Popover,EscapeSelect as Select} from '@acloud/console-shell';
+import {EscapePopover as Popover,EscapeSelect as Select} from '@acloud/console-shell';
 import {IconLeft,IconRefresh,IconRight,IconSettings} from '@arco-design/web-react/icon';
 import {ResourceName} from './ResourceName.jsx';
 import './IamList.css';
@@ -77,22 +77,6 @@ export function IamListText({value,className=''}) {
   return <span className={'iam-list-text '+className} title={value||undefined}>{value||'—'}</span>;
 }
 
-function IamResourceCell({arn,name}){
-  const [open,setOpen]=useState(false);
-  if(!arn)return <span className="iam-list-muted">—</span>;
-  return <>
-    <Button type="text" size="mini" className="iam-list-arn" title={arn}
-      aria-label={'查看资源名 '+name} onClick={()=>setOpen(true)}>
-      <code><span>{arn.slice(0,-14)}</span><span>{arn.slice(-14)}</span></code>
-    </Button>
-    {open&&<Modal visible focusLock title={'资源名 · '+name} onCancel={()=>setOpen(false)}
-      footer={<Button onClick={()=>setOpen(false)}>关闭</Button>}>
-      <ResourceName arn={arn} initiallyOpen/>
-    </Modal>}
-  </>;
-}
-
 export function iamResourceColumn(width=240){
-  return {title:'资源名',dataIndex:'arn',width,render:(arn,row)=>
-    <IamResourceCell arn={arn} name={row.name||row.username||row.slug||row.id}/>};
+  return {title:'资源名',dataIndex:'arn',width,render:arn=><ResourceName arn={arn} inline/>};
 }

@@ -74,14 +74,10 @@
 .iam-list-muted{color:var(--color-text-3,#86909c)}
 :is(.scope-app,.iam-linked-policy-table,.iam-catalogue-detail-tabs) .iam-list-table .scope-owner-cell{max-width:100%;flex-wrap:nowrap}
 .iam-list-table .scope-owner-cell > :last-child{overflow:hidden;text-overflow:ellipsis}
-:is(.scope-app,.iam-linked-policy-table,.iam-catalogue-detail-tabs) .iam-list-table .iam-list-arn{
-  display:block;width:100%;max-width:100%;overflow:hidden;padding-inline:0;text-align:left;
-  color:var(--color-text-2,#4e5969);
+.iam-list-arn{
+  display:block;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
+  color:var(--color-text-2,#4e5969);font-size:12px;font-weight:400;
 }
-.iam-list-arn > span{display:block;max-width:100%;overflow:hidden}
-.iam-list-arn code{display:flex;min-width:0;overflow:hidden;white-space:nowrap;font-size:12px;font-weight:400}
-.iam-list-arn code > :first-child{min-width:0;overflow:hidden;text-overflow:ellipsis}
-.iam-list-arn code > :last-child{flex:none}
 .iam-list-project-title{display:flex;align-items:center;gap:6px;min-width:0;max-width:100%;overflow:hidden}
 .iam-list-project-title .iam-table-text-action{min-width:0}
 

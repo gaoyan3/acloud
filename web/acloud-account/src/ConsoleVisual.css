@@ -51,7 +51,5 @@ body,h1,h2,h3,p{margin:0}
   .account-console .scope-sidebar .scope-nav-group{margin:0}
 }
 .account-console .ac-account-arn{
-  display:block;max-width:100%;padding:0;overflow:hidden;text-overflow:ellipsis;text-align:left;color:#4e5969
+  display:block;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#4e5969;
 }
-.account-console .ac-account-arn:hover{background:none;color:#165dff}
-.ac-account-arn-detail textarea{box-sizing:border-box;width:100%;padding:8px;resize:vertical;font:13px/1.5 ui-monospace,monospace}

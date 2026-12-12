@@ -168,11 +168,8 @@
 .scope-ownership-hint{margin:8px 0;color:#516483;font-size:13px}
 
 .scope-workspace-alias{display:block;padding-left:12px;color:#61738e}
-.scope-arn { margin-top:4px;color:var(--scope-muted,#536280); }
-.scope-arn summary { cursor:pointer;font-size:12px; }
-.scope-arn textarea { display:block;width:min(100%,24rem);box-sizing:border-box;margin:5px 0;
-  font:12px ui-monospace,monospace;overflow-wrap:anywhere;border:1px solid #dce4f0;border-radius:6px;padding:4px; }
-.scope-arn span { margin-left:6px;font-size:12px; }
+.iam-form-arn{display:grid;gap:4px;margin:8px 0;color:var(--scope-muted,#536280)}
+.iam-form-arn code{overflow-wrap:anywhere}
 
 .policy-inspector{color:#273953}
 .policy-meta{margin-top:0;display:flex;align-items:center;gap:10px}
