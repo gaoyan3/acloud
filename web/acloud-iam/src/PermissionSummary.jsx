@@ -7,7 +7,7 @@ import {api,errorText} from './api.mjs';
 import {grantScopes,permissionFilterHref,permissionTraceHref,readPermissionFilters,readPermissionView} from './permission-trace.mjs';
 import {IAM_LIST_PAGE_SIZE,IamListPager,IamListText,IamListToolbar,IamTableTextAction} from './IamList.jsx';
 import {ScopeCaption} from './OperationPage.jsx';
-import {RemoteOptions,UserGrantDialog} from './GrantScopeForm.jsx';
+import {RemoteOptions,UserGrantDialog,groupOwnerLabel} from './GrantScopeForm.jsx';
 import './PermissionSummary.css';
 
 const firstPage=Object.freeze([null]);
@@ -69,6 +69,7 @@ function DetailTable({columns,rows,empty,width=480,busy}){
 }
 
 function AddUserGroup({context,person,scopeKind,scopeName,user,close,reload}){
+  const allProjects=scopeKind==='account';
   const [selected,setSelected]=useState(null);
   const [busy,setBusy]=useState(false);
   const [error,setError]=useState('');
@@ -93,14 +94,17 @@ function AddUserGroup({context,person,scopeKind,scopeName,user,close,reload}){
     okButtonProps={{disabled:!selected}} cancelButtonProps={{disabled:busy}} onOk={add} onCancel={close}>
     <Form layout="vertical">
       <Form.Item label="用户"><strong>{person?.name||user}</strong></Form.Item>
-      <Form.Item label="归属范围">{scopeName}</Form.Item>
+      <Form.Item label="浏览范围">{allProjects?scopeName+' · 全部项目':scopeName}</Form.Item>
       <Form.Item label="用户组" required>
         <RemoteOptions key={attempt} endpoint="/scoped/groups-page"
-          params={{scope:context.scope,active_role:context.activeRole,...(scopeKind==='project'?{project_only:true}:{})}}
+          params={{scope:context.scope,active_role:context.activeRole,...(allProjects?{all_projects:true}:{project_only:true})}}
           label="选择用户组" testId="user-detail-group-picker" placeholder="搜索当前范围的用户组"
           selected={selected} pick={setSelected} disabled={busy}
-          include={entry=>entry.owner===context.scope}
-          format={entry=>entry.code&&entry.code!==entry.name?entry.name+'（'+entry.code+'）':entry.name}/>
+          include={allProjects?undefined:entry=>entry.owner===context.scope}
+          format={entry=>[
+            entry.code&&entry.code!==entry.name?entry.name+'（'+entry.code+'）':entry.name,
+            groupOwnerLabel({owner_kind:entry.ownership?.level,owner_name:entry.owner_name}),
+          ].filter(Boolean).join(' · ')}/>
       </Form.Item>
       {error&&<Alert type="error" content={error}/>}
     </Form>
