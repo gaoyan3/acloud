@@ -228,7 +228,7 @@ const route='/api/scoped/grants-page';
     await request(audit,{scope:account,limit:5,cursor:firstAudit.next_cursor},400);
     await request(audit,{scope:project,operation:'revoke',limit:5,cursor:firstAudit.next_cursor},400);
     await page.goto(iam.origin+'/grants?'+new URLSearchParams({scope:project}));
-    await page.getByRole('button',{name:'查看变更记录',exact:true}).click();
+    await page.getByRole('navigation',{name:'管理工作区',exact:true}).getByRole('link',{name:'变更记录',exact:true}).click();
     await page.getByRole('heading',{name:'授权变更记录',exact:true}).waitFor();
     await page.reload();
     const history=page.getByRole('region',{name:'授权变更记录',exact:true});

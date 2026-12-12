@@ -62,7 +62,27 @@ const initialRow={revision:307,operation:'grant',actor_username:'admin',subject_
       await change({kind:'grant',scope:project.id,subject_kind:'group',subject:group,role});
       row={...initialRow,role,subject:group,revision:rev};
     }
-    await page.goto(origin+'/iam/grants?account=default&project=default&view=audit&role='+encodeURIComponent(activeRole));
+    await page.goto(origin+'/iam/grants?account=default&project=default&role='+encodeURIComponent(activeRole));
+    const nav=page.getByRole('navigation',{name:'管理工作区',exact:true});
+    const bindingLink=nav.getByRole('link',{name:'授权绑定',exact:true});
+    const auditLink=nav.getByRole('link',{name:'变更记录',exact:true});
+    await bindingLink.waitFor();
+    assert.equal(await bindingLink.getAttribute('aria-current'),'page');
+    assert.equal(await page.getByRole('button',{name:'查看变更记录',exact:true}).count(),0);
+    const requested=[];
+    page.on('request',req=>requested.push(new URL(req.url()).pathname));
+    const firstPage=page.waitForResponse(r=>new URL(r.url()).pathname===endpoint);
+    await auditLink.click();
+    assert.equal((await firstPage).status(),200);
+    assert.equal(await auditLink.getAttribute('aria-current'),'page');
+    assert.equal(await bindingLink.getAttribute('aria-current'),null);
+    assert.equal(await page.getByRole('button',{name:'返回授权绑定',exact:true}).count(),0);
+    assert.ok(!requested.some(url=>url.startsWith('/api/scoped/catalog/')),'history menu never opens a workspace catalogue');
+    const bookmark=page.url();
+    await page.reload();
+    await auditLink.waitFor();
+    assert.equal(await auditLink.getAttribute('aria-current'),'page');
+    assert.equal(page.url(),bookmark);
     const region=page.getByRole('region',{name:'授权变更记录',exact:true});
     const search=region.getByRole('textbox',{name:'搜索授权变更记录'});
     const waitAudit=filter=>page.waitForResponse(r=>new URL(r.url()).pathname===endpoint&&

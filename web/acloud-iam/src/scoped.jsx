@@ -40,14 +40,15 @@ import {CatalogueMetadataEditor,IamCatalogue,PagedPolicyDetail} from './IamCatal
 import {RolePolicyEditor,RolePolicySelect,RoleQuickAction,RolePolicyDetachAction,RoleSubjectRevokeAction} from './RolePolicyEditor.jsx';
 import {ResourceDeleteAction} from './ResourceDeleteAction.jsx';
 
-const sections=[['members','用户'],['groups','用户组'],['roles','角色'],['policies','策略'],['grants','授权绑定'],['entitlements','授权全览'],['projects','项目管理']];
-const menuGroups=[['身份',['members','groups','roles']],['访问控制',['policies','grants','entitlements']],['工作区',['projects']]];
+const sections=[['members','用户'],['groups','用户组'],['roles','角色'],['policies','策略'],['grants','授权绑定'],['audit','变更记录'],['entitlements','授权全览'],['projects','项目管理']];
+const menuGroups=[['身份',['members','groups','roles']],['访问控制',['policies','grants','audit','entitlements']],['工作区',['projects']]];
 const pageDescriptions={
   members:'查看当前范围内的用户，以及他们直接或通过用户组获得的角色。',
   groups:'用用户组管理共同的角色授权。',
   roles:'查看角色的归属、关联策略和可引用范围。',
   policies:'按归属查看授权规则。',
   grants:'查看谁获授了什么角色，以及授权在哪个范围生效。',
+  audit:'只显示当前账号或项目内的新授权与撤销，不合并下级项目或上线前的记录。',
   entitlements:'按生效范围查看用户、用户组、角色和策略之间的授权关系。',
 };
 const glyphs={
@@ -58,6 +59,7 @@ const glyphs={
   roles:'M14 7a5 5 0 1 0-3 4.6L21 22h2v-4l-2-2h-3v-3l-3-3m-6-3h.01',
   policies:'M6 3h8l5 5v13H6zm8 0v6h5m-9 3h5m-5 4h5',
   grants:'M12 22s8-3 8-11V5l-8-3-8 3v6c0 8 8 11 8 11Zm-3-10 2 2 4-4',
+  audit:'M12 8v4l3 2M4.7 8a8.5 8.5 0 1 1-.7 6M4 4v5h5',
   resources:'m3 7 9-4 9 4-9 4-9-4Zm0 0v10l9 4 9-4V7m-9 4v10',
   plus:'M12 5v14M5 12h14',
   arrow:'M5 12h14m-5-5 5 5-5 5',
@@ -299,6 +301,7 @@ export function ScopedConsole({session,logout}) {
   const catalogueKind=currentTab==='roles'?'role':'policy';
   const catalogueWorkspace={scope,all_projects:selected?.kind==='account',active_role:activeRole};
   const grantPage=currentTab==='grants';
+  const auditPage=currentTab==='audit';
   const {permissionUser,operation}=loc;
   const userHint=history.state?.iamUser;
   const currentUserHint=userHint?.scope===scope&&userHint?.role===role?userHint:null;
@@ -320,7 +323,6 @@ export function ScopedConsole({session,logout}) {
   const fromGroup=currentTab==='roles'&&operation?.kind==='detail'?detailQuery.get('from_group'):null;
   const fromRole=currentTab==='policies'&&operation?.kind==='detail'?detailQuery.get('from_role'):null;
   const rolePolicyPage=useRef(null);
-  const showGrantAudit=grantPage&&detailQuery.get('view')==='audit';
   detailQuery.sort();
   const detailPath=location.pathname+'?'+detailQuery;
   const roleSourceKeys=['from_group','from_group_account','from_group_project','from_group_view','from_project',
@@ -409,11 +411,11 @@ export function ScopedConsole({session,logout}) {
     const params=new URLSearchParams(activeRole?{role_account:activeRole.account,role:activeRole.role}:{});
     if(selected?.kind==='account')params.set('projects','all');
     params.set('memberships','omit');
-    if(entryReady&&selected&&scope&&validGroupScope&&!projectPage&&!permissionUser&&!memberPage&&!groupDetail&&!entitlementPage&&(currentTab!=='groups'||needsLegacyGroupOptions)&&(!grantPage||needsLegacyGrantForm)&&!isPolicyCatalogue)api('/scoped/catalog/'+scope+(params.size?'?'+params:''),{signal:ctrl.signal})
+    if(entryReady&&selected&&scope&&validGroupScope&&!projectPage&&!permissionUser&&!memberPage&&!groupDetail&&!entitlementPage&&!auditPage&&(currentTab!=='groups'||needsLegacyGroupOptions)&&(!grantPage||needsLegacyGrantForm)&&!isPolicyCatalogue)api('/scoped/catalog/'+scope+(params.size?'?'+params:''),{signal:ctrl.signal})
       .then(value=>{if(!ctrl.signal.aborted)setData({key:catalogKey,refresh,value});})
       .catch(e=>{if(!ctrl.signal.aborted){setData(d=>d?.key===catalogKey?null:d);setError(errorText(e));}});
     return()=>ctrl.abort();
-  },[catalogKey,entryReady,refresh,projectPage,Boolean(permissionUser),memberPage,groupDetail,entitlementPage,currentTab,needsLegacyGroupOptions,grantPage,needsLegacyGrantForm,isPolicyCatalogue,scope,validGroupScope]);
+  },[catalogKey,entryReady,refresh,projectPage,Boolean(permissionUser),memberPage,groupDetail,entitlementPage,auditPage,currentTab,needsLegacyGroupOptions,grantPage,needsLegacyGrantForm,isPolicyCatalogue,scope,validGroupScope]);
   async function refreshProjects(){
     const request=readWorkspace();
     const profile=await loadEntry(request);
@@ -497,7 +499,7 @@ export function ScopedConsole({session,logout}) {
         role={shellRole} roles={shellRoleItem?[shellRoleItem]:[]} loadRoles={loadWorkspaceRoles} pickedRole={shellRoleItem} product="iam"
         products={products} productContext={{scope:shellScope,role:shellRole}} productIcon={<Glyph name="grants" size={21}/>}
         workspacePending={switching}
-        onAccount={id=>{if(canSelect)navigate(href(id,projectPage?'projects':'members'));}}
+        onAccount={id=>{if(canSelect)navigate(href(id,projectPage?'projects':auditPage?'audit':'members'));}}
         onProject={v=>{if(canSelect&&shellAccount)navigate(workspaceSelectionHref(v||shellAccount.id,shellRole));}}
         onRole={next=>{if(canSelect&&shellAccount&&shellScope)navigate(workspaceSelectionHref(shellScope,next));}}
         logout={logout}/>
@@ -563,15 +565,14 @@ export function ScopedConsole({session,logout}) {
           backHref={href(scope,'members',role)} follow={follow} userHint={currentUserHint?.id===permissionUser?currentUserHint:null}/>
         :entitlementPage&&scope?<><IamListHeading title={title} description={hint}/>
           <Entitlements key={contextKey} scope={scope} scopes={scopes} activeRole={activeRole}/>
-        </>:grantPage&&scope?<><IamListHeading title={showGrantAudit?'授权变更记录':title} description={showGrantAudit?'只显示当前账号或项目内的新授权与撤销，不合并下级项目或上线前的记录。':hint}/>
-        {error&&<p role="alert" className="scope-error">{error}</p>}
-        {showGrantAudit?<GrantAuditPage key={contextKey} scope={scope} scopeKind={selected?.kind} scopeName={ownerText(selected,byScope)} activeRole={activeRole}
-          toolbarActions={<Button onClick={()=>navigate(href(scope,'grants',role))}>返回授权绑定</Button>}/>:
+        </>:auditPage&&scope?<><IamListHeading title="授权变更记录" description={hint}/>
+          <GrantAuditPage key={contextKey} scope={scope} scopeKind={selected?.kind}
+            scopeName={ownerText(selected,byScope)} activeRole={activeRole}/>
+        </>:grantPage&&scope?<><IamListHeading title={title} description={hint}/>
+          {error&&<p role="alert" className="scope-error">{error}</p>}
           <GrantPage key={contextKey} scope={scope} accountScope={selected?.kind==='account'} activeRole={activeRole}
-            byScope={byScope} refresh={refresh} toolbarActions={<>
-              <Button onClick={()=>navigate(withDetailParams(href(scope,'grants',role),{view:'audit'}))}>查看变更记录</Button>
-              {action('grant','新增授权')}
-            </>} onRevoke={(g,revision)=>submit(revokeChange(g),revision)}/>}
+            byScope={byScope} refresh={refresh} toolbarActions={action('grant','新增授权')}
+            onRevoke={(g,revision)=>submit(revokeChange(g),revision)}/>
         </>
         :memberPage&&scope?<><IamListHeading title={title} description={hint}>
           {scope==='system'&&<Button onClick={()=>navigate(userPermissionHref(scope,identity.user.id,role))}>我的权限</Button>}

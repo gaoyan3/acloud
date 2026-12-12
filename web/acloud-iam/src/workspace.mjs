@@ -36,7 +36,8 @@ export function readWorkspace(url = new URL(location.href)) {
   const operation=actionTab&&Object.hasOwn(actions[actionTab],kind)&&(!actions[actionTab][kind]||target)
     ? {kind,id:actions[actionTab][kind]?target:null,
       ...(['detail','members','manage_policies','edit_group','edit_policy','edit_role'].includes(kind)&&url.searchParams.get('resource_view')?{view:url.searchParams.get('resource_view')}: {})} : null;
-  return { tab: permissionUser ? 'members' : (projectMode||projectDetail?'projects':actionTab) || tabs.get(slug) || 'members',
+  const grantAudit=slug===paths.grants&&url.searchParams.get('view')==='audit';
+  return { tab: permissionUser ? 'members' : (projectMode||projectDetail?'projects':grantAudit?'audit':actionTab) || tabs.get(slug) || 'members',
     ...(operation ? {operation} : {}),
     ...(projectMode ? {projectMode} : {}),
     ...(projectMode==='edit'&&url.searchParams.has('edit_target')?{
@@ -49,7 +50,9 @@ export function readWorkspace(url = new URL(location.href)) {
 
 export function workspaceHref(scope, tab = 'members', role = null, url = new URL(location.href)) {
   const params = writeWorkspaceQuery(new URLSearchParams(),{scope,role});
-  const path = base(url) + (Object.hasOwn(paths, tab) ? paths[tab] : paths.members);
+  // Keep the stable audit bookmark and existing product route; only the UI tab changes.
+  if(tab==='audit')params.set('view','audit');
+  const path = base(url) + (tab==='audit'?paths.grants:Object.hasOwn(paths, tab) ? paths[tab] : paths.members);
   return path + (params.size ? '?' + params : '');
 }
 

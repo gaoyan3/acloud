@@ -8,7 +8,7 @@ import {grantAuditScopeLabel} from './grant-audit-scope.mjs';
 
 const fieldNames={role:'角色',subject:'授权主体',actor:'操作者'};
 
-export function GrantAuditPage({scope,scopeKind,scopeName,activeRole,toolbarActions}){
+export function GrantAuditPage({scope,scopeKind,scopeName,activeRole}){
   const [operation,setOperation]=useState('');
   const [field,setField]=useState('role');
   const [draft,setDraft]=useState('');
@@ -45,7 +45,7 @@ export function GrantAuditPage({scope,scopeKind,scopeName,activeRole,toolbarActi
     <IamListSearch name="搜索授权变更记录" value={draft} onChange={setDraft}
       placeholder={field==='actor'?'完整登录名':'完整名称、ID 或 ARN'}
       onSearch={value=>apply(field,value)}
-      refresh={()=>{setTrail([null]);setRetry(n=>n+1);}} refreshLabel="刷新授权变更记录" actions={toolbarActions}>
+      refresh={()=>{setTrail([null]);setRetry(n=>n+1);}} refreshLabel="刷新授权变更记录">
       <Select aria-label="搜索字段" value={field} options={[
         ...Object.entries(fieldNames).map(([value,label])=>({value,label})),
       ]} onChange={value=>apply(value,'')}/>

@@ -49,6 +49,25 @@ test('post-login return accepts only product UI paths and keeps the exact worksp
   assert.equal(workspaceReturnTarget('account',own,'/?account=platform'),null);
 });
 
+test('grant change history has its own tab without breaking deployed audit bookmarks',()=>{
+  const host='https://iam.acloud.example.test';
+  const workspace='a/engineering/monitoring',role='a/engineering/reader';
+  for(const mount of ['', '/iam']){
+    const existing=new URL(mount+'/grants?account=engineering&project=monitoring&role=a%2Fengineering%2Freader&view=audit',host);
+    const fresh=workspaceHref(workspace,'audit',role,existing);
+    assert.equal(new URL(fresh,host).href,existing.href);
+    assert.deepEqual(readWorkspace(existing),{tab:'audit',scope:workspace,role});
+    assert.equal(workspaceEntryHref(existing),null);
+    assert.equal(readWorkspace(new URL(workspaceHref(workspace,'grants',role,existing),host)).tab,'grants');
+    const switched=new URL(workspaceSelectionHref('a/engineering',null,existing),host);
+    assert.deepEqual(readWorkspace(switched),{tab:'audit',scope:'a/engineering',role:null});
+    if(!mount){
+      const resumed=new URL(workspaceReturnTarget('iam',host,fresh));
+      assert.deepEqual(readWorkspace(resumed),{tab:'audit',scope:workspace,role});
+    }
+  }
+});
+
 test('project create and edit are independent resumable paths with exact workspace context',()=>{
   const origin='https://iam.acloud.example.test', base=new URL(origin);
   for(const [mode,scope,relative] of [

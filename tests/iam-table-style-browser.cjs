@@ -93,8 +93,8 @@ const origin=process.env.ACLOUD_SCOPE_UI,password=process.env.ACLOUD_CONSOLE_BRO
     await loginCol.waitFor();
     await page.keyboard.press('Escape');
     await to('grants');
-    await page.getByRole('button',{name:'查看变更记录',exact:true}).click();
-    await page.getByRole('group',{name:'列表操作',exact:true}).getByRole('button',{name:'返回授权绑定',exact:true}).click();
+    await page.getByRole('navigation',{name:'管理工作区',exact:true}).getByRole('link',{name:'变更记录',exact:true}).click();
+    await page.getByRole('navigation',{name:'管理工作区',exact:true}).getByRole('link',{name:'授权绑定',exact:true}).click();
     await page.getByRole('group',{name:'列表操作',exact:true}).getByRole('button',{name:'新增授权',exact:true}).waitFor();
     // On wide screens, extra space belongs to the ARN, not the short user name.
     for(const width of [900,1200,1600]){
