@@ -36,11 +36,34 @@ const origin=process.env.ACLOUD_SCOPE_UI;
     await table.getByRole('columnheader',{name:'授权对象',exact:true}).waitFor();
     assert.deepEqual(requests.map(x=>x.tab),['grants','roles','policies','grants']);
     assert.ok(requests.every(x=>x.scope==='a/default'&&x.cursor===null));
+    assert.ok(requests.every(x=>x.limit===30),'overview uses the common initial page size');
+    const panel=region.getByRole('tabpanel');
+    await panel.locator('.iam-list-toolbar.iam-list-toolbar-split').getByRole('button',{name:'刷新授权全览',exact:true}).waitFor();
+    await table.getByRole('columnheader',{name:'主体资源名',exact:true}).waitFor();
+    await table.getByRole('columnheader',{name:'角色资源名',exact:true}).waitFor();
+    const size=panel.getByLabel('每页条数',{exact:true});
+    await size.click();
+    const enlarged=page.waitForResponse(r=>new URL(r.url()).pathname===endpoint&&r.request().postDataJSON().limit===50);
+    await page.getByRole('option',{name:'50 条 / 页',exact:true}).click();
+    assert.equal((await enlarged).status(),200);
+    assert.equal(requests.at(-1).cursor,null);
+    await region.getByRole('tab',{name:names[1],exact:true}).click();
+    await table.getByRole('columnheader',{name:'资源名',exact:true}).waitFor();
+    const relation=panel.getByRole('button',{name:/^查看(关联|更多)$/}).first();
+    await relation.waitFor();
+    const detailReply=page.waitForResponse(r=>new URL(r.url()).pathname===endpoint&&r.request().postDataJSON().tab==='role_policies');
+    await relation.click();
+    assert.equal((await detailReply).status(),200);
+    const dialog=page.getByRole('dialog');
+    await dialog.getByRole('columnheader',{name:'资源名',exact:true}).waitFor();
+    await page.keyboard.press('Escape');
+    await dialog.waitFor({state:'hidden'});
     await page.setViewportSize({width:390,height:844});
     for(const name of names){
       const box=await tablist.getByRole('tab',{name,exact:true}).boundingBox();
       assert.ok(box&&box.x>=0&&box.x+box.width<=391);
     }
-    console.log('Entitlements line tabs have no button fill; click, keyboard selection, underline, narrow viewport, and real API tab order verified.');
+    assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth+1),'narrow tables scroll inside their panel');
+    console.log('Entitlements: standard toolbar and server page size, separate ARN columns, linked-policy dialog, keyboard tabs and narrow fit verified.');
   }finally{await browser.close();}
 })().catch(e=>{console.error(e);process.exitCode=1;});

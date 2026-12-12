@@ -1,41 +1,40 @@
-import {IamListToolbar} from './IamList.jsx';
+import {IAM_LIST_PAGE_SIZE,IamListPager,IamListSearch,IamListText,IamTableTextAction} from './IamList.jsx';
 import React,{useEffect,useState} from 'react';
 import '@arco-design/web-react/es/Tabs/style/css.js';
-import {Alert,Button,Empty,Input,Table,Tabs,Tag} from '@arco-design/web-react';
+import {Alert,Empty,Table,Tabs,Tag} from '@arco-design/web-react';
 import {EscapeModal as Modal} from '@acloud/console-shell';
 import {api,errorText} from './api.mjs';
 import {RemoteOptions} from './GrantScopeForm.jsx';
-import {ResourceName} from './ResourceName.jsx';
 import './Entitlements.css';
 
 const TABS=[['grants','授权明细'],['roles','角色与策略'],['policies','策略引用']];
 const SCOPE_LABEL={system:'系统级',account:'账号级',project:'项目级'};
-const PAGE_SIZE=15;
-
 function ScopeLabel({scope,allProjects}) {
-  return scope?<div className="iam-ent-scope"><Tag>{allProjects?'全部项目（*）':SCOPE_LABEL[scope.kind]??scope.kind}</Tag><span>{scope.label}</span></div>:'—';
+  return scope?<div className="iam-ent-scope"><Tag>{allProjects?'全部项目（*）':SCOPE_LABEL[scope.kind]??scope.kind}</Tag>
+    <IamListText value={scope.label}/></div>:'—';
 }
 
 function EntryLabel({entry}) {
-  return <div className="iam-ent-entry">
-    <strong>{entry.name}</strong>
-    {entry.username&&entry.username!==entry.name&&<span className="iam-ent-muted">{entry.username}</span>}
-    <ResourceName arn={entry.arn}/>
-  </div>;
+  const name=entry.name||entry.username||entry.id;
+  return <IamListText value={entry.username&&entry.username!==name?name+' · '+entry.username:name}/>;
+}
+
+function ArnCell({arn}){
+  return arn?<code className="iam-ent-arn" title={arn}>{arn}</code>:<span className="iam-list-muted">—</span>;
 }
 
 function EntryList({row,empty,onMore}) {
-  if(!row.links.length)return <span className="iam-ent-muted">{empty}</span>;
-  return <div>
-    <ul className="iam-ent-relations">{row.links.map(item=><li key={item.id} title={item.arn??item.id}>
-      <span>{item.name}</span><small>{item.scope.label}</small>
-    </li>)}</ul>
-    {row.more_links&&<Button type="text" size="small" onClick={onMore}>查看更多</Button>}
+  if(!row.links.length)return <span className="iam-list-muted">{empty}</span>;
+  const names=row.links.map(item=>item.name).join('、');
+  const scopes=row.links.map(item=>item.name+' · '+item.scope.label).join('、');
+  return <div className="iam-ent-relations">
+    <span title={scopes}>{names}</span>
+    <IamTableTextAction onClick={onMore}>{row.more_links?'查看更多':'查看关联'}</IamTableTextAction>
   </div>;
 }
 
-function useEntitlementPage(params,refresh) {
-  const filter=JSON.stringify(params);
+function useEntitlementPage(params,refresh,limit) {
+  const filter=JSON.stringify({...params,limit});
   const first=[null];
   const [pager,setPager]=useState(null);
   const trail=pager?.filter===filter&&pager.refresh===refresh?pager.trail:first;
@@ -44,7 +43,7 @@ function useEntitlementPage(params,refresh) {
   const [state,setState]=useState(null);
   useEffect(()=>{
     const controller=new AbortController();
-    api('/scoped/entitlements-page',{method:'POST',body:JSON.stringify({...JSON.parse(filter),limit:PAGE_SIZE,cursor}),
+    api('/scoped/entitlements-page',{method:'POST',body:JSON.stringify({...JSON.parse(filter),cursor}),
       signal:controller.signal})
       .then(data=>{if(!controller.signal.aborted)setState({key,data});})
       .catch(error=>{if(!controller.signal.aborted)setState({key,error});});
@@ -56,31 +55,35 @@ function useEntitlementPage(params,refresh) {
     next:()=>setPager({filter,refresh,trail:[...trail,current.data.next_cursor]})};
 }
 
-function PageButtons({page}){
-  return <div className="iam-ent-tools" aria-label="授权关系分页">
-    <Button disabled={page.busy||page.number<=1} onClick={page.previous}>上一页</Button>
-    <span role="status">第 {page.number} 页</span>
-    <Button disabled={page.busy||!page.data?.next_cursor} onClick={page.next}>下一页</Button>
-  </div>;
+function EntitlementPager({page,limit,onLimit,label="授权关系分页"}){
+  return <IamListPager label={label} number={page.number} count={page.data?.items.length}
+    hasPage={!page.busy&&Boolean(page.data)} hasNext={!page.busy&&Boolean(page.data?.next_cursor)}
+    onPrevious={page.previous} onNext={page.next} limit={limit} onLimit={onLimit}/>;
 }
 
 function LinkPage({scope,link,activeRole,close}){
   const page=useEntitlementPage({scope,tab:link.tab,target:link.target,link_view:link.view||undefined,
-    active_role:activeRole??undefined},0);
+    active_role:activeRole??undefined},0,IAM_LIST_PAGE_SIZE);
   return <Modal title={link.name+' · '+(link.tab==='role_policies'?'关联策略':'引用角色')}
-    visible footer={null} onCancel={close} unmountOnExit>
-    {page.error?<Alert type="error" content={errorText(page.error)}/>:<Table
-      rowKey="id" data={page.data?.items??[]} loading={page.busy} pagination={false} border={false}
-      columns={[{title:'对象',render:(_,row)=><EntryLabel entry={row}/>},{title:'所属范围',render:(_,row)=><ScopeLabel scope={row.scope}/>}]}/>}
-    <PageButtons page={page}/>
+    visible footer={null} onCancel={close} unmountOnExit width="min(760px, calc(100vw - 24px))">
+    <section className="iam-list-panel iam-ent-link-panel" aria-label="关联详情">
+      {page.error?<Alert className="iam-list-error" type="error" content={errorText(page.error)}/>:<Table
+        className="iam-list-table" size="small" tableLayoutFixed scroll={{x:590}}
+        rowKey="id" data={page.data?.items??[]} loading={page.busy} pagination={false} border={false}
+        columns={[{title:'对象',width:150,render:(_,row)=><EntryLabel entry={row}/>},
+          {title:'所属范围',width:180,render:(_,row)=><ScopeLabel scope={row.scope}/>},
+          {title:'资源名',render:(_,row)=><ArnCell arn={row.arn}/>} ]}/>}
+      <EntitlementPager page={page} label="关联详情分页"/>
+    </section>
   </Modal>;
 }
 
-export function Entitlements({scope,scopes=[],activeRole}) {
+export function Entitlements({scope,activeRole}) {
   const [tab,setTab]=useState('grants');
   const [input,setInput]=useState('');
   const [query,setQuery]=useState('');
   const [filterScope,setFilterScope]=useState(null);
+  const [limit,setLimit]=useState(IAM_LIST_PAGE_SIZE);
   const [refresh,setRefresh]=useState(0);
   const [link,setLink]=useState(null);
   useEffect(()=>{
@@ -88,11 +91,10 @@ export function Entitlements({scope,scopes=[],activeRole}) {
     return()=>clearTimeout(timer);
   },[input]);
   const page=useEntitlementPage({scope,tab,query,filter_scope:filterScope?.id??undefined,
-    active_role:activeRole??undefined},refresh);
+    active_role:activeRole??undefined},refresh,limit);
   const busy=page.busy||input.trim()!==query;
   const rows=busy?[]:(page.data?.items??[]).map(row=>({...row,key:tab==='grants'
     ?JSON.stringify([row.scope.id,row.subject.kind,row.subject.id,row.role.id,Boolean(row.all_projects)]):row.id}));
-  const byScope=new Map(scopes.map(s=>[s.id,s]));
   const openLinks=(row,kind)=>{
     const entry=tab==='grants'?row.role:row;
     setLink({tab:kind,target:entry.id,name:entry.name,view:row.link_view});
@@ -101,44 +103,47 @@ export function Entitlements({scope,scopes=[],activeRole}) {
     onMore={()=>openLinks(row,'role_policies')}/>;
   const cols={
     grants:[
-      {title:'授权方式',width:110,render:(_,row)=>row.subject.kind==='group'?<Tag color="arcoblue">用户组授权</Tag>:<Tag color="green">直接授权</Tag>},
-      {title:'授权对象',width:195,render:(_,row)=><EntryLabel entry={row.subject}/>},
-      {title:'角色',width:175,render:(_,row)=><EntryLabel entry={row.role}/>},
-      {title:'关联策略',width:225,render:(_,row)=>policiesFor(row)},
+      {title:'授权方式',width:110,render:(_,row)=>row.subject.kind==='group'?<Tag color="arcoblue">用户组授权</Tag>:<Tag color="green">用户授权</Tag>},
+      {title:'授权对象',width:150,render:(_,row)=><EntryLabel entry={row.subject}/>},
+      {title:'主体资源名',width:170,render:(_,row)=><ArnCell arn={row.subject.arn}/>},
+      {title:'角色',width:150,render:(_,row)=><EntryLabel entry={row.role}/>},
+      {title:'角色资源名',width:170,render:(_,row)=><ArnCell arn={row.role.arn}/>},
+      {title:'关联策略',width:200,render:(_,row)=>policiesFor(row)},
       {title:'生效范围',width:185,render:(_,row)=><ScopeLabel scope={row.scope} allProjects={row.all_projects}/>},
     ],
     roles:[
-      {title:'角色',width:210,render:(_,row)=><EntryLabel entry={row}/>},
+      {title:'角色',width:175,render:(_,row)=><EntryLabel entry={row}/>},
+      {title:'资源名',width:220,render:(_,row)=><ArnCell arn={row.arn}/>},
       {title:'所属范围',width:200,render:(_,row)=><ScopeLabel scope={row.scope}/>},
       {title:'关联策略',width:250,render:(_,row)=>policiesFor(row)},
     ],
     policies:[
-      {title:'策略',width:210,render:(_,row)=><EntryLabel entry={row}/>},
+      {title:'策略',width:175,render:(_,row)=><EntryLabel entry={row}/>},
+      {title:'资源名',width:220,render:(_,row)=><ArnCell arn={row.arn}/>},
       {title:'所属范围',width:200,render:(_,row)=><ScopeLabel scope={row.scope}/>},
       {title:'引用角色',width:300,render:(_,row)=><EntryList row={row} empty="无可见引用角色"
         onMore={()=>openLinks(row,'policy_roles')}/>},
     ],
   };
-  return <section className="scope-section iam-entitlements" aria-label="角色与策略授权" data-testid="iam-entitlements">
-    <header className="iam-ent-header">
-      <div><strong>当前查看：{page.data?.scope.label??byScope.get(scope)?.name??'授权范围'}</strong></div>
-    </header>
+  return <section className="iam-entitlements" aria-label="角色与策略授权" data-testid="iam-entitlements">
     <Tabs className="iam-ent-tabs" type="line" activeTab={tab} lazyload destroyOnHide animation={false}
       onChange={next=>{setTab(next);setFilterScope(null);}}
       renderTabHeader={(props,Header)=><div role="tablist" aria-label="授权关系视图"><Header {...props}/></div>}>
       {TABS.map(([id,label])=><Tabs.TabPane key={id} title={label}>
         {id===tab&&<>
-        <IamListToolbar className="iam-ent-list-toolbar" refreshLabel="刷新授权全览" refresh={()=>setRefresh(v=>v+1)}>
-          <Input className="iam-group-search" value={input} onChange={setInput} allowClear aria-label="搜索授权关系" placeholder="按用户、角色、策略、范围或 ARN 搜索"/>
+        <div className="iam-list-panel iam-ent-list-panel">
+        <IamListSearch name="搜索授权关系" value={input} onChange={setInput} onSearch={setQuery}
+          placeholder="搜索用户、角色、策略、范围或 ARN" refreshLabel="刷新授权全览" refresh={()=>setRefresh(v=>v+1)}>
           <RemoteOptions key={tab} endpoint="/scoped/workspace-choices-page"
             params={{within:scope,include_ancestors:tab!=='grants'}} label={tab==='grants'?'筛选生效范围':'筛选所属范围'}
             placeholder={tab==='grants'?'全部生效范围':'全部所属范围'} selected={filterScope} pick={setFilterScope}
             format={item=>item.parent_name?item.parent_name+' / '+item.name:item.name}/>
-        </IamListToolbar>
-        {page.error&&!busy?<Alert type="error" content={errorText(page.error)}/>:<Table className="iam-list-table" size="small" tableLayoutFixed data={rows} rowKey="key"
-          columns={cols[tab]} border={false} scroll={{x:tab==='grants'?890:660}} pagination={false} loading={busy}
+        </IamListSearch>
+        {page.error&&!busy?<Alert className="iam-list-error" type="error" content={errorText(page.error)}/>:<Table className="iam-list-table" size="small" tableLayoutFixed data={rows} rowKey="key"
+          columns={cols[tab]} border={false} scroll={{x:tab==='grants'?1135:880}} pagination={false} loading={busy}
           noDataElement={<Empty description={input.trim()||filterScope?'没有符合条件的记录':'当前范围暂无可见记录'}/>}/>}
-        <PageButtons page={busy?{...page,busy:true}:page}/>
+        <EntitlementPager page={busy?{...page,busy:true}:page} limit={limit} onLimit={setLimit}/>
+        </div>
         <p className="scope-ownership-hint">这里只展示已配置的授权关系。实际请求是否允许，由 IAM Policy 按请求和策略条件判定。</p>
         </>}
       </Tabs.TabPane>)}
