@@ -10,7 +10,7 @@ export function roleOwnerLabel(kind,name){
   return '';
 }
 
-export function RemoteOptions({endpoint,params,label,testId,placeholder,selected,pick,disabled,multiple=false,format,include,emptyText,queryParam="query"}){
+export function RemoteOptions({endpoint,params,label,testId,placeholder,selected,pick,disabled,multiple=false,format,include,emptyText,queryParam="query",clearSearchOnPick=false}){
   const [text,setText]=useState('');
   const [query,setQuery]=useState('');
   const [trail,setTrail]=useState([null]);
@@ -51,6 +51,7 @@ export function RemoteOptions({endpoint,params,label,testId,placeholder,selected
       onChange={value=>{
         const chosen=(Array.isArray(value)?value:value?[value]:[]).map(id=>options.get(id)).filter(Boolean);
         pick(multiple?chosen:chosen[0]??null);
+        if(clearSearchOnPick)setText('');
       }}
       dropdownRender={menu=><>{menu}
         {(next||trail.length>1)&&<div className="scope-actions" style={{padding:8}}

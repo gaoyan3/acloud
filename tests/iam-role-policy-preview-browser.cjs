@@ -28,7 +28,7 @@ const mockRole={id:'preview-fixture-role',owner:account.id,owner_kind:'account',
       origin='http://127.0.0.1:'+server.address().port;
     }
     browser=await chromium.launch({executablePath:process.env.CHROMIUM_EXECUTABLE,args:['--no-sandbox','--disable-dev-shm-usage']});
-    const page=await browser.newPage();
+    const page=await browser.newPage({viewport:{width:1380,height:900}});
     page.setDefaultTimeout(12000);
     const post=(uri,data)=>page.request.post(origin+'/api'+uri,{data,headers:{Origin:origin}});
     let revision=307,role=mockRole.id,policies=policyFixture;
@@ -208,9 +208,8 @@ const mockRole={id:'preview-fixture-role',owner:account.id,owner_kind:'account',
       await review.waitFor({state:'hidden'});
       const retry=editor.getByRole('button',{name:'重新读取关联',exact:true});
       await retry.waitFor();
-      const editPicker=editor.getByTestId('edit-role-policies');
+      const editPicker=editor.getByRole('button',{name:'关联策略',exact:true});
       assert.equal(await editPicker.isDisabled(),true);
-      assert.equal(await editor.getByRole('button',{name:'关联选中策略',exact:true}).isDisabled(),true);
       const checked=page.waitForResponse(r=>new URL(r.url()).pathname==='/api/scoped/catalog-page'
         &&r.request().postDataJSON()?.linked_role===role&&r.status()===200);
       await retry.click();
@@ -219,7 +218,7 @@ const mockRole={id:'preview-fixture-role',owner:account.id,owner_kind:'account',
       assert.deepEqual(fetched.items.map(p=>p.id),expected);
       const retained=editor.getByRole('button',{name:'解除关联 '+policyName,exact:true});
       await retained.waitFor();
-      await editor.locator('[data-testid="edit-role-policies"][aria-disabled="false"]').waitFor();
+      assert.equal(await editPicker.isEnabled(),true);
       assert.equal(await retained.isEnabled(),true);
       assert.equal(await editor.getByRole('button',{name:'解除关联 '+secondName,exact:true}).count(),0);
       assert.equal(detachAttempts,1);
@@ -229,8 +228,55 @@ const mockRole={id:'preview-fixture-role',owner:account.id,owner_kind:'account',
 
       await page.unroute('**/api/scoped/changes');
       await page.unroute('**/api/scoped/catalog-page');
+      // The standalone management entry uses the same compact table toolbar
+      // as the directory. The picker is mounted only when explicitly opened.
+      const add=editor.getByRole('button',{name:'关联策略',exact:true});
+      const search=editor.getByRole('textbox',{name:'搜索已关联策略'});
+      assert.equal(await page.getByTestId('edit-role-policies').count(),0);
+      const [left,right]=await Promise.all([search.boundingBox(),add.boundingBox()]);
+      assert.ok(left&&right&&right.x>left.x+left.width&&Math.abs(right.y-left.y)<8);
+      const snapshots=process.env.ROLE_POLICY_LAYOUT_SCREENSHOTS;
+      if(snapshots)await page.screenshot({path:path.join(snapshots,'关联策略列表.png'),animations:'disabled'});
+      const chooser=page.getByRole('dialog',{name:'关联策略',exact:true});
+      const previewLink=chooser.getByRole('button',{name:'预览关联',exact:true});
+      const beforeCancel=writes.length;
+      await add.click();
+      await chooser.waitFor();
+      assert.equal(await previewLink.isDisabled(),true);
+      await page.keyboard.press('Escape');
+      await chooser.waitFor({state:'hidden'});
+      assert.equal(page.url(),editUrl);
+      assert.equal(writes.length,beforeCancel);
+      await add.click();
+      const choice=chooser.getByTestId('edit-role-policies');
+      await choice.click();
+      await choice.locator('input').fill(secondName);
+      await page.getByRole('option',{name:secondName+' · '+secondId,exact:true}).click();
+      await page.keyboard.press('Escape');
+      await chooser.waitFor(); // Escape closes the select first, not the dialog.
+      for(const width of [390,1380]){
+        await page.setViewportSize({width,height:900});
+        await page.waitForFunction(el=>{
+          const dialog=el.closest('[role="dialog"]');
+          const input=el.getBoundingClientRect(), box=dialog?.getBoundingClientRect();
+          return box&&input.width>0&&input.left>=box.left&&input.right<=box.right;
+        },await choice.elementHandle());
+      }
+      if(snapshots)await page.screenshot({path:path.join(snapshots,'选择关联策略.png'),animations:'disabled'});
+      await previewLink.click();
+      await review.getByRole('list',{name:'新增关联',exact:true}).getByText(secondName,{exact:true}).waitFor();
+      assert.equal(writes.length,beforeCancel);
+      const restored=page.waitForResponse(r=>new URL(r.url()).pathname==='/api/scoped/changes');
+      await review.getByRole('button',{name:'确认变更',exact:true}).click();
+      const restoredReply=await restored;
+      assert.equal(restoredReply.status(),201,await restoredReply.text());
+      assert.deepEqual(restoredReply.request().postDataJSON().change,target);
+      const restoredRevision=(await restoredReply.json()).revision;
+      await editor.getByRole('button',{name:'解除关联 '+secondName,exact:true}).waitFor();
+      assert.equal(page.url(),editUrl);
+
       const deleteName='Role lost deletion response fixture';
-      const toDelete=await post('/scoped/changes',{expected_revision:detachRevision,
+      const toDelete=await post('/scoped/changes',{expected_revision:restoredRevision,
         change:{kind:'role',scope:account.id,name:deleteName,policies:[]}});
       assert.equal(toDelete.status(),201,await toDelete.text());
       const {id:deleteId,revision:deleteAt}=await toDelete.json();

@@ -1,16 +1,18 @@
 import React,{useEffect,useState} from 'react';
 import '@arco-design/web-react/es/Modal/style/css.js';
-import {Alert,Button,Card} from '@arco-design/web-react';
+import {Alert,Button} from '@arco-design/web-react';
+import {IconPlus} from '@arco-design/web-react/icon';
 import {EscapeModal as Modal} from '@acloud/console-shell';
 import {api,errorText} from './api.mjs';
 import {RemoteOptions} from './GrantScopeForm.jsx';
 import {useItem,usePage} from './IamCatalogue.jsx';
 import {LinkedPolicyTable} from './LinkedPolicyTable.jsx';
+import './RolePolicyEditor.css';
 import {IAM_LIST_PAGE_SIZE,IamListPager,IamListSearch} from './IamList.jsx';
 
-export function RolePolicySelect({scope,activeRole,selected,pick,busy,label='关联策略',testId,placeholder='搜索可引用策略',excludeRole}){
+export function RolePolicySelect({scope,activeRole,selected,pick,busy,label='关联策略',testId,placeholder='搜索可引用策略',excludeRole,clearSearchOnPick}){
   return <RemoteOptions endpoint="/scoped/catalog-page" queryParam="search" label={label}
-    testId={testId} placeholder={placeholder} disabled={busy} selected={selected} pick={pick} multiple
+    testId={testId} placeholder={placeholder} disabled={busy} selected={selected} pick={pick} multiple clearSearchOnPick={clearSearchOnPick}
     params={{workspace:{scope,all_projects:false,active_role:activeRole??null},kind:'policy',assignable:true,...(excludeRole?{exclude_linked_role:excludeRole}:{})}}
     format={p=>p.name+' · '+p.id}/>;
 }
@@ -75,7 +77,8 @@ export function RoleQuickAction({kind,role,revision,activeRole,submit,close,dele
   </Modal>;
 }
 
-function Editor({workspace,role,onChange,refresh,close,showOwner}){
+function Editor({workspace,role,onChange,refresh,showOwner}){
+  const [choosing,setChoosing]=useState(false);
   const [selected,setSelected]=useState([]);
   const [error,setError]=useState('');
   const [preview,setPreview]=useState(null);
@@ -107,7 +110,7 @@ function Editor({workspace,role,onChange,refresh,close,showOwner}){
     const change={kind:'role_policy_delta',role:role.id,attach,detach};
     try{
       const review=await previewChange(change,revision,workspace.active_role);
-      setPreview({change,review});
+      setChoosing(false);setPreview({change,review});
     }catch(e){fail(e);}finally{setBusy(false);}
   }
   async function publish(){
@@ -130,17 +133,16 @@ function Editor({workspace,role,onChange,refresh,close,showOwner}){
     prepare(selected.map(p=>p.id),[],revision);
   }
   return <>
-    <p className="scope-ownership-hint">仅关联或解除明确选中的策略；其它分页和不可见策略不变。变更会影响获授此角色的身份。</p>
-    {role.managed?<p>该角色的策略由系统维护，不可修改。</p>:<div className="scope-actions">
-      <RolePolicySelect key={attempt} scope={role.owner} activeRole={workspace.active_role}
-        selected={selected} pick={setSelected} busy={locked} testId="edit-role-policies"/>
-      <Button type="primary" disabled={!selected.length||locked} onClick={attach}>关联选中策略</Button>
-    </div>}
+    <header className="iam-role-policy-summary">
+      <h2>{role.name}</h2>
+      <p>{role.managed?'该角色的策略由系统维护，不可修改。':'查看、关联或解除此角色的策略。'}</p>
+    </header>
     {verifying&&<Alert type="warning" content="提交结果未知，读取最新关联后才能继续修改。"/>}
-    <h3>已关联策略</h3>
-    <section className="iam-list-panel">
-      <IamListSearch name="搜索已关联策略" placeholder="搜索策略名称或 ID" value={page.text}
-        onChange={page.setText} onSearch={page.applySearch}/>
+    <section className="iam-list-panel" aria-label="已关联策略">
+      <IamListSearch name="搜索已关联策略" placeholder="搜索已关联策略名称或 ID" value={page.text}
+        onChange={page.setText} onSearch={page.applySearch}
+        actions={!role.managed&&<Button type="primary" icon={<IconPlus/>} disabled={locked}
+          onClick={()=>{setSelected([]);setError('');setChoosing(true);}}>关联策略</Button>}/>
       {page.failure?<Alert type="error" content={<>{page.failure} <Button size="mini" onClick={page.retry}>重新读取关联</Button></>}/>:
         <LinkedPolicyTable items={page.items} loading={!page.result} showOwner={showOwner}
           actions={role.managed?undefined:p=>!p.managed&&
@@ -150,6 +152,18 @@ function Editor({workspace,role,onChange,refresh,close,showOwner}){
         hasNext={Boolean(page.result?.next_cursor)} limit={page.limit} limitLabel="已关联策略每页条数"
         onLimit={page.size} onPrevious={page.previous} onNext={page.next}/>
     </section>
+    {choosing&&<Modal title="关联策略" visible focusLock maskClosable={false}
+      style={{maxWidth:'calc(100vw - 32px)'}} onCancel={()=>{if(!busy){setChoosing(false);setError('');}}}
+      onOk={attach} confirmLoading={busy} okButtonProps={{disabled:locked||!selected.length}}
+      okText="预览关联" cancelText="取消">
+      <div className="iam-role-policy-picker">
+        <p><strong>{role.name}</strong> · 可选择多条策略。</p>
+        <RolePolicySelect key={attempt} scope={role.owner} activeRole={workspace.active_role}
+          excludeRole={role.id} selected={selected} pick={setSelected} busy={locked}
+          testId="edit-role-policies" label="选择策略" clearSearchOnPick/>
+        {error&&<Alert type="error" content={error}/>}
+      </div>
+    </Modal>}
     {preview&&<Modal title="确认策略关联变更" style={{maxWidth:"calc(100vw - 32px)"}} visible onCancel={closePreview}
       onOk={publish} confirmLoading={busy} okButtonProps={{disabled:locked}} okText="确认变更"
       cancelText={uncertain?'关闭并核对关联':'取消'}>
@@ -160,16 +174,15 @@ function Editor({workspace,role,onChange,refresh,close,showOwner}){
       <p>变更可能影响直接获授此角色的用户，以及通过用户组继承此角色的用户。其他策略关联不变。</p>
       {uncertain&&<Alert type="warning" content={error}/>}
     </Modal>}
-    {error&&!uncertain&&<Alert type="error" content={error}/>}
-    <div className="scope-actions"><Button onClick={close} disabled={busy}>关闭</Button></div>
+    {error&&!uncertain&&!choosing&&<Alert type="error" content={error}/>}
   </>;
 }
 
-export function RolePolicyEditor({selection,workspace,refresh,onChange,close,showOwner}){
+export function RolePolicyEditor({selection,workspace,refresh,onChange,showOwner}){
   const {item,error}=useItem(workspace,'role',selection.id,selection.view);
-  return <Card className="scope-form" title={item?.name} data-testid="manage-relation-role">
-    {error?<><Alert type="error" content={error}/><Button onClick={close}>关闭</Button></>
-      :item?<Editor role={item} workspace={workspace} onChange={onChange} refresh={refresh} close={close} showOwner={showOwner}/>
+  return <div className="iam-role-policy-editor" data-testid="manage-relation-role">
+    {error?<Alert type="error" content={error}/>
+      :item?<Editor role={item} workspace={workspace} onChange={onChange} refresh={refresh} showOwner={showOwner}/>
       :<p role="status">正在加载角色…</p>}
-  </Card>;
+  </div>;
 }

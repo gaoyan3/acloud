@@ -600,7 +600,7 @@ export function ScopedConsole({session,logout}) {
                 save={submitForm} close={finishAction}/>:
             operation.kind==='manage_policies'?
               <RolePolicyEditor workspace={catalogueWorkspace} selection={operation} showOwner={showOwner} refresh={refresh}
-                onChange={submit} close={()=>finishAction()}/>:
+                onChange={submit}/>:
             operation.kind==='grant'&&account?
               <GrantScopeForm account={account} scope={scope} scopes={scopes} activeRole={activeRole} submit={submitForm} close={finishAction}/>:
             operation.kind==='add_member'&&!account?<Alert type="warning" content="请先选择账号或项目。"/>:

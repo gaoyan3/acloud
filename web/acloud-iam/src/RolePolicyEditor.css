@@ -1,0 +1,7 @@
+.iam-role-policy-editor{display:grid;gap:16px;min-width:0}
+.iam-role-policy-summary{overflow-wrap:anywhere}
+.iam-role-policy-summary h2{margin:0 0 4px;font-size:18px;font-weight:650;line-height:1.4}
+.iam-role-policy-summary p,.iam-role-policy-picker p{margin:0;color:var(--color-text-2,#4e5969);line-height:1.55}
+.iam-role-policy-picker{display:grid;grid-template-columns:minmax(0,1fr);gap:12px;min-width:0}
+.iam-role-policy-picker .arco-select,.iam-role-policy-picker .arco-input-tag{min-width:0;max-width:100%}
+.iam-role-policy-picker .arco-input-tag input{max-width:100%}
