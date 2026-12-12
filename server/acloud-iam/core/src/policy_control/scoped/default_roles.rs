@@ -84,10 +84,7 @@ pub(super) fn require_self(g:&Graph,actor:&str,action:&str)->R<()>{
     if !SELF.contains(&action)||!g.users.contains_key(actor){return Err(forbidden());}
     let id=g.user_arn(actor).ok_or_else(forbidden)?;
     let resource=Resource{id,owner:"system".into(),name:String::new(),resource_type:"iam-target".into()};
-    let mut scopes=g.resolve(actor,&resource,None);
-    if g.has_direct_role(actor,PERSONAL,"system"){
-        scopes.extend(g.role_policies.get(PERSONAL).into_iter().flatten().map(String::as_str));
-    }
+    let scopes=g.own_session_policies(actor,&resource);
     if super::evaluate_attachments(g,actor,action,&resource,&scopes)?==Decision::Allow{Ok(())}else{Err(forbidden())}
 }
 

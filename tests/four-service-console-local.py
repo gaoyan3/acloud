@@ -414,6 +414,38 @@ def workflows(ports, unavailable, nodes, password, *, role_policy_details=True):
             status, data, _ = request(port, path + urlencode({"scope": target}), cookie=member)
             fixture.need(status == 403 or (status == 200 and data["items"] == []),
                          "membership alone exposed product resources")
+    # Ordinary Policy bindings, not the built-in role identity, decide which
+    # own-session actions the person may perform. Keep this separate from workspace grants.
+    own_arn = "arn:acloud:iam:::user/" + member_id
+    def own_policy(effect, name, resource):
+        policy, _ = change({"kind":"policy","scope":"system","name":name,
+                            "document_json":json.dumps({"Version":"2012-10-17","Statement":[
+                                {"Effect":effect,"Action":"iam:GetOwnSession","Resource":resource}
+                            ]})})
+        role, _ = change({"kind":"role","scope":"system","name":name,"policies":[policy["id"]]})
+        return {"scope":"system","role":role["id"],"subject_kind":"user","subject":member_id}
+
+    exact = own_policy("Allow", "Fixture own session exact identity", own_arn)
+    other = own_policy("Allow", "Fixture own session unrelated identity",
+                       "arn:acloud:iam:::user/" + identities[0][0])
+    blocked = own_policy("Deny", "Fixture deny own session", own_arn)
+    seed = {"scope":"system","role":"system/personal-self-service","subject_kind":"user","subject":member_id}
+    change(dict(other,kind="grant"))
+    change(dict(seed,kind="revoke"))
+    expect(request(iam,"/api/session",cookie=member),{403},"another user's own-session ARN did not match")
+    change(dict(exact,kind="grant"))
+    own_session, _ = expect(request(iam,"/api/session",cookie=member),{200},"custom role allowed own session")
+    fixture.need(own_session["user"]["id"]==member_id and not own_session["scopes"] and not own_session["roles_by_account"],
+                 "own session permission alone exposed workspace selection")
+    member_page(member,scope,{403})
+    change(dict(blocked,kind="grant"))
+    expect(request(iam,"/api/session",cookie=member),{403},"explicit own session Deny overrides Allow")
+    change(dict(blocked,kind="revoke"))
+    expect(request(iam,"/api/session",cookie=member),{200},"revoking Deny restores the same session")
+    for binding in (other, exact):
+        change(dict(binding,kind="revoke"))
+    change(dict(seed,kind="grant"))
+
     read_grant = {"subject_kind": "user", "subject": member_id, "scope": scope,
                   "role": "system/builtin-account-reader"}
     change(dict(read_grant, kind="grant"))

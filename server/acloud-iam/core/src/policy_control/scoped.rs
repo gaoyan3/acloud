@@ -443,6 +443,18 @@ impl Graph {
         if e.id==default_roles::PERSONAL{return scope=="system";}
         e.owner==scope || (e.reusable && self.contains(&e.owner,scope))
     }
+    fn own_session_policies(&self,user:&str,resource:&Resource)->Vec<&str>{
+        // The caller constructs the resource from the authenticated user.
+        // A direct role bound at system scope can describe self-service without
+        // making the user a workspace member or changing normal role selection.
+        let mut policies:BTreeSet<_>=self.resolve(user,resource,None).into_iter().collect();
+        for (role,scope) in self.grants.get(&("user".into(),user.into())).into_iter().flatten(){
+            if scope!="system"||default_roles::check_role_scope(self,role,scope).is_err(){continue;}
+            policies.extend(self.role_policies.get(role).into_iter().flatten().map(String::as_str)
+                .filter(|id|!default_roles::is_workspace_admin(id)));
+        }
+        policies.into_iter().collect()
+    }
     fn resolve(&self,user:&str,resource:&Resource, selection:Option<&ActiveRole>)->Vec<&str> {
         if !self.access(user,&resource.owner) {return vec![];}
         if selection.is_some_and(|s|self.account_of(&resource.owner)!=Some(s.account.as_str())){return vec![];}
