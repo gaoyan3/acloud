@@ -149,7 +149,8 @@ jobs:
             acloud-iam-policy)
               cargo test --locked -p acloud-iam-core
               python3 tests/policy-request-logs.py target/debug/acloud-iam-policy
-              python3 benchmarks/console-policy/sync-log-recovery.py target/debug/acloud-iam-policy ;;
+              python3 benchmarks/console-policy/sync-log-recovery.py target/debug/acloud-iam-policy
+              python3 tests/policy-replica-convergence.py target/debug/acloud-iam-policy ;;
             acloud-iam-server)
               python3 tests/account-switch-e2e.py target/debug/acloud-iam-server
               python3 tests/account-switch-e2e.py target/debug/acloud-iam-server --password
@@ -179,6 +180,7 @@ jobs:
           rustup override set 1.85.1
       - run: |
           make test
+          python3 tests/policy-replica-convergence.py target/debug/acloud-iam-policy
           node --test web/acloud-kubernetes/test/*.test.mjs
       - name: Validate four schemas in a disposable MySQL instance
         run: |
