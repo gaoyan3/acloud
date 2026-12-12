@@ -88,7 +88,9 @@ const scope='a/default';
     const add=modal('添加到用户组');
     const picker=add.getByTestId('user-detail-group-picker');
     await picker.click();
-    await page.getByRole('option',{name:/Relation smoke group.*账号级 · default/}).click();
+    const accountOption=page.getByRole('option').filter({hasText:'Relation smoke group'});
+    await accountOption.getByText('账号级 · default',{exact:true}).waitFor();
+    await accountOption.click();
     let res=result();
     await press(add,'确认添加');
     assert.equal((await res).status(),201);
@@ -102,13 +104,14 @@ const scope='a/default';
 
     // A project group without any role bindings still belongs in the user's
     // account-wide membership list. The scoped detail link keeps the header.
-    const childGroupName='Relation project membership';
+    const childGroupName='Relation project membership for observability and infrastructure engineering';
     const {id:childGroup}=await change({kind:'group',scope:project,code:'relation-project-members',name:childGroupName});
     const {id:sibling}=await change({kind:'project',account:scope,code:'relation-sibling',name:'Relation sibling project'});
     const siblingGroupName='Relation sibling membership';
     const {id:siblingGroup}=await change({kind:'group',scope:sibling,code:'relation-sibling-members',name:siblingGroupName});
     await change({kind:'group_members',group:siblingGroup,users:[user]});
     const originalUrl=page.url();
+    await page.setViewportSize({width:390,height:844});
     const optionsResponse=page.waitForResponse(r=>{
       if(new URL(r.url()).pathname!=='/api/scoped/groups-page')return false;
       const query=r.request().postDataJSON();
@@ -118,11 +121,24 @@ const scope='a/default';
     await picker.click();
     await picker.locator('input').fill(childGroupName);
     assert.equal((await optionsResponse).status(),200);
-    await page.getByRole('option',{name:/Relation project membership.*项目级 · Relation smoke project/}).click();
+    const projectOption=page.getByRole('option').filter({hasText:childGroupName});
+    const optionOwner=projectOption.getByText('项目级 · Relation smoke project',{exact:true});
+    await optionOwner.waitFor();
+    const withinViewport=await projectOption.evaluate(option=>{
+      const rect=option.getBoundingClientRect();
+      const content=option.querySelector('.iam-group-option');
+      const [name,owner]=content.children;
+      return rect.left>=0&&rect.right<=innerWidth+1&&content.scrollWidth<=content.clientWidth+1&&
+        owner.getBoundingClientRect().top>=name.getBoundingClientRect().bottom;
+    });
+    assert.ok(withinViewport,'long group label and independent owner line fit at 390px');
+    await projectOption.click();
+    await add.getByText('归属范围：项目级 · Relation smoke project',{exact:true}).waitFor();
     res=result();
     await press(add,'确认添加');
     assert.equal((await res).status(),201);
     await add.waitFor({state:'hidden'});
+    await page.setViewportSize({width:1440,height:960});
     assert.deepEqual(writes.at(-1).change,{kind:'group_members',group:childGroup,users:[user]});
     assert.equal(page.url(),originalUrl,'adding a project membership must not switch project');
     await press(panel(),'刷新所属用户组');

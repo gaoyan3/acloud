@@ -68,6 +68,9 @@ function DetailTable({columns,rows,empty,width=480,busy}){
     pagination={false} scroll={{x:width}} noDataElement={<Empty description={busy?'正在加载…':empty}/>}/>;
 }
 
+const groupOptionName=entry=>entry.code&&entry.code!==entry.name?entry.name+'（'+entry.code+'）':entry.name;
+const groupOptionOwner=entry=>groupOwnerLabel({owner_kind:entry.ownership?.level,owner_name:entry.owner_name});
+
 function AddUserGroup({context,person,scopeKind,scopeName,user,close,reload}){
   const allProjects=scopeKind==='account';
   const [selected,setSelected]=useState(null);
@@ -90,6 +93,7 @@ function AddUserGroup({context,person,scopeKind,scopeName,user,close,reload}){
     }finally{setBusy(false);}
   }
   return <Modal title="添加到用户组" visible maskClosable={false} closable={!busy} escToExit={!busy}
+    style={{maxWidth:'calc(100vw - 32px)'}}
     confirmLoading={busy} okText="确认添加" cancelText="取消"
     okButtonProps={{disabled:!selected}} cancelButtonProps={{disabled:busy}} onOk={add} onCancel={close}>
     <Form layout="vertical">
@@ -101,10 +105,14 @@ function AddUserGroup({context,person,scopeKind,scopeName,user,close,reload}){
           label="选择用户组" testId="user-detail-group-picker" placeholder="搜索当前范围的用户组"
           selected={selected} pick={setSelected} disabled={busy}
           include={allProjects?undefined:entry=>entry.owner===context.scope}
-          format={entry=>[
-            entry.code&&entry.code!==entry.name?entry.name+'（'+entry.code+'）':entry.name,
-            groupOwnerLabel({owner_kind:entry.ownership?.level,owner_name:entry.owner_name}),
-          ].filter(Boolean).join(' · ')}/>
+          format={groupOptionName}
+          renderOption={entry=><span className="iam-group-option">
+            <span>{groupOptionName(entry)}</span>
+            {groupOptionOwner(entry)&&<span className="iam-group-option-owner">{groupOptionOwner(entry)}</span>}
+          </span>}/>
+        {selected&&groupOptionOwner(selected)&&<span className="iam-group-selection-owner">
+          归属范围：{groupOptionOwner(selected)}
+        </span>}
       </Form.Item>
       {error&&<Alert type="error" content={error}/>}
     </Form>

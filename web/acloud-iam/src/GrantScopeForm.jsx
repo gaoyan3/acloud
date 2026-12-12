@@ -15,7 +15,7 @@ export function groupOwnerLabel(group){
   return level?[level,group.owner_name].filter(Boolean).join(' · '):'';
 }
 
-export function RemoteOptions({endpoint,params,label,testId,placeholder,selected,pick,disabled,multiple=false,format,include,emptyText,queryParam="query",clearSearchOnPick=false}){
+export function RemoteOptions({endpoint,params,label,testId,placeholder,selected,pick,disabled,multiple=false,format,renderOption,include,emptyText,queryParam="query",clearSearchOnPick=false}){
   const [text,setText]=useState('');
   const [query,setQuery]=useState('');
   const [trail,setTrail]=useState([null]);
@@ -51,7 +51,9 @@ export function RemoteOptions({endpoint,params,label,testId,placeholder,selected
       disabled={disabled||!params} loading={Boolean(params)&&!current} allowClear placeholder={placeholder}
       value={multiple?previouslySelected.map(p=>p.id):previouslySelected[0]?.id}
       {...(emptyText&&current?.result?{notFoundContent:emptyText(query)}:{})}
-      options={Array.from(options.values(),item=>({value:item.id,label:format?format(item):item.name}))}
+      options={Array.from(options.values(),item=>({value:item.id,label:renderOption?renderOption(item):format?format(item):item.name}))}
+      {...(renderOption?{renderFormat:(_,id)=>options.has(id)?(format?format(options.get(id)):options.get(id).name):id,
+        virtualListProps:{isStaticItemHeight:false}}:{})}
       onInputValueChange={(value,reason)=>{if(!reason||reason==='manual')setText(value);}}
       onChange={value=>{
         const chosen=(Array.isArray(value)?value:value?[value]:[]).map(id=>options.get(id)).filter(Boolean);
