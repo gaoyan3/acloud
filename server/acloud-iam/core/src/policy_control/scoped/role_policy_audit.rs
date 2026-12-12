@@ -90,6 +90,14 @@ fn scoped_refs(raw: &str, owner: &str, role_name: IamName<'_>) -> R<(Vec<PolicyR
     Ok((visible, omitted))
 }
 
+fn cursor_key(actor: &str, query: &Query, arn: &str) -> String {
+    let mut context = vec![json!("role-policy-audit"),json!(actor),json!(query.scope),json!(query.role),json!(arn),
+        json!(query.active_role.as_ref().map(|r|[&r.account,&r.role]))];
+    // Preserve existing unfiltered continuations while separating filtered ones.
+    if let Some(operation) = query.operation { context.push(json!(operation)); }
+    crate::scoped_policy::fingerprint(json!(context).to_string().as_bytes())
+}
+
 pub(super) fn read(s: &App, actor: &str, q: Query) -> R<Value> {
     if !(1..=30).contains(&q.limit) { return Err(bad("每页数量必须为 1 到 30")); }
     let g = s.live.load_full();
@@ -109,11 +117,7 @@ pub(super) fn read(s: &App, actor: &str, q: Query) -> R<Value> {
     }
     if decisions.as_slice() != [Decision::Allow, Decision::Allow] { return Err(forbidden()); }
 
-    let mut context = vec![json!("role-policy-audit"),json!(actor),json!(q.scope),json!(q.role),json!(arn),
-        json!(active.map(|r|[&r.account,&r.role]))];
-    // Preserve existing unfiltered continuations while separating filtered ones.
-    if let Some(operation) = q.operation { context.push(json!(operation)); }
-    let key = crate::scoped_policy::fingerprint(json!(context).to_string().as_bytes());
+    let key = cursor_key(actor, &q, &arn);
     let before = q.cursor.as_deref().map(|value|grant_audit::decode_cursor(value,&key)).transpose()?;
     let db = Db::open(&s.db)?;
     let (stored_revision, mut rows) = db.read_only(|| {
@@ -153,4 +157,31 @@ pub(super) fn read(s: &App, actor: &str, q: Query) -> R<Value> {
     let next_cursor = if more { last.map(|rev|URL_SAFE_NO_PAD.encode(json!([key,rev]).to_string())) } else { None };
     Ok(json!({"revision":g.revision,"available":s.role_policy_audit,"operation_filter_supported":true,"role":q.role,"role_arn":arn,
         "scope":q.scope,"items":items,"next_cursor":next_cursor}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn audit_cursor_stays_compatible_and_is_bound_to_operation() {
+        let mut query: Query = serde_json::from_value(json!({
+            "scope":"a/default","role":"a/default/reader","limit":30,
+        })).unwrap();
+        let actor = "fixture-user";
+        let arn = "arn:acloud:iam::100000000000:role/reader";
+        let old_key = crate::scoped_policy::fingerprint(
+            json!(["role-policy-audit",actor,"a/default","a/default/reader",arn,null])
+                .to_string().as_bytes());
+        assert_eq!(cursor_key(actor, &query, arn), old_key);
+        let cursor = URL_SAFE_NO_PAD.encode(json!([old_key,42]).to_string());
+        assert_eq!(grant_audit::decode_cursor(&cursor,&old_key).ok(), Some(42));
+
+        query.operation = Some(Operation::Role);
+        let creation_key = cursor_key(actor,&query,arn);
+        assert!(grant_audit::decode_cursor(&cursor,&creation_key).is_err());
+        let creation_cursor = URL_SAFE_NO_PAD.encode(json!([creation_key,42]).to_string());
+        query.operation = Some(Operation::RolePolicies);
+        assert!(grant_audit::decode_cursor(&creation_cursor,&cursor_key(actor,&query,arn)).is_err());
+    }
 }

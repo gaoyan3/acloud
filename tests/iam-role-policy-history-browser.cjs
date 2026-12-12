@@ -164,11 +164,24 @@ const sameName="Same-name audit policy";
     await region.getByText("暂无策略变更记录。",{exact:true}).waitFor();
     await pickOperation("创建角色");
     await region.getByText("没有匹配的策略变更记录。",{exact:true}).waitFor();
-    await pickOperation("全部变更");
-    await page.route("**"+endpoint,route=>route.fulfill({json:{available:true,items:[],next_cursor:null}}));
+    const beforeRollback=responseFor();
+    await page.goto(roleUrl(role,"",true));
+    assert.equal((await beforeRollback).status(),200);
+    await pickOperation("更新关联策略");
+    const legacyRow=creates.items[0];
+    await page.route("**"+endpoint,route=>route.request().postDataJSON().operation
+      ?route.fulfill({status:400,json:{error:"无效字段或 JSON"}})
+      :route.fulfill({json:{available:true,items:[legacyRow],next_cursor:null}}));
+    const rollbackStart=requests.length;
     await region.getByRole("button",{name:"刷新策略变更记录",exact:true}).click();
-    await region.getByText("暂无策略变更记录。",{exact:true}).waitFor();
+    // The empty placeholder is visible during refresh; wait for the
+    // rendered row, not the placeholder, before checking the fallback.
+    await region.getByRole("row").filter({hasText:"创建角色"}).getByText(arnA,{exact:true}).waitFor();
     assert.equal(await filter.count(),0,"a server without filter support keeps unfiltered history");
+    assert.deepEqual(requests.slice(rollbackStart),[
+      {scope:project,role,active_role:null,limit:30,cursor:null,operation:"role_policies"},
+      {scope:project,role,active_role:null,limit:30,cursor:null},
+    ],"the browser drops the filter and retries the first page once after a backend rollback");
     await page.unroute("**"+endpoint);
     await page.route("**"+endpoint,route=>route.fulfill({json:{available:false,items:[],next_cursor:null}}));
     await region.getByRole("button",{name:"刷新策略变更记录",exact:true}).click();

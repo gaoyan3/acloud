@@ -38,14 +38,34 @@ export function RolePolicyHistory({scope,role,activeRole,refresh}){
   const items=page?.items??[];
   useEffect(()=>{
     const ctrl=new AbortController();
+    const clearUnsupportedFilter=()=>{
+      setCanFilter(false);
+      setTrail([null]);
+      setOperation("");
+    };
     api("/scoped/role-policy-audit-page",{method:"POST",body:request,signal:ctrl.signal})
       .then(page=>{if(!ctrl.signal.aborted){
-        setCanFilter(page?.available===true&&page?.operation_filter_supported===true);
+        const supported=page?.available===true&&page?.operation_filter_supported===true;
+        // Never render an unfiltered response under a selected filter.
+        if(operation&&page?.available===true&&!supported){
+          clearUnsupportedFilter();
+          return;
+        }
+        setCanFilter(supported);
         setReply({key,page});
       }})
-      .catch(error=>{if(!ctrl.signal.aborted)setReply({key,error});});
+      .catch(error=>{
+        if(ctrl.signal.aborted)return;
+        // Older IAM Servers reject the unknown operation field at JSON parsing.
+        // Retry only that read, never an authorization or availability failure.
+        if(operation&&error.status===400&&error.message==="无效字段或 JSON"){
+          clearUnsupportedFilter();
+          return;
+        }
+        setReply({key,error});
+      });
     return()=>ctrl.abort();
-  },[key,request]);
+  },[key,request,operation]);
   const error=current?.error;
   return <section className="iam-list-panel" aria-label="策略变更记录">
     <IamListToolbar refresh={()=>{setTrail([null]);setAttempt(n=>n+1);}} refreshLabel="刷新策略变更记录">
