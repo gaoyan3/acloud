@@ -103,6 +103,7 @@ export function GrantScopeForm({account,scope,scopes,activeRole,submit,close,sub
   const [projects,setProjects]=useState(initialProject?[initialProject]:[]);
   const [kind,setKind]=useState(fixedKind??'user');
   const [username,setUsername]=useState('');
+  const [pickedUser,setPickedUser]=useState(null);
   const [group,setGroup]=useState(null);
   const [role,setRole]=useState(null);
   const [error,setError]=useState('');
@@ -113,14 +114,15 @@ export function GrantScopeForm({account,scope,scopes,activeRole,submit,close,sub
   const target=mode==='account'?{kind:mode}
     :mode==='projects'&&projects.length?{kind:'projects',ids:projects.map(p=>p.id).sort()}:null;
   const optionKey=JSON.stringify([account.id,target,activeRole,kind,attempt]);
-  const subject=subjectUser?.id??(kind==='group'?group?.id:username.trim());
+  const subject=subjectUser?.id??(kind==='group'?group?.id:fixedRole?pickedUser?.id:username.trim());
+  const userCandidateScope=target?.kind==='account'?account.id:target?.ids?.[0];
   const params=target?{account:account.id,target,active_role:activeRole??null,for_group:kind==='group'}:null;
   // Exact-subject options hide existing bindings in the unselected-role,
   // single-target case. With an active role the ordinary target picker checks
   // that role instead; the write handles duplicate and stale grants.
   const exactUser=subjectUser&&!activeRole&&target&&(target.kind!=='projects'||target.ids.length===1)
     ?{user:subjectUser.id}:{};
-  function clearChoices(){setRole(null);setGroup(null);setError('');}
+  function clearChoices(){setRole(null);setGroup(null);setPickedUser(null);setError('');}
   async function save(){
     if(!target||!subject||!(fixedRole||role)||locked||pendingRef?.current)return;
     if(!fixedRole&&kind==='group'&&group.revision!==role.revision){
@@ -137,8 +139,9 @@ export function GrantScopeForm({account,scope,scopes,activeRole,submit,close,sub
         if(!result.items?.some(entry=>entry.id===fixedRole.id)){
           setError('当前角色不能在所选范围内授予。');return;
         }
-        if(kind==='group'&&group.revision!==result.revision){
-          clearChoices();setAttempt(n=>n+1);setError('授权选项已更新，请重新选择用户组。');return;
+        const selectedSubject=kind==='group'?group:pickedUser;
+        if(selectedSubject.revision!==result.revision){
+          clearChoices();setAttempt(n=>n+1);setError('授权选项已更新，请重新选择'+(kind==='group'?'用户组':'用户')+'。');return;
         }
         chosen={id:fixedRole.id,revision:result.revision};
       }
@@ -175,10 +178,15 @@ export function GrantScopeForm({account,scope,scopes,activeRole,submit,close,sub
             options={[{label:'用户',value:'user'},{label:'用户组',value:'group'}]}
             onChange={value=>{clearChoices();setKind(value);}}/>
         </Form.Item>}
-        <Form.Item label={kind==='group'?'用户组':'现有用户名'} required>
+        <Form.Item label={kind==='group'?'用户组':fixedRole?'用户':'现有用户名'} required>
           {kind==='group'?<RemoteOptions key={'group'+optionKey} endpoint="/scoped/grant-options-page"
             params={params&&{...params,kind:'group'}} label="用户组" testId="grant-target-group"
             selected={group} pick={setGroup} disabled={locked} placeholder="选择所有目标都可用的用户组"/>
+            :fixedRole?<RemoteOptions key={'user'+optionKey} endpoint="/scoped/workspace-members-page"
+              params={userCandidateScope?{scope:userCandidateScope,active_role:activeRole??null}:null}
+              label="选择用户" testId="grant-target-user" selected={pickedUser} pick={setPickedUser}
+              include={item=>!item.disabled} format={item=>item.name===item.username?item.username:item.name+' · '+item.username}
+              disabled={locked} placeholder="搜索姓名或登录名"/>
             :<Input name="subject" value={username} onChange={setUsername} disabled={locked} placeholder="填写已有用户的登录名"/>}
         </Form.Item></>}
         {fixedRole?<Form.Item label="角色"><strong>{fixedRole.name||fixedRole.id}</strong></Form.Item>:<Form.Item label="角色" required>

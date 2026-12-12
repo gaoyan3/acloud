@@ -281,7 +281,7 @@ const mockRole={id:'preview-fixture-role',owner:account.id,owner_kind:'account',
         change:{kind:'group',scope:account.id,code:'role-tab-grant-fixture',name:fixtureGroup}});
       assert.equal(createdGroup.status(),201,await createdGroup.text());
       const groupId=(await createdGroup.json()).id;
-      let grantRevision;
+      let grantRevision,adminId;
       for(const [kind,tab,action] of [['user','关联用户','授权用户'],['group','关联用户组','授权用户组']]){
         await details.getByRole('tab',{name:tab,exact:true}).click();
         const button=details.getByRole('button',{name:action,exact:true});
@@ -292,7 +292,14 @@ const mockRole={id:'preview-fixture-role',owner:account.id,owner_kind:'account',
         await grant.getByTestId('grant-target-mode').click();
         await page.getByRole('option',{name:'账号：default',exact:true}).click();
         if(kind==='user'){
-          await grant.getByPlaceholder('填写已有用户的登录名').fill('admin');
+          assert.equal(await grant.locator('input[name="subject"]').count(),0);
+          const user=grant.getByTestId('grant-target-user');
+          await user.click();
+          const candidates=page.waitForResponse(r=>new URL(r.url()).pathname==='/api/scoped/workspace-members-page'
+            &&r.request().postDataJSON()?.query==='admin'&&r.status()===200);
+          await user.locator('input').fill('admin');
+          adminId=(await (await candidates).json()).items.find(u=>u.username==='admin').id;
+          await page.getByRole('option',{name:'admin',exact:true}).click();
         }else{
           const group=grant.getByTestId('grant-target-group');
           await group.click();await group.locator('input').fill(fixtureGroup);
@@ -303,7 +310,7 @@ const mockRole={id:'preview-fixture-role',owner:account.id,owner_kind:'account',
         const savedReply=await saved;
         assert.equal(savedReply.status(),201,await savedReply.text());
         assert.deepEqual(savedReply.request().postDataJSON().change,{kind:'grant_targets',account:account.id,
-          target:{kind:'account'},subject_kind:kind,subject:kind==='user'?'admin':groupId,role});
+          target:{kind:'account'},subject_kind:kind,subject:kind==='user'?adminId:groupId,role});
         grantRevision=(await savedReply.json()).revision;
         await grant.waitFor({state:'hidden'});
         await details.getByRole('region',{name:tab+'列表',exact:true}).getByText(kind==='user'?'admin':fixtureGroup,{exact:true}).waitFor();
@@ -311,8 +318,71 @@ const mockRole={id:'preview-fixture-role',owner:account.id,owner_kind:'account',
       }
       console.log('Role detail tabs: correct action, fixed role grant to real user and group, same tab refresh.');
 
+      await details.getByRole('tab',{name:'关联策略',exact:true}).click();
+      const detachRow=details.getByRole('button',{name:'解除关联 '+secondName,exact:true});
+      const detachBox=page.getByRole('dialog',{name:'解除策略关联',exact:true});
+      const confirmUnlink=detachBox.getByRole('button',{name:'确认解除关联',exact:true});
+      const beforeUnlink=writes.length;
+      await detachRow.click();
+      await detachBox.getByRole('list',{name:'将解除关联'}).getByText(secondName,{exact:true}).waitFor();
+      await page.waitForFunction(el=>!el.disabled,await confirmUnlink.elementHandle());
+      await page.keyboard.press('Escape');
+      await detachBox.waitFor({state:'hidden'});
+      assert.equal(writes.length,beforeUnlink);
+      if(process.env.ROLE_DETACH_SCREENSHOT){
+        await page.waitForFunction(()=>document.querySelectorAll('.arco-message').length===0);
+        await page.screenshot({path:process.env.ROLE_DETACH_SCREENSHOT,animations:'disabled'});
+      }
+      let unlinkAttempts=0,unlinkRevision;
+      await page.route('**/api/scoped/changes',async route=>{
+        unlinkAttempts++;
+        assert.deepEqual(route.request().postDataJSON(),{expected_revision:grantRevision,change:detach});
+        const result=await route.fetch({maxRetries:0});
+        assert.equal(result.status(),201,await result.text());
+        unlinkRevision=(await result.json()).revision;
+        await route.abort('connectionreset');
+      });
+      await detachRow.click();
+      await confirmUnlink.click();
+      await detachBox.getByText(/提交结果未知/).waitFor();
+      assert.equal(await confirmUnlink.isDisabled(),true);
+      await detachBox.getByRole('button',{name:'关闭并核对关联',exact:true}).click();
+      await detachBox.waitFor({state:'hidden'});
+      await details.getByRole('link',{name:'查看策略 '+policyName,exact:true}).waitFor();
+      await detachRow.waitFor({state:'hidden'});
+      assert.equal(unlinkAttempts,1);
+      assert.equal(page.url(),url);
+      assert.equal((await post('/scoped/catalog-item',{workspace:{scope:account.id},kind:'policy',id:secondId})).status(),200);
+      await page.unroute('**/api/scoped/changes');
+      console.log('Direct row detach: cancel writes nothing, refresh after unknown response without repeating write, policy preserved.');
+
+      let afterRevoke=unlinkRevision;
+      for(const [kind,tab,name,id] of [['user','关联用户','admin',adminId],['group','关联用户组',fixtureGroup,groupId]]){
+        await details.getByRole('tab',{name:tab,exact:true}).click();
+        const button=details.getByRole('button',{name:'撤销授权 '+name,exact:true});
+        await button.click();
+        const revoke=page.getByRole('dialog',{name:'撤销角色授权',exact:true});
+        await revoke.getByText(name,{exact:true}).waitFor();
+        await revoke.getByText(roleName,{exact:true}).waitFor();
+        await page.keyboard.press('Escape');
+        await revoke.waitFor({state:'hidden'});
+        await button.click();
+        const response=page.waitForResponse(r=>new URL(r.url()).pathname==='/api/scoped/changes');
+        await revoke.getByRole('button',{name:'确认撤销',exact:true}).click();
+        const result=await response;
+        assert.equal(result.status(),201,await result.text());
+        assert.deepEqual(result.request().postDataJSON(),{expected_revision:afterRevoke,
+          change:{kind:'revoke',scope:account.id,subject_kind:kind,subject:id,role}});
+        afterRevoke=(await result.json()).revision;
+        await revoke.waitFor({state:'hidden'});
+        const region=details.getByRole('region',{name:tab+'列表',exact:true});
+        await region.getByText('第 1 页 · 本页 0 条',{exact:true}).waitFor();
+        assert.equal(page.url(),url);
+      }
+      console.log('Direct exact user and group revocation: proper scope and subject, same tab stays open.');
+
       const deleteName='Role lost deletion response fixture';
-      const toDelete=await post('/scoped/changes',{expected_revision:grantRevision,
+      const toDelete=await post('/scoped/changes',{expected_revision:afterRevoke,
         change:{kind:'role',scope:account.id,name:deleteName,policies:[]}});
       assert.equal(toDelete.status(),201,await toDelete.text());
       const {id:deleteId,revision:deleteAt}=await toDelete.json();

@@ -63,14 +63,17 @@ export function useItem(workspace,kind,id,view,attempt=0){
   return {item:data?.key===key?data.item:null,revision:data?.key===key?data.revision:null,error:error?.key===key?error.message:''};
 }
 
-function LinkedPolicies({workspace,role,refresh,policyHref,onPolicyClick,initialPage,showOwner,actions}){
+function LinkedPolicies({workspace,role,refresh,policyHref,onPolicyClick,initialPage,showOwner,actions,onPolicyDetach}){
   const page=usePage(workspace,'policy',{linkedRole:role.id,view:role.view,refresh,initialLimit:IAM_LIST_PAGE_SIZE,initialPage});
   return <section className="iam-list-panel" aria-label="关联策略列表">
       <IamListSearch name="搜索关联策略" placeholder="搜索策略名称或 ID" value={page.text}
         onChange={page.setText} onSearch={page.applySearch} actions={actions}/>
       {page.failure?<div className="iam-list-error"><ErrorState page={page}/></div>:
         <LinkedPolicyTable items={page.items} loading={!page.result} showOwner={showOwner}
-          policyHref={policyHref} onPolicyClick={event=>onPolicyClick(event,page.snapshot)}/>}
+          policyHref={policyHref} onPolicyClick={event=>onPolicyClick(event,page.snapshot)}
+          actions={onPolicyDetach?p=>!p.managed&&<IamTableTextAction
+            aria-label={'解除关联 '+p.name} style={{'--iam-action-color':'rgb(var(--danger-6))'}}
+            onClick={()=>onPolicyDetach(role,p,page.result.revision)}>解除关联</IamTableTextAction>:undefined}/>}
       <IamListPager label="关联策略分页" number={page.number} count={page.items.length} hasPage={Boolean(page.result)}
         hasNext={Boolean(page.result?.next_cursor)} limit={page.limit} limitLabel="关联策略每页条数"
         onLimit={page.size} onPrevious={page.previous} onNext={page.next}/>
@@ -79,7 +82,7 @@ function LinkedPolicies({workspace,role,refresh,policyHref,onPolicyClick,initial
 
 const relationLabels={users:'用户',groups:'用户组',roles:'角色'};
 
-function CatalogueRelations({workspace,kind,item,relation,refresh,enabled,actions}){
+function CatalogueRelations({workspace,kind,item,relation,refresh,enabled,actions,onRevoke}){
   const page=usePage(workspace,kind,{target:item.id,view:item.view,relation,refresh,enabled});
   const label=relationLabels[relation];
   const isRole=relation==='roles';
@@ -91,6 +94,9 @@ function CatalogueRelations({workspace,kind,item,relation,refresh,enabled,action
         {title:label+'名称',dataIndex:'name',render:v=><IamListText value={v}/>},
         iamResourceColumn(265),
         {title:isRole?'归属范围':'生效范围',dataIndex:'scope_name',render:(value,row)=><IamListText value={row.all_projects?'全部项目（*） · '+(value||row.scope):value||row.scope}/>},
+        ...(onRevoke?[{title:'操作',width:96,align:'right',render:(_,row)=><IamTableTextAction
+          aria-label={'撤销授权 '+row.name} style={{'--iam-action-color':'rgb(var(--danger-6))'}}
+          onClick={()=>onRevoke(relation==='groups'?'group':'user',item,row,page.result.revision)}>撤销授权</IamTableTextAction>}]:[]),
       ]} pagination={false} rowKey={row=>JSON.stringify([row.scope,row.id,Boolean(row.all_projects)])} border={false} size="small"
         scroll={{x:570}} loading={!page.result} noDataElement={<Empty description={'当前没有可查看的关联'+label+'。'}/>}/>}
     <IamListPager label={'关联'+label+'分页'} number={page.number} count={page.items.length}
@@ -99,7 +105,7 @@ function CatalogueRelations({workspace,kind,item,relation,refresh,enabled,action
   </section>;
 }
 
-function CatalogueDetailTabs({workspace,kind,item,showOwner,refresh,policyHref,onPolicyClick,initialPage,actions,relationActions,localTab,setTab,historyOpen,onHistoryOpen}){
+function CatalogueDetailTabs({workspace,kind,item,showOwner,refresh,policyHref,onPolicyClick,initialPage,actions,onPolicyDetach,onSubjectRevoke,relationActions,localTab,setTab,historyOpen,onHistoryOpen}){
   const role=kind==='role';
   const main=role?'policies':'document';
   const historyTab="policy_history";
@@ -112,13 +118,14 @@ function CatalogueDetailTabs({workspace,kind,item,showOwner,refresh,policyHref,o
   return <Tabs className="iam-catalogue-detail-tabs" activeTab={tab} onChange={changeTab} lazyload>
     <Tabs.TabPane key={main} title={role?'关联策略':'策略内容'}>
       {role?<LinkedPolicies workspace={workspace} role={item} showOwner={showOwner} refresh={refresh}
-        policyHref={policyHref} onPolicyClick={onPolicyClick} initialPage={initialPage} actions={tab===main?actions:null}/>:
+        policyHref={policyHref} onPolicyClick={onPolicyClick} initialPage={initialPage} actions={tab===main?actions:null} onPolicyDetach={tab===main?onPolicyDetach:null}/>:
         <PolicyRules document={item.document} scopedResourceLabel/>}
     </Tabs.TabPane>
     {(role?['users','groups']:['roles']).map(relation=>
       <Tabs.TabPane key={relation} title={'关联'+relationLabels[relation]}>
         <CatalogueRelations workspace={workspace} kind={kind} item={item} relation={relation}
-          refresh={refresh} enabled={tab===relation} actions={tab===relation?relationActions?.(relation):null}/>
+          refresh={refresh} enabled={tab===relation} actions={tab===relation?relationActions?.(relation):null}
+          onRevoke={role&&tab===relation?onSubjectRevoke:null}/>
       </Tabs.TabPane>)}
     {role&&onHistoryOpen&&<Tabs.TabPane key={historyTab} title="策略变更记录">
       {tab===historyTab&&<RolePolicyHistory scope={item.owner} role={item.id}
@@ -146,7 +153,7 @@ function DetailScope({item,kind,showOwner,includeIdentity=false}){
   </dl>;
 }
 
-export function PagedPolicyDetail({workspace,kind,id,view,showOwner,refresh,showName=false,policyHref,onPolicyClick,initialPage,onRoleAction,onSubjectGrant,onMetadata,onDelete,historyOpen,onHistoryOpen}){
+export function PagedPolicyDetail({workspace,kind,id,view,showOwner,refresh,showName=false,policyHref,onPolicyClick,initialPage,onRoleAction,onPolicyDetach,onSubjectGrant,onSubjectRevoke,onMetadata,onDelete,historyOpen,onHistoryOpen}){
   const [localTab,setTab]=useState(kind==='role'?'policies':'document');
   const {item,revision,error}=useItem(workspace,kind,id,view,refresh);
   const roleActions=kind==='role'&&item&&!item.metadata_protected&&(onMetadata||onRoleAction)?<>
@@ -176,6 +183,8 @@ export function PagedPolicyDetail({workspace,kind,id,view,showOwner,refresh,show
       <CatalogueDetailTabs key={JSON.stringify([workspace,kind,item.id,item.view])} workspace={workspace}
         kind={kind} item={item} showOwner={showOwner} refresh={refresh}
         policyHref={policyHref} onPolicyClick={onPolicyClick} initialPage={initialPage} actions={roleActions}
+        onSubjectRevoke={onSubjectRevoke}
+        onPolicyDetach={kind==='role'&&!item.metadata_protected&&!item.managed?onPolicyDetach:null}
         relationActions={kind==='role'&&onSubjectGrant?relation=><Button type="primary"
           onClick={()=>onSubjectGrant(relation==='groups'?'group':'user',item)}>
           {relation==='groups'?'授权用户组':'授权用户'}

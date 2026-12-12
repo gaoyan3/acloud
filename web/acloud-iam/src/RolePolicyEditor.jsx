@@ -17,8 +17,8 @@ export function RolePolicySelect({scope,activeRole,selected,pick,busy,label='关
     format={p=>p.name+' · '+p.id}/>;
 }
 
-const previewChange=(change,revision,activeRole)=>api('/scoped/role-policy-preview',{
-  method:'POST',body:JSON.stringify({expected_revision:revision,change,...(activeRole?{active_role:activeRole}:{})})
+const previewChange=(change,revision,activeRole,signal)=>api('/scoped/role-policy-preview',{
+  method:'POST',signal,body:JSON.stringify({expected_revision:revision,change,...(activeRole?{active_role:activeRole}:{})})
 });
 function PolicyPreviewList({items,label}){
   if(!items.length)return null;
@@ -74,6 +74,82 @@ export function RoleQuickAction({kind,role,revision,activeRole,submit,close,dele
         <RolePolicySelect key={attempt} scope={role.owner} activeRole={activeRole} excludeRole={role.id}
           testId="quick-role-policies" selected={selected} pick={setSelected} busy={busy} label="选择策略"/>}
     {error&&<Alert type={uncertain?"warning":"error"} content={error}/>}
+  </Modal>;
+}
+
+// Role detail can detach one exact link directly, using the same server
+// preview, revision checks and uncertain-write recovery as the full editor.
+export function RolePolicyDetachAction({role,policy,revision,activeRole,submit,close}){
+  const [review,setReview]=useState(null);
+  const [error,setError]=useState('');
+  const [busy,setBusy]=useState(false);
+  const [recheck,setRecheck]=useState(false);
+  const [uncertain,setUncertain]=useState(false);
+  const change={kind:'role_policy_delta',role:role.id,attach:[],detach:[policy.id]};
+  const activeAccount=activeRole?.account,activeRoleId=activeRole?.role;
+  useEffect(()=>{
+    const ctrl=new AbortController();
+    previewChange({kind:'role_policy_delta',role:role.id,attach:[],detach:[policy.id]},revision,
+      activeRoleId?{account:activeAccount,role:activeRoleId}:null,ctrl.signal)
+      .then(data=>{if(!ctrl.signal.aborted)setReview(data);})
+      .catch(e=>{
+        if(ctrl.signal.aborted)return;
+        setRecheck(e.status===409);
+        setError(e.status===409?'策略关联或权限版本已更新，请关闭后重新确认。':errorText(e));
+      });
+    return()=>ctrl.abort();
+  },[role.id,policy.id,revision,activeAccount,activeRoleId]);
+  async function detach(){
+    if(!review||busy||recheck)return;
+    setBusy(true);setError('');
+    try{
+      await submit(change,review.revision);
+      close();
+    }catch(e){
+      setUncertain(Boolean(e.uncertain));
+      setRecheck(Boolean(e.uncertain)||e.status===409);
+      setError(e.status===409?'策略关联或权限版本已更新，请关闭后重新确认。':errorText(e));
+    }finally{setBusy(false);}
+  }
+  return <Modal title="解除策略关联" visible focusLock maskClosable={false}
+    style={{maxWidth:'calc(100vw - 32px)'}} onCancel={()=>{if(!busy)close(recheck);}}
+    onOk={detach} confirmLoading={busy} okButtonProps={{status:'danger',disabled:!review||recheck}}
+    okText="确认解除关联" cancelText={recheck?'关闭并核对关联':'取消'}>
+    <p>角色：<strong>{role.name}</strong></p>
+    <PolicyPreviewList label="将解除关联" items={review?.detach??[policy]}/>
+    <p>仅解除此角色与该策略的关联，不删除策略本身，也不会影响其他角色的关联。</p>
+    {!review&&!error&&<p role="status">正在核对关联…</p>}
+    {error&&<Alert type={uncertain?'warning':'error'} content={error}/>}
+  </Modal>;
+}
+
+export function RoleSubjectRevokeAction({role,subject,subjectKind,change,revision,submit,close}){
+  const [busy,setBusy]=useState(false);
+  const [error,setError]=useState('');
+  const [recheck,setRecheck]=useState(false);
+  const [uncertain,setUncertain]=useState(false);
+  const scope=subject.scope_name||subject.scope;
+  async function revoke(){
+    if(busy||recheck||!revision)return;
+    setBusy(true);setError('');
+    try{
+      await submit(change,revision,true,'已撤销授权');
+      close();
+    }catch(e){
+      setUncertain(Boolean(e.uncertain));
+      setRecheck(Boolean(e.uncertain)||e.status===409);
+      setError(e.status===409?'授权列表已更新，请关闭后重新确认。':errorText(e));
+    }finally{setBusy(false);}
+  }
+  return <Modal title="撤销角色授权" visible focusLock maskClosable={false}
+    onCancel={()=>{if(!busy)close(recheck);}} onOk={revoke} confirmLoading={busy}
+    okButtonProps={{status:'danger',disabled:recheck||!revision}} okText="确认撤销"
+    cancelText={recheck?'关闭并核对授权':'取消'}>
+    <p>{subjectKind==='group'?'用户组':'用户'}：<strong>{subject.name}</strong></p>
+    <p>角色：<strong>{role.name}</strong></p>
+    <p>生效范围：{subject.all_projects?'全部项目（*） · ':''}{scope}</p>
+    <p>仅撤销这条授权，其他授权关系不变。</p>
+    {error&&<Alert type={uncertain?'warning':'error'} content={error}/>}
   </Modal>;
 }
 

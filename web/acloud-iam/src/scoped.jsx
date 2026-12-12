@@ -38,7 +38,7 @@ import {ProjectEditor,ProjectManagement,ProjectEditTarget} from './ProjectManage
 import {WorkspaceMemberTable} from './WorkspaceMemberTable.jsx';
 import {IamListHeading,IamTableTextAction} from './IamList.jsx';
 import {CatalogueMetadataEditor,IamCatalogue,PagedPolicyDetail} from './IamCatalogue.jsx';
-import {RolePolicyEditor,RolePolicySelect,RoleQuickAction} from './RolePolicyEditor.jsx';
+import {RolePolicyEditor,RolePolicySelect,RoleQuickAction,RolePolicyDetachAction,RoleSubjectRevokeAction} from './RolePolicyEditor.jsx';
 import {ResourceDeleteAction} from './ResourceDeleteAction.jsx';
 
 const sections=[['members','用户'],['groups','用户组'],['roles','角色'],['policies','策略'],['grants','授权绑定'],['entitlements','授权全览'],['checks','鉴权验证'],['projects','项目管理']];
@@ -352,7 +352,7 @@ export function ScopedConsole({session,logout}) {
   const [quickGroup,setQuickGroup]=useState(null);
   const [quickRole,setQuickRole]=useState(null);
   const [roleSubjectGrant,setRoleSubjectGrant]=useState(null);
-  const openQuickRole=(kind,entry,revision,backHref)=>setQuickRole({kind,role:entry,revision,backHref,context:deletionContext()});
+  const openQuickRole=(kind,entry,revision,backHref,policy)=>setQuickRole({kind,role:entry,revision,backHref,policy,context:deletionContext()});
   const [deleting,setDeleting]=useState(null);
   function deletionContext(){
     const url=new URL(location.href);
@@ -666,6 +666,9 @@ export function ScopedConsole({session,logout}) {
           <PagedPolicyDetail workspace={catalogueWorkspace} kind={catalogueKind} id={operation.id}
             view={operation.view??null} showOwner={showOwner} refresh={refresh} showName
             onRoleAction={(kind,entry,revision)=>openQuickRole(kind,entry,revision,catalogueBack)}
+            onPolicyDetach={(entry,policy,revision)=>openQuickRole('detach',entry,revision,null,policy)}
+            onSubjectRevoke={(subjectKind,entry,subject,revision)=>setQuickRole({kind:'revoke',role:entry,subject,subjectKind,revision,
+              change:revokeChange({...subject,role:entry.id},subjectKind,subject.id),context:deletionContext()})}
             onSubjectGrant={account?(kind,entry)=>setRoleSubjectGrant({kind,role:entry,context:deletionContext()}):undefined}
             onMetadata={entry=>openAction('edit_'+catalogueKind,entry.id,entry.view)}
             onDelete={(entry,revision)=>openDelete('policy',entry,revision,{backHref:catalogueBack})}
@@ -758,7 +761,12 @@ export function ScopedConsole({session,logout}) {
     {entryReady&&account&&roleSubjectGrant?.context===deletionContext()&&
       <RoleSubjectGrantDialog {...roleSubjectGrant} account={account} scope={scope} scopes={scopes} activeRole={activeRole}
         submit={submit} close={verify=>{setRoleSubjectGrant(null);if(verify)setRefresh(n=>n+1);}}/>}
-    {entryReady&&quickRole?.context===deletionContext()&&<RoleQuickAction {...quickRole} activeRole={activeRole}
+    {entryReady&&quickRole?.context===deletionContext()&&(quickRole.kind==='revoke'?
+      <RoleSubjectRevokeAction {...quickRole} submit={submit}
+        close={verify=>{setQuickRole(null);if(verify)setRefresh(n=>n+1);}}/>:quickRole.kind==='detach'?
+      <RolePolicyDetachAction {...quickRole} activeRole={activeRole} submit={submit}
+        close={verify=>{setQuickRole(null);if(verify)setRefresh(n=>n+1);}}/>:
+      <RoleQuickAction {...quickRole} activeRole={activeRole}
       submit={quickRole.kind==='delete'?submitDelete:submit} close={verify=>{
         setQuickRole(null);
         if(!verify||quickRole.context!==deletionContext())return;
@@ -768,7 +776,7 @@ export function ScopedConsole({session,logout}) {
         if(quickRole.context===deletionContext()&&quickRole.backHref){
           navigate(quickRole.backHref,{replace:true});
         }
-      }}/>}
+      }}/>)}
     {entryReady&&deleting?.context===deletionContext()&&<ResourceDeleteAction {...deleting}
       submit={submitDelete} close={()=>setDeleting(null)} completed={()=>{
         if(deleting.context!==deletionContext())return;
