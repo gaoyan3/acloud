@@ -815,6 +815,113 @@ def workflows(ports, unavailable, nodes, password, *, role_policy_details=True):
             "workspace_removal": "occupied denied; empty removed; DNS outage denied then recovered"}
 
 
+def group_batch_atomicity(ports, nodes, password, *, capacity=False):
+    """Inject an audit write failure only in this harness's disposable MySQL."""
+    iam, policy = ports["iam"], ports["policy"]
+    db = nodes["iam"]
+    sql = "USE `acloud-iam`; "
+    workspace = "a/default"
+    _, headers = expect(request(iam, "/api/login", method="POST",
+                                   payload={"username": "admin", "password": password}),
+                            {200}, "batch fixture login")
+    cookie = headers["set-cookie"].split(";", 1)[0]
+
+    def revision():
+        doc, _ = expect(request(iam, "/api/session", cookie=cookie), {200}, "batch fixture revision")
+        return doc["revision"]
+
+    def mutate(change, expected, status):
+        response = request(iam, "/api/scoped/changes", method="POST", cookie=cookie,
+                           payload={"expected_revision": expected, "change": change})
+        return expect(response, {status}, change["kind"])[0]
+
+    def create(change):
+        return mutate(change, revision(), 201)
+
+    def read(path, data):
+        return expect(request(iam, "/api/scoped/" + path, method="POST", cookie=cookie,
+                              payload=data), {200}, path)[0]
+
+    def literal(value):
+        # Fixture IDs are still quoted as data, never interpolated as SQL syntax.
+        return "CONVERT(0x" + value.encode("ascii").hex() + " USING ascii)"
+
+    group = create({"kind": "group", "scope": workspace, "code": "batch-atomicity",
+                    "name": "Synthetic atomic grant group"})["id"]
+    role_count, scope_count = (20, 50) if capacity else (9, 9)
+    roles = [create({"kind": "role", "scope": workspace, "reusable": True, "policies": [],
+                     "name": f"Synthetic batch role {index}"})["id"] for index in range(role_count)]
+    scopes = [create({"kind": "project", "account": workspace, "code": f"batch-atomic-{index}",
+                      "name": f"Synthetic batch target {index}"})["id"] for index in range(scope_count)]
+    planned = {(role, scope) for role in roles for scope in scopes}
+    fixture.need(len(planned) > 64 and (role_count - 1) * scope_count >= 64,
+                 "audit failure must occur after at least one completed SQL chunk")
+    change = {"kind": "group_role_grants", "account": workspace, "group": group, "roles": roles,
+              "target": {"kind": "projects", "ids": scopes}}
+    before = revision()
+    wait_policy_revision(policy, before)
+    # A row in an earlier chunk may already have been inserted in the
+    # transaction when the last role's audit row hits the constraint.
+    check = "batch_fixture_reject_final_role"
+    db.root(sql + f"ALTER TABLE scoped_role_grant_audit ADD CONSTRAINT {check} "
+            f"CHECK (role_id <> {literal(roles[-1])});")
+    grants_sql = ("SELECT role_id,scope_id FROM scoped_grant WHERE subject_kind='group'"
+                  f" AND subject_id={literal(group)};")
+    audit_sql = ("SELECT role_id,scope_id,revision FROM scoped_role_grant_audit WHERE subject_kind='group'"
+                 f" AND subject_id={literal(group)};")
+    history_sql = f"SELECT operation FROM scoped_audit WHERE revision={before + 1};"
+    batch_sql = f"SELECT details FROM scoped_grant_batch_log WHERE revision={before + 1};"
+    started = time.perf_counter()
+    try:
+        refused = mutate(change, before, 503)
+        failed_ms = round((time.perf_counter() - started) * 1_000, 1)
+        fixture.need(refused["error"] == "数据暂不可用", "expected the write-side database failure")
+        for query in (grants_sql, audit_sql, history_sql, batch_sql):
+            fixture.need(db.root(sql + query) == [], "failed batch left a binding or audit record")
+        fixture.need(db.root(sql + "SELECT revision FROM scoped_revision WHERE id=1;") == [(str(before),)]
+                     and revision() == before, "failed batch changed database or live revision")
+        wait_policy_revision(policy, before)
+        page = read("grants-page", {"scope": workspace, "group": group, "all_projects": True, "limit": 30})
+        fixture.need(page["items"] == [], "failed batch reached the read API")
+    finally:
+        db.root(sql + f"ALTER TABLE scoped_role_grant_audit DROP CHECK {check};")
+
+    started = time.perf_counter()
+    committed = mutate(change, before, 201)["revision"]
+    committed_ms = round((time.perf_counter() - started) * 1_000, 1)
+    fixture.need(committed == before + 1 and revision() == committed, "a batch must publish exactly one revision")
+    wait_policy_revision(policy, committed)
+    grants = db.root(sql + grants_sql)
+    rows = db.root(sql + audit_sql)
+    fixture.need(len(grants) == len(planned) and set(grants) == planned, "unexpected committed binding set")
+    fixture.need(len(rows) == len(planned) and set(rows) == {(r, s, str(committed)) for r, s in planned},
+                 "unexpected committed audit set")
+    fixture.need(db.root(sql + history_sql) == [("group_role_grants",)], "expected one mutation audit")
+    batch = json.loads(db.root(sql + batch_sql)[0][0])
+    fixture.need(batch["subject"] == group and set(batch["roles"]) == set(roles)
+                 and set(batch["scopes"]) == set(scopes), "batch summary does not describe the committed bindings")
+    # A continuation in one project advances the composite audit cursor inside the
+    # same revision. The second page must not skip the remaining roles.
+    for scope in (scopes[0], scopes[-1]):
+        seen = []
+        cursor = None
+        while True:
+            page = read("grant-audit-page", {"scope": scope, "limit": 4, "cursor": cursor,
+                                              "filter": {"field": "subject", "match_kind": "id", "value": group}})
+            fixture.need(0 < len(page["items"]) <= 4, "invalid audit continuation size")
+            fixture.need(all(r["revision"] == committed and r["scope"] == scope for r in page["items"]),
+                         "invalid audit scope or revision")
+            seen.extend(r["role"] for r in page["items"])
+            fixture.need(len(seen) <= len(roles), "audit continuation duplicated a role")
+            cursor = page["next_cursor"]
+            if not cursor:
+                break
+        fixture.need(len(seen) == len(roles) and set(seen) == set(roles), "audit pagination lost a role")
+    return {"roles": role_count, "projects": scope_count, "bindings": len(planned),
+            "failed_write_ms": failed_ms, "successful_write_ms": committed_ms,
+            "rolled_back": "no bindings, no audit records, no revision or Policy advance"}
+
+
 def role_policy_registry_upgrade(ports, unavailable, nodes, password, *, overlap=None):
     """Upgrade IAM only while the previous Policy binary and SQLite keep running."""
     iam = ports["iam"]
@@ -930,6 +1037,8 @@ def main():
     mysql_mode = parser.add_mutually_exclusive_group()
     mysql_mode.add_argument("--mysql-image", help="Use one disposable Docker MySQL container with four schemas")
     mysql_mode.add_argument("--compose-mysql", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--group-batch-capacity", action="store_true",
+                        help="Run the bulk-write rollback case at the 20-role × 50-project limit")
     parser.add_argument("--without-role-policy-audit", action="store_true",
                         help="Test compatibility with a disposable pre-detail IAM schema")
     parser.add_argument("--previous-bin-dir", type=Path,
@@ -1001,6 +1110,9 @@ def main():
             else:
                 summary.update(workflows(ports, unavailable, nodes, password,
                                          role_policy_details=not args.without_role_policy_audit))
+                if not args.without_role_policy_audit:
+                    summary["group_role_batch_atomicity"] = group_batch_atomicity(
+                        ports, nodes, password, capacity=args.group_batch_capacity)
     (args.out / "summary.json").write_text(json.dumps(summary, indent=2, sort_keys=True) + "\n")
     print(json.dumps(summary, sort_keys=True))
 

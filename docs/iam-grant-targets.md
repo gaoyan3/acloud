@@ -42,3 +42,5 @@
 在「用户组 → 角色 → 添加权限」先选账号或指定项目，再勾选至多 20 个角色。项目级用户组固定在自己的项目。切换生效范围会清空已选角色，搜索和翻页不会。提交两个及以上角色时，后端以当前选定角色在 IAM Policy 检查每个「角色 × 生效范围」。权限不足、绑定重复或版本过期时，整批不落库。成功时一次提交、一个版本，每个角色在对应范围的审计中各记一行，并可单独撤销。
 
 已有 IAM 数据库若仍使用 `(scope_number, revision)` 为授权审计主键，请在 IAM 数据库手动执行 `tools/sql/acloud-iam/enable-group-role-batch.sql`，再更新 IAM Server（`acloud-iam-api` 镜像）和 IAM Web。新建数据库已包含此调整，不执行升级 SQL。未升级的 Server 或数据库仍只开放单选。无需重启 Policy。启用多选后不要回滚到只按 revision 分页的 IAM Server，否则审计分页可能跳过同一批次的部分记录。
+
+批量写入回归使用一次性 MySQL：在最后一个角色的审计行触发数据库拒绝后，核对绑定、审计和策略版本都没有变化；移除测试约束后，同一批次一次提交，可在各项目逐条分页查到。常规集成测试覆盖 9 个角色 × 9 个项目；本地可在编译 IAM API、Policy 和 DNS 后运行 `python3 tests/four-service-console-local.py --bin-dir target/debug --out /tmp/acloud-batch-check --mysql-image mysql:8.4 --group-batch-capacity` 验证 20 × 50 上限。不要把测试约束应用到运行中的环境。
