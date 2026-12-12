@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import {workspaceReturnTarget} from '@acloud/console-shell/workspace-url';
-import {readWorkspace, workspaceHref, oldWorkspaceHref, workspaceEntryHref, projectDetailHref, projectFormHref, operationHref, workspaceSelectionHref} from '../src/workspace.mjs';
+import {readWorkspace, workspaceHref, oldWorkspaceHref, workspaceEntryHref, projectDetailHref, projectFormHref, operationHref, workspaceSelectionHref, userPermissionHref} from '../src/workspace.mjs';
 
 test('tab is encoded as a path, not a scope or hash',()=>{
   const root=new URL('https://iam.acloud.example.test/');
@@ -61,18 +61,14 @@ test('project create and edit are independent resumable paths with exact workspa
   }
 });
 
-test('user and group role editors have bookmarkable target-bound paths',()=>{
+test('the group role editor retains a bookmarkable target-bound path',()=>{
   const base=new URL('https://iam.acloud.example.test');
-  for(const [tab,scope,id,segment] of [
-    ['members','a/engineering/obsi','member-alice','users'],
-    ['groups','a/engineering/obsi','a/engineering/obsi/ops','groups'],
-  ]){
-    const href=operationHref(scope,tab,'manage_roles',id,null,base);
-    assert.match(href,new RegExp('^/'+segment+'/actions[?]'));
-    assert.deepEqual(readWorkspace(new URL(href,base)).operation,{kind:'manage_roles',id});
-    assert.equal(new URL(workspaceReturnTarget('iam',base,href)).searchParams.get('id'),id);
-    assert.equal(readWorkspace(new URL('/'+segment+'/actions?action=manage_roles',base)).operation,undefined);
-  }
+  const scope='a/engineering/obsi',id=scope+'/ops';
+  const href=operationHref(scope,'groups','manage_roles',id,null,base);
+  assert.match(href,/^\/groups\/actions[?]/);
+  assert.deepEqual(readWorkspace(new URL(href,base)).operation,{kind:'manage_roles',id});
+  assert.equal(new URL(workspaceReturnTarget('iam',base,href)).searchParams.get('id'),id);
+  assert.equal(readWorkspace(new URL('/groups/actions?action=manage_roles',base)).operation,undefined);
   const create=operationHref('a/engineering','members','add_member',null,null,base);
   assert.deepEqual(readWorkspace(new URL(create,base)).operation,{kind:'add_member',id:null});
 });
@@ -134,4 +130,20 @@ test('scope switch drops stale catalogue view hints, but role switch keeps them'
   assert.deepEqual(readWorkspace(sibling).operation,{kind:'detail',id:'r'});
   const account=new URL(workspaceSelectionHref('a/default',null,current),current);
   assert.equal(readWorkspace(account).operation.view,'a/default/first');
+});
+
+test('old user role management links open the canonical user detail with the same workspace',()=>{
+  for(const mount of ['', '/iam']){
+    const old=new URL('https://iam.acloud.example.test'+mount+
+      '/users/actions?account=engineering&project=monitoring&role=system%2Fbuiltin-project-reader&action=manage_roles&id=u_example');
+    const path=userPermissionHref('a/engineering/monitoring','u_example','system/builtin-project-reader',old);
+    assert.equal(workspaceEntryHref(old),path);
+    assert.deepEqual(readWorkspace(old),readWorkspace(new URL(path,old)));
+    assert.equal(readWorkspace(old).operation,undefined);
+    old.searchParams.append('account','other');
+    assert.ok(readWorkspace(new URL(workspaceEntryHref(old),old)).error);
+    const group=new URL(mount+'/groups/actions?account=engineering&action=manage_roles&id=g_example',old);
+    assert.equal(workspaceEntryHref(group),null);
+    assert.equal(readWorkspace(group).operation.kind,'manage_roles');
+  }
 });

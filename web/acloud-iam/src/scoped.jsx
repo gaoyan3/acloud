@@ -30,7 +30,7 @@ import {GroupMemberDrawer} from './GroupMemberDrawer.jsx';
 import {GroupPermissionPicker} from './GroupPermissionPicker.jsx';
 import {ResourceName} from './ResourceName.jsx';
 import {Entitlements} from './Entitlements.jsx';
-import {GrantScopeForm,RemoteOptions,UserGrantDialog} from './GrantScopeForm.jsx';
+import {GrantScopeForm,RemoteOptions} from './GrantScopeForm.jsx';
 import {GrantPage} from './GrantPage.jsx';
 import {GrantAuditPage} from './GrantAuditPage.jsx';
 import {ProjectDetails} from './ProjectDetails.jsx';
@@ -232,20 +232,20 @@ function revokeChange(r,subjectKind=r.kind,subject=r.subject){
     ...(r.all_projects?{account:r.scope}:{scope:r.scope}),subject_kind:subjectKind,subject,role:r.role};
 }
 
-function SubjectRoleEditor({kind,id,userHint,scope,scopeName,account,scopes,activeRole,refresh,submit}){
+function GroupRoleEditor({id,scope,scopeName,account,activeRole,refresh,submit}){
   const [subjectName,setSubjectName]=useState(null);
   const [open,setOpen]=useState(false),[verification,setVerification]=useState(0);
-  return <Card className="scope-form" title={subjectName??userHint?.name??(kind==='group'?'用户组':'用户')}
+  return <Card className="scope-form" title={subjectName??'用户组'}
     extra={<Button type="primary" onClick={()=>setOpen(true)}>授予角色</Button>}
-    data-testid={'manage-relation-'+kind}>
+    data-testid="manage-relation-group">
     <p className="scope-ownership-hint">{scope===account.id
-      ?(kind==='group'?'这里显示该用户组在当前账号和可查看项目中的直接角色授权。':'这里显示该用户在当前账号和可查看项目中的直接授权。用户组授权请到用户详情查看。')
+      ?'这里显示该用户组在当前账号和可查看项目中的直接角色授权。'
       :<>当前列表仅显示「{scopeName}」内的直接绑定。继承的权限不在这里撤销。</>}</p>
-    <GrantPage scope={scope} {...(kind==='group'?{group:id}:{user:id})} onSubject={setSubjectName}
+    <GrantPage scope={scope} group={id} onSubject={setSubjectName}
       accountScope={scope===account.id} accountName={account.name} activeRole={activeRole}
-      refresh={refresh+verification} compact onRevoke={(r,revision)=>submit(revokeChange(r,kind,id),revision)}/>
-    {open&&(kind==='user'?<UserGrantDialog user={{id,name:subjectName??userHint?.name}} {...{account,scope,scopes,activeRole,submit}} close={(_message,verify)=>{setOpen(false);if(verify)setVerification(n=>n+1);}}/>
-      :<GroupPermissionPicker group={{id,name:subjectName??id,owner:scope}} {...{scope,scopeName,account,activeRole,submit}} close={verify=>{setOpen(false);if(verify)setVerification(n=>n+1);}}/>)}
+      refresh={refresh+verification} compact onRevoke={(r,revision)=>submit(revokeChange(r,'group',id),revision)}/>
+    {open&&<GroupPermissionPicker group={{id,name:subjectName??id,owner:scope}} {...{scope,scopeName,account,activeRole,submit}}
+      close={verify=>{setOpen(false);if(verify)setVerification(n=>n+1);}}/>}
   </Card>;
 }
 
@@ -586,10 +586,9 @@ export function ScopedConsole({session,logout}) {
           scopeKind={selected?.kind} scopeName={ownerText(selected,byScope)} backHref={listHref} backLabel={'返回'+title+'列表'} follow={follow}>
           {!validGroupScope?<Alert type="warning" content="请选择当前账号下的用户组。"/>:
             needsOptions&&!catalog?(error?<Alert type="error" content={error}/>:<p role="status">正在加载选项…</p>):
-            (currentTab==='members'||currentTab==='groups')&&operation.kind==='manage_roles'?
-              (account&&validGroupScope?<SubjectRoleEditor kind={currentTab==='groups'?'group':'user'} id={operation.id} scope={editingGroupScope}
-                userHint={currentUserHint?.id===operation.id?currentUserHint:null}
-                scopeName={ownerText(byScope.get(editingGroupScope),byScope)||editingGroupScope} account={account} scopes={scopes} activeRole={activeRole} refresh={refresh}
+            currentTab==='groups'&&operation.kind==='manage_roles'?
+              (account&&validGroupScope?<GroupRoleEditor id={operation.id} scope={editingGroupScope}
+                scopeName={ownerText(byScope.get(editingGroupScope),byScope)||editingGroupScope} account={account} activeRole={activeRole} refresh={refresh}
                 submit={submit}/>:<Alert type="warning" content="请先选择账号或项目。"/>):
             operation.kind==='edit_group'?
               (groupTarget?<GroupProfileForm group={groupTarget} save={change=>submitForm(change,catalog.revision)} close={finishAction}/>
@@ -631,7 +630,7 @@ export function ScopedConsole({session,logout}) {
             role={role} activeRole={activeRole} refresh={refresh}
             toolbarActions={<><Button onClick={()=>navigate(userPermissionHref(scope,identity.user.id,role))}>我的权限</Button>
               {action('add_member','添加用户')}</>}
-            onView={viewUser} onManage={u=>navigate(operationHref(scope,'members','manage_roles',u.id,role),userHistory(u))} onMutate={submit}/>}
+            onView={viewUser} onMutate={submit}/>}
         </>
         :groupDetail?(!validGroupScope?<Alert type="warning" content="请选择当前账号下的用户组。"/>:<GroupMembersPage key={JSON.stringify([contextKey,editingGroupScope,operation.id])}
           scope={editingGroupScope} group={operation.id} activeRole={activeRole}

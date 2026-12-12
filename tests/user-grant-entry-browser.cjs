@@ -84,8 +84,8 @@ const loginName='project-grant-member', displayName='Project Grant Member';
     await list(account,403);
 
     await admin.goto(users);
-    await targetRow.getByRole('button',{name:'管理角色 '+loginName,exact:true}).click();
-    const manager=admin.getByTestId('manage-relation-user');
+    await targetRow.getByRole('link',{name:'管理角色 '+loginName,exact:true}).click();
+    const manager=admin.getByTestId('permission-summary');
     await manager.getByRole('button',{name:'授予角色',exact:true}).click();
     await dialog.getByText(displayName,{exact:true}).waitFor();
     await choose('grant-target-mode','指定项目');
@@ -137,12 +137,12 @@ const loginName='project-grant-member', displayName='Project Grant Member';
     await admin.reload(); // Other mutations advanced the revision; reopen the current list before revoking.
     await manager.getByRole('cell',{name:'账号：default',exact:true}).waitFor();
     assert.equal(await manager.getByText('整个账号',{exact:true}).count(),0);
-    await manager.getByRole('row').filter({hasText:'项目：Grant Peer'}).getByRole('button',{name:'撤销角色 项目只读',exact:true}).waitFor();
+    await manager.getByRole('row').filter({hasText:'项目：Grant Peer'}).getByRole('button',{name:'撤销授权 项目只读',exact:true}).waitFor();
     if(process.env.ACLOUD_GRANT_ALL_SCREEN_DIR)
       await admin.screenshot({path:process.env.ACLOUD_GRANT_ALL_SCREEN_DIR+'/管理角色-全部项目.png',animations:'disabled'});
-    await manager.getByRole('row').filter({hasText:'项目：Grant Peer'}).getByRole('button',{name:'撤销角色 项目只读',exact:true}).click();
+    await manager.getByRole('row').filter({hasText:'项目：Grant Peer'}).getByRole('button',{name:'撤销授权 项目只读',exact:true}).click();
     const revoked=admin.waitForResponse(res=>new URL(res.url()).pathname==='/api/scoped/changes');
-    await admin.getByRole('button',{name:'确定',exact:true}).click();
+    await admin.getByRole('button',{name:'确认撤销',exact:true}).click();
     const revRes=await revoked;
     assert.equal(revRes.status(),201,await revRes.text());
     assert.equal(revRes.request().postDataJSON().change.scope,peer);
@@ -221,8 +221,8 @@ const loginName='project-grant-member', displayName='Project Grant Member';
     const denied=await post(member,permissions,{user:'admin',scope:account,all_projects:true,collection:'roles',limit:30});
     assert.equal(denied.status(),403,await denied.text());
     await member.goto(home+'/iam/users?'+new URLSearchParams({scope:foreign}));
-    const foreignManager=member.getByTestId('manage-relation-user');
-    await member.getByRole('button',{name:'管理角色 '+loginName,exact:true}).click();
+    const foreignManager=member.getByTestId('permission-summary');
+    await member.getByRole('link',{name:'管理角色 '+loginName,exact:true}).click();
     await foreignManager.getByRole('cell',{name:'账号：Foreign Account',exact:true}).waitFor();
     await foreignManager.getByRole('button',{name:'授予角色',exact:true}).click();
     await member.getByRole('dialog',{name:'授予角色',exact:true}).getByTestId('grant-target-mode').click();

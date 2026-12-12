@@ -73,16 +73,16 @@ async function call(page,path,body,status=200){
     assert.equal(await verdict(),'implicit_deny');
     let full=0;
     admin.on('request',r=>{if(new URL(r.url()).pathname.startsWith('/api/scoped/catalog/'))full++;});
-    await admin.getByRole('button',{name:'管理角色 '+subject,exact:true}).click();
-    await admin.waitForURL(u=>u.pathname==='/users/actions'&&u.searchParams.get('action')==='manage_roles'&&u.searchParams.get('id')===subject);
-    await admin.getByRole('heading',{name:'管理角色',exact:true}).waitFor();
+    await admin.getByRole('link',{name:'管理角色 '+subject,exact:true}).click();
+    await admin.waitForURL(u=>u.pathname==='/users/permissions'&&u.searchParams.get('user')===subject);
+    await admin.getByRole('heading',{name:'关联角色',exact:true}).waitFor();
     assert.equal(await admin.getByRole('region',{name:'工作区用户列表',exact:true}).count(),0);
     const permalink=admin.url();
     await admin.reload();
-    const panel=admin.getByTestId('manage-relation-user');
-    await panel.getByText('第 1 页 · 本页 15 条').waitFor();
+    const panel=admin.getByTestId('permission-summary');
+    await panel.getByText('第 1 页 · 本页 30 条').waitFor();
     await panel.getByRole('button',{name:'下一页',exact:true}).click();
-    await panel.getByText(label(15),{exact:true}).waitFor();
+    await panel.getByText(label(33),{exact:true}).waitFor();
     const dialog=admin.getByRole('dialog',{name:'授予角色',exact:true});
     const open=panel.getByRole('button',{name:'授予角色',exact:true});
     assert.equal(await admin.getByTestId('grant-subject-role').count(),0);
@@ -106,20 +106,18 @@ async function call(page,path,body,status=200){
     await choose();
     await dialog.getByRole('button',{name:'确认授权',exact:true}).click();
     await dialog.waitFor({state:'hidden'});
-    const query=panel.getByRole('textbox',{name:'搜索授权绑定'});
+    const query=panel.getByRole('textbox',{name:'搜索角色授权'});
     await query.fill('0999');
-    await panel.getByRole('button',{name:'搜索',exact:true}).click();
     await panel.getByText(label(999),{exact:true}).waitFor();
     assert.equal(await verdict(),'allow');
-    await panel.getByRole('button',{name:'撤销角色 '+label(999),exact:true}).click();
-    await admin.getByRole('button',{name:'确定',exact:true}).click();
-    await panel.getByText('第 1 页 · 本页 0 条').waitFor();
+    await panel.getByRole('button',{name:'撤销授权 '+label(999),exact:true}).click();
+    await admin.getByRole('button',{name:'确认撤销',exact:true}).click();
+    await panel.getByText('当前范围没有匹配的角色授权',{exact:true}).waitFor();
     assert.equal(await verdict(),'implicit_deny');
     if(process.env.ACLOUD_CONSOLE_OUT){
       await query.fill('');
-      await panel.getByRole('button',{name:'搜索',exact:true}).click();
-      await panel.getByText(label(0),{exact:true}).waitFor();
-      await admin.screenshot({path:require('node:path').join(process.env.ACLOUD_CONSOLE_OUT,'用户管理角色-独立页.png'),animations:'disabled'});
+        await panel.getByText(label(0),{exact:true}).waitFor();
+      await admin.screenshot({path:require('node:path').join(process.env.ACLOUD_CONSOLE_OUT,'用户详情-角色.png'),animations:'disabled'});
     }
     await admin.getByRole('link',{name:/返回用户列表/}).click();
     await admin.waitForURL(u=>u.pathname==='/users'&&u.searchParams.get('project')==='default');
@@ -143,7 +141,7 @@ async function call(page,path,body,status=200){
     await call(foreign,options,optionQuery,403);
     await foreign.goto(permalink);
     await foreign.getByText('当前工作区或角色不可用，请选择有权访问的范围。',{exact:true}).waitFor();
-    assert.equal(await foreign.getByTestId('manage-relation-user').count(),0);
+    assert.equal(await foreign.getByTestId('permission-summary').count(),0);
     console.log('Exact user cursor, 1,000 roles/edges, grant and revoke UI, stale reload, inherited binding unchanged, selected role and explicit-deny guards, unrelated account denial, zero aggregate catalogue requests.');
   }finally{await browser.close();}
 })().catch(e=>{console.error(e);process.exitCode=1;});

@@ -232,7 +232,7 @@ const route='/api/scoped/workspace-members-page';
     const userLink=deepRow.locator('.iam-members-name').getByRole('link',{name:deep.name,exact:true});
     assert.equal(await deepRow.getByRole('link').count(),1);
     assert.equal(new URL(await userLink.getAttribute('href'),iam.origin).searchParams.get('user'),deep.id);
-    assert.equal(await deepRow.getByRole('button',{name:'管理角色 '+deep.username,exact:true}).count(),1);
+    assert.equal(await deepRow.getByRole('link',{name:'管理角色 '+deep.username,exact:true}).count(),1);
     const rowHeights=await rows.evaluateAll(elements=>elements.map(e=>e.getBoundingClientRect().height));
     assert.ok(rowHeights.length>=2&&rowHeights.every(n=>n>=44&&n<=52),JSON.stringify(rowHeights));
     const toolbar=owner.getByRole('navigation',{name:'工作区用户分页'});

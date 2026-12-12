@@ -7,7 +7,7 @@ import {IAM_LIST_PAGE_SIZE,IamListPager,IamListSearch,IamListText,IamTableTextAc
 import {api,errorText} from './api.mjs';
 import {userPermissionHref} from './workspace.mjs';
 
-export function WorkspaceMemberTable({scope,scopeKind,role,activeRole,refresh,onView,onManage,onMutate,toolbarActions}){
+export function WorkspaceMemberTable({scope,scopeKind,role,activeRole,refresh,onView,onMutate,toolbarActions}){
   const [text,setText]=useState('');
   const [query,setQuery]=useState('');
   const [limit,setLimit]=useState(IAM_LIST_PAGE_SIZE);
@@ -49,7 +49,7 @@ export function WorkspaceMemberTable({scope,scopeKind,role,activeRole,refresh,on
     }finally{setBusy(false);}
   }
   function moreActions(u,key){
-    if(key==='manage'){onManage(u);return;}
+    if(key==='manage'){onView(u);return;}
     setDialogError('');
     const revision=page?.revision;
     if(revision==null)return;
@@ -86,7 +86,7 @@ export function WorkspaceMemberTable({scope,scopeKind,role,activeRole,refresh,on
       const accountActions=scopeKind==='account'&&u.can_manage_account_access;
       const projectActions=scopeKind==='project'&&u.can_remove_project_member;
       return <div className="iam-members-actions">
-        {!compact&&<IamTableTextAction aria-label={'管理角色 '+u.username} onClick={()=>onManage(u)}>管理角色</IamTableTextAction>}
+        {!compact&&<IamTableTextAction aria-label={'管理角色 '+u.username} href={userPermissionHref(scope,u.id,role)} onClick={event=>onView(u,event)}>管理角色</IamTableTextAction>}
         {(compact||accountActions||projectActions)&&<span className="iam-members-more">
           <Dropdown trigger="click" position="br"
             droplist={<Menu onClickMenuItem={key=>moreActions(u,key)}>

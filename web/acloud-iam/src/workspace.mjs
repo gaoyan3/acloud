@@ -8,7 +8,7 @@ export const projectDetailTabs = Object.freeze(['groups','roles','policies']);
 const tabs = new Map(Object.entries(paths).map(([tab, path]) => [path, tab]));
 
 const actions = {
-  members:{add_member:false,manage_roles:true},
+  members:{add_member:false},
   groups:{members:true,manage_roles:true,edit_group:true,group:false,group_member:false},
   roles:{detail:true,role:false,manage_policies:true,edit_role:true},
   policies:{detail:true,policy:false,edit_policy:true},grants:{grant:false},
@@ -20,9 +20,13 @@ function base(url) {
   return url.pathname === '/iam' || url.pathname.startsWith('/iam/') ? '/iam' : '';
 }
 
+function legacyManageUser(slug,params){
+  return slug==='/users/actions'&&params.get('action')==='manage_roles'?params.get('id'):null;
+}
+
 export function readWorkspace(url = new URL(location.href)) {
   const slug = url.pathname.slice(base(url).length).replace(/\/$/, '') || '/';
-  const permissionUser = slug === '/users/permissions' && url.searchParams.get('user');
+  const permissionUser = slug === '/users/permissions'?url.searchParams.get('user'):legacyManageUser(slug,url.searchParams);
   const projectMode=slug==='/projects/new'?'create':slug==='/projects/edit'?'edit':null;
   const detailTab=slug.startsWith('/projects/detail/')?slug.slice('/projects/detail/'.length):null;
   const projectDetail=projectDetailTabs.includes(detailTab)?detailTab:null;
@@ -113,9 +117,18 @@ export function oldWorkspaceHref(url = new URL(location.href)) {
 // The bare IAM entry is a link to Users, not a second page. Preserve even
 // malformed context so the normal parser can reject it instead of widening it.
 export function workspaceEntryHref(url = new URL(location.href)) {
+  const mount = base(url);
+  const slug=url.pathname.slice(mount.length).replace(/\/$/,'');
+  const user=legacyManageUser(slug,url.searchParams);
+  if(user){
+    // Preserve the original context, including malformed scope/role selectors.
+    const params=new URLSearchParams(url.searchParams);
+    for(const key of ['action','id','resource_view'])params.delete(key);
+    params.set('user',user);
+    return mount+paths.members+'/permissions?'+params+url.hash;
+  }
   const legacy = oldWorkspaceHref(url);
   if (legacy) return legacy;
-  const mount = base(url);
   if (url.pathname === mount || url.pathname === mount + '/') {
     return mount + paths.members + url.search + url.hash;
   }
