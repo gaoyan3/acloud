@@ -2,6 +2,10 @@
 use super::*;
 use std::ops::Bound::{Excluded,Unbounded};
 
+#[derive(Deserialize,Serialize)]
+#[serde(rename_all="snake_case")]
+enum Product { Dns }
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Query{
@@ -12,6 +16,7 @@ pub(super) struct Query{
     limit:usize,
     cursor:Option<String>,
     selected_role:Option<String>,
+    product:Option<Product>,
 }
 fn read_scope(g:&Graph,actor:&str,scope:&Scope)->R<bool>{
     let kind=match scope.kind.as_str(){
@@ -20,15 +25,25 @@ fn read_scope(g:&Graph,actor:&str,scope:&Scope)->R<bool>{
     };
     g.iam_read_checked(actor,&scope.id,None,kind,g.scope_arn(scope).as_deref())
 }
-fn workspace(g:&Graph,actor:&str,q:&Query)->R<()>{
+fn workspace<'a>(g:&'a Graph,actor:&str,q:&Query)->R<&'a Scope>{
     let account=g.scopes.get(&q.account).filter(|s|s.kind=="account").ok_or_else(forbidden)?;
     let scope=g.scopes.get(&q.scope).filter(|s|s.id==account.id||s.kind=="project"&&s.parent==account.id)
         .ok_or_else(forbidden)?;
-    if read_scope(g,actor,scope)?{return Ok(());}
+    if q.product.is_some(){
+        // A DNS choice reads a person's own bindings, not IAM catalogue
+        // entries. Use precisely the DNS resource and action for this scope.
+        let Some(resource)=dns_resource(g,actor,scope,None) else{return Err(forbidden());};
+        return match evaluate_scoped_resource(g,actor,"dns:ListZones",&resource,None)?{
+            Decision::Allow=>Ok(scope),
+            Decision::Indeterminate=>Err(Fault(StatusCode::SERVICE_UNAVAILABLE,"Policy 未能完成 DNS 范围鉴权")),
+            _=>Err(forbidden()),
+        };
+    }
+    if read_scope(g,actor,scope)?{return Ok(scope);}
     // A project-only member can open the parent picker, but rows still
     // need their own project and GetRole proof in one binding scope.
     if scope.id==account.id&&!g.access(actor,&account.id)
-        &&read_batch::any_readable_project(g,actor,&account.id)?{return Ok(());}
+        &&read_batch::any_readable_project(g,actor,&account.id)?{return Ok(scope);}
     Err(forbidden())
 }
 pub(super) fn visible(g:&Graph,actor:&str,at:&Scope,role:&Entry,bindings:&BTreeSet<&str>,
@@ -79,10 +94,11 @@ pub(super) fn page(g:&Graph,actor:&str,q:&Query)->R<Value>{
     if !(1..=100).contains(&q.limit)||q.query.len()>256
         ||q.selected_role.as_ref().is_some_and(|r|r.len()>512){return Err(bad("分页或搜索参数无效"));}
     default_roles::require_self(g,actor,"iam:ListOwnWorkspaces")?;
-    workspace(g,actor,q)?;
-    let at=&g.scopes[&q.scope];
+    let at=workspace(g,actor,q)?;
     let query=q.query.trim().to_lowercase();
-    let context=crate::scoped_policy::fingerprint(&serde_json::to_vec(&json!([actor,&q.account,&q.scope,&query]))
+    let key=if q.product.is_some(){json!([actor,&q.account,&q.scope,&query,&q.product])}
+        else{json!([actor,&q.account,&q.scope,&query])};
+    let context=crate::scoped_policy::fingerprint(&serde_json::to_vec(&key)
         .map_err(|_|bad("分页参数无效"))?);
     let after=q.cursor.as_ref().map(|raw|->R<String>{
         if raw.len()>2048{return Err(bad("分页位置无效"));}
@@ -98,6 +114,32 @@ pub(super) fn page(g:&Graph,actor:&str,q:&Query)->R<Value>{
         for id in project_wildcard::roles(g,actor,at){
             candidates.entry(id).or_default().insert(&at.id);
         }
+    }
+    if q.product.is_some(){
+        // Product-only self view: no role ARN, policy document, or metadata
+        // from another workspace. An option is not an authorization result:
+        // each DNS request still evaluates the selected role and all denies.
+        let applies=|role:&Entry,bindings:&BTreeSet<&str>|bindings.iter().any(|binding|
+            g.contains(binding,&at.id)&&g.can_reference(role,binding));
+        let row=|id:&str,role:&Entry|json!({"id":id,"name":role.name});
+        let selected=q.selected_role.as_deref().and_then(|id|candidates.get(id).map(|scopes|(id,scopes)))
+            .and_then(|(id,scopes)|g.roles.get(id).filter(|role|applies(role,scopes)).map(|role|row(id,role)));
+        let mut items=Vec::with_capacity(q.limit);
+        let mut last=None;
+        let mut next=None;
+        for (&id,bindings) in candidates.range::<&str,_>((Excluded(after.as_str()),Unbounded)){
+            let role=&g.roles[id];
+            if !applies(role,bindings)||!query.is_empty()&&![id,role.name.as_str()].iter().any(|v|v.to_lowercase().contains(&query)){
+                continue;
+            }
+            if items.len()==q.limit{
+                let token=serde_json::to_vec(&(&context,last)).map_err(|_|bad("分页位置无效"))?;
+                next=Some(URL_SAFE_NO_PAD.encode(token));break;
+            }
+            items.push(row(id,role));
+            last=Some(id);
+        }
+        return Ok(json!({"revision":g.revision,"items":items,"next_cursor":next,"selected_role":selected}));
     }
     let row=|id:&str,role:&Entry|json!({"id":id,"name":role.name,"arn":g.entry_arn(IamKind::Role,role)});
     let mut scope_cache=BTreeMap::new();

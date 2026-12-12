@@ -57,10 +57,13 @@ class Targets(unittest.TestCase):
     def test_iam_browser_case_changes_run_suite_without_publishing(self):
         for path in ("tests/iam-grant-audit-filter-browser.cjs",
                      "tests/iam-role-policy-preview-browser.cjs",
-                     "tests/iam-future-regression-browser.cjs"):
+                     "tests/iam-future-regression-browser.cjs",
+                     "tests/dns-self-roles-browser.cjs"):
             self.assertTrue(browser_smoke([path]), path)
             self.assert_images([path], [])
         self.assertFalse(browser_smoke(["tests/iam-fixtures/helper-browser.cjs"]))
+        self.assertTrue(browser_smoke(["web/acloud-dns/src/main.jsx"]))
+        self.assert_images(["web/acloud-dns/src/main.jsx"], ["acloud-dns-web"])
 
     def test_opt_in_console_benchmark_does_not_trigger_release_jobs(self):
         paths = ["benchmarks/console-policy/run.py", "benchmarks/console-policy/README.md"]

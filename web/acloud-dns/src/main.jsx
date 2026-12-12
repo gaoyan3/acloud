@@ -289,7 +289,7 @@ function loadDnsAccounts({query,cursor,limit,signal}){
 
 function loadWorkspaceRoles({account,scope,query,cursor,limit,selectedRole,signal}){
   return api('/api/scoped/workspace-roles-page',{method:'POST',signal,
-    body:{account,scope,query,cursor,limit,selected_role:selectedRole}});
+    body:{product:'dns',account,scope,query,cursor,limit,selected_role:selectedRole}});
 }
 
 function App(){

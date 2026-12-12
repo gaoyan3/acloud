@@ -49,3 +49,9 @@ IAM 用户目录以当前登录用户和账号或项目为范围，使用 `iam:L
 这些字段只用于服务日志，不改变 503 响应、重试或鉴权结果。
 
 如果是 **Policy 拉取快照** 失败，查看 `event=policy_sync status=unavailable`。先看 `phase` 再看 `reason`：`request` 的 `connect_failed` / `timeout` 表示上游连接或等待失败；`headers` 的 `upstream_http_error` 带 HTTP 状态码（如 401）；`body` 表示读取失败或包过大；`validate`、`persist` 分别指快照无效或降版本、SQLite 写入失败。日志保留当前已装载的 `active_revision`（未装载时为 null），不记录 URL、指纹、令牌、响应正文或编译错误原文。失败不会替换现有快照；原有重试和请求鉴权不变。
+
+### DNS 产品内的角色选择
+
+DNS 的角色下拉使用同一个 IAM 自助角色入口，显式带上 `product: "dns"`。IAM Policy 先检查当前用户的 `iam:ListOwnWorkspaces` 和当前账号或项目的 `dns:ListZones`。只返回在当前范围可选择的本人角色 ID 和显示名，包括用户组继承的授权。不返回角色 ARN、策略文档或其他项目的目录信息。DNS 角色不需要额外授予 IAM 的 `GetProject` 或 `GetRole`；IAM 管理页面仍按原规则鉴权。
+
+下拉选项不等于写权限。保存 DNS 操作时服务端仍用当前范围和实际选中的角色作判定，同时保留显式拒绝优先和撤销检查。发布时先更新 IAM Server，再更新 DNS Web；不需要改 SQL、重启 Policy 或修改 DNS Server。

@@ -29,7 +29,7 @@ CASES = ("iam-create-owner-account-browser.cjs", "iam-save-refresh-browser.cjs",
 
 
 @contextmanager
-def browser_origin(dist, ports):
+def browser_origin(dist, ports, dns_dist=None):
     """Replay console routing on loopback; never forward to a client-supplied host."""
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *_):
@@ -39,7 +39,8 @@ def browser_origin(dist, ports):
             path = unquote(urlsplit(self.path).path)
             headers = []
             if path.startswith("/api/"):
-                target = ports["account"] if path.startswith("/api/account/") else ports["iam"]
+                service = "account" if path.startswith("/api/account/") else "dns" if path.startswith("/api/dns/") else "iam"
+                target = ports[service]
                 request_headers = {
                     name: self.headers[name] for name in ("Cookie", "Content-Type", "X-ACloud-Intent")
                     if name in self.headers
@@ -59,14 +60,15 @@ def browser_origin(dist, ports):
                     payload = response.read()
                 finally:
                     connection.close()
-            elif self.command == "GET" and path.startswith("/iam/"):
-                relative = path.removeprefix("/iam/")
-                asset = (dist / relative).resolve()
-                if not asset.is_relative_to(dist):
+            elif self.command == "GET" and (path.startswith("/iam/") or dns_dist and path.startswith("/dns/")):
+                prefix, root = ("/dns/", dns_dist) if path.startswith("/dns/") else ("/iam/", dist)
+                relative = path.removeprefix(prefix)
+                asset = (root / relative).resolve()
+                if not asset.is_relative_to(root):
                     self.send_error(404)
                     return
                 if not relative.startswith("assets/"):
-                    asset = dist / "index.html"
+                    asset = root / "index.html"
                 if not asset.is_file():
                     self.send_error(404)
                     return
@@ -100,9 +102,13 @@ def run():
     parser.add_argument("--bin-dir", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--dist", type=Path, default=ROOT / "web/acloud-iam/dist")
+    parser.add_argument("--dns-dist", type=Path, help="Built DNS Web for the cross-product role test")
     parser.add_argument("--mysql-image", help="Run one disposable MySQL container")
     args = parser.parse_args()
     dist = args.dist.resolve()
+    dns_dist = args.dns_dist.resolve() if args.dns_dist else None
+    if dns_dist and not (dns_dist / "index.html").is_file():
+        parser.error("build DNS Web with --base=/dns/ first")
     binaries = args.bin_dir.resolve()
     out = args.out.resolve()
     dependency = Path(os.environ.get("PLAYWRIGHT_MODULE", ROOT / "tests/iam-browser/node_modules/playwright-core"))
@@ -138,9 +144,10 @@ def run():
         with database as nodes:
             credentials = fixture.bootstrap(nodes, admin_hash=fixture.fixture_argon2id(password))
             with console.serve(binaries, nodes, credentials, out, fixture_password=password) as (ports, _):
-                with browser_origin(dist, ports) as origin:
+                with browser_origin(dist, ports, dns_dist) as origin:
                     environment.update(ACLOUD_SCOPE_UI=origin, ACLOUD_CONSOLE_BROWSER_PASSWORD=password)
-                    for case in CASES:
+                    cases = CASES + (("dns-self-roles-browser.cjs",) if dns_dist else ())
+                    for case in cases:
                         print(f"Running {case}", flush=True)
                         subprocess.run(["node", str(ROOT / "tests" / case)], check=True, env=environment, timeout=120)
                         passed.append(case)

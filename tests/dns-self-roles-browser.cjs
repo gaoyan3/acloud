@@ -1,0 +1,115 @@
+// Real DNS buttons and real IAM Policy against isolated MySQL.
+const assert=require('node:assert/strict');
+const {chromium}=require(process.env.PLAYWRIGHT_MODULE||'playwright-core');
+const origin=process.env.ACLOUD_SCOPE_UI;
+const account='a/default';
+const scope=account+'/dns-role-choice';
+const reader='system/dns-reader', operator='system/dns-record-operator';
+const username='dns-self-role-click';
+const roles='/api/scoped/workspace-roles-page';
+
+(async()=>{
+  const browser=await chromium.launch({executablePath:process.env.CHROMIUM_EXECUTABLE,args:['--no-sandbox','--disable-dev-shm-usage']});
+  try{
+    const admin=await browser.newPage(), person=await browser.newPage({viewport:{width:1440,height:900}});
+    person.setDefaultTimeout(14000);
+    const req=(p,url,body,intent)=>p.request.fetch(origin+url,{method:body===undefined?'GET':'POST',data:body,
+      headers:{Origin:origin,...(intent?{'X-ACloud-Intent':intent}:{})}});
+    async function expect(p,url,status,body,intent){
+      const result=await req(p,url,body,intent);
+      assert.equal(result.status(),status,await result.text());
+      return result.json();
+    }
+    const password=process.env.ACLOUD_CONSOLE_BROWSER_PASSWORD;
+    await expect(admin,'/api/login',200,{username:'admin',password});
+    let {revision}=await expect(admin,'/api/session',200);
+    async function change(value,identity=false){
+      const data=await expect(admin,identity?'/api/account/changes':'/api/scoped/changes',201,
+        {expected_revision:revision,change:value},identity?'account-admin':undefined);
+      revision=data.revision;return data.id;
+    }
+    await change({kind:'project',account,code:'dns-role-choice',name:'Internal DNS Role Project'});
+    await change({kind:'project',account,code:'dns-role-sibling',name:'Sibling DNS Role Project'});
+    await change({kind:'user',username,password},true);
+    await change({kind:'add_member',scope,username});
+    await change({kind:'grant',scope,subject_kind:'user',subject:username,role:reader});
+    const group=await change({kind:'group',scope,name:'授权记录维护组',code:'dns-choice-editors'});
+    await change({kind:'group_member',group,user:username});
+    await change({kind:'grant',scope,subject_kind:'group',subject:group,role:operator});
+    const zones='/api/dns/zones?'+new URLSearchParams({scope});
+    const zone=await expect(admin,zones,201,{name:'role-picker.test'},'dns-mutation');
+    await expect(person,'/api/login',200,{username,password});
+    const q={account,scope,limit:1};
+    await expect(person,roles,403,q); // IAM catalogue context remains unavailable.
+    const first=await expect(person,roles,200,{...q,product:'dns'});
+    assert.ok(first.next_cursor);
+    const second=await expect(person,roles,200,{...q,product:'dns',cursor:first.next_cursor});
+    assert.equal(second.next_cursor,null);
+    const options=[...first.items,...second.items];
+    assert.deepEqual(options.map(r=>r.id).sort(),[reader,operator].sort());
+    assert.ok(options.every(r=>Object.keys(r).sort().join(',')==='id,name'));
+    await expect(person,roles,403,{...q,product:'dns',scope:account+'/dns-role-sibling'});
+    await expect(person,roles,400,{...q,product:'dns',query:'different',cursor:first.next_cursor});
+    const unassigned=await expect(person,roles,200,{...q,product:'dns',selected_role:'system/dns-admin'});
+    assert.equal(unassigned.selected_role,null);
+    const sibling=account+'/dns-role-sibling';
+    await change({kind:'add_member',scope:sibling,username});
+    await change({kind:'grant',scope:sibling,subject_kind:'user',subject:username,role:'system/dns-admin'});
+    const siblingBindings=await expect(person,roles,200,{...q,product:'dns',scope:sibling,limit:10});
+    assert.deepEqual(siblingBindings.items.map(r=>r.id),['system/dns-admin']);
+    const targetBindings=await expect(person,roles,200,{...q,product:'dns',limit:10,selected_role:'system/dns-admin'});
+    assert.deepEqual(targetBindings.items.map(r=>r.id).sort(),[reader,operator].sort());
+    assert.equal(targetBindings.selected_role,null);
+
+    const params=new URLSearchParams({account:'default',project:'dns-role-choice',role:''});
+    await person.goto(origin+'/dns/?'+params);
+    const chooser=person.getByTestId('role-choice');
+    async function select(label,id){
+      await chooser.click();
+      await person.getByRole('option',{name:label,exact:true}).click();
+      await person.waitForURL(u=>u.searchParams.get('role')===id);
+    }
+    async function records(){
+      await person.getByRole('button',{name:'查看记录 role-picker.test',exact:true}).click();
+      await person.waitForURL(u=>u.searchParams.get('zone')===String(zone.id));
+    }
+    async function addRecord(status){
+      await person.getByTestId('dns-record-add').click();
+      await person.getByTestId('dns-record-name').fill('browser');
+      await person.getByTestId('dns-record-value').fill('192.0.2.123');
+      const result=person.waitForResponse(r=>r.request().method()==='POST'&&new URL(r.url()).pathname.endsWith('/records'));
+      await person.getByTestId('dns-record-save').click();
+      const response=await result;
+      assert.equal(response.status(),status,await response.text());
+      if(status===403)await person.keyboard.press('Escape');
+    }
+    await select('DNS 只读',reader);
+    await records();
+    await addRecord(403);
+    await select('DNS 记录维护',operator);
+    await addRecord(201);
+    await person.getByRole('button',{name:'编辑记录 browser',exact:true}).waitFor();
+    await person.reload();
+    assert.equal(new URL(person.url()).searchParams.get('role'),operator);
+    await person.getByText('192.0.2.123',{exact:true}).waitFor();
+
+    await change({kind:'revoke',scope,subject_kind:'group',subject:group,role:operator});
+    const updated=await expect(person,roles,200,{...q,product:'dns',selected_role:operator});
+    assert.equal(updated.selected_role,null);
+    assert.deepEqual(updated.items.map(r=>r.id),[reader]);
+    await select('DNS 只读',reader);
+    await person.getByText('192.0.2.123',{exact:true}).waitFor();
+    await expect(person,roles,403,q);
+
+    const denyPolicy=await change({kind:'policy',scope,name:'DNS project list deny',document_json:JSON.stringify({
+      Version:'2012-10-17',Statement:[{Effect:'Deny',Action:'dns:ListZones',Resource:'*'}]
+    })});
+    const denyRole=await change({kind:'role',scope,name:'DNS project deny',policies:[denyPolicy]});
+    await change({kind:'grant',scope,subject_kind:'user',subject:username,role:denyRole});
+    await expect(person,roles,403,{...q,product:'dns',selected_role:reader});
+    await expect(person,zones,403);
+    await person.goto(origin+'/dns/?'+params);
+    await person.getByText('当前账号或项目没有 DNS 管理权限',{exact:true}).waitFor();
+    console.log('DNS-only user: live role dropdown, read-only 403, group operator creates and persists data, revoke removes role, scope/cursor isolation and unchanged IAM catalogue access.');
+  }finally{await browser.close();}
+})().catch(e=>{console.error(e);process.exitCode=1;});
