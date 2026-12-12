@@ -16,3 +16,15 @@ python3 benchmarks/console-policy/run.py --bin-dir target/release --mysql-image 
 - 校验每次列表的数据和版本，以及每个已提交版本都有真实鉴权过的列表响应。采样期间不轮询 Policy readiness。
 - `summary.json` 按更新前、更新中、更新后分别记录从计划发起、实际发送和客户端调度延迟的 P50/P95/P99，以及正确响应和已观察版本数。它不把这些端到端数字当成 Policy 内部 CPU 耗时。
 - 比较两个代码版本时，对各版本重复运行并交换先后顺序，查看调度延迟；同一版本的波动如果和收益相当，不要据此发布。不要提交本地结果或服务日志。
+
+## 鉴权请求日志开销
+
+```sh
+cargo build --release --locked -p acloud-iam-policy
+python3 benchmarks/console-policy/logging-bench.py target/release/acloud-iam-policy
+python3 benchmarks/console-policy/logging-bench.py target/release/acloud-iam-policy --checks 30
+```
+
+仅使用回环地址、临时 SQLite、合成快照和随机测试凭据，不连接线上环境，不需要 MySQL 或 Docker。每轮用同一个 release 二进制比较 `ACLOUD_POLICY_DECISION_LOG=1` 与 `0`；关闭逐条日志不会关闭每请求摘要。稳态默认按计划每秒发 400 个请求（8 个连接），突发采用 32 个并发连接、无间隔。第二轮反转开关次序。每个场景分别验证 1,600 次 HTTP 响应的版本、指纹、完整 Allow/Deny 序列。
+
+结果为 JSONL，每个场景记录客户端耗时、实际吞吐、稳态发起延迟、接收到的摘要耗时、日志字节数、缺失摘要与逐条记录数。摘要耗时不包含写日志，也不代表客户端等待时间；如果摘要丢失，摘要耗时分位数只能代表保留下来的样本。日志停用时逐条记录缺失量为 null。只用结果定位日志开销，不把本机并发数和吞吐推算成生产容量。实际压测输出与服务日志不要提交。
