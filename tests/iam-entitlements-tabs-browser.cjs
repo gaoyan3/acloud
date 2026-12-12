@@ -16,7 +16,19 @@ const origin=process.env.ACLOUD_SCOPE_UI;
     const tablist=region.getByRole('tablist');
     const names=['授权明细','角色与策略','策略引用'];
     await tablist.getByRole('tab',{name:names[0],exact:true}).waitFor();
-    assert.equal(await page.getByRole('navigation',{name:'管理工作区'}).getByRole('link',{name:'授权全览',exact:true}).getAttribute('aria-current'),'page');
+    const navigation=page.getByRole('navigation',{name:'管理工作区'});
+    const overview=navigation.getByRole('link',{name:'授权全览',exact:true});
+    assert.equal(await overview.getAttribute('aria-current'),'page');
+    const overviewIcon=overview.locator('svg');
+    assert.equal(await overviewIcon.getAttribute('aria-hidden'),'true');
+    assert.ok((await overviewIcon.locator('path').getAttribute('d'))?.trim(),'the overview has a visible glyph path');
+    const auditIcon=navigation.getByRole('link',{name:'变更记录',exact:true}).locator('svg');
+    assert.notEqual(await overviewIcon.locator('path').getAttribute('d'),await auditIcon.locator('path').getAttribute('d'));
+    const links=await navigation.getByRole('link').evaluateAll(items=>items.map(item=>{
+      const svg=item.querySelector('svg');
+      return [item.textContent,Boolean(svg?.querySelector('path')?.getAttribute('d')?.trim()),svg?.getBoundingClientRect().width];
+    }));
+    assert.ok(links.every(([,hasPath,width])=>hasPath&&width===18),JSON.stringify(links));
     assert.equal(await tablist.getByRole('tab').count(),3);
     const look=await tablist.getByRole('tab').evaluateAll(tabs=>tabs.map(t=>{
       const s=getComputedStyle(t);

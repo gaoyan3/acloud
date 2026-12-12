@@ -60,6 +60,7 @@ const glyphs={
   policies:'M6 3h8l5 5v13H6zm8 0v6h5m-9 3h5m-5 4h5',
   grants:'M12 22s8-3 8-11V5l-8-3-8 3v6c0 8 8 11 8 11Zm-3-10 2 2 4-4',
   audit:'M12 8v4l3 2M4.7 8a8.5 8.5 0 1 1-.7 6M4 4v5h5',
+  entitlements:'M4 4h6v6H4zM14 4h6v6h-6zM4 14h6v6H4zM14 14h6v6h-6z',
   resources:'m3 7 9-4 9 4-9 4-9-4Zm0 0v10l9 4 9-4V7m-9 4v10',
   plus:'M12 5v14M5 12h14',
   arrow:'M5 12h14m-5-5 5 5-5 5',
