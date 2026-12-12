@@ -40,7 +40,7 @@ const readerPassword=require('node:crypto').randomBytes(24).toString('base64url'
     await write({kind:'role',scope,name:'演示角色',policies:[policy]});
     await write({kind:'role',scope,name:'空角色',policies:[]});
     await write({kind:'user',username:'details-reader',password:readerPassword});
-    await write({kind:'member',scope,user:'details-reader',admin:false});
+    await write({kind:'member',scope,user:'details-reader'});
     const iam=(tab)=>home+'/iam/'+tab+'?scope='+encodeURIComponent(scope);
     await admin.goto(iam('roles'));
     await admin.getByRole('link',{name:'空角色',exact:true}).click();

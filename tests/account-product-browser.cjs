@@ -142,7 +142,7 @@ const one='a/engineering',two='a/delivery';
 
     rev=(await api(admin,'/session')).data.revision;
     await writeAs(admin,{kind:'remove_member',user:'portal-owner',scope:one},409);
-    await writeAs(admin,{kind:'member',user:'portal-owner',scope:one,admin:false},409);
+    await writeAs(admin,{kind:'member',user:'portal-owner',scope:one,admin:false},400);
     await login(owner,'portal-owner',pw);
     assert.equal((await api(owner,'/scoped/catalog/'+one)).status,403);
     await writeAs(admin,{kind:'grant',scope:one,role:'system/builtin-account-admin',subject_kind:'user',subject:'portal-owner'});
@@ -193,7 +193,8 @@ const one='a/engineering',two='a/delivery';
     await picker.getByTestId('account-choice-'+one).click();
     await member.getByTestId('person-menu').click();
     await member.getByTestId('current-account').getByText('研发平台',{exact:true}).waitFor();
-    await write({kind:'member',user:'portal-project-admin',scope:one+'/observability',admin:true});
+    await write({kind:'member',user:'portal-project-admin',scope:one+'/observability'});
+    await write({kind:'grant',subject_kind:'user',subject:'portal-project-admin',scope:one+'/observability',role:'system/builtin-project-admin'});
 
     for(const [page,user] of [[member,'portal-member'],[projectAdmin,'portal-project-admin']]){
       if(page===projectAdmin)await login(page,user,pw);

@@ -749,7 +749,7 @@ enum Change {
     RemoveWorkspace { id:String },
     User { id:Option<String>, username:Option<String>, #[serde(default)] name:String, password:String, #[serde(default)] scope:Option<String>, #[serde(default)] details:PersonDetails },
     EditPerson { user:String, name:String, details:PersonDetails },
-    Member { user:String, scope:String, #[serde(default)] admin:Option<bool> },
+    Member { user:String, scope:String },
     AddMember { username:String, scope:String },
     RemoveMember { user:String, scope:String },
     SetAccountAccess { account:String, user:String, disabled:bool },
@@ -1307,26 +1307,14 @@ fn write(
             db.exec(&format!("DELETE FROM scoped_invitation WHERE scope_id={q_scope} AND user_id={q_user}"))?;
             ("add_member",format!("{scope}:{user}"))
         }
-        Change::Member{user,scope,admin}=>{
+        Change::Member{user,scope}=>{
             allowed(g,actor,&scope)?;
-            let user=g.user_id(&user).filter(|_|scope!="system").ok_or_else(||bad("请选择现有用户和账号或项目"))?;
-            if admin==Some(false)&&g.account_owners.get(&scope).is_some_and(|owner|owner==user){
-                return Err(Fault(StatusCode::CONFLICT,"不能降级账号负责人"));
+            if !matches!(g.scopes[&scope].kind.as_str(),"account"|"project"){
+                return Err(bad("请选择要加入的账号或项目"));
             }
-            let role=default_roles::member_admin_role(&g.scopes[&scope].kind)?;
+            let user=g.user_id(&user).ok_or_else(||bad("请选择现有用户和账号或项目"))?;
             let (u,t)=(bin(user),bin(&scope));
-            if let Some(admin)=admin{
-                let bit=u8::from(admin);
-                db.exec(&format!("INSERT INTO scoped_member VALUES ({u},{t},{bit}) ON DUPLICATE KEY UPDATE is_admin={bit}"))?;
-                if admin&&!g.has_direct_role(user,role,&scope){
-                    add_grant(db,"user",user,role,&scope)?;
-                }
-                if !admin{
-                    // An explicit demotion revokes only the administrator
-                    // binding, not any separately granted role.
-                    db.exec(&format!("DELETE FROM scoped_grant WHERE subject_kind='user' AND subject_id={u} AND scope_id={t} AND role_id={}",bin(role)))?;
-                }
-            }else if !g.members.get(user).is_some_and(|m|m.contains_key(&scope)){
+            if !g.members.get(user).is_some_and(|m|m.contains_key(&scope)){
                 db.exec(&format!("INSERT INTO scoped_member VALUES ({u},{t},FALSE)"))?;
             }
             ("member",format!("{scope}:{user}"))

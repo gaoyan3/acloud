@@ -46,7 +46,8 @@ const builtin=type=>'system/builtin-'+type;
     await write(root,{kind:'grant',scope,role:builtin('account-admin'),subject_kind:'user',subject:'account-owner'});
     await write(owner,{kind:'project',account:scope,code:'dev'},201,builtin('account-admin'));
     for(const [user,s,admin] of [['account-reader',scope,false],['project-owner',project,true],['project-reader',project,false]]){
-      await write(root,{kind:'member',scope:s,user,admin});
+      await write(root,{kind:'member',scope:s,user});
+      if(admin)await write(root,{kind:'grant',scope:s,subject_kind:'user',subject:user,role:builtin('project-admin')});
       if(!admin)await write(root,{kind:'grant',scope:s,subject_kind:'user',subject:user,
         role:builtin(s===scope?'account-reader':'project-reader')});
     }
@@ -72,7 +73,7 @@ const builtin=type=>'system/builtin-'+type;
     const targetHere='arn:jaco:docs:::bucket/account-admin-scope/here';
     const targetThere='arn:jaco:docs:::bucket/account-admin-scope/there';
     const targetSystem='arn:jaco:docs:::bucket/account-admin-scope/system';
-    await write(root,{kind:'member',scope:foreign,user:'account-owner',admin:false});
+    await write(root,{kind:'member',scope:foreign,user:'account-owner'});
     for(const [id,scope] of [[targetHere,project],[targetThere,foreign+'/default'],[targetSystem,'system']])
       await write(root,{kind:'resource',scope,id,name:'Wildcard boundary fixture',resource_type:'object'});
     const decision=async(page,id)=>{const r=await api(page,'/scoped/check',{action:'docs:Get',resources:[id]});
@@ -190,7 +191,7 @@ const builtin=type=>'system/builtin-'+type;
     assert.equal((await api(owner,'/scoped/catalog/'+project)).status,200);
     console.log('IAM exact ARNs: blocked only the targeted project read and edit, role edit and policy attachment; unrelated objects remain available');
     await write(root,{kind:'role_policies',role:builtin('account-admin'),policies:[]},400);
-    await write(root,{kind:'member',scope:project,user:'project-owner',admin:false});
+    await write(root,{kind:'revoke',scope:project,subject_kind:'user',subject:'project-owner',role:builtin('project-admin')});
     const demoted=await login('project-owner');
     assert.deepEqual(((await api(demoted,'/session')).data.roles_by_account[scope]??[]).map(x=>x.id),[]);
     await write(demoted,{kind:'group',scope:project,code:'demoted',name:'Denied'},403);

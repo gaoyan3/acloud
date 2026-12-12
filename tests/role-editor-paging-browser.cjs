@@ -49,7 +49,7 @@ const password=randomBytes(24).toString('base64url');
     })});
     const readRole=await write({kind:'role',scope,name:'只读切换角色',policies:[readPolicy]});
     await write({kind:'user',username:'role-editor-reader',password});
-    await write({kind:'member',scope,user:'role-editor-reader',admin:false});
+    await write({kind:'member',scope,user:'role-editor-reader'});
     await write({kind:'grant',scope,subject_kind:'user',subject:'role-editor-reader',role:delegated});
     await write({kind:'grant',scope,subject_kind:'user',subject:'role-editor-reader',role:readRole});
     const actor=await login('role-editor-reader',password);
@@ -245,7 +245,8 @@ const password=randomBytes(24).toString('base64url');
       const project=scope+'/managed';
       await write({kind:'project',account:scope,code:'managed',name:'被管理项目'});
       const projectRole=await write({kind:'role',scope:project,name:'项目可删除角色',description:'随角色删除'});
-      await write({kind:'member',scope:project,user:'role-editor-reader',admin:true});
+      await write({kind:'member',scope:project,user:'role-editor-reader'});
+      await write({kind:'grant',scope:project,subject_kind:'user',subject:'role-editor-reader',role:'system/builtin-project-admin'});
       const result=await api(actor,'/scoped/changes',{expected_revision:revision,
         active_role:{account:scope,role:'system/builtin-project-admin'},change:{kind:'delete_role',role:projectRole}});
       assert.equal(result.status,201,JSON.stringify(result.data));

@@ -484,14 +484,22 @@ def workflows(ports, unavailable, nodes, password, *, role_policy_details=True):
     change(dict(group_grant, kind="revoke"))
     change({"kind": "remove_group_member", "group": detail_groups["id"], "user": member_id})
     change({"kind": "delete_group", "group": detail_groups["id"]})
-    change({"kind": "member", "scope": scope, "user": member_id, "admin": True})
+    explicit_admin = {"kind":"grant","scope":scope,"subject_kind":"user","subject":member_id,
+                      "role":"system/builtin-account-admin"}
+    for target in (scope,project):
+        for val in (True,False,None):
+            change({"kind":"member","scope":target,"user":member_id,"admin":val},{400})
+    fixture.need(account_role_ids(member_id) == [("system/builtin-account-reader",)],
+                 "legacy admin fields must not change the stored grants")
+    change(explicit_admin)
     fixture.need(account_role_ids(member_id) == [("system/builtin-account-admin",), ("system/builtin-account-reader",)],
                  "explicit admin grant silently replaced reader")
-    change({"kind": "member", "scope": scope, "user": member_id})
+    change({"kind":"member","scope":scope,"user":member_id})
+    change({"kind":"member","scope":scope,"user":member_id,"admin":False},{400})
     fixture.need(len(account_role_ids(member_id)) == 2, "membership update implicitly changed grants")
-    change({"kind": "member", "scope": scope, "user": member_id, "admin": False})
+    change(dict(explicit_admin,kind="revoke"))
     fixture.need(account_role_ids(member_id) == [("system/builtin-account-reader",)],
-                 "admin demotion did not preserve the existing explicit reader")
+                 "revoking the explicit admin binding did not preserve the existing reader")
     change(dict(read_grant, kind="revoke"))
     member_page(member, scope, {403})
     reader_name, reader_password = "isolation-reader", secrets.token_urlsafe(24)

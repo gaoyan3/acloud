@@ -61,7 +61,7 @@ const [route,object]=['/scoped/catalog-page','/scoped/catalog-item'];
     })});
     const denyRole=await write({kind:'role',scope,name:'精确拒绝读取',policies:[deny]});
     await write({kind:'user',username:'catalogue-reader',password:readerPassword});
-    await write({kind:'member',scope,user:'catalogue-reader',admin:false});
+    await write({kind:'member',scope,user:'catalogue-reader'});
     await write({kind:'grant',scope,subject_kind:'user',subject:'catalogue-reader',role:denyRole});
     for(const [code,name] of [['relation-a','关联组甲'],['relation-b','关联组乙']]){
       const id=await write({kind:'group',scope,code,name});

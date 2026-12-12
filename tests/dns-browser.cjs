@@ -468,7 +468,8 @@ const uri=(tail='',workspace=scope)=>'/api/dns/zones'+tail+'?'+new URLSearchPara
         +' legacy → '+Buffer.byteLength(JSON.stringify(compact.data))+' compact.');
       await admin.goto(iam.href);revision=(await req(admin,'/api/session')).data.revision;
     }
-    await write({kind:'member',scope,user:'dns-view-only',admin:true});
+    await write({kind:'member',scope,user:'dns-view-only'});
+    await write({kind:'grant',scope,subject_kind:'user',subject:'dns-view-only',role:'system/builtin-project-admin'});
     const delegated=(await req(viewer,'/api/dns/profile')).data;
     assert.deepEqual(delegated.scopes.map(s=>s.id),[scope]);
     assert.equal((await req(viewer,uri())).status,200);

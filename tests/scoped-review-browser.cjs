@@ -181,7 +181,7 @@ const deny='{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Action":"docs
     await gp.goto(go(scopes.net));
     await gp.getByText('没有该作用域的访问权限',{exact:true}).waitFor();
     await req(gp,'scoped/check',403,{user:'review-reader',action:'docs:Get',resources:[a]});
-    await req(gp,'scoped/changes',403,{expected_revision:(await get()).revision,change:{kind:'member',scope:scopes.mon,user:'review-guest',admin:true}});
+    await req(gp,'scoped/changes',403,{expected_revision:(await get()).revision,change:{kind:'grant',scope:scopes.mon,subject_kind:'user',subject:'review-guest',role:'system/builtin-project-admin'}});
     const denyRevision=(await mut({kind:'grant',scope:scopes.one,subject_kind:'user',subject:'review-reader',role:scopes.one+'/block'})).revision;
     assert.deepEqual(await edgeAt(denyRevision,[a,b,c]),['explicit_deny','explicit_deny','implicit_deny']);
     assert.deepEqual((await check([a,b,c])).checks.map(x=>x.decision),['explicit_deny','explicit_deny','implicit_deny']);
@@ -199,7 +199,8 @@ const deny='{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Action":"docs
     const devRole=scopes.one+'/developer',opsRole=scopes.one+'/operations';
     const active_role={account:scopes.one,role:devRole};
     await mut({kind:'user',id:'role-reviewer',name:'林可',password:rolePassword});
-    await mut({kind:'member',scope:scopes.one,user:'role-reviewer',admin:true});
+    await mut({kind:'member',scope:scopes.one,user:'role-reviewer'});
+    await mut({kind:'grant',scope:scopes.one,subject_kind:'user',subject:'role-reviewer',role:'system/builtin-account-admin'});
     await mut({kind:'role',scope:scopes.one,id:'developer',name:'开发',reusable:true,policies:['system/readonly']});
     await mut({kind:'role',scope:scopes.one,id:'operations',name:'运维',reusable:true,policies:['system/readonly']});
     await mut({kind:'grant',scope:scopes.mon,subject_kind:'user',subject:'role-reviewer',role:devRole});

@@ -51,7 +51,8 @@ async function api(page,url,data){
     const pw=randomBytes(24).toString('base64url');
     const adminId=await change({kind:'user',username:'ops-admin',name:'平台管理员',password:pw});
     const bobId=await change({kind:'user',username:'entitlements-reader',name:'目录读者',password:pw});
-    await change({kind:'member',user:adminId,scope:account,admin:true});
+    await change({kind:'member',user:adminId,scope:account});
+    await change({kind:'grant',subject_kind:'user',subject:adminId,scope:account,role:'system/builtin-account-admin'});
     await change({kind:'member',user:bobId,scope:account});
     await change({kind:'member',user:bobId,scope:elsewhere});
     const group=await change({kind:'group',scope:account,code:'operators',name:'平台运营组'});

@@ -100,7 +100,7 @@ const doc=(action,effect='Allow')=>JSON.stringify({Version:'2012-10-17',Statemen
     const group=await write({kind:'group',scope,code:'stage-crud',name:'待编辑用户组'});
     const role=await write({kind:'role',scope,name:'待编辑角色',policies:[policy]});
     await write({kind:'user',username:user,password});
-    await write({kind:'member',scope,user,admin:false});
+    await write({kind:'member',scope,user});
     await write({kind:'group_member',group,user});
     await write({kind:'grant',scope,subject_kind:'group',subject:group,role});
     for(const [kind,id,name] of [['policy',policy,'待编辑策略'],['group',group,'待编辑用户组'],['role',role,'待编辑角色']]){
@@ -149,7 +149,7 @@ const doc=(action,effect='Allow')=>JSON.stringify({Version:'2012-10-17',Statemen
     assert.match(siblingArn,/^arn:acloud:iam::[1-9][0-9]{11}:project\/[1-9][0-9]{15}$/);
     const editorName='crud-project-editor';
     await write({kind:'user',username:editorName,password});
-    await write({kind:'member',scope:sibling,user:editorName,admin:false});
+    await write({kind:'member',scope:sibling,user:editorName});
     const editPolicy=await write({kind:'policy',scope:sibling,name:'只允许编辑授权测试项目',
       document_json:JSON.stringify({Version:'2012-10-17',Statement:[
         {Effect:'Allow',Action:'iam:UpdateProject',Resource:siblingArn},
