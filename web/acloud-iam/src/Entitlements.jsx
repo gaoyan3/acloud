@@ -144,7 +144,6 @@ export function Entitlements({scope,activeRole}) {
           noDataElement={<Empty description={input.trim()||filterScope?'没有符合条件的记录':'当前范围暂无可见记录'}/>}/>}
         <EntitlementPager page={busy?{...page,busy:true}:page} limit={limit} onLimit={setLimit}/>
         </div>
-        <p className="scope-ownership-hint">这里只展示已配置的授权关系。实际请求是否允许，由 IAM Policy 按请求和策略条件判定。</p>
         </>}
       </Tabs.TabPane>)}
     </Tabs>

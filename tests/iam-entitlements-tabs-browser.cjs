@@ -16,6 +16,7 @@ const origin=process.env.ACLOUD_SCOPE_UI;
     const tablist=region.getByRole('tablist');
     const names=['授权明细','角色与策略','策略引用'];
     await tablist.getByRole('tab',{name:names[0],exact:true}).waitFor();
+    assert.equal(await page.getByRole('navigation',{name:'管理工作区'}).getByRole('link',{name:'授权全览',exact:true}).getAttribute('aria-current'),'page');
     assert.equal(await tablist.getByRole('tab').count(),3);
     const look=await tablist.getByRole('tab').evaluateAll(tabs=>tabs.map(t=>{
       const s=getComputedStyle(t);
@@ -34,6 +35,7 @@ const origin=process.env.ACLOUD_SCOPE_UI;
     assert.equal(await tablist.getByRole('tab',{name:names[2]}).getAttribute('aria-selected'),'true');
     await tablist.getByRole('tab',{name:names[0],exact:true}).click();
     await table.getByRole('columnheader',{name:'授权对象',exact:true}).waitFor();
+    assert.equal(await region.getByText('这里只展示已配置的授权关系。',{exact:false}).count(),0);
     assert.deepEqual(requests.map(x=>x.tab),['grants','roles','policies','grants']);
     assert.ok(requests.every(x=>x.scope==='a/default'&&x.cursor===null));
     assert.ok(requests.every(x=>x.limit===30),'overview uses the common initial page size');

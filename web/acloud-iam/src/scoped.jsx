@@ -41,7 +41,7 @@ import {RolePolicyEditor,RolePolicySelect,RoleQuickAction,RolePolicyDetachAction
 import {ResourceDeleteAction} from './ResourceDeleteAction.jsx';
 
 const sections=[['members','用户'],['groups','用户组'],['roles','角色'],['policies','策略'],['grants','授权绑定'],['audit','变更记录'],['entitlements','授权全览'],['projects','项目管理']];
-const menuGroups=[['身份',['members','groups','roles']],['访问控制',['policies','grants','audit','entitlements']],['工作区',['projects']]];
+const menuGroups=[['身份',['members','groups','roles']],['访问控制',['policies','grants']],['授权查询',['entitlements','audit']],['工作区',['projects']]];
 const pageDescriptions={
   members:'查看当前范围内的用户，以及他们直接或通过用户组获得的角色。',
   groups:'用用户组管理共同的角色授权。',

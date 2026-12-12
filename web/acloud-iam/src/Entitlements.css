@@ -10,7 +10,6 @@
 .iam-ent-arn{display:block;color:var(--color-text-2,#4e5969);font-size:12px}
 .iam-ent-link-panel > .iam-list-table{border:0}
 .iam-ent-link-panel > .iam-list-error{margin:10px}
-.iam-ent-tabs .scope-ownership-hint{margin:8px 0 0}
 .iam-ent-link-panel .arco-table-th{background:var(--iam-grid-head,#f5f6f8);color:var(--color-text-2,#4e5969)}
 .iam-ent-link-panel .arco-table-th-item{padding:10px 14px}
 .iam-ent-link-panel .arco-table-td{padding:7px 14px;height:var(--iam-grid-row,51px)}

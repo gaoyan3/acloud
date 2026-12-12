@@ -67,6 +67,10 @@ const initialRow={revision:307,operation:'grant',actor_username:'admin',subject_
     const bindingLink=nav.getByRole('link',{name:'授权绑定',exact:true});
     const auditLink=nav.getByRole('link',{name:'变更记录',exact:true});
     await bindingLink.waitFor();
+    const accessGroup=nav.locator('.scope-nav-group').filter({has:page.getByText('访问控制',{exact:true})});
+    const queryGroup=nav.locator('.scope-nav-group').filter({has:page.getByText('授权查询',{exact:true})});
+    assert.deepEqual(await accessGroup.getByRole('link').allTextContents(),['策略','授权绑定']);
+    assert.deepEqual(await queryGroup.getByRole('link').allTextContents(),['授权全览','变更记录']);
     assert.equal(await bindingLink.getAttribute('aria-current'),'page');
     assert.equal(await page.getByRole('button',{name:'查看变更记录',exact:true}).count(),0);
     const requested=[];
