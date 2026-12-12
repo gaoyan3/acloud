@@ -2,7 +2,7 @@ import {readWorkspaceQuery,writeWorkspaceQuery} from '@acloud/console-shell/work
 
 const paths = Object.freeze({
   projects:'/projects', members: '/users', groups: '/groups', policies: '/policies',
-  roles: '/roles', grants: '/grants', entitlements: '/entitlements', checks: '/checks',
+  roles: '/roles', grants: '/grants', entitlements: '/entitlements',
 });
 export const projectDetailTabs = Object.freeze(['groups','roles','policies']);
 const tabs = new Map(Object.entries(paths).map(([tab, path]) => [path, tab]));
@@ -136,7 +136,8 @@ export function workspaceEntryHref(url = new URL(location.href)) {
   }
   const legacy = oldWorkspaceHref(url);
   if (legacy) return legacy;
-  if (url.pathname === mount || url.pathname === mount + '/') {
+  // Keep old simulator bookmarks on the same account, project and role.
+  if (slug === '/checks' || url.pathname === mount || url.pathname === mount + '/') {
     return mount + paths.members + url.search + url.hash;
   }
   return null;

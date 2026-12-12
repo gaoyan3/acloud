@@ -162,13 +162,7 @@ const deny='{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Action":"docs
     await page.goto(go(scopes.mon,'grants'));
     await page.getByText('用户组 研发观察组',{exact:true}).waitFor();
     await page.screenshot({path:path.join(out,'02-项目授权绑定.png')});
-    await page.getByRole('link',{name:'鉴权验证',exact:true}).click();
-    await page.locator('[name=user]').fill('review-reader');
-    await page.locator('[name=resources]').fill(a+'\n'+b);
-    await page.getByRole('button',{name:'运行鉴权验证'}).click();
-    await page.getByTestId('check-results').getByText('允许',{exact:true}).waitFor();
-    await page.getByTestId('check-results').getByText('隐式拒绝',{exact:true}).waitFor();
-    await page.screenshot({path:path.join(out,'03-同用户跨项目鉴权.png')});
+    assert.equal(await page.getByRole('link',{name:'鉴权验证',exact:true}).count(),0);
     const guestContext=await browser.newContext();
     const gp=await guestContext.newPage();
     await login(gp,'review-guest',guest,go(scopes.mon));
@@ -214,22 +208,14 @@ const deny='{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Action":"docs
     const rolesRev=(await mut({kind:'resource',scope:scopes.net,id:ops,name:'运维服务',resource_type:'object'})).revision;
     const roleContext=await browser.newContext({viewport:{width:1380,height:880},deviceScaleFactor:1});
     const rp=await roleContext.newPage();
-    await login(rp,'role-reviewer',rolePassword,go(scopes.one,'checks'));
+    await login(rp,'role-reviewer',rolePassword,go(scopes.one,'members'));
     await rp.getByTestId('active-role').getByText('全部角色',{exact:true}).waitFor();
     const options=(await req(rp,'scoped/scopes')).roles_by_account[scopes.one].map(r=>r.id);
     assert.deepEqual(options,[devRole,opsRole]);
     assert(!(await req(gp,'scoped/scopes')).roles_by_account[scopes.one].some(r=>r.id===devRole));
-    async function fillChecks(expected){
-      await rp.locator('[name=resources]').fill(dev+'\n'+ops);
-      await rp.getByRole('button',{name:'运行鉴权验证'}).click();
-      const rows=rp.getByTestId('check-results').locator('tbody tr');
-      await rows.nth(1).getByText(expected[1],{exact:true}).waitFor();
-      const decisions=await rows.locator('td:last-child').allTextContents();
-      assert.deepEqual(decisions,expected);
-    }
     const roleCheck=(active,resources=[dev,ops])=>req(rp,'scoped/check',200,{action:'docs:Get',resources,...(active?{active_role:active}:{})});
     const roleDecisions=async(active,resources)=> (await roleCheck(active,resources)).checks.map(x=>x.decision);
-    await fillChecks(['允许','允许']);
+    assert.deepEqual(await roleDecisions(null),['allow','allow']);
     const picker=rp.getByTestId('role-choice');
     await picker.click();
     await optionsFor(rp,'开发').waitFor();
@@ -237,8 +223,7 @@ const deny='{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Action":"docs
     await rp.screenshot({path:path.join(out,'05-个人菜单与角色选择.png'),animations:'disabled'});
     await optionsFor(rp,'开发').click();
     await rp.getByTestId('active-role').getByText('开发',{exact:true}).waitFor();
-    await fillChecks(['允许','隐式拒绝']);
-    await rp.screenshot({path:path.join(out,'06-选开发后运维权限收缩.png')});
+    assert.deepEqual(await roleDecisions(active_role),['allow','implicit_deny']);
     assert.deepEqual(await roleDecisions(active_role,[ops,dev]),['implicit_deny','allow']);
     const restricted=await req(rp,'scoped/catalog/'+scopes.one+'?'+new URLSearchParams({role_account:scopes.one,role:devRole}));
     assert.equal(restricted.can_manage,false);

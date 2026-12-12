@@ -78,26 +78,7 @@
 .scope-fields textarea{min-height:72px;font:13px/1.55 "SFMono-Regular",Consolas,monospace}
 .scope-form-footer{display:flex;justify-content:flex-start;margin-top:13px}
 .scope-panel-title{display:flex;justify-content:space-between;align-items:center;gap:9px;min-height:51px;padding:11px 17px}
-.scope-check-form .scope-panel-title{padding:0 0 8px;min-height:auto}
 .scope-section{margin:0 0 17px}
-.scope-check-context{display:flex;flex-wrap:wrap;gap:8px 24px;margin:0;padding:0 17px 12px;font-size:12px}
-.scope-check-context>div{display:flex;gap:6px;min-width:0}
-.scope-check-context dt{color:var(--color-text-2);white-space:nowrap}
-.scope-check-context dd{margin:0;min-width:0;overflow-wrap:anywhere}
-.scope-check-boundary{margin:0;padding:0 17px 12px;color:var(--color-text-2);font-size:12px}
-.scope-check-notes{margin:0;padding:10px 17px;border-top:1px solid var(--sc-soft-line);font-size:12px}
-.scope-check-notes>div{display:flex;gap:4px;margin:4px 0}
-.scope-check-notes dt{flex:none;font-weight:600}
-.scope-check-notes dd{margin:0;color:var(--color-text-2)}
-@media(max-width:540px){
-  .scope-check-results .scope-table table{min-width:0;table-layout:fixed}
-  .scope-check-results .scope-table :is(th,td){padding-inline:8px}
-  .scope-check-results .scope-table :is(th,td):first-child{width:42%}
-  .scope-check-results .scope-table :is(th,td):nth-child(2){width:26%}
-  .scope-check-results .scope-table :is(th,td):last-child{width:32%}
-  .scope-check-results .scope-table code{overflow-wrap:anywhere}
-}
-
 .scope-section .scope-table,.scope-section .scope-empty{border-width:1px 0 0;border-radius:0 0 var(--sc-radius) var(--sc-radius);box-shadow:none}
 .scope-table{overflow-x:auto;max-width:100%}
 .scope-table table{width:100%;border-collapse:collapse;min-width:410px}
@@ -123,13 +104,6 @@
 .scope-stat-icon.teal{background:#e7f6f3;color:#28796d}
 .scope-stat-icon.blue{background:#e8f0ff;color:#3159b3}
 .scope-stat-icon.slate{background:#edf2f8;color:#46617c}
-.scope-result{
-  display:inline-flex;align-items:center;gap:5px;padding:3px 8px;white-space:nowrap;border-radius:20px;
-  background:#fff1ed;color:#933a2d;font-weight:700;font-size:12px;
-}
-.scope-result.allow{background:#e5f5ec;color:#146747}
-.scope-result.explicit_deny{background:#ffe8ec;color:#9a2740}
-.scope-result.indeterminate{background:#fff4d8;color:#795317}
 @media (max-width:960px){
   .scope-app{grid-template-columns:170px minmax(0,1fr)}
   .scope-sidebar{padding-inline:10px}
@@ -178,7 +152,6 @@
 .scope-app .arco-table-tr:hover .arco-table-td{background:#f8faff}
 .scope-table .arco-table-container{border:0}
 .scope-table .arco-empty{padding:8px 0}
-.scope-app .arco-tag.scope-result{height:auto}
 @media(max-width:690px){
   .scope-app .arco-card-header,.scope-app .arco-card-body{padding-inline:13px}
 }

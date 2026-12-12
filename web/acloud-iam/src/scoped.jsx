@@ -9,7 +9,7 @@ import '@arco-design/web-react/es/Popconfirm/style/css.js';
 import '@arco-design/web-react/es/Select/style/css.js';
 import '@arco-design/web-react/es/Table/style/css.js';
 import '@arco-design/web-react/es/Tag/style/css.js';
-import {Alert,Button,Card,Checkbox,ConfigProvider,Empty,Form,Input,Message,Table as ArcoTable,Tag} from '@arco-design/web-react';
+import {Alert,Button,Card,Checkbox,ConfigProvider,Form,Input,Message,Tag} from '@arco-design/web-react';
 import {EscapeSelect as Select} from '@acloud/console-shell';
 import zhCN from '@arco-design/web-react/es/locale/zh-CN';
 import React,{useEffect,useRef,useState} from 'react';
@@ -28,7 +28,6 @@ import {GroupMembersPage} from './GroupMembersPage.jsx';
 import {GroupDirectory} from './GroupDirectory.jsx';
 import {GroupMemberDrawer} from './GroupMemberDrawer.jsx';
 import {GroupPermissionPicker} from './GroupPermissionPicker.jsx';
-import {ResourceName} from './ResourceName.jsx';
 import {Entitlements} from './Entitlements.jsx';
 import {GrantScopeForm,RemoteOptions,RoleSubjectGrantDialog} from './GrantScopeForm.jsx';
 import {GrantPage} from './GrantPage.jsx';
@@ -41,8 +40,8 @@ import {CatalogueMetadataEditor,IamCatalogue,PagedPolicyDetail} from './IamCatal
 import {RolePolicyEditor,RolePolicySelect,RoleQuickAction,RolePolicyDetachAction,RoleSubjectRevokeAction} from './RolePolicyEditor.jsx';
 import {ResourceDeleteAction} from './ResourceDeleteAction.jsx';
 
-const sections=[['members','用户'],['groups','用户组'],['roles','角色'],['policies','策略'],['grants','授权绑定'],['entitlements','授权全览'],['checks','鉴权验证'],['projects','项目管理']];
-const menuGroups=[['身份',['members','groups','roles']],['访问控制',['policies','grants','entitlements','checks']],['工作区',['projects']]];
+const sections=[['members','用户'],['groups','用户组'],['roles','角色'],['policies','策略'],['grants','授权绑定'],['entitlements','授权全览'],['projects','项目管理']];
+const menuGroups=[['身份',['members','groups','roles']],['访问控制',['policies','grants','entitlements']],['工作区',['projects']]];
 const pageDescriptions={
   members:'查看当前范围内的用户，以及他们直接或通过用户组获得的角色。',
   groups:'用用户组管理共同的角色授权。',
@@ -50,7 +49,6 @@ const pageDescriptions={
   policies:'按归属查看授权规则。',
   grants:'查看谁获授了什么角色，以及授权在哪个范围生效。',
   entitlements:'按生效范围查看用户、用户组、角色和策略之间的授权关系。',
-  checks:'填写服务端已有的资源 ARN，按当前角色验证。写策略时不需要预先登记资源。'
 };
 const glyphs={
   accounts:'M3 4h18v16H3zm4 4h3m-3 4h10m-10 4h10',
@@ -61,25 +59,13 @@ const glyphs={
   policies:'M6 3h8l5 5v13H6zm8 0v6h5m-9 3h5m-5 4h5',
   grants:'M12 22s8-3 8-11V5l-8-3-8 3v6c0 8 8 11 8 11Zm-3-10 2 2 4-4',
   resources:'m3 7 9-4 9 4-9 4-9-4Zm0 0v10l9 4 9-4V7m-9 4v10',
-  checks:'m2 12 4 0 3-7 4 14 3-7h6',
   plus:'M12 5v14M5 12h14',
   arrow:'M5 12h14m-5-5 5 5-5 5',
-  check:'m5 12 4 4L19 6',
-  refuse:'M7 7l10 10M17 7 7 17',
 };
 function Glyph({name,size=18}){
   return <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.65" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d={glyphs[name]}/></svg>;
 }
 const label={system:'系统级',account:'账号级',project:'项目级'};
-const checkDecisions={
-  allow:{label:'允许',color:'green',note:'此操作对该资源通过鉴权。'},
-  implicit_deny:{label:'隐式拒绝',color:'red',note:'未得到允许判定。不区分资源不可见与不存在。'},
-  explicit_deny:{label:'明确拒绝',color:'red',note:'命中拒绝规则；拒绝优先于允许。'},
-  indeterminate:{label:'无法判定',color:'orange',note:'验证未得到确定结果，请重试。'},
-};
-function checkDecision(value){
-  return Object.hasOwn(checkDecisions,value)?checkDecisions[value]:checkDecisions.indeterminate;
-}
 const policyExample='{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"docs:Get","Resource":"*"}]}';
 function productOrigin(raw) {
   try {
@@ -87,12 +73,6 @@ function productOrigin(raw) {
     if (!['http:','https:'].includes(url.protocol)||url.username||url.password||url.pathname!=='/'||url.search||url.hash) return;
     return url.origin;
   } catch { return undefined; }
-}
-function Table({titles,rows}) {
-  const columns=titles.map((title,i)=>({title,dataIndex:'col'+i}));
-  const data=rows.map((row,key)=>({key,...Object.fromEntries(row.map((cell,i)=>['col'+i,cell??'—']))}));
-  return <div className="scope-table"><ArcoTable columns={columns} data={data} rowKey="key"
-    pagination={false} border={false} size="small" noDataElement={<Empty description="暂无记录"/>}/></div>;
 }
 const rule=(message='请填写此项')=>[{required:true,message}];
 function FieldInput({label,name,type='text',placeholder,optional=false}) {
@@ -292,9 +272,6 @@ export function ScopedConsole({session,logout}) {
   const [entryRetry,setEntryRetry]=useState(0);
   const [data,setData]=useState(null);
   const [error,setError]=useState('');
-  const [result,setResult]=useState(null);
-  const [checking,setChecking]=useState(false);
-  const checkRequest=useRef(null);
   const [refresh,setRefresh]=useState(0);
   const locKey=entryKey(loc);
   const entryReady=identity.entryKey===locKey;
@@ -394,10 +371,7 @@ export function ScopedConsole({session,logout}) {
       from_project:detailQuery.get('from_group_project')}):null;
   const projectBack=fromProject?projectDetailHref(scope,currentTab,role):null;
   function updateLocation(){
-    checkRequest.current?.abort();
-    checkRequest.current=null;
-    setChecking(false);
-    setLoc(readWorkspace());setError('');setResult(null);setQuickRole(null);setQuickGroup(null);setDeleting(null);
+    setLoc(readWorkspace());setError('');setQuickRole(null);setQuickGroup(null);setDeleting(null);
   }
   function navigate(path,{replace=false,state=null}={}){
     if(path!==location.pathname+location.search+location.hash){
@@ -420,7 +394,6 @@ export function ScopedConsole({session,logout}) {
     window.addEventListener('popstate',updateLocation);
     return()=>{
       window.removeEventListener('popstate',updateLocation);
-      checkRequest.current?.abort();
     };
   },[]);
   useEffect(()=>{
@@ -479,31 +452,6 @@ export function ScopedConsole({session,logout}) {
     }
     if(startingContext===deletionContext())Message.success(change.kind==='delete_role'?'角色已删除':
       change.kind==='delete_policy'?'策略已删除':change.kind==='delete_group'?'用户组已删除':'组员已移除');
-  }
-  async function check(f){
-    checkRequest.current?.abort();
-    const request=new AbortController();
-    checkRequest.current=request;
-    setChecking(true);setError('');setResult(null);
-    const body={action:f.action,resources:f.resources.split(/\r?\n/).map(s=>s.trim()).filter(Boolean)};
-    if(f.user)body.user=f.user;
-    if(activeRole)body.active_role=activeRole;
-    const requestContext={
-      action:body.action,
-      subject:body.user||identity.user.username||identity.user.id,
-      role:activeRole?(pickedRole?.name??activeRole.role):'全部角色',
-      narrowed:Boolean(activeRole),
-      browsingAccount:account?.name||account?.id||'未选择',
-      browsingProject:selected?.kind==='project'?(selected.name||selected.id):selected?.kind==='account'?'全部项目':'未选择',
-    };
-    try{
-      const outcome=await api('/scoped/check',{method:'POST',body:JSON.stringify(body),signal:request.signal});
-      if(!request.signal.aborted)setResult({checks:outcome.checks,context:requestContext});
-    }catch(e){
-      if(!request.signal.aborted)setError(errorText(e));
-    }finally{
-      if(!request.signal.aborted){checkRequest.current=null;setChecking(false);}
-    }
   }
   const title=sections.find(([k])=>k===currentTab)?.[1];
   function openAction(kind,id=null,view=null,tab=currentTab){
@@ -707,48 +655,6 @@ export function ScopedConsole({session,logout}) {
           </div>
         </div>
         {error&&<p className="scope-error" role="alert">{error}</p>}
-        {currentTab==='checks'&&<>
-          <Card className="scope-form scope-check-form" title="检查参数" extra={<Tag>逐资源判定</Tag>}>
-            <Form layout="vertical" initialValues={{action:'docs:Get'}} onSubmit={check}>
-              <div className="scope-fields">
-                <FieldInput name="action" label="操作"/>
-                <FieldInput name="user" label="以用户验证（可选）" placeholder={identity.user.username??identity.user.id} optional/>
-                <Form.Item className="scope-wide" label="资源 ARN，每行一个" field="resources" rules={rule()}>
-                  {/* Arco autoSize appends a persistent measurement textarea to document.body. */}
-                  <Input.TextArea name="resources" rows={3} placeholder="arn:jaco:docs:::bucket/example"/>
-                </Form.Item>
-              </div>
-              <div className="scope-form-footer"><Button type="primary" htmlType="submit" loading={checking} icon={<Glyph name="checks" size={16}/>}>运行鉴权验证</Button></div>
-            </Form>
-          </Card>
-          {result&&<section className="scope-section scope-check-results" data-testid="check-results">
-            <div className="scope-panel-title"><h2>鉴权结果</h2><span className="scope-count">{result.checks.length} 条结果</span></div>
-            <dl className="scope-check-context" aria-label="本次验证参数">
-              <div><dt>操作</dt><dd><code>{result.context.action}</code></dd></div>
-              <div><dt>验证用户</dt><dd>{result.context.subject}</dd></div>
-              <div><dt>角色</dt><dd>{result.context.role}</dd></div>
-              <div><dt>浏览账号</dt><dd>{result.context.browsingAccount}</dd></div>
-              <div><dt>浏览项目</dt><dd>{result.context.browsingProject}</dd></div>
-            </dl>
-            <p className="scope-check-boundary">
-              <span>浏览项目不限制鉴权范围；每条结果按资源的实际归属判定。</span>
-              {result.context.narrowed&&<> <span>所选角色只能缩小权限，不能覆盖拒绝。</span></>}
-            </p>
-            <Table titles={['资源','实际归属','结论']} rows={result.checks.map(c=>{
-              const verdict=checkDecision(c.decision);
-              return [
-                <code>{c.resource}</code>,c.scope?<code>{c.scope}</code>:null,
-                <Tag className={'scope-result '+c.decision} color={verdict.color}
-                  icon={<Glyph name={verdict.color==='green'?'check':'refuse'} size={14}/>}>{verdict.label}</Tag>
-              ];
-            })}/>
-            <dl className="scope-check-notes" aria-label="判定说明">
-              {[...new Set(result.checks.map(c=>checkDecision(c.decision)))].map(verdict=>
-                <div key={verdict.label}><dt>{verdict.label}：</dt><dd>{verdict.note}</dd></div>
-              )}
-            </dl>
-          </section>}
-        </>}
       </>}
       </div>
     </main>

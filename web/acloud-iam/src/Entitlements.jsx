@@ -139,7 +139,7 @@ export function Entitlements({scope,scopes=[],activeRole}) {
           columns={cols[tab]} border={false} scroll={{x:tab==='grants'?890:660}} pagination={false} loading={busy}
           noDataElement={<Empty description={input.trim()||filterScope?'没有符合条件的记录':'当前范围暂无可见记录'}/>}/>}
         <PageButtons page={busy?{...page,busy:true}:page}/>
-        <p className="scope-ownership-hint">这里只展示已配置的关联，不代表具体请求一定允许；请在「鉴权验证」查看实际判定。</p>
+        <p className="scope-ownership-hint">这里只展示已配置的授权关系。实际请求是否允许，由 IAM Policy 按请求和策略条件判定。</p>
         </>}
       </Tabs.TabPane>)}
     </Tabs>

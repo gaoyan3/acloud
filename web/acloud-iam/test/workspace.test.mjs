@@ -150,3 +150,19 @@ test('old user role management links open the canonical user detail with the sam
     assert.ok(readWorkspace(new URL(workspaceEntryHref(old),old)).error);
   }
 });
+
+test('retired simulator bookmarks go to Users without changing authorization context',()=>{
+  const query='?account=default&project=first&role=system%2Fbuiltin-project-reader';
+  for(const mount of ['', '/iam']){
+    for(const suffix of ['/checks','/checks/']){
+      const src=new URL(mount+suffix+query,'https://iam.acloud.example.test');
+      assert.equal(workspaceEntryHref(src),mount+'/users'+query);
+      assert.equal(readWorkspace(src).tab,'members');
+      assert.equal(workspaceHref('a/default','checks',null,src),mount+'/users?account=default&project=&role=');
+    }
+  }
+  const hash=new URL('https://iam.acloud.example.test/iam/#scoped?tab=checks&scope=a%2Fdefault%2Ffirst');
+  assert.equal(readWorkspace(new URL(workspaceEntryHref(hash),hash)).scope,'a/default/first');
+  const invalid=new URL('https://iam.acloud.example.test/iam/checks?account=a&account=b');
+  assert.ok(readWorkspace(new URL(workspaceEntryHref(invalid),invalid)).error);
+});
