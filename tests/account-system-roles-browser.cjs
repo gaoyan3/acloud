@@ -115,6 +115,32 @@ const password=process.env.ACLOUD_CONSOLE_BROWSER_PASSWORD;
     await write(page.getByRole('dialog',{name:'撤销系统角色'}),'撤销',{...grantSecond,kind:'revoke'});
     await ownerRoleRow.waitFor({state:'hidden'});
     assert.deepEqual(await list(second),[]);
-    console.log('Two custom system roles, independent grant/replace/revoke, and a Policy read-only member view verified.');
+    // Submit the actual Account console form. Naming a person as owner
+    // records the association but must not give even the list capability.
+    await page.goto(origin+'/account/');
+    await page.getByRole('row').filter({hasText:'default'}).first().waitFor();
+    await page.getByRole('button',{name:'新建账号',exact:true}).click();
+    await page.getByText('负责人不会自动获得权限。创建后可在 IAM 授予所需角色。',{exact:true}).waitFor();
+    const form=page.locator('form').filter({has:page.locator('[name=id]')});
+    const code='explicit-owner-browser';
+    const scope='a/'+code;
+    await form.locator('[name=id]').fill(code);
+    const selector=page.getByRole('combobox',{name:'账号负责人'});
+    await selector.click();
+    await selector.locator('input').fill('system-role-fixture-alice');
+    await page.getByRole('option',{name:/system-role-fixture-alice/}).click();
+    const created=pending();
+    await form.getByRole('button',{name:'保存',exact:true}).click();
+    const createdResponse=await created;
+    assert.equal(createdResponse.status(),201,await createdResponse.text());
+    assert.equal(createdResponse.request().postDataJSON().change.owner_user,alice);
+    await page.getByRole('row').filter({hasText:code}).getByText(/system-role-fixture-alice/).waitFor();
+    const owner=await browser.newPage();
+    await login(owner,'system-role-fixture-alice');
+    assert.equal((await post('/scoped/workspace-members-page',{scope,limit:30},owner)).status(),403);
+    const roles=await post('/account/user-relations-page',{user:alice,tab:'roles',page:{limit:30}});
+    assert.equal(roles.status(),200,await roles.text());
+    assert.ok((await roles.json()).items.every(row=>row.scope!==scope));
+    console.log('Custom system role lifecycle and explicit-only authority after Account console creation verified.');
   }finally{await browser.close();}
 })().catch(error=>{console.error(error);process.exitCode=1;});

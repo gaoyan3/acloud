@@ -144,6 +144,8 @@ const one='a/engineering',two='a/delivery';
     await writeAs(admin,{kind:'remove_member',user:'portal-owner',scope:one},409);
     await writeAs(admin,{kind:'member',user:'portal-owner',scope:one,admin:false},409);
     await login(owner,'portal-owner',pw);
+    assert.equal((await api(owner,'/scoped/catalog/'+one)).status,403);
+    await writeAs(admin,{kind:'grant',scope:one,role:'system/builtin-account-admin',subject_kind:'user',subject:'portal-owner'});
     await owner.goto(host('iam')+'/?'+new URLSearchParams({scope:one}));
     const ownerCatalog=(await api(owner,'/scoped/catalog/'+one)).data;
     assert.equal(ownerCatalog.members.find(u=>u.username==='portal-owner').is_account_owner,true);

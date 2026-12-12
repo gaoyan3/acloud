@@ -30,6 +30,7 @@ const editRole='system/builtin-account-admin',readRole='system/builtin-account-r
     assert.equal(person.status(),201,await person.text());
     const user=(await person.json()).id;
     await change(platform,{kind:'account',code:'group-edit-lab',name:'Group edit lab',owner_user:user});
+    await change(platform,{kind:'grant',scope:account,role:editRole,subject_kind:'user',subject:user});
     await change(platform,{kind:'grant',scope:account,role:readRole,subject_kind:'user',subject:user});
     const create=async(scope,code)=>(await change(platform,{kind:'group',scope,code,name:'Group edit sample',description:code})).id;
     const accountGroup=await create(account,'account-sample');

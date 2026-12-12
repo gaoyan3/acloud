@@ -1174,9 +1174,10 @@ fn write(
             save_workspace_number(db,&key,&number)?;
             save_description(db,&key,&description)?;
             insert_default_project(db,&key)?;
-            db.exec(&format!("INSERT INTO scoped_member VALUES ({},{},TRUE)",bin(owner),bin(&key)))?;
+            // Ownership is directory data, not a grant. An authorized
+            // operator assigns any effective privileges through IAM separately.
+            db.exec(&format!("INSERT INTO scoped_member VALUES ({},{},FALSE)",bin(owner),bin(&key)))?;
             db.exec(&format!("INSERT INTO scoped_account_owner VALUES ({},{})",bin(&key),bin(owner)))?;
-            add_grant(db,"user",owner,default_roles::ACCOUNT_ADMIN,&key)?;
             ("account",key)
         }
         Change::Project{account,id,name,description}=>{

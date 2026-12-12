@@ -856,7 +856,21 @@ def workflows(ports, unavailable, nodes, password, *, role_policy_details=True):
     change({"kind":"account","code":"policy-owner-fixture","name":"Policy owner fixture",
             "owner_user":"capability-subject"})
     scoped_owner = login("capability-subject",password)
+    fixture.need(not nodes["iam"].root("SELECT role_id FROM `acloud-iam`.scoped_grant "
+                 "WHERE scope_id='a/policy-owner-fixture';"),
+                 "creating an account must not implicitly bind an owner role")
+    member_page(scoped_owner,owner_scope,{403})
+    owner_policy = change({"kind":"policy","scope":owner_scope,"name":"Owner fixture read policy",
+        "document_json":json.dumps({"Version":"2012-10-17","Statement":[{
+            "Effect":"Allow","Action":["iam:GetAccount","iam:ListUsers"],"Resource":"*"}]})})[0]["id"]
+    owner_role = change({"kind":"role","scope":owner_scope,"name":"Owner fixture limited role","policies":[owner_policy]})[0]["id"]
+    owner_grant = {"kind":"grant","scope":owner_scope,"role":owner_role,
+                   "subject_kind":"user","subject":"capability-subject"}
+    change(owner_grant)
     member_page(scoped_owner,owner_scope,{200})
+    change(dict(owner_grant,kind="revoke"))
+    member_page(scoped_owner,owner_scope,{403})
+    change(owner_grant)
     suspend_owner = {"kind":"set_account_access","account":owner_scope,
                      "user":"capability-subject","disabled":True}
     change(suspend_owner)

@@ -42,6 +42,8 @@ const builtin=type=>'system/builtin-'+type;
     await write(root,{kind:'account',code:'ops',owner_user:'account-owner'});
     await write(root,{kind:'account',code:'foreign',owner_user:'gaoyan'});
     const owner=await login('account-owner');
+    await write(owner,{kind:'project',account:scope,code:'before-grant'},403);
+    await write(root,{kind:'grant',scope,role:builtin('account-admin'),subject_kind:'user',subject:'account-owner'});
     await write(owner,{kind:'project',account:scope,code:'dev'},201,builtin('account-admin'));
     for(const [user,s,admin] of [['account-reader',scope,false],['project-owner',project,true],['project-reader',project,false]]){
       await write(root,{kind:'member',scope:s,user,admin});

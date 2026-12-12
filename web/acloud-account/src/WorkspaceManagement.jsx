@@ -68,7 +68,9 @@ export function WorkspaceManagement({createOrEdit,detailHref}){
           <Form.Item label="账号英文名" field="id" rules={form.existing?[]:[{required:true,message:'请填写账号英文名'}]}>
             <Input name="id" disabled={!!form.existing} placeholder="例如 platform，平台内唯一"/>
           </Form.Item>
-          {!form.existing&&<Form.Item label="账号负责人" field="owner_user" rules={[{required:true,message:'请选择账号负责人'}]}>
+          {!form.existing&&<Form.Item label="账号负责人" field="owner_user"
+            extra="负责人不会自动获得权限。创建后可在 IAM 授予所需角色。"
+            rules={[{required:true,message:'请选择账号负责人'}]}>
             <OwnerSelect/>
           </Form.Item>}
           <Form.Item label="显示名称（可选）" field="name"><Input name="name" maxLength={128}/></Form.Item>
