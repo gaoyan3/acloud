@@ -108,6 +108,37 @@ const sameName="Same-name audit policy";
     await region.getByRole("button",{name:"刷新策略变更记录",exact:true}).click();
     assert.equal((await resizedRefresh).status(),200);
     assert.deepEqual(requests.at(-1),{scope:project,role,active_role:null,limit:15,cursor:null});
+
+    const filter=region.getByLabel("筛选策略变更类型",{exact:true});
+    const pickOperation=async label=>{
+      const changed=responseFor();
+      await filter.click();
+      await page.getByRole("option",{name:label,exact:true}).click();
+      const response=await changed;
+      assert.equal(response.status(),200,await response.text());
+      return response.json();
+    };
+    const creates=await pickOperation("创建角色");
+    assert.deepEqual(requests.at(-1),{scope:project,role,active_role:null,limit:15,cursor:null,operation:"role"});
+    assert.deepEqual(creates.items.map(x=>x.revision),[createdRevision],"server finds the older creation before slicing");
+    assert.equal(creates.next_cursor,null);
+    const edits=await pickOperation("更新关联策略");
+    assert.equal(requests.at(-1).operation,"role_policies");
+    assert.deepEqual(edits.items.map(x=>x.operation),Array(15).fill("role_policies"));
+    assert.ok(edits.next_cursor);
+    const continued=responseFor();
+    await region.getByRole("button",{name:"下一页",exact:true}).click();
+    const secondEditPage=await continued;
+    assert.equal(secondEditPage.status(),200);
+    const nextEdits=(await secondEditPage.json()).items;
+    assert.deepEqual(nextEdits.map(x=>x.operation),Array(15).fill("role_policies"));
+    assert.ok(nextEdits[0].revision<edits.items.at(-1).revision);
+    const mismatch=await post("/scoped/role-policy-audit-page",{scope:project,role,limit:15,
+      cursor:edits.next_cursor,operation:"role"});
+    assert.equal(mismatch.status(),400);
+    const clear=await pickOperation("全部变更");
+    assert.deepEqual(requests.at(-1),{scope:project,role,active_role:null,limit:15,cursor:null});
+    assert.equal(clear.items[0].revision,smallItems[0].revision);
     const requestCount=requests.length;
     await page.goBack();
     await page.getByRole("tab",{name:"关联策略",exact:true,selected:true}).waitFor();
@@ -124,16 +155,27 @@ const sameName="Same-name audit policy";
     assert.deepEqual(requests.at(-1).active_role,{account,role:reader});
     await region.getByText("当前角色没有查看此角色策略变更记录的权限。",{exact:true}).waitFor();
     assert.equal(await region.getByText(arnB,{exact:true}).count(),0);
+    const deniedFilter=await post("/scoped/role-policy-audit-page",{scope:project,role,limit:15,
+      active_role:{account,role:reader},operation:"role"});
+    assert.equal(deniedFilter.status(),403);
     const noChanges=responseFor();
     await page.goto(roleUrl(emptyRole,"",true));
     assert.equal((await noChanges).status(),200);
     await region.getByText("暂无策略变更记录。",{exact:true}).waitFor();
+    await pickOperation("创建角色");
+    await region.getByText("没有匹配的策略变更记录。",{exact:true}).waitFor();
+    await pickOperation("全部变更");
+    await page.route("**"+endpoint,route=>route.fulfill({json:{available:true,items:[],next_cursor:null}}));
+    await region.getByRole("button",{name:"刷新策略变更记录",exact:true}).click();
+    await region.getByText("暂无策略变更记录。",{exact:true}).waitFor();
+    assert.equal(await filter.count(),0,"a server without filter support keeps unfiltered history");
+    await page.unroute("**"+endpoint);
     await page.route("**"+endpoint,route=>route.fulfill({json:{available:false,items:[],next_cursor:null}}));
     await region.getByRole("button",{name:"刷新策略变更记录",exact:true}).click();
     await region.getByText("当前 IAM 数据库未启用策略变更明细。",{exact:true}).waitFor();
     assert.equal(await region.getByText("暂无策略变更记录。",{exact:true}).count(),0);
     assert.deepEqual(writes,[],"reading history never writes");
-    console.log("Role policy history: exact owner, lazy read, 15/30-row server pagination, size/refresh reset, navigation, duplicate names, natural 403, distinct legacy/empty states, no writes.");
+    console.log("Role policy history: server operation filters, exact owner, filter-bound pages, capability fallback, natural 403, distinct legacy/empty states, no writes.");
   }finally{
     await browser.close();
   }

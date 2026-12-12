@@ -45,6 +45,20 @@ pub(super) struct Query {
     active_role: Option<ActiveRole>,
     limit: usize,
     cursor: Option<String>,
+    operation: Option<Operation>,
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Operation { Role, RolePolicies }
+
+impl Operation {
+    fn sql(self) -> &'static str {
+        match self {
+            Self::Role => " AND a.operation='role'",
+            Self::RolePolicies => " AND a.operation='role_policies'",
+        }
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -95,8 +109,11 @@ pub(super) fn read(s: &App, actor: &str, q: Query) -> R<Value> {
     }
     if decisions.as_slice() != [Decision::Allow, Decision::Allow] { return Err(forbidden()); }
 
-    let key = crate::scoped_policy::fingerprint(json!(["role-policy-audit",actor,q.scope,q.role,arn,
-        active.map(|r|[&r.account,&r.role])]).to_string().as_bytes());
+    let mut context = vec![json!("role-policy-audit"),json!(actor),json!(q.scope),json!(q.role),json!(arn),
+        json!(active.map(|r|[&r.account,&r.role]))];
+    // Preserve existing unfiltered continuations while separating filtered ones.
+    if let Some(operation) = q.operation { context.push(json!(operation)); }
+    let key = crate::scoped_policy::fingerprint(json!(context).to_string().as_bytes());
     let before = q.cursor.as_deref().map(|value|grant_audit::decode_cursor(value,&key)).transpose()?;
     let db = Db::open(&s.db)?;
     let (stored_revision, mut rows) = db.read_only(|| {
@@ -104,10 +121,11 @@ pub(super) fn read(s: &App, actor: &str, q: Query) -> R<Value> {
         let mut rows = Vec::new();
         if current == g.revision && s.role_policy_audit {
             let upper = before.map(|value|format!(" AND d.revision<{value}")).unwrap_or_default();
+            let operation = q.operation.map(Operation::sql).unwrap_or_default();
             each(&db, &format!(
                 "SELECT d.revision,a.actor,a.operation,CAST(UNIX_TIMESTAMP(a.created_at)*1000 AS UNSIGNED),d.attached,d.detached
                  FROM scoped_role_policy_audit d JOIN scoped_audit a ON a.revision=d.revision
-                 WHERE d.scope_id={} AND d.role_id={} AND d.role_arn={}{upper}
+                 WHERE d.scope_id={} AND d.role_id={} AND d.role_arn={}{upper}{operation}
                  ORDER BY d.revision DESC LIMIT {}",bin(&q.scope),bin(&q.role),bin(&arn),q.limit+1),
                  |row| {
                      let row: [String;6] = row.try_into().map_err(|_|"role policy audit row shape")?;
@@ -133,6 +151,6 @@ pub(super) fn read(s: &App, actor: &str, q: Query) -> R<Value> {
     }
     if s.live.load().revision != g.revision { return Err(conflict()); }
     let next_cursor = if more { last.map(|rev|URL_SAFE_NO_PAD.encode(json!([key,rev]).to_string())) } else { None };
-    Ok(json!({"revision":g.revision,"available":s.role_policy_audit,"role":q.role,"role_arn":arn,
+    Ok(json!({"revision":g.revision,"available":s.role_policy_audit,"operation_filter_supported":true,"role":q.role,"role_arn":arn,
         "scope":q.scope,"items":items,"next_cursor":next_cursor}))
 }
