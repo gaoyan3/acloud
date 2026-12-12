@@ -212,17 +212,17 @@ function Editor({workspace,role,onChange,refresh,showOwner}){
   return <>
     <header className="iam-role-policy-summary">
       <h2>{role.name}</h2>
-      <p>{role.managed?'该角色的策略由系统维护，不可修改。':'查看、关联或解除此角色的策略。'}</p>
+      <p>查看、关联或解除此角色的策略。</p>
     </header>
     {verifying&&<Alert type="warning" content="提交结果未知，读取最新关联后才能继续修改。"/>}
     <section className="iam-list-panel" aria-label="已关联策略">
       <IamListSearch name="搜索已关联策略" placeholder="搜索已关联策略名称或 ID" value={page.text}
         onChange={page.setText} onSearch={page.applySearch}
-        actions={!role.managed&&<Button type="primary" icon={<IconPlus/>} disabled={locked}
+        actions={<Button type="primary" icon={<IconPlus/>} disabled={locked}
           onClick={()=>{setSelected([]);setError('');setChoosing(true);}}>关联策略</Button>}/>
       {page.failure?<Alert type="error" content={<>{page.failure} <Button size="mini" onClick={page.retry}>重新读取关联</Button></>}/>:
         <LinkedPolicyTable items={page.items} loading={!page.result} showOwner={showOwner}
-          actions={role.managed?undefined:p=>!p.managed&&
+          actions={p=>
             <Button type="text" status="danger" size="mini" disabled={locked||!page.result?.revision}
               aria-label={'解除关联 '+p.name} onClick={()=>prepare([],[p.id],page.result?.revision)}>解除关联</Button>}/>}
       <IamListPager label="已关联策略分页" number={page.number} count={page.items.length} hasPage={Boolean(page.result)}

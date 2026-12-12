@@ -74,7 +74,7 @@ function LinkedPolicies({workspace,role,refresh,policyHref,onPolicyClick,initial
       {page.failure?<div className="iam-list-error"><ErrorState page={page}/></div>:
         <LinkedPolicyTable items={page.items} loading={!page.result} showOwner={showOwner}
           policyHref={policyHref} onPolicyClick={event=>onPolicyClick(event,page.snapshot)}
-          actions={onPolicyDetach?p=>!p.managed&&<IamTableTextAction
+          actions={onPolicyDetach?p=><IamTableTextAction
             aria-label={'解除关联 '+p.name} style={{'--iam-action-color':'rgb(var(--danger-6))'}}
             onClick={()=>onPolicyDetach(role,p,page.result.revision)}>解除关联</IamTableTextAction>:undefined}/>}
       <IamListPager label="关联策略分页" number={page.number} count={page.items.length} hasPage={Boolean(page.result)}
@@ -164,7 +164,7 @@ function DetailScope({item,kind,showOwner}){
 export function PagedPolicyDetail({workspace,kind,id,view,showOwner,refresh,showName=false,policyHref,onPolicyClick,initialPage,onRoleAction,onPolicyDetach,onSubjectGrant,onSubjectRevoke,onMetadata,onDelete,historyOpen,onHistoryOpen}){
   const [localTab,setTab]=useState(kind==='role'?'policies':'document');
   const {item,revision,error}=useItem(workspace,kind,id,view,refresh);
-  const roleActions=kind==='role'&&item&&!item.metadata_protected&&(onMetadata||onRoleAction)?<>
+  const roleActions=kind==='role'&&item&&(onMetadata||onRoleAction)?<>
     {onMetadata&&<Button type="outline" onClick={()=>onMetadata(item)}>编辑</Button>}
     {onRoleAction&&<>
       <Button type="primary" onClick={()=>onRoleAction('attach',item,revision)}>关联策略</Button>
@@ -172,7 +172,7 @@ export function PagedPolicyDetail({workspace,kind,id,view,showOwner,refresh,show
         onClick={()=>onRoleAction('delete',item,revision)}>删除</Button>
     </>}
   </>:null;
-  const policyActions=kind==='policy'&&item&&!item.metadata_protected&&(onMetadata||onDelete)?<>
+  const policyActions=kind==='policy'&&item&&(onMetadata||onDelete)?<>
     {onMetadata&&<Button type="outline" onClick={()=>onMetadata(item)}>编辑</Button>}
     {onDelete&&<Button type="text" status="danger" aria-label={'删除策略 '+item.name}
       onClick={()=>onDelete(item,revision)}>删除</Button>}
@@ -187,7 +187,7 @@ export function PagedPolicyDetail({workspace,kind,id,view,showOwner,refresh,show
         kind={kind} item={item} showOwner={showOwner} refresh={refresh}
         policyHref={policyHref} onPolicyClick={onPolicyClick} initialPage={initialPage} actions={roleActions||policyActions}
         onSubjectRevoke={onSubjectRevoke}
-        onPolicyDetach={kind==='role'&&!item.metadata_protected&&!item.managed?onPolicyDetach:null}
+        onPolicyDetach={kind==='role'?onPolicyDetach:null}
         relationActions={kind==='role'&&onSubjectGrant?relation=><Button type="primary"
           onClick={()=>onSubjectGrant(relation==='groups'?'group':'user',item)}>
           {relation==='groups'?'授权用户组':'授权用户'}
@@ -215,9 +215,9 @@ export function IamCatalogue({workspace,kind,showOwner,onEdit,onMetadata,roleHre
   const actions=kind==='role'?onRoleAction||onMetadata||onEdit:onMetadata||onDelete;
   const columns=!actions?common:kind==='role'?[...common,
     {title:'操作',dataIndex:'actions',width:projectOnly?188:242,align:'left',render:(_,e)=><div className="iam-list-row-actions">
-      {onMetadata&&!e.metadata_protected&&<IamTableTextAction aria-label={'编辑角色 '+e.name} onClick={()=>onMetadata(e)}>编辑</IamTableTextAction>}
+      {onMetadata&&<IamTableTextAction aria-label={'编辑角色 '+e.name} onClick={()=>onMetadata(e)}>编辑</IamTableTextAction>}
       {onEdit&&<IamTableTextAction aria-label={'管理策略 '+e.name} onClick={()=>onEdit(e)}>管理策略</IamTableTextAction>}
-      {onRoleAction&&!e.metadata_protected&&<>
+      {onRoleAction&&<>
         <IamTableTextAction aria-label={'新增授权 '+e.name}
           onClick={()=>onRoleAction('attach',e,page.result?.revision)}>新增授权</IamTableTextAction>
         <IamTableTextAction style={{'--iam-action-color':'rgb(var(--danger-6,245,63,63))'}} aria-label={'删除角色 '+e.name}
@@ -225,8 +225,8 @@ export function IamCatalogue({workspace,kind,showOwner,onEdit,onMetadata,roleHre
       </>}
     </div>},
   ]:[...common,{title:'操作',dataIndex:'actions',width:132,align:'left',render:(_,e)=><div className="iam-list-row-actions">
-    {!e.metadata_protected&&onMetadata&&<IamTableTextAction aria-label={'编辑策略 '+e.name} onClick={()=>onMetadata(e)}>编辑</IamTableTextAction>}
-    {!e.metadata_protected&&onDelete&&<IamTableTextAction style={{'--iam-action-color':'rgb(var(--danger-6,245,63,63))'}}
+    {onMetadata&&<IamTableTextAction aria-label={'编辑策略 '+e.name} onClick={()=>onMetadata(e)}>编辑</IamTableTextAction>}
+    {onDelete&&<IamTableTextAction style={{'--iam-action-color':'rgb(var(--danger-6,245,63,63))'}}
       aria-label={'删除策略 '+e.name} onClick={()=>onDelete(e,page.result?.revision)}>删除</IamTableTextAction>}
   </div>}];
   return <section className="iam-list-panel" aria-label={label+'列表'}>
@@ -263,7 +263,6 @@ export function CatalogueMetadataEditor({workspace,kind,id,view,save,close}){
   }
   return <Card className="scope-form" data-testid={'edit-'+kind+'-metadata'}>
     {error?<Alert type="error" content={error}/>:!item?<p role="status">正在加载详情…</p>:
-    item.metadata_protected?<Alert type="warning" content="内置对象由系统维护，不可修改。"/>:
     <Form key={revision} layout="vertical" initialValues={{name:item.name,description:item.description,document_json:item.document}}
       onSubmit={write}>
       <p className="scope-ownership-hint">{policy?'策略正文更新后会影响已关联此策略的角色。':'修改名称和说明不会改变角色绑定或关联策略。'}</p>
@@ -281,6 +280,6 @@ export function CatalogueMetadataEditor({workspace,kind,id,view,save,close}){
         <Button onClick={()=>close()}>取消</Button>
       </div>
     </Form>}
-    {(error||item?.metadata_protected)&&<Button onClick={()=>close()}>返回</Button>}
+    {error&&<Button onClick={()=>close()}>返回</Button>}
   </Card>;
 }

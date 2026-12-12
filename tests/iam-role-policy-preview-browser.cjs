@@ -176,7 +176,7 @@ const mockRole={id:'preview-fixture-role',owner:account.id,owner_kind:'account',
       await policySummary.getByText('系统级',{exact:true}).waitFor();
       await policySummary.getByText('账号级',{exact:true}).waitFor();
       await policyRules.getByText('授权范围内的所有资源',{exact:true}).waitFor();
-      assert.equal(await policyActions.count(),0,'built-in policy remains uneditable');
+      await policyActions.getByRole('button',{name:'编辑',exact:true}).waitFor();
       if(layoutOut)await page.screenshot({path:path.join(layoutOut,'iam-policy-built-in.png'),animations:'disabled'});
       assert.equal(writes.length,readOnlyStart,'reading any policy tab never writes');
       await page.goto(url);
@@ -545,6 +545,23 @@ const mockRole={id:'preview-fixture-role',owner:account.id,owner_kind:'account',
       assert.equal(new URL(page.url()).searchParams.get('account'),'default');
       assert.equal(deleteAttempts,1);
       console.log('Lost role delete reply: one real mutation; Escape checks same-account role list without a success claim.');
+      await page.unroute('**/api/scoped/changes');
+      const seededName='IAM 只读';
+      const seededRole='system/iam-reader';
+      await page.getByLabel('编辑角色 '+seededName,{exact:true}).click();
+      const seeded=page.getByTestId('edit-role-metadata');
+      const seededDescription=seeded.locator('textarea[name="description"]');
+      await seededDescription.fill('浏览器验证：由策略授权，不按内置名称锁定');
+      const seededWrite=page.waitForResponse(r=>new URL(r.url()).pathname==='/api/scoped/changes'
+        &&r.request().postDataJSON()?.change?.role===seededRole);
+      await seeded.getByRole('button',{name:'保存',exact:true}).click();
+      assert.equal((await seededWrite).status(),201);
+      await seeded.waitFor({state:'hidden'});
+      const persistedSeed=await post('/scoped/catalog-item',{workspace:{scope:account.id},kind:'role',id:seededRole});
+      assert.equal(persistedSeed.status(),200,await persistedSeed.text());
+      assert.equal((await persistedSeed.json()).item.description,'浏览器验证：由策略授权，不按内置名称锁定');
+      console.log('Seeded global IAM reader can be edited through the real catalog by a Policy-authorized system operator.');
+
     }
     console.log('Role policy preview names exact policies by ARN/ID before one confirmed write.');
   }finally{

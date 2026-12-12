@@ -864,8 +864,37 @@ def workflows(ports, unavailable, nodes, password, *, role_policy_details=True):
     change({"kind":"remove_account_access","account":owner_scope,"user":"capability-subject"},{409})
     change(dict(suspend_owner,disabled=False))
     member_page(scoped_owner,owner_scope,{200})
+    # Seeded names do not confer either authority or immutability.
+    seeded_role = "system/iam-reader"
+    seeded_policy = "system/iam-reader"
+    seed_doc = json.dumps({"Version":"2012-10-17","Statement":[{
+        "Effect":"Allow","Action":["iam:GetAccount","iam:GetProject","iam:GetUser","iam:GetGroup",
+                                  "iam:GetRole","iam:GetPolicy","iam:ListUsers"],"Resource":"*"}]})
+    edit_seed_role = {"kind":"edit_role","role":seeded_role,"name":"Fixture IAM reader","description":"Policy authorized"}
+    edit_seed_policy = {"kind":"edit_policy","policy":seeded_policy,"name":"Fixture IAM reader",
+                        "description":"Policy authorized","document_json":seed_doc}
+    change(edit_seed_role,{403},active_role=selected)
+    change(edit_seed_policy,{403},active_role=selected)
+    change(edit_seed_role)
+    change(edit_seed_policy)
+    change({"kind":"delete_policy","policy":seeded_policy},{409})
+    change({"kind":"delete_role","role":seeded_role},{409})
+    change({"kind":"role_policy_delta","role":seeded_role,"attach":[],"detach":[seeded_policy]})
+    change({"kind":"delete_role","role":seeded_role})
+    change({"kind":"delete_policy","policy":seeded_policy})
+    template = "system/builtin-project-admin"
+    change({"kind":"edit_role","role":template,"name":"Project administrator","description":"Provisioning role"})
+    change({"kind":"role_policy_delta","role":template,"attach":[],"detach":[template]},{409})
+    extra = change({"kind":"policy","scope":"system","name":"Additional template policy",
+        "document_json":json.dumps({"Version":"2012-10-17","Statement":[{
+            "Effect":"Allow","Action":"iam:ListUsers","Resource":"*"}]})})[0]["id"]
+    # Allow an owner-scope Policy administrator to replace attachment data;
+    # never let the bootstrap role become empty during a replace.
+    change({"kind":"role_policy_delta","role":template,"attach":[extra],"detach":[template]})
+    change({"kind":"role_policy_delta","role":template,"attach":[template],"detach":[extra]})
+    change({"kind":"delete_role","role":template},{409})
     return {"five_processes_started": True, "account_login": "passed", "scoped_reader": "passed",
-            "unrelated_invalid_policy_edit_rolled_back": True, "same_session_document_deny_allow": True, "exact_action_capabilities": True,
+            "unrelated_invalid_policy_edit_rolled_back": True, "same_session_document_deny_allow": True, "exact_action_capabilities": True, "seeded_role_policy_lifecycle": True,
             "role_policy_link_audit": "commit and revision verified; preview, denial and stale write leave grant history unchanged",
             "role_policy_audit_details": ("exact create/detach/attach; no-op omitted; audit failure rolls back"
                                           if role_policy_details else "legacy schema keeps generic audit"),

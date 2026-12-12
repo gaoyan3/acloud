@@ -27,9 +27,10 @@ pub(super) fn required_grant_level(role:&str)->Option<&'static str>{
 pub(super) fn managed(role:&str)->bool {
     required_grant_level(role).is_some()
 }
-pub(super) fn metadata_protected(id:&str)->bool{
-    managed(id)||matches!(id,"system/platform-admin"|"system/dns-reader"|"system/dns-record-operator"|"system/dns-admin"|"system/kubernetes-reader"|"system/kubernetes-node-operator"|"system/kubernetes-directory-admin"|"system/iam-reader")
-}
+/// These roles are referenced by the account and identity provisioning
+/// workflows. This is a referential invariant, not an actor permission.
+pub(super) const PROVISIONING_ROLES: &[&str] = &[PERSONAL, ACCOUNT_ADMIN, PROJECT_ADMIN];
+
 pub(super) fn registry(registry:&mut Value)->Result<(),String>{
     let actions=registry["actions"].as_object_mut().ok_or("missing action registry")?;
     for kind in [IamKind::Account,IamKind::Project,IamKind::User,IamKind::Group,IamKind::Role,IamKind::Policy]{
@@ -225,7 +226,6 @@ pub(super) fn authorize_change(g:&Graph,actor:&str,change:&Change,active:Option<
             let (target,_)=g.policies.get(id).ok_or_else(forbidden)?;
             let arn=g.entry_arn(IamKind::Policy,target).ok_or_else(forbidden)?;
             check(&target.owner,"iam:UpdatePolicy",Some(arn))?;
-            if metadata_protected(id){return Err(bad("内置策略不可修改"));}
             if !g.iam_entry_refs_read_checked(actor,&target.owner,active,IamKind::Policy,target)?{return Err(forbidden());}
             Ok(())
         }
@@ -233,7 +233,6 @@ pub(super) fn authorize_change(g:&Graph,actor:&str,change:&Change,active:Option<
             let (target,_)=g.policies.get(id).ok_or_else(forbidden)?;
             let arn=g.entry_arn(IamKind::Policy,target).ok_or_else(forbidden)?;
             check(&target.owner,"iam:DeletePolicy",Some(arn))?;
-            if metadata_protected(id){return Err(bad("系统维护的策略不可删除"));}
             if !g.iam_entry_refs_read_checked(actor,&target.owner,active,IamKind::Policy,target)?{return Err(forbidden());}
             Ok(())
         }
@@ -241,7 +240,6 @@ pub(super) fn authorize_change(g:&Graph,actor:&str,change:&Change,active:Option<
             let target=g.roles.get(id).ok_or_else(forbidden)?;
             let arn=g.entry_arn(IamKind::Role,target).ok_or_else(forbidden)?;
             check(&target.owner,"iam:UpdateRole",Some(arn))?;
-            if metadata_protected(id){return Err(bad("内置角色不可修改"));}
             if !g.iam_entry_refs_read_checked(actor,&target.owner,active,IamKind::Role,target)?{return Err(forbidden());}
             Ok(())
         }
@@ -249,21 +247,18 @@ pub(super) fn authorize_change(g:&Graph,actor:&str,change:&Change,active:Option<
             let target=g.roles.get(id).ok_or_else(forbidden)?;
             let arn=g.entry_arn(IamKind::Role,target).ok_or_else(forbidden)?;
             check(&target.owner,"iam:DeleteRole",Some(arn))?;
-            if metadata_protected(id){return Err(bad("系统维护的角色不可删除"));}
             if !g.iam_entry_refs_read_checked(actor,&target.owner,active,IamKind::Role,target)?{return Err(forbidden());}
             Ok(())
         }
         Change::RolePolicies{role:id,policies}=>{
             let target=role(id)?;
             check(&target.owner,"iam:AttachRolePolicy",g.entry_arn(IamKind::Role,target))?;
-            if managed(id){return Err(bad("内置角色的策略不可修改"));}
             let empty=BTreeSet::new();
             authorize_policy_links(g,actor,&target.owner,g.role_policies.get(id).unwrap_or(&empty),policies,active)
         }
         Change::RolePolicyDelta{role:id,attach,detach}=>{
             let target=role(id)?;
             check(&target.owner,"iam:AttachRolePolicy",g.entry_arn(IamKind::Role,target))?;
-            if managed(id){return Err(bad("内置角色的策略不可修改"));}
             if !g.iam_entry_refs_read_checked(actor,&target.owner,active,IamKind::Role,target)?{return Err(forbidden());}
             if attach.is_empty()&&detach.is_empty(){return Err(bad("没有选择关联变更"));}
             let unique:BTreeSet<_>=attach.iter().chain(detach).collect();
@@ -271,7 +266,7 @@ pub(super) fn authorize_change(g:&Graph,actor:&str,change:&Change,active:Option<
             let mut operations=Vec::with_capacity(unique.len());
             for (ids,action) in [(attach,"iam:AttachPolicy"),(detach,"iam:DetachPolicy")]{
                 for id in ids{
-                    let (policy,_)=g.policies.get(id).filter(|(p,_)|!managed(id)&&g.can_reference(p,&target.owner))
+                    let (policy,_)=g.policies.get(id).filter(|(p,_)|(action=="iam:DetachPolicy"||id==&target.id||!managed(id))&&g.can_reference(p,&target.owner))
                         .ok_or_else(forbidden)?;
                     // Updates can target only explicitly selected, visible policies;
                     // an omitted or invisible attachment never implies removal.
