@@ -99,10 +99,9 @@ function CatalogueRelations({workspace,kind,item,relation,refresh,enabled,action
   </section>;
 }
 
-function CatalogueDetailTabs({workspace,kind,item,showOwner,refresh,policyHref,onPolicyClick,initialPage,actions,historyOpen,onHistoryOpen}){
+function CatalogueDetailTabs({workspace,kind,item,showOwner,refresh,policyHref,onPolicyClick,initialPage,actions,relationActions,localTab,setTab,historyOpen,onHistoryOpen}){
   const role=kind==='role';
   const main=role?'policies':'document';
-  const [localTab,setTab]=useState(main);
   const historyTab="policy_history";
   const tab=role&&historyOpen?historyTab:localTab;
   function changeTab(next){
@@ -119,7 +118,7 @@ function CatalogueDetailTabs({workspace,kind,item,showOwner,refresh,policyHref,o
     {(role?['users','groups']:['roles']).map(relation=>
       <Tabs.TabPane key={relation} title={'关联'+relationLabels[relation]}>
         <CatalogueRelations workspace={workspace} kind={kind} item={item} relation={relation}
-          refresh={refresh} enabled={tab===relation} actions={tab===relation?actions:null}/>
+          refresh={refresh} enabled={tab===relation} actions={tab===relation?relationActions?.(relation):null}/>
       </Tabs.TabPane>)}
     {role&&onHistoryOpen&&<Tabs.TabPane key={historyTab} title="策略变更记录">
       {tab===historyTab&&<RolePolicyHistory scope={item.owner} role={item.id}
@@ -147,12 +146,13 @@ function DetailScope({item,kind,showOwner,includeIdentity=false}){
   </dl>;
 }
 
-export function PagedPolicyDetail({workspace,kind,id,view,showOwner,refresh,showName=false,policyHref,onPolicyClick,initialPage,onRoleAction,onMetadata,onDelete,historyOpen,onHistoryOpen}){
+export function PagedPolicyDetail({workspace,kind,id,view,showOwner,refresh,showName=false,policyHref,onPolicyClick,initialPage,onRoleAction,onSubjectGrant,onMetadata,onDelete,historyOpen,onHistoryOpen}){
+  const [localTab,setTab]=useState(kind==='role'?'policies':'document');
   const {item,revision,error}=useItem(workspace,kind,id,view,refresh);
   const roleActions=kind==='role'&&item&&!item.metadata_protected&&(onMetadata||onRoleAction)?<>
     {onMetadata&&<Button type="outline" onClick={()=>onMetadata(item)}>编辑</Button>}
     {onRoleAction&&<>
-      <Button type="primary" onClick={()=>onRoleAction('attach',item,revision)}>新增授权</Button>
+      <Button type="primary" onClick={()=>onRoleAction('attach',item,revision)}>关联策略</Button>
       <Button type="text" status="danger" aria-label={'删除角色 '+item.name}
         onClick={()=>onRoleAction('delete',item,revision)}>删除</Button>
     </>}
@@ -176,7 +176,11 @@ export function PagedPolicyDetail({workspace,kind,id,view,showOwner,refresh,show
       <CatalogueDetailTabs key={JSON.stringify([workspace,kind,item.id,item.view])} workspace={workspace}
         kind={kind} item={item} showOwner={showOwner} refresh={refresh}
         policyHref={policyHref} onPolicyClick={onPolicyClick} initialPage={initialPage} actions={roleActions}
-        historyOpen={historyOpen} onHistoryOpen={onHistoryOpen}/>
+        relationActions={kind==='role'&&onSubjectGrant?relation=><Button type="primary"
+          onClick={()=>onSubjectGrant(relation==='groups'?'group':'user',item)}>
+          {relation==='groups'?'授权用户组':'授权用户'}
+        </Button>:undefined}
+        localTab={localTab} setTab={setTab} historyOpen={historyOpen} onHistoryOpen={onHistoryOpen}/>
     </>}
   </div>;
 }

@@ -83,11 +83,25 @@ export function UserGrantDialog({user,account,scope,scopes,activeRole,submit,clo
   </Modal>;
 }
 
-export function GrantScopeForm({account,scope,scopes,activeRole,submit,close,subjectUser=null}){
+export function RoleSubjectGrantDialog({role,kind,account,scope,scopes,activeRole,submit,close}){
+  const pending=useRef(false), needsVerification=useRef(false);
+  async function commit(...args){
+    try{return await submit(...args);}
+    catch(error){if(error.uncertain)needsVerification.current=true;throw error;}
+  }
+  const finish=()=>close(needsVerification.current);
+  return <Modal title={kind==='group'?'授权用户组':'授权用户'} visible footer={null} closable={false} maskClosable={false}
+    onCancel={()=>{if(!pending.current)finish();}}
+    style={{width:640,maxWidth:'calc(100vw - 32px)'}}>
+    <GrantScopeForm {...{account,scope,scopes,activeRole,submit:commit,close:finish}} fixedRole={role} fixedKind={kind} pendingRef={pending}/>
+  </Modal>;
+}
+
+export function GrantScopeForm({account,scope,scopes,activeRole,submit,close,subjectUser=null,fixedRole=null,fixedKind=null,pendingRef=null}){
   const initialProject=scopes.find(s=>s.id===scope&&s.kind==='project'&&s.parent===account.id)??null;
   const [mode,setMode]=useState(initialProject?'projects':null);
   const [projects,setProjects]=useState(initialProject?[initialProject]:[]);
-  const [kind,setKind]=useState('user');
+  const [kind,setKind]=useState(fixedKind??'user');
   const [username,setUsername]=useState('');
   const [group,setGroup]=useState(null);
   const [role,setRole]=useState(null);
@@ -108,19 +122,36 @@ export function GrantScopeForm({account,scope,scopes,activeRole,submit,close,sub
     ?{user:subjectUser.id}:{};
   function clearChoices(){setRole(null);setGroup(null);setError('');}
   async function save(){
-    if(!target||!subject||!role||locked)return;
-    if(kind==='group'&&group.revision!==role.revision){
+    if(!target||!subject||!(fixedRole||role)||locked||pendingRef?.current)return;
+    if(!fixedRole&&kind==='group'&&group.revision!==role.revision){
       clearChoices();setAttempt(n=>n+1);setError('授权选项已更新，请重新选择用户组和角色。');return;
     }
+    if(pendingRef)pendingRef.current=true;
     setBusy(true);setError('');
     try{
-      await submit({kind:'grant_targets',account:account.id,target,subject_kind:kind,subject,role:role.id},role.revision);
+      let chosen=role;
+      if(fixedRole){
+        const result=await api('/scoped/grant-options-page',{method:'POST',body:JSON.stringify({
+          ...params,kind:'role',query:fixedRole.id,limit:100,
+        })});
+        if(!result.items?.some(entry=>entry.id===fixedRole.id)){
+          setError('当前角色不能在所选范围内授予。');return;
+        }
+        if(kind==='group'&&group.revision!==result.revision){
+          clearChoices();setAttempt(n=>n+1);setError('授权选项已更新，请重新选择用户组。');return;
+        }
+        chosen={id:fixedRole.id,revision:result.revision};
+      }
+      await submit({kind:'grant_targets',account:account.id,target,subject_kind:kind,subject,role:chosen.id},chosen.revision);
       close(target.kind==='projects'?'已授权 '+target.ids.length+' 个项目':'已授权 '+accountLabel);
     }catch(e){
       if(e.uncertain){setUncertain(true);setError(errorText(e));return;}
       if(e.status===409){clearChoices();setAttempt(n=>n+1);}
       setError(e.status===409?(subjectUser?'数据已更新，请重新选择要授予的角色。':'授权关系或可选范围已变化，请重新确认后保存。'):errorText(e));
-    }finally{setBusy(false);}
+    }finally{
+      if(pendingRef)pendingRef.current=false;
+      setBusy(false);
+    }
   }
   const fields=<Form layout="vertical" onSubmit={save}>
       <div className="scope-fields">
@@ -139,28 +170,28 @@ export function GrantScopeForm({account,scope,scopes,activeRole,submit,close,sub
             format={item=>item.name+' · '+item.slug} disabled={locked} placeholder="只授权勾选的项目"/>
         </Form.Item>}
         {subjectUser?<Form.Item label="用户"><strong>{subjectUser.name||subjectUser.id}</strong></Form.Item>:<>
-        <Form.Item label="授权主体类型">
+        {!fixedKind&&<Form.Item label="授权主体类型">
           <Select aria-label="授权主体类型" value={kind} disabled={locked}
             options={[{label:'用户',value:'user'},{label:'用户组',value:'group'}]}
             onChange={value=>{clearChoices();setKind(value);}}/>
-        </Form.Item>
+        </Form.Item>}
         <Form.Item label={kind==='group'?'用户组':'现有用户名'} required>
           {kind==='group'?<RemoteOptions key={'group'+optionKey} endpoint="/scoped/grant-options-page"
             params={params&&{...params,kind:'group'}} label="用户组" testId="grant-target-group"
             selected={group} pick={setGroup} disabled={locked} placeholder="选择所有目标都可用的用户组"/>
             :<Input name="subject" value={username} onChange={setUsername} disabled={locked} placeholder="填写已有用户的登录名"/>}
         </Form.Item></>}
-        <Form.Item label="角色" required>
+        {fixedRole?<Form.Item label="角色"><strong>{fixedRole.name||fixedRole.id}</strong></Form.Item>:<Form.Item label="角色" required>
           <RemoteOptions key={'role'+optionKey} endpoint="/scoped/grant-options-page"
             params={params&&{...params,kind:'role',...exactUser}} label="角色" testId={subjectUser?'grant-subject-role':'grant-target-role'}
             selected={role} pick={setRole} disabled={locked} placeholder="选择所有目标范围都可引用的角色"/>
-        </Form.Item>
+        </Form.Item>}
       </div>
       {error&&<Alert type={uncertain?"warning":"error"} content={error}/>}
       <div className="scope-actions">
-        <Button htmlType="submit" type="primary" loading={busy} disabled={uncertain||!target||!subject||!role}>{subjectUser?'确认授权':'保存'}</Button>
+        <Button htmlType="submit" type="primary" loading={busy} disabled={uncertain||!target||!subject||!(fixedRole||role)}>{subjectUser||fixedRole?'确认授权':'保存'}</Button>
         <Button htmlType="button" disabled={busy} onClick={()=>close()}>{uncertain?'关闭并核对授权':'取消'}</Button>
       </div>
     </Form>;
-  return subjectUser?fields:<Card className="scope-form" data-testid="form-grant">{fields}</Card>;
+  return subjectUser||fixedRole?fields:<Card className="scope-form" data-testid="form-grant">{fields}</Card>;
 }

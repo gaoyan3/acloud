@@ -30,7 +30,7 @@ import {GroupMemberDrawer} from './GroupMemberDrawer.jsx';
 import {GroupPermissionPicker} from './GroupPermissionPicker.jsx';
 import {ResourceName} from './ResourceName.jsx';
 import {Entitlements} from './Entitlements.jsx';
-import {GrantScopeForm,RemoteOptions} from './GrantScopeForm.jsx';
+import {GrantScopeForm,RemoteOptions,RoleSubjectGrantDialog} from './GrantScopeForm.jsx';
 import {GrantPage} from './GrantPage.jsx';
 import {GrantAuditPage} from './GrantAuditPage.jsx';
 import {ProjectDetails} from './ProjectDetails.jsx';
@@ -351,6 +351,7 @@ export function ScopedConsole({session,logout}) {
   const roleSource=Object.fromEntries(roleSourceKeys.map(key=>[key,detailQuery.get(key)]));
   const [quickGroup,setQuickGroup]=useState(null);
   const [quickRole,setQuickRole]=useState(null);
+  const [roleSubjectGrant,setRoleSubjectGrant]=useState(null);
   const openQuickRole=(kind,entry,revision,backHref)=>setQuickRole({kind,role:entry,revision,backHref,context:deletionContext()});
   const [deleting,setDeleting]=useState(null);
   function deletionContext(){
@@ -665,6 +666,7 @@ export function ScopedConsole({session,logout}) {
           <PagedPolicyDetail workspace={catalogueWorkspace} kind={catalogueKind} id={operation.id}
             view={operation.view??null} showOwner={showOwner} refresh={refresh} showName
             onRoleAction={(kind,entry,revision)=>openQuickRole(kind,entry,revision,catalogueBack)}
+            onSubjectGrant={account?(kind,entry)=>setRoleSubjectGrant({kind,role:entry,context:deletionContext()}):undefined}
             onMetadata={entry=>openAction('edit_'+catalogueKind,entry.id,entry.view)}
             onDelete={(entry,revision)=>openDelete('policy',entry,revision,{backHref:catalogueBack})}
             policyHref={entry=>policyDetailHref(entry.id,entry.view,{from_role:operation.id,from_role_view:operation.view,...roleSource})}
@@ -753,6 +755,9 @@ export function ScopedConsole({session,logout}) {
       <GroupPermissionPicker group={quickGroup.group} scope={quickGroup.scope}
         scopeName={ownerText(byScope.get(quickGroup.scope),byScope)||quickGroup.scope}
         account={account} activeRole={activeRole} submit={submit} close={verify=>{setQuickGroup(null);if(verify)setRefresh(n=>n+1);}}/>)}
+    {entryReady&&account&&roleSubjectGrant?.context===deletionContext()&&
+      <RoleSubjectGrantDialog {...roleSubjectGrant} account={account} scope={scope} scopes={scopes} activeRole={activeRole}
+        submit={submit} close={verify=>{setRoleSubjectGrant(null);if(verify)setRefresh(n=>n+1);}}/>}
     {entryReady&&quickRole?.context===deletionContext()&&<RoleQuickAction {...quickRole} activeRole={activeRole}
       submit={quickRole.kind==='delete'?submitDelete:submit} close={verify=>{
         setQuickRole(null);

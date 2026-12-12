@@ -104,15 +104,15 @@ const mockRole={id:'preview-fixture-role',owner:account.id,owner_kind:'account',
       const details=page.getByTestId('role-policy-details');
       const url=page.url();
       let tableToolbar;
-      for(const [tab,searchName] of [['关联策略','搜索关联策略'],['关联用户','搜索关联用户'],
-        ['关联用户组','搜索关联用户组'],['关联策略','搜索关联策略']]){
+      for(const [tab,searchName,action] of [['关联策略','搜索关联策略','关联策略'],['关联用户','搜索关联用户','授权用户'],
+        ['关联用户组','搜索关联用户组','授权用户组'],['关联策略','搜索关联策略','关联策略']]){
         await details.getByRole('tab',{name:tab,exact:true}).click();
         const search=details.getByRole('textbox',{name:searchName,exact:true});
         const toolbar=details.locator('.iam-list-toolbar').filter({has:page.getByRole('textbox',{name:searchName,exact:true})});
         tableToolbar=toolbar.getByRole('group',{name:'列表操作'});
         const buttons=tableToolbar.getByRole('button');
-        await tableToolbar.getByRole('button',{name:'新增授权',exact:true}).waitFor();
-        assert.deepEqual(await buttons.allTextContents(),['编辑','新增授权','删除']);
+        await tableToolbar.getByRole('button',{name:action,exact:true}).waitFor();
+        assert.deepEqual(await buttons.allTextContents(),tab==='关联策略'?['编辑',action,'删除']:[action]);
         assert.equal(await details.locator('.scope-actions').getByRole('button',{name:'新增授权',exact:true}).count(),0);
         const [left,right]=await Promise.all([search.boundingBox(),tableToolbar.boundingBox()]);
         assert.ok(left&&right&&right.x>=left.x+left.width,'role actions stay to the right of search');
@@ -139,7 +139,7 @@ const mockRole={id:'preview-fixture-role',owner:account.id,owner_kind:'account',
         await page.getByText('已保存',{exact:true}).waitFor({state:'hidden'});
         await page.screenshot({path:process.env.ROLE_DETAIL_SCREENSHOT,fullPage:true,animations:'disabled'});
       }
-      await tableToolbar.getByRole('button',{name:'新增授权',exact:true}).click();
+      await tableToolbar.getByRole('button',{name:'关联策略',exact:true}).click();
       await picker.click();
       await picker.locator('input').fill(secondName);
       await page.getByRole('option',{name:secondName+' · '+secondId,exact:true}).click();
@@ -275,8 +275,44 @@ const mockRole={id:'preview-fixture-role',owner:account.id,owner_kind:'account',
       await editor.getByRole('button',{name:'解除关联 '+secondName,exact:true}).waitFor();
       assert.equal(page.url(),editUrl);
 
+      await page.goto(url);
+      const fixtureGroup='Role tab grant fixture group';
+      const createdGroup=await post('/scoped/changes',{expected_revision:restoredRevision,
+        change:{kind:'group',scope:account.id,code:'role-tab-grant-fixture',name:fixtureGroup}});
+      assert.equal(createdGroup.status(),201,await createdGroup.text());
+      const groupId=(await createdGroup.json()).id;
+      let grantRevision;
+      for(const [kind,tab,action] of [['user','关联用户','授权用户'],['group','关联用户组','授权用户组']]){
+        await details.getByRole('tab',{name:tab,exact:true}).click();
+        const button=details.getByRole('button',{name:action,exact:true});
+        await button.click();
+        const grant=page.getByRole('dialog',{name:action,exact:true});
+        await grant.getByText(roleName,{exact:true}).waitFor();
+        assert.equal(await grant.getByTestId('grant-target-role').count(),0,'current role is fixed');
+        await grant.getByTestId('grant-target-mode').click();
+        await page.getByRole('option',{name:'账号：default',exact:true}).click();
+        if(kind==='user'){
+          await grant.getByPlaceholder('填写已有用户的登录名').fill('admin');
+        }else{
+          const group=grant.getByTestId('grant-target-group');
+          await group.click();await group.locator('input').fill(fixtureGroup);
+          await page.getByRole('option',{name:fixtureGroup,exact:true}).click();
+        }
+        const saved=page.waitForResponse(r=>new URL(r.url()).pathname==='/api/scoped/changes');
+        await grant.getByRole('button',{name:'确认授权',exact:true}).click();
+        const savedReply=await saved;
+        assert.equal(savedReply.status(),201,await savedReply.text());
+        assert.deepEqual(savedReply.request().postDataJSON().change,{kind:'grant_targets',account:account.id,
+          target:{kind:'account'},subject_kind:kind,subject:kind==='user'?'admin':groupId,role});
+        grantRevision=(await savedReply.json()).revision;
+        await grant.waitFor({state:'hidden'});
+        await details.getByRole('region',{name:tab+'列表',exact:true}).getByText(kind==='user'?'admin':fixtureGroup,{exact:true}).waitFor();
+        assert.equal(page.url(),url);
+      }
+      console.log('Role detail tabs: correct action, fixed role grant to real user and group, same tab refresh.');
+
       const deleteName='Role lost deletion response fixture';
-      const toDelete=await post('/scoped/changes',{expected_revision:restoredRevision,
+      const toDelete=await post('/scoped/changes',{expected_revision:grantRevision,
         change:{kind:'role',scope:account.id,name:deleteName,policies:[]}});
       assert.equal(toDelete.status(),201,await toDelete.text());
       const {id:deleteId,revision:deleteAt}=await toDelete.json();
