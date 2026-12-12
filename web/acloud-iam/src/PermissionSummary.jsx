@@ -160,28 +160,37 @@ function RemoveUserRelation({relation,user,person,submit,reload,close}){
   const [busy,setBusy]=useState(false);
   const [error,setError]=useState('');
   const [stale,setStale]=useState(false);
+  const [uncertain,setUncertain]=useState(false);
   const isRole=relation.kind==='role';
   const title=isRole?'撤销授权':'移出用户组';
   async function remove(){
-    if(busy||stale)return;
+    if(busy||stale||uncertain)return;
     setBusy(true);setError('');
     try{
       await submit(relation.change,relation.revision,true,isRole?'已撤销授权':'已移出用户组');
       reload();close();
     }catch(e){
-      if(e.status===409){
+      if(e.uncertain){
+        setUncertain(true);
+        setError('提交结果未知。请刷新列表核对，不会再次提交这次操作。');
+      }else if(e.status===409){
         reload();setStale(true);setError('列表已更新。请关闭弹窗，核对后再试。');
       }else setError(errorText(e));
     }finally{setBusy(false);}
   }
+  function finish(){
+    if(uncertain)reload();
+    close();
+  }
   return <Modal title={title} visible maskClosable={false} closable={!busy} escToExit={!busy}
-    confirmLoading={busy} okText={isRole?'确认撤销':'确认移除'} cancelText="取消"
-    okButtonProps={{status:'danger',disabled:stale}} cancelButtonProps={{disabled:busy}}
-    onOk={remove} onCancel={close}>
+    confirmLoading={busy} okText={uncertain?'关闭并刷新列表':isRole?'确认撤销':'确认移除'} cancelText="取消"
+    okButtonProps={{status:uncertain?'default':'danger',disabled:stale}}
+    cancelButtonProps={{disabled:busy,style:uncertain?{display:'none'}:undefined}}
+    onOk={uncertain?finish:remove} onCancel={finish}>
     <p>{isRole
       ?<>撤销「{person?.name||user}」在「{relation.scope}」的「{relation.name}」直接授权？来自其他绑定的权限不受影响。</>
       :<>将「{person?.name||user}」从「{relation.scope}」的「{relation.name}」移除？只取消该用户的成员关系，不会删除用户组或用户。</>}</p>
-    {error&&<Alert type="error" content={error}/>}
+    {error&&<Alert type={uncertain?'warning':'error'} content={error}/>}
   </Modal>;
 }
 

@@ -234,13 +234,39 @@ const scope='a/default';
     assert.equal((await relations('roles')).filter(x=>x.role===role).map(x=>x.source).join(','),'group');
     assert.deepEqual(writes.at(-1).change,{kind:'revoke',scope,role,subject:user,subject_kind:'user'});
 
-    // Account view routes a project binding to its true scope, not the account.
+    const changeRoute='**/api/scoped/changes';
+    const relationsRoute='**/api/scoped/user-permissions-page';
+    async function dropConfirmedWrite(expected){
+      let count=0;
+      await page.route(changeRoute,async route=>{
+        count++;
+        assert.deepEqual(route.request().postDataJSON().change,expected);
+        const reply=await route.fetch({maxRetries:0});
+        assert.equal(reply.status(),201,await reply.text());
+        await route.abort('connectionreset');
+      });
+      return ()=>count;
+    }
+    // Account view routes a project revoke to its true scope. When a committed
+    // response is lost, Escape must only refresh the current role relation list.
+    const roleUrl=page.url();
+    const roleWrites=await dropConfirmedWrite({kind:'revoke',scope:project,role:childRole,subject:user,subject_kind:'user'});
     await press(row(projectRole),'撤销授权 '+projectRole);
     await revoke.getByText(/项目：Relation smoke project/).waitFor();
-    res=result();
     await press(revoke,'确认撤销');
-    assert.equal((await res).status(),201);
+    await revoke.getByText(/提交结果未知/).waitFor();
+    assert.equal(await revoke.getByRole('button',{name:'确认撤销',exact:true}).count(),0);
+    const roleReload=page.waitForResponse(r=>r.url().endsWith('/api/scoped/user-permissions-page')
+      &&r.request().postDataJSON()?.collection==='roles');
+    await page.keyboard.press('Escape');
+    await revoke.waitFor({state:'hidden'});
+    const refreshedRoles=await roleReload;
+    assert.equal(refreshedRoles.status(),200);
+    assert.equal(refreshedRoles.request().postDataJSON().scope,scope);
     await row(projectRole).waitFor({state:'hidden'});
+    assert.equal(roleWrites(),1);
+    assert.equal(page.url(),roleUrl);
+    await page.unroute(changeRoute);
     assert.equal(writes.at(-1).change.scope,project);
     assert.ok(!(await relations('roles')).some(x=>x.role===childRole));
 
@@ -257,20 +283,38 @@ const scope='a/default';
     assert.equal(writes.length,beforeMembershipCancel);
     const projectRemoval={kind:'remove_group_members',group:childGroup,users:[user]};
     await change(projectRemoval,403,readOnly);
+    const projectRemoveWrites=await dropConfirmedWrite(projectRemoval);
+    let readAttempts=0;
+    await page.route(relationsRoute,async route=>{
+      const query=route.request().postDataJSON();
+      if(query?.collection!=='groups')return route.continue();
+      assert.deepEqual(query,{scope,user,collection:'groups',all_projects:true,query:'',limit:30,cursor:null});
+      if(++readAttempts===1)return route.fulfill({status:503,json:{error:'验收：暂时无法刷新所属用户组'}});
+      return route.continue();
+    });
     await press(projectMembership,'移出用户组 '+childGroupName);
-    const projectRemoved=result();
     await press(remove,'确认移除');
-    assert.equal((await projectRemoved).status(),201);
+    await remove.getByText(/提交结果未知/).waitFor();
+    assert.equal(await remove.getByRole('button',{name:'确认移除',exact:true}).count(),0);
+    await press(remove,'关闭并刷新列表');
+    await remove.waitFor({state:'hidden'});
+    await panel().getByText('验收：暂时无法刷新所属用户组',{exact:true}).waitFor();
+    assert.equal(projectRemoveWrites(),1);
+    await press(panel(),'重试');
     await projectMembership.waitFor({state:'hidden'});
     await row(siblingGroupName).waitFor();
     await row(groupName).waitFor();
+    assert.equal(projectRemoveWrites(),1);
+    assert.equal(readAttempts,2);
+    await page.unroute(relationsRoute);
+    await page.unroute(changeRoute);
     assert.equal(page.url(),membershipUrl,'removing a member must not switch project');
     assert.deepEqual(writes.at(-1).change,projectRemoval);
     const actualRemaining=await post('/scoped/user-permissions-page',{scope,user,collection:'groups',all_projects:true,limit:30});
     assert.equal(actualRemaining.status(),200,await actualRemaining.text());
     const remainingIds=(await actualRemaining.json()).items.map(x=>x.id);
     assert.ok(!remainingIds.includes(childGroup)&&remainingIds.includes(siblingGroup)&&remainingIds.includes(group));
-    console.log('All Projects can remove one project membership without switching scope, leaving account and sibling memberships intact; Policy denies an unauthorized role.');
+    console.log('Lost revoke and group removal responses: each writes once; Escape, refresh and retry only read. Account, sibling and inherited relations are preserved.');
 
     const membershipWrite='**/api/scoped/changes';
     const membershipRead='**/api/scoped/user-permissions-page';
