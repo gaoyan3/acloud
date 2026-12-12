@@ -195,6 +195,7 @@ pub(super) fn page(g:&Graph,actor:&str,q:Query)->R<Value>{
     })));
     // Resolve unique object checks in bounded chunks across scopes. An
     // identical ARN in another workspace is a different policy check.
+    let mut row_bindings=Vec::new();
     'pages:loop{
         let chunk=candidates.by_ref().take((q.limit-items.len()+1).clamp(16,64)).collect::<R<Vec<_>>>()?;
         if chunk.is_empty(){break;}
@@ -213,7 +214,7 @@ pub(super) fn page(g:&Graph,actor:&str,q:Query)->R<Value>{
             Some(Ok((key,check)))
         });
         let subjects=read_batch::rows(g,actor,active,63,checks).collect::<R<BTreeSet<_>>>()?;
-        for (target,manager,kind,subject,role,r,subject_name,all) in chunk{
+        for (target,_,kind,subject,role,r,subject_name,all) in chunk{
             if !roles.contains(&(target,role.as_str()))||!subjects.contains(&(target,kind.as_str(),subject.as_str())){continue;}
             if items.len()==q.limit{
                 next_cursor=Some(URL_SAFE_NO_PAD.encode(serde_json::to_vec(&(&context,last.take().unwrap()))
@@ -221,10 +222,14 @@ pub(super) fn page(g:&Graph,actor:&str,q:Query)->R<Value>{
                 break 'pages;
             }
             last=Some((target.to_owned(),all,kind.clone(),subject.clone(),role.clone()));
+            row_bindings.push((target,role.as_str(),all));
             items.push(json!({"kind":kind,"subject":subject,"subject_name":subject_name,"role":role,"role_name":r.name,"role_owner_kind":g.scopes[&r.owner].kind,"role_owner_name":g.scopes[&r.owner].name,
-                "scope":target,"scope_name":g.scopes[target].name,"scope_kind":g.scopes[target].kind,"all_projects":all,
-                "can_revoke":manager&&(active.is_none()||exact.is_some())}));
+                "scope":target,"scope_name":g.scopes[target].name,"scope_kind":g.scopes[target].kind,"all_projects":all}));
         }
+    }
+    let can_revoke=default_roles::revoke_permissions(g,actor,active,row_bindings.iter().copied())?;
+    for (row,key) in items.iter_mut().zip(row_bindings){
+        row["can_revoke"]=json!(can_revoke[&key]);
     }
     Ok(json!({"revision":g.revision,"items":items,"next_cursor":next_cursor,"subject_name":name}))
 }

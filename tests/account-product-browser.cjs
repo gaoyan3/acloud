@@ -265,7 +265,13 @@ const one='a/engineering',two='a/delivery';
     const projectOnly='portal-project-admin';
     const managerCatalog=(await api(owner,'/scoped/catalog/'+one+'?projects=all')).data;
     assert.equal(managerCatalog.members.find(u=>u.username===projectOnly).project_only,true);
-    await writeAs(owner,{kind:'set_account_access',account:one,user:'portal-owner',disabled:true},409);
+    // Account ownership is not a suspension exemption. The account
+    // membership itself is still required by the ownership record.
+    await writeAs(admin,{kind:'set_account_access',account:one,user:'portal-owner',disabled:true});
+    assert.equal((await api(owner,'/scoped/catalog/'+one)).status,403);
+    await writeAs(admin,{kind:'remove_account_access',account:one,user:'portal-owner'},409);
+    await writeAs(admin,{kind:'set_account_access',account:one,user:'portal-owner',disabled:false});
+    assert.equal((await api(owner,'/scoped/catalog/'+one)).status,200);
     await writeAs(owner,{kind:'remove_account_access',account:two,user:'portal-member'},403);
     await owner.goto(host('iam')+'/users?'+new URLSearchParams({scope:one}));
     const memberRow=owner.getByRole('row').filter({hasText:'portal-member'});

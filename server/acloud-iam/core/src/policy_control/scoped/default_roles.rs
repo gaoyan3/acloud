@@ -90,6 +90,68 @@ pub(super) fn require_self(g:&Graph,actor:&str,action:&str)->R<()>{
     if super::evaluate_attachments(g,actor,action,&resource,&scopes)?==Decision::Allow{Ok(())}else{Err(forbidden())}
 }
 
+/// Use the very same scoped action checks for a write and its UI capability.
+pub(super) fn binding_checks<'a>(g:&'a Graph,actor:&str,scope:&'a str,role:&Entry,
+    revoke:bool,all_projects:bool,active:Option<&ActiveRole>)->R<Vec<read_batch::Check<'a>>>{
+    let workspace=g.scopes.get(scope).ok_or_else(not_found)?;
+    if !g.access(actor,scope){return Err(forbidden());}
+    if let Some(active)=active{g.selected_at(actor,active,scope)?;}
+    if all_projects&&!project_wildcard::eligible_role(role,scope){return Err(forbidden());}
+    let arn=g.entry_arn(IamKind::Role,role);
+    let action=if revoke{"iam:RevokeRole"}else{"iam:GrantRole"};
+    let primary=arn.clone().or_else(||g.scope_arn(workspace))
+        .or_else(||(scope=="system").then(||"arn:acloud:iam:::workspace/system".into()));
+    let mut checks=vec![read_batch::Check::target(scope,action,primary)];
+    if !all_projects&&is_workspace_admin(&role.id){
+        let parent=g.scopes.get(&workspace.parent).ok_or_else(not_found)?;
+        if !g.access(actor,&parent.id){return Err(forbidden());}
+        if let Some(active)=active{g.selected_at(actor,active,&parent.id)?;}
+        checks.push(read_batch::Check::target(&workspace.parent,"iam:DelegateWorkspaceAdmin",arn));
+    }
+    Ok(checks)
+}
+
+pub(super) fn check_outcome(decisions:&[Decision])->R<bool>{
+    if decisions.iter().any(|d|!matches!(d,Decision::Allow|Decision::ExplicitDeny|Decision::ImplicitDeny)){
+        return Err(Fault(StatusCode::SERVICE_UNAVAILABLE,"Policy 未能完成权限判定"));
+    }
+    Ok(!decisions.is_empty()&&decisions.iter().all(|d|*d==Decision::Allow))
+}
+
+pub(super) fn revoke_permissions<'a>(g:&'a Graph,actor:&str,active:Option<&ActiveRole>,
+    bindings:impl IntoIterator<Item=(&'a str,&'a str,bool)>)->R<BTreeMap<(&'a str,&'a str,bool),bool>>{
+    let mut plans=BTreeMap::new();
+    for key in bindings{
+        if let std::collections::btree_map::Entry::Vacant(slot)=plans.entry(key){
+            let (scope,id,all)=key;
+            let role=g.roles.get(id).ok_or_else(not_found)?;
+            let checks=match binding_checks(g,actor,scope,role,true,all,active){
+                Ok(checks)=>checks,
+                Err(Fault(StatusCode::FORBIDDEN|StatusCode::NOT_FOUND,_))=>vec![],
+                Err(e)=>return Err(e),
+            };
+            slot.insert(checks);
+        }
+    }
+    let requests=plans.values().flatten().collect::<Vec<_>>();
+    let decisions=read_batch::visibility(g,actor,active,&requests)?;
+    if decisions.len()!=requests.len(){
+        return Err(Fault(StatusCode::SERVICE_UNAVAILABLE,"Policy 判定不完整"));
+    }
+    let mut start=0;
+    plans.into_iter().map(|(key,checks)|{
+        let end=start+checks.len();
+        let allowed=check_outcome(&decisions[start..end])?;
+        start=end;
+        Ok((key,allowed))
+    }).collect()
+}
+
+fn require_binding(g:&Graph,actor:&str,checks:&[read_batch::Check<'_>],active:Option<&ActiveRole>)->R<()>{
+    let refs=checks.iter().collect::<Vec<_>>();
+    if check_outcome(&read_batch::visibility(g,actor,active,&refs)?)?{Ok(())}else{Err(forbidden())}
+}
+
 fn authorize_policy_links(g:&Graph,actor:&str,scope:&str,before:&BTreeSet<String>,requested:&[String],active:Option<&ActiveRole>)->R<()>{
     let next:BTreeSet<_>=requested.iter().cloned().collect();
     let mut operations=Vec::new();
@@ -245,11 +307,8 @@ pub(super) fn authorize_change(g:&Graph,actor:&str,change:&Change,active:Option<
             Ok(())
         }
         Change::Grant{role:id,scope,..}|Change::Revoke{role:id,scope,..}=>{
-            let action=if matches!(change,Change::Grant{..}){"iam:GrantRole"}else{"iam:RevokeRole"};
-            let arn=g.entry_arn(IamKind::Role,role(id)?);
-            check(scope,action,arn.clone())?;
-            if is_workspace_admin(id){check(&workspace(scope)?.parent,"iam:DelegateWorkspaceAdmin",arn)?;}
-            Ok(())
+            let revoke=matches!(change,Change::Revoke{..});
+            require_binding(g,actor,&binding_checks(g,actor,scope,role(id)?,revoke,false,active)?,active)
         }
         Change::ReplaceSystemRoleMember{role:id,..}=>{
             let entry=role(id)?;
@@ -260,10 +319,8 @@ pub(super) fn authorize_change(g:&Graph,actor:&str,change:&Change,active:Option<
         }
         Change::GrantTargets{account,target:GrantTarget::AllProjects,role:id,..}
         |Change::RevokeAllProjects{account,role:id,..}=>{
-            let entry=role(id)?;
-            if !project_wildcard::eligible_role(entry,account){return Err(forbidden());}
-            let action=if matches!(change,Change::RevokeAllProjects{..}){"iam:RevokeRole"}else{"iam:GrantRole"};
-            check(account,action,g.entry_arn(IamKind::Role,entry))
+            let revoke=matches!(change,Change::RevokeAllProjects{..});
+            require_binding(g,actor,&binding_checks(g,actor,account,role(id)?,revoke,true,active)?,active)
         }
         Change::GrantTargets{account,target,role:id,..}=>{
             let arn=g.entry_arn(IamKind::Role,role(id)?);

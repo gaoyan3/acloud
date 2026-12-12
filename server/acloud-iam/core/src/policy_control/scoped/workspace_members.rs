@@ -46,21 +46,62 @@ fn workspace_target(g:&Graph,scope:&Scope)->Option<Resource>{
     Some(Resource{id:g.scope_arn(scope)?,owner:scope.id.clone(),name:String::new(),resource_type:"iam-target".into()})
 }
 
-/// One collection decision for the selected scope. The other checks in
-/// the same request are only UI operation hints, never row/field gates.
-fn authorize(g:&Graph,actor:&str,scope:&Scope,active:Option<&ActiveRole>)->R<(bool,bool)>{
-    let target=workspace_target(g,scope).ok_or_else(forbidden)?;
-    let parent=(scope.kind=="project"&&active.is_none()&&g.access(actor,&scope.parent))
-        .then(||g.scopes.get(&scope.parent).and_then(|p|workspace_target(g,p))).flatten();
-    let mut checks=vec![("iam:ListUsers",&target)];
-    if active.is_none(){checks.push(("iam:ManageWorkspace",&target));}
-    if let Some(parent)=&parent{checks.push(("iam:ManageWorkspace",parent));}
-    let decisions=evaluate_scoped_many(g,actor,&checks,active)?;
-    match decisions.first(){
-        Some(Decision::Allow)=>Ok((decisions.get(1)==Some(&Decision::Allow),decisions.get(2)==Some(&Decision::Allow))),
-        Some(Decision::ExplicitDeny|Decision::ImplicitDeny)=>Err(forbidden()),
-        _=>Err(Fault(StatusCode::SERVICE_UNAVAILABLE,"Policy 未能完成权限判定")),
+/// The collection is authorized once. Row actions are evaluated only for the
+/// returned page; they never filter the page or substitute for the write check.
+fn authorize(g:&Graph,actor:&str,scope:&Scope,active:Option<&ActiveRole>)->R<()>{
+    default_roles::require(g,actor,&scope.id,"iam:ListUsers",Some(workspace_target(g,scope).ok_or_else(forbidden)?.id),active)
+}
+
+fn append_capabilities(g:&Graph,actor:&str,scope:&Scope,active:Option<&ActiveRole>,
+    ids:&[&String],items:&mut [Value])->R<()>{
+    let is_account=scope.kind=="account";
+    let mut plans=Vec::new();
+    let mut checks=Vec::new();
+    for (id,row) in ids.iter().zip(items.iter()){
+        let arn=g.user_arn(id);
+        let mut plan=Vec::new();
+        let eligible=|view:&str|g.scopes.get(view).filter(|v|g.access(actor,&v.id)
+            &&active.is_none_or(|r|g.selected_at(actor,r,&v.id).is_ok()));
+        let mut add=|view:&str,action, field:&str| {
+            let Some(view)=eligible(view) else{return;};
+            let target=arn.clone().or_else(||g.scope_arn(view))
+                .or_else(||(view.id=="system").then(||"arn:acloud:iam:::workspace/system".into()));
+            checks.push(read_batch::Check::target(&view.id,action,target));
+            plan.push(field.to_owned());
+        };
+        if is_account {
+            add(&scope.id,"iam:SetAccountMemberAccess","can_set_account_access");
+            if !g.account_owners.get(&scope.id).is_some_and(|owner|owner==*id){
+                add(&scope.id,"iam:RemoveAccountMember","can_remove_account_member");
+            }
+        }else if row["direct_membership"]==true {
+            let delegates=g.direct_admin_binding(id,&scope.id);
+            if !delegates||eligible(&scope.parent).is_some(){
+                add(&scope.id,"iam:RemoveMember","can_remove_project_member");
+                if delegates{
+                    add(&scope.parent,"iam:DelegateWorkspaceAdmin","can_remove_project_member");
+                }
+            }
+        }
+        plans.push(plan);
     }
+    let refs=checks.iter().collect::<Vec<_>>();
+    let results=read_batch::visibility(g,actor,active,&refs)?;
+    if results.len()!=checks.len(){return Err(Fault(StatusCode::SERVICE_UNAVAILABLE,"Policy 判定不完整"));}
+    let mut results=results.into_iter();
+    for (row,plan) in items.iter_mut().zip(plans){
+        let mut capabilities=BTreeMap::new();
+        for field in plan{
+            let decision=results.next().ok_or_else(||Fault(StatusCode::SERVICE_UNAVAILABLE,"Policy 判定不完整"))?;
+            let allowed=default_roles::check_outcome(&[decision])?;
+            capabilities.entry(field).and_modify(|value|*value &= allowed).or_insert(allowed);
+        }
+        for field in ["can_set_account_access","can_remove_account_member","can_remove_project_member"]{
+            row[field]=json!(capabilities.get(field).copied().unwrap_or(false));
+        }
+        row["can_manage_account_access"]=json!(row["can_set_account_access"]==true||row["can_remove_account_member"]==true);
+    }
+    Ok(())
 }
 
 pub(super) fn page(g:&Graph,actor:&str,q:Query)->R<Value>{
@@ -84,7 +125,7 @@ pub(super) fn page(g:&Graph,actor:&str,q:Query)->R<Value>{
         if !g.access(actor,&entry.owner){return Err(forbidden());}
         default_roles::authorize_change(g,actor,&Change::GroupMembers{group:group.clone(),users:vec![]},active)?;
     }
-    let (manager,parent_manager)=authorize(g,actor,obj,active)?;
+    authorize(g,actor,obj,active)?;
     let query=q.query.trim().to_lowercase();
     let mut context=json!([actor,scope,query,active.map(|r|[&r.account,&r.role])]);
     if let Some(group)=q.for_group.as_ref(){context.as_array_mut().unwrap().push(json!(group));}
@@ -102,6 +143,7 @@ pub(super) fn page(g:&Graph,actor:&str,q:Query)->R<Value>{
     let extra=if is_account{index.account_extra.get(scope)}else{index.direct.get(&obj.parent)};
     let mut extra=extra.into_iter().flat_map(|set|set.range::<str,_>((Excluded(from),Unbounded))).peekable();
     let mut items=Vec::with_capacity(q.limit);
+    let mut ids=Vec::with_capacity(q.limit);
     let mut last=None;
     let mut next_cursor=None;
     let candidates=std::iter::from_fn(move || match (direct.peek(),extra.peek()){
@@ -135,21 +177,14 @@ pub(super) fn page(g:&Graph,actor:&str,q:Query)->R<Value>{
             items.push(json!({"id":id,"username":u.username,"name":u.name,"description":details.map(|d|d.description.as_str())}));
             last=Some(id);continue;
         }
-        let can_remove_project_member=if !is_account&&manager{
-            match direct{
-                Some(false)=>true,
-                Some(true)=>parent_manager,
-                None=>false,
-            }
-        }else{false};
+        ids.push(id);
         let owner_scope=if is_account{scope}else{&obj.parent};
         items.push(json!({"id":id,"arn":g.user_arn(id),"username":u.username,"name":u.name,
             "admin":direct.unwrap_or(false)||inherited.unwrap_or(false),"project_only":project_only,"disabled":disabled,
             "inherited_from_account":inherited.is_some(),"direct_membership":direct.is_some(),
-            "is_account_owner":g.account_owners.get(owner_scope)==Some(id),
-            "can_remove_project_member":can_remove_project_member,
-            "can_manage_account_access":manager&&is_account&&!g.account_protected(id,scope)}));
+            "is_account_owner":g.account_owners.get(owner_scope)==Some(id)}));
         last=Some(id);
     }
+    if q.for_group.is_none(){append_capabilities(g,actor,obj,active,&ids,&mut items)?;}
     Ok(json!({"revision":g.revision,"items":items,"next_cursor":next_cursor}))
 }

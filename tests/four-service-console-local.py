@@ -802,8 +802,70 @@ def workflows(ports, unavailable, nodes, password, *, role_policy_details=True):
     finally:
         edit_stored_document(prior_policy)
     change(operation)
+    # Capability flags use the same Policy decisions as the actual mutation.
+    capability_scope = "a/policy-capability-fixture"
+    change({"kind":"account","code":"policy-capability-fixture","name":"Policy capability fixture",
+            "owner_user":"admin"})
+    for name in ("capability-operator","capability-subject"):
+        change({"kind":"user","username":name,"password":password}, account_api=True)
+        change({"kind":"add_member","scope":capability_scope,"username":name})
+    operator = login("capability-operator",password)
+    def capability_role(name, statements):
+        policy = change({"kind":"policy","scope":capability_scope,"name":name,
+            "document_json":json.dumps({"Version":"2012-10-17","Statement":statements})})[0]["id"]
+        return change({"kind":"role","scope":capability_scope,"name":name,"policies":[policy]})[0]["id"]
+    read_actions = ["iam:GetAccount","iam:GetUser","iam:GetRole","iam:ListWorkspace",
+                    "iam:ListRoleGrants","iam:ListUsers","iam:ManageWorkspace"]
+    action_role = capability_role("Exact capability actions", [
+        {"Effect":"Allow","Action":read_actions+["iam:SetAccountMemberAccess"],"Resource":"*"},
+        {"Effect":"Deny","Action":["iam:RevokeRole","iam:RemoveAccountMember"],"Resource":"*"},
+    ])
+    action_grant = {"kind":"grant","scope":capability_scope,"role":action_role,
+                    "subject_kind":"user","subject":"capability-operator"}
+    change(action_grant)
+    def capability_member():
+        return next(r for r in member_page(operator,capability_scope,{200})["items"]
+                    if r["username"]=="capability-subject")
+    row = capability_member()
+    fixture.need(row["can_set_account_access"] and not row["can_remove_account_member"],
+                 "member menu authorization must not infer remove from toggle or ManageWorkspace")
+    toggle = {"kind":"set_account_access","account":capability_scope,"user":"capability-subject","disabled":True}
+    change(toggle, actor=operator)
+    fixture.need(capability_member()["disabled"], "toggle was granted but did not take effect")
+    change(dict(toggle,disabled=False), actor=operator)
+    change({"kind":"remove_account_access","account":capability_scope,"user":"capability-subject"},
+           {403}, actor=operator)
+    grant_payload = {"scope":capability_scope,"limit":30}
+    def capability_grant():
+        page = expect(request(iam,"/api/scoped/grants-page",method="POST",cookie=operator,payload=grant_payload),
+                      {200},"Policy-based revoke capability")[0]
+        return next(row for row in page["items"] if row["role"]==action_role)
+    fixture.need(not capability_grant()["can_revoke"],"explicit revoke Deny must suppress the action")
+    change(dict(action_grant,kind="revoke"),{403},actor=operator)
+    # Change the attached policy document, not the person or their session.
+    policy_id = nodes["iam"].root("SELECT policy_id FROM `acloud-iam`.scoped_role_policy "
+                                  f"WHERE role_id='{action_role}';")[0][0]
+    change({"kind":"edit_policy","policy":policy_id,"name":"Exact capability actions","description":"fixture",
+            "document_json":json.dumps({"Version":"2012-10-17","Statement":[
+                {"Effect":"Allow","Action":read_actions+["iam:RevokeRole"],"Resource":"*"}]})})
+    fixture.need(capability_grant()["can_revoke"],"updated exact revoke Allow did not reach the same session")
+    fixture.need(not capability_member()["can_set_account_access"],"old account toggle Allow is still visible")
+    change(dict(action_grant,kind="revoke"),actor=operator)
+    member_page(operator,capability_scope,{403})
+    owner_scope = "a/policy-owner-fixture"
+    change({"kind":"account","code":"policy-owner-fixture","name":"Policy owner fixture",
+            "owner_user":"capability-subject"})
+    scoped_owner = login("capability-subject",password)
+    member_page(scoped_owner,owner_scope,{200})
+    suspend_owner = {"kind":"set_account_access","account":owner_scope,
+                     "user":"capability-subject","disabled":True}
+    change(suspend_owner)
+    member_page(scoped_owner,owner_scope,{403})
+    change({"kind":"remove_account_access","account":owner_scope,"user":"capability-subject"},{409})
+    change(dict(suspend_owner,disabled=False))
+    member_page(scoped_owner,owner_scope,{200})
     return {"five_processes_started": True, "account_login": "passed", "scoped_reader": "passed",
-            "unrelated_invalid_policy_edit_rolled_back": True, "same_session_document_deny_allow": True,
+            "unrelated_invalid_policy_edit_rolled_back": True, "same_session_document_deny_allow": True, "exact_action_capabilities": True,
             "role_policy_link_audit": "commit and revision verified; preview, denial and stale write leave grant history unchanged",
             "role_policy_audit_details": ("exact create/detach/attach; no-op omitted; audit failure rolls back"
                                           if role_policy_details else "legacy schema keeps generic audit"),

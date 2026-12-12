@@ -464,6 +464,13 @@ pub(super) fn relations(g:&Graph,actor:&str,q:RelationQuery)->R<Value>{
             }
         }
     }
+    if matches!(q.relation,Relation::Users|Relation::Groups){
+        let bindings=items.iter().map(|row|Ok((row["scope"].as_str().ok_or_else(not_found)?,
+            entry.id.as_str(),row["all_projects"]==true))).collect::<R<Vec<_>>>()?;
+        let allowed=default_roles::revoke_permissions(g,actor,active,bindings.iter().copied())?;
+        let values=bindings.iter().map(|key|allowed[key]).collect::<Vec<_>>();
+        for (row,value) in items.iter_mut().zip(values){row["can_revoke"]=json!(value);}
+    }
     let next_cursor=if more{Some(URL_SAFE_NO_PAD.encode(serde_json::to_vec(&(&context,last.unwrap()))
         .map_err(|_|bad("关联分页参数无效"))?))}else{None};
     Ok(json!({"revision":g.revision,"items":items,"next_cursor":next_cursor}))

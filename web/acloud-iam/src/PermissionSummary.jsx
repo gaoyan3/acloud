@@ -257,9 +257,7 @@ export function PermissionSummary({user,scope,scopeName,scopeKind,role,account,b
     {title:'角色',render:(_,r)=>trace('roles',r.role,r.role_name,allProjects&&r.scope_kind==='project'?r.scope:null)},
     {title:'授权来源',render:(_,r)=><div className="permission-source"><Tag color={r.source==='group'?'arcoblue':'gray'}>{r.source==='group'?'用户组授权':'用户授权'}</Tag>{r.source==='group'&&<IamListText value={r.source_name}/>}</div>},
     {title:'生效范围',render:(_,r)=><span title={r.scope}>{bindingLabel(r)}</span>},
-    ...(manageHere?[{title:'操作',width:110,render:(_,r)=>r.source==='user'&&(
-      r.scope===scope||(allProjects&&r.scope_kind==='project'&&r.scope.startsWith(scope+'/'))
-    )?<Button type="text" status="danger" size="mini" aria-label={'撤销授权 '+r.role_name}
+    ...(manageHere?[{title:'操作',width:110,render:(_,r)=>r.can_revoke===true?<Button type="text" status="danger" size="mini" aria-label={'撤销授权 '+r.role_name}
       onClick={()=>setRemoval({kind:'role',name:r.role_name,scope:bindingLabel(r),
         revision:roles.data.revision,change:{kind:r.all_projects?'revoke_all_projects':'revoke',...(r.all_projects?{account:r.grant.scope}:{scope:r.grant.scope}),subject_kind:'user',subject:r.grant.source_id,role:r.grant.role}})}>撤销授权</Button>:null}]:[]),
   ];

@@ -83,7 +83,9 @@ export function WorkspaceMemberTable({scope,scopeKind,role,activeRole,refresh,on
     {title:'状态',dataIndex:'status',width:compact?68:106,render:(_,u)=>
       <Tag size="small" bordered={false} color={u.disabled?'red':'green'}>{u.disabled?'已禁用':'正常'}</Tag>},
     {title:'操作',dataIndex:'actions',width:compact?60:116,align:'left',render:(_,u)=>{
-      const accountActions=scopeKind==='account'&&u.can_manage_account_access;
+      const canToggle=scopeKind==='account'&&(u.can_set_account_access??u.can_manage_account_access);
+      const canRemoveAccount=scopeKind==='account'&&(u.can_remove_account_member??u.can_manage_account_access);
+      const accountActions=canToggle||canRemoveAccount;
       const projectActions=scopeKind==='project'&&u.can_remove_project_member;
       return <div className="iam-members-actions">
         {!compact&&<IamTableTextAction aria-label={'管理角色 '+u.username} href={userPermissionHref(scope,u.id,role)} onClick={event=>onView(u,event)}>管理角色</IamTableTextAction>}
@@ -91,10 +93,8 @@ export function WorkspaceMemberTable({scope,scopeKind,role,activeRole,refresh,on
           <Dropdown trigger="click" position="br"
             droplist={<Menu onClickMenuItem={key=>moreActions(u,key)}>
               {compact&&<Menu.Item key="manage">管理角色</Menu.Item>}
-              {accountActions&&<>
-                <Menu.Item key="toggle">{u.disabled?'恢复访问':'禁用账号访问'}</Menu.Item>
-                <Menu.Item key="account-remove" className="iam-members-danger">移除账号权限</Menu.Item>
-              </>}
+              {canToggle&&<Menu.Item key="toggle">{u.disabled?'恢复访问':'禁用账号访问'}</Menu.Item>}
+              {canRemoveAccount&&<Menu.Item key="account-remove" className="iam-members-danger">移除账号权限</Menu.Item>}
               {projectActions&&<Menu.Item key="project-remove" className="iam-members-danger">移除项目成员</Menu.Item>}
             </Menu>}>
             <Button type="text" size="mini" icon={<IconMore/>} aria-label={'更多操作 '+u.username} disabled={busy}/>

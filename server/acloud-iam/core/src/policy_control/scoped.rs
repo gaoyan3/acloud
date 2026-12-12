@@ -225,9 +225,6 @@ impl Graph {
         self.scopes.get(scope).and_then(|s|default_roles::member_admin_role(&s.kind).ok())
             .is_some_and(|role|self.has_direct_role(user,role,scope))
     }
-    fn account_protected(&self,user:&str,account:&str)->bool{
-        self.system_principal(user)||self.account_owners.get(account).is_some_and(|id|id==user)
-    }
     fn manages(&self, user:&str, scope:&str)->bool {
         // UI capability and delegation guards use the same PDP as mutations.
         default_roles::require(self,user,scope,"iam:ManageWorkspace",None,None).is_ok()
@@ -1133,7 +1130,6 @@ fn account_member<'a>(g:&'a Graph,actor:&str,account:&str,user:&str)->R<&'a str>
     allowed(g,actor,account)?;
     if g.scopes[account].kind!="account"{return Err(bad("请选择账号而非项目"));}
     let user=g.user_id(user).ok_or_else(not_found)?;
-    if g.account_protected(user,account){return Err(Fault(StatusCode::CONFLICT,"不能禁用或移除账号负责人和平台管理员"));}
     if !g.has_account_membership(user,account)&&!g.account_disabled(user,account){return Err(not_found());}
     Ok(user)
 }
@@ -1276,6 +1272,11 @@ fn write(
         }
         Change::RemoveAccountAccess{account,user}=>{
             let user=account_member(g,actor,&account,&user)?;
+            // The owner record requires an account membership. Suspending access
+            // is independent of ownership, but deleting that membership is not.
+            if g.account_owners.get(&account).is_some_and(|owner|owner==user){
+                return Err(Fault(StatusCode::CONFLICT,"请先转移账号归属，再移除此成员"));
+            }
             let (u,a)=(bin(user),bin(&account));
             let scope_ids=format!("SELECT id FROM scoped_scope WHERE id={a} OR parent_id={a}");
             project_wildcard::remove_user(db,g,user,&account)?;
@@ -2479,7 +2480,7 @@ async fn core(s:&Arc<App>,req:Request)->R<Response>{
                     "inherited_from_account":inherited.is_some(),"direct_membership":direct.is_some(),
                     "is_account_owner":g.account_owners.get(owner_scope)==Some(id),
                     "can_remove_project_member":can_remove_project_member,
-                    "can_manage_account_access":manager&&scope_obj.kind=="account"&&!g.account_protected(id,scope)}))
+                    "can_manage_account_access":manager&&scope_obj.kind=="account"}))
             }).collect();
             let description=|kind:&str,id:&str|g.descriptions.get(&(kind.to_owned(),id.to_owned())).map_or("",String::as_str);
             let policy_json=|(p,d):&(Entry,String)|json!({"id":p.id,"arn":g.entry_arn(IamKind::Policy,p),"owner":p.owner,
