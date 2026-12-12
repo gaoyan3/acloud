@@ -83,10 +83,36 @@ const sameName="Same-name audit policy";
     await created.getByText(arnA,{exact:true}).waitFor();
     await created.getByText(arnB,{exact:true}).waitFor();
     assert.equal(await created.getByRole("button").count(),0,"historical refs are plain text");
+
+    // A lighter page still uses the real server's cursor, restarting at page 1.
+    const size=region.getByLabel("策略变更记录每页条数",{exact:true});
+    await size.click();
+    assert.equal(await page.getByRole("option",{name:"50 条 / 页",exact:true}).count(),0);
+    const smaller=responseFor();
+    await page.getByRole("option",{name:"15 条 / 页",exact:true}).click();
+    const smallPage=await smaller;
+    assert.equal(smallPage.status(),200);
+    const smallItems=(await smallPage.json()).items;
+    assert.equal(smallItems.length,15);
+    assert.deepEqual(requests.at(-1),{scope:project,role,active_role:null,limit:15,cursor:null});
+    const smallNext=responseFor();
+    await region.getByRole("button",{name:"下一页",exact:true}).click();
+    const smallLater=await smallNext;
+    assert.equal(smallLater.status(),200);
+    assert.equal(requests.at(-1).limit,15);
+    assert.ok(requests.at(-1).cursor);
+    const laterItems=(await smallLater.json()).items;
+    assert.equal(laterItems.length,15);
+    assert.ok(laterItems[0].revision<smallItems.at(-1).revision);
+    const resizedRefresh=responseFor();
+    await region.getByRole("button",{name:"刷新策略变更记录",exact:true}).click();
+    assert.equal((await resizedRefresh).status(),200);
+    assert.deepEqual(requests.at(-1),{scope:project,role,active_role:null,limit:15,cursor:null});
+    const requestCount=requests.length;
     await page.goBack();
     await page.getByRole("tab",{name:"关联策略",exact:true,selected:true}).waitFor();
     assert.equal(await tab.getAttribute("aria-selected"),"false");
-    assert.equal(requests.length,2);
+    assert.equal(requests.length,requestCount);
     const forward=responseFor();
     await page.goForward();
     assert.equal((await forward).status(),200);
@@ -107,7 +133,7 @@ const sameName="Same-name audit policy";
     await region.getByText("当前 IAM 数据库未启用策略变更明细。",{exact:true}).waitFor();
     assert.equal(await region.getByText("暂无策略变更记录。",{exact:true}).count(),0);
     assert.deepEqual(writes,[],"reading history never writes");
-    console.log("Role policy history: exact owner, lazy read, 30-row server pagination, history navigation, duplicate names, natural 403, separate empty and legacy states, no writes.");
+    console.log("Role policy history: exact owner, lazy read, 15/30-row server pagination, size/refresh reset, navigation, duplicate names, natural 403, distinct legacy/empty states, no writes.");
   }finally{
     await browser.close();
   }

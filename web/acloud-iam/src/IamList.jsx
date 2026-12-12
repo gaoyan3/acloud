@@ -59,12 +59,12 @@ export function IamListSearch({name,placeholder,value,onChange,onSearch,children
   </IamListToolbar>;
 }
 
-export function IamListPager({label,number,count,hasNext,hasPage,onPrevious,onNext,limit,onLimit,limitLabel='每页条数'}){
+export function IamListPager({label,number,count,hasNext,hasPage,onPrevious,onNext,limit,onLimit,limitLabel='每页条数',limits=[15,30,50]}){
   return <nav className="iam-list-pager" aria-label={label}>
     <span aria-live="polite">第 {number} 页{hasPage&&count!=null?' · 本页 '+count+' 条':''}</span>
     <Space size={6}>
       {onLimit&&<Select aria-label={limitLabel} size="small" value={limit} style={{width:106}} onChange={onLimit}
-        options={[15,30,50].map(v=>({value:v,label:v+' 条 / 页'}))}/>}
+        options={limits.map(v=>({value:v,label:v+' 条 / 页'}))}/>}
       <Button type="outline" size="small" icon={<IconLeft/>} aria-label="上一页"
         disabled={!hasPage||number===1} onClick={onPrevious}/>
       <Button type="outline" size="small" icon={<IconRight/>} aria-label="下一页"

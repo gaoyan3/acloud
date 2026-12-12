@@ -18,9 +18,10 @@ function eventTime(value){
 
 export function RolePolicyHistory({scope,role,activeRole,refresh}){
   const [trail,setTrail]=useState([null]);
+  const [limit,setLimit]=useState(IAM_LIST_PAGE_SIZE);
   const [reply,setReply]=useState(null);
   const [attempt,setAttempt]=useState(0);
-  const request=JSON.stringify({scope,role,active_role:activeRole??null,limit:IAM_LIST_PAGE_SIZE,cursor:trail.at(-1)});
+  const request=JSON.stringify({scope,role,active_role:activeRole??null,limit,cursor:trail.at(-1)});
   const key=JSON.stringify([request,attempt,refresh]);
   const current=reply?.key===key?reply:null;
   const page=current?.page;
@@ -53,6 +54,8 @@ export function RolePolicyHistory({scope,role,activeRole,refresh}){
             {title:"移除策略",dataIndex:"detached",render:references},
           ]}/>
         <IamListPager label="策略变更记录分页" number={trail.length} count={items.length} hasPage={Boolean(page)}
+          limit={limit} limits={[15,30]} limitLabel="策略变更记录每页条数"
+          onLimit={value=>{setTrail([null]);setLimit(value);}}
           hasNext={Boolean(page?.next_cursor)} onPrevious={()=>setTrail(t=>t.slice(0,-1))}
           onNext={()=>{if(page?.next_cursor)setTrail(t=>[...t,page.next_cursor]);}}/>
       </>}
