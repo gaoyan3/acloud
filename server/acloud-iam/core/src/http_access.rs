@@ -135,6 +135,52 @@ struct Event {
     policy: Option<PolicyLogDetails>,
 }
 
+enum Record {
+    Request(Event),
+    #[cfg(feature = "scoped-policy")]
+    PolicySync {
+        service: &'static str,
+        phase: &'static str,
+        reason: &'static str,
+        http_status: Option<u16>,
+        active_revision: Option<u64>,
+    },
+    #[cfg(feature = "scoped-policy")]
+    PolicySnapshotActive {
+        service: &'static str,
+        revision: u64,
+    },
+}
+
+impl Record {
+    fn write(self, out: &mut impl Write, dropped: u64) -> io::Result<()> {
+        match self {
+            Self::Request(mut event) => {
+                event.dropped_before = (dropped != 0).then_some(dropped);
+                write_event(out, &event)
+            }
+            #[cfg(feature = "scoped-policy")]
+            record => {
+                let mut payload = match record {
+                    Self::PolicySync { service, phase, reason, http_status, active_revision } =>
+                        serde_json::json!({"event":"policy_sync","service":service,"status":"unavailable",
+                                           "phase":phase,"reason":reason,"http_status":http_status,
+                                           "active_revision":active_revision}),
+                    Self::PolicySnapshotActive { service, revision } =>
+                        serde_json::json!({"event":"startup","service":service,"phase":"snapshot",
+                                           "status":"active","revision":revision}),
+                    Self::Request(_) => unreachable!(),
+                };
+                if dropped != 0 {
+                    payload["dropped_before"] = dropped.into();
+                }
+                serde_json::to_writer(&mut *out, &payload)?;
+                out.write_all(b"\n")
+            }
+        }
+    }
+}
+
 fn write_event(out: &mut impl Write, event: &Event) -> io::Result<()> {
     serde_json::to_writer(&mut *out, event)?;
     out.write_all(b"\n")?;
@@ -171,14 +217,14 @@ fn write_event(out: &mut impl Write, event: &Event) -> io::Result<()> {
 pub struct AccessLog {
     service: &'static str,
     classify: fn(&str) -> Route,
-    sender: SyncSender<Event>,
+    sender: SyncSender<Record>,
     dropped: Arc<AtomicU64>,
     queued_policy_rows: Arc<AtomicUsize>,
 }
 
 impl AccessLog {
     pub fn new(service: &'static str, classify: fn(&str) -> Route) -> Self {
-        let (sender, receiver) = mpsc::sync_channel::<Event>(CAPACITY);
+        let (sender, receiver) = mpsc::sync_channel::<Record>(CAPACITY);
         let dropped = Arc::new(AtomicU64::new(0));
         let writer_dropped = Arc::clone(&dropped);
         let queued_policy_rows = Arc::new(AtomicUsize::new(0));
@@ -188,15 +234,17 @@ impl AccessLog {
             .spawn(move || {
                 // One writer per process. Never hold the stderr lock across
                 // receiver.recv() or startup/error diagnostics could deadlock.
-                for mut event in receiver {
-                    if let Some(policy) = &event.policy {
-                        writer_policy_rows.fetch_sub(policy.rows.len(), Ordering::Relaxed);
+                for record in receiver {
+                    match &record {
+                        Record::Request(Event { policy: Some(policy), .. }) => {
+                            writer_policy_rows.fetch_sub(policy.rows.len(), Ordering::Relaxed);
+                        }
+                        _ => {}
                     }
                     let n = writer_dropped.swap(0, Ordering::Relaxed);
-                    event.dropped_before = (n != 0).then_some(n);
                     // Buffer and serialize only on the writer thread, emitting JSONL.
                     let mut lines = Vec::new();
-                    if write_event(&mut lines, &event).is_ok() {
+                    if record.write(&mut lines, n).is_ok() {
                         let _ = io::stderr().lock().write_all(&lines);
                     }
                 }
@@ -211,6 +259,31 @@ impl AccessLog {
             sender,
             dropped,
             queued_policy_rows,
+        }
+    }
+
+    #[cfg(feature = "scoped-policy")]
+    pub(crate) fn policy_sync_failure(
+        &self,
+        phase: &'static str,
+        reason: &'static str,
+        http_status: Option<u16>,
+        active_revision: Option<u64>,
+    ) {
+        self.send_policy_record(Record::PolicySync {
+            service: self.service, phase, reason, http_status, active_revision,
+        });
+    }
+
+    #[cfg(feature = "scoped-policy")]
+    pub(crate) fn policy_snapshot_active(&self, revision: u64) {
+        self.send_policy_record(Record::PolicySnapshotActive { service: self.service, revision });
+    }
+
+    #[cfg(feature = "scoped-policy")]
+    fn send_policy_record(&self, record: Record) {
+        if self.sender.try_send(record).is_err() {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -237,7 +310,7 @@ impl AccessLog {
         } else { 0 };
         if self
             .sender
-            .try_send(Event {
+            .try_send(Record::Request(Event {
                 event: "http_request",
                 service: self.service,
                 method,
@@ -248,7 +321,7 @@ impl AccessLog {
                 dropped_before: None,
                 policy_request_id: policy.as_ref().map(|_| POLICY_REQUEST_SEQUENCE.fetch_add(1, Ordering::Relaxed)),
                 policy,
-            })
+            }))
             .is_err()
         {
             self.dropped.fetch_add(1, Ordering::Relaxed);
@@ -293,6 +366,39 @@ pub async fn access(State(log): State<AccessLog>, request: Request, next: Next) 
 mod tests {
     use super::*;
 
+    fn http_event(record: Record) -> Event {
+        match record {
+            Record::Request(event) => event,
+            #[cfg(feature = "scoped-policy")]
+            _ => panic!("expected HTTP request log"),
+        }
+    }
+
+    #[cfg(feature = "scoped-policy")]
+    #[test]
+    fn policy_runtime_diagnostics_use_the_bounded_queue() {
+        let (sender, receiver) = mpsc::sync_channel(1);
+        let log = AccessLog {
+            service: "acloud-iam-policy",
+            classify: |_| Route::unmatched(),
+            sender,
+            dropped: Arc::new(AtomicU64::new(0)),
+            queued_policy_rows: Arc::new(AtomicUsize::new(0)),
+        };
+        log.policy_sync_failure("headers", "upstream_http_error", Some(503), Some(42));
+        log.policy_snapshot_active(43); // full: must not wait
+        assert_eq!(log.dropped.load(Ordering::Relaxed), 1);
+        let mut lines = Vec::new();
+        receiver.try_recv().unwrap().write(&mut lines, 1).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&lines).unwrap(),
+            serde_json::json!({"event":"policy_sync","service":"acloud-iam-policy","status":"unavailable",
+                               "phase":"headers","reason":"upstream_http_error","http_status":503,
+                               "active_revision":42,"dropped_before":1})
+        );
+    }
+
+
     #[test]
     fn bounded_nonblocking_log_keeps_errors_and_drops_when_full() {
         let (sender, receiver) = mpsc::sync_channel(1);
@@ -309,7 +415,7 @@ mod tests {
         log.record("GET", probe, 503, 5, None, None);
         log.record("GET", probe, 503, 6, None, None);
         assert_eq!(log.dropped.load(Ordering::Relaxed), 1);
-        let json = serde_json::to_value(receiver.try_recv().unwrap()).unwrap();
+        let json = serde_json::to_value(http_event(receiver.try_recv().unwrap())).unwrap();
         assert_eq!(
             json,
             serde_json::json!({
@@ -334,7 +440,7 @@ mod tests {
             omitted:0,
         };
         log.record("POST", Route::named("/check"), 200, 2, None, Some(details.clone()));
-        let event = receiver.try_recv().unwrap();
+        let event = http_event(receiver.try_recv().unwrap());
         assert_eq!(event.policy.as_ref().unwrap().rows.len(), 0);
         let mut lines = Vec::new();
         write_event(&mut lines, &event).unwrap();
@@ -382,7 +488,7 @@ mod tests {
             response
         }).await.unwrap();
         assert!(response.starts_with("HTTP/1.1 403 Forbidden"));
-        let event = receiver.recv_timeout(std::time::Duration::from_secs(1)).unwrap();
+        let event = http_event(receiver.recv_timeout(std::time::Duration::from_secs(1)).unwrap());
         let line = serde_json::to_string(&event).unwrap();
         let json = serde_json::to_value(event).unwrap();
         assert_eq!(json["route"], "/records/{id}");
@@ -421,7 +527,7 @@ mod tests {
             None,
         );
         let mut lines = Vec::new();
-        write_event(&mut lines, &receiver.try_recv().unwrap()).unwrap();
+        receiver.try_recv().unwrap().write(&mut lines, 0).unwrap();
         let json: serde_json::Value = serde_json::from_slice(&lines).unwrap();
         assert_eq!(json["event"], "http_request");
         assert_eq!(json["status"], 503);
@@ -458,7 +564,7 @@ mod tests {
             }),
             None,
         );
-        let json = serde_json::to_value(receiver.try_recv().unwrap()).unwrap();
+        let json = serde_json::to_value(http_event(receiver.try_recv().unwrap())).unwrap();
         assert_eq!(json["revision"], 4);
         assert_eq!(json["explicit_deny"], 2);
         assert!(json.get("stale").is_none());

@@ -356,7 +356,7 @@ impl SyncError {
 }
 
 async fn sync(http:&reqwest::Client,upstream:&reqwest::Url,token:&str,edge:&Arc<Edge>,
-              inputs:&mut Option<Arc<Bundle>>)->Result<(),SyncError>{
+              inputs:&mut Option<Arc<Bundle>>,log:&AccessLog)->Result<(),SyncError>{
     let prior=edge.active.load_full();
     let rev=prior.as_ref().map_or(0,|g|g.revision);
     let mut url=upstream.join(&format!("/internal/policy/bundle/{rev}")).map_err(|_|SyncError::InvalidBundleUrl)?;
@@ -374,7 +374,7 @@ async fn sync(http:&reqwest::Client,upstream:&reqwest::Url,token:&str,edge:&Arc<
     }
     let edge=edge.clone();
     let previous=inputs.clone();
-    let changed=tokio::task::spawn_blocking(move||->Result<Option<Option<Arc<Bundle>>>,SyncError>{
+    let changed=tokio::task::spawn_blocking(move||->Result<Option<(Option<Arc<Bundle>>,Option<u64>)>,SyncError>{
         let hash=fingerprint(&raw);
         if prior.as_ref().is_some_and(|v|v.fingerprint==hash){return Ok(None);}
         let (next,parsed)=compile(&raw,hash,prior.as_deref().zip(previous.as_deref())).map_err(|_|SyncError::InvalidSnapshot)?;
@@ -384,13 +384,12 @@ async fn sync(http:&reqwest::Client,upstream:&reqwest::Url,token:&str,edge:&Arc<
         let json=std::str::from_utf8(&raw).map_err(|_|SyncError::InvalidSnapshot)?;
         activate(&edge,next,||edge.cache.lock().map_err(|_|"Policy cache unavailable")?
             .save_console_policy(version,json)).map_err(|_|SyncError::CacheWriteFailed)?;
-        if first {
-            eprintln!("{}", serde_json::json!({"event":"startup","service":"acloud-iam-policy",
-                                               "phase":"snapshot","status":"active","revision":version}));
-        }
-        Ok(Some(parsed))
+        Ok(Some((parsed,first.then_some(version))))
     }).await.map_err(|_|SyncError::WorkerFailed)??;
-    if let Some(parsed)=changed{*inputs=parsed;}
+    if let Some((parsed,activated))=changed{
+        *inputs=parsed;
+        if let Some(revision)=activated{log.policy_snapshot_active(revision);}
+    }
     Ok(())
 }
 
@@ -430,16 +429,15 @@ pub(crate) fn serve(addr:&str,upstream:&str,path:&str)->Result<(),String>{
     tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().map_err(|e|e.to_string())?.block_on(async move{
         let http=client(Duration::from_secs(25))?;
         let state=edge.clone();
+        let log=AccessLog::new("acloud-iam-policy",access_route);
+        let sync_log=log.clone();
         tokio::spawn(async move{
             let mut inputs=inputs;
             loop{
-                if let Err(err)=sync(&http,&upstream,&token,&state,&mut inputs).await{
+                if let Err(err)=sync(&http,&upstream,&token,&state,&mut inputs,&sync_log).await{
                     let (phase,reason,http_status)=err.log_fields();
                     let active_revision=state.active.load().as_ref().map(|v|v.revision);
-                    eprintln!("{}",json!({
-                        "event":"policy_sync","service":"acloud-iam-policy","status":"unavailable",
-                        "phase":phase,"reason":reason,"http_status":http_status,"active_revision":active_revision,
-                    }));
+                    sync_log.policy_sync_failure(phase,reason,http_status,active_revision);
                     tokio::time::sleep(Duration::from_millis(300)).await;
                 }
             }
@@ -448,8 +446,7 @@ pub(crate) fn serve(addr:&str,upstream:&str,path:&str)->Result<(),String>{
         let listener=tokio::net::TcpListener::bind(addr).await.map_err(|e|e.to_string())?;
         startup.listening(addr);
         let router=Router::new().fallback(handler).with_state(edge)
-            .layer(axum::middleware::from_fn_with_state(
-                AccessLog::new("acloud-iam-policy",access_route),access));
+            .layer(axum::middleware::from_fn_with_state(log,access));
         axum::serve(listener,router).await.map_err(|e|e.to_string())
     })
 }
