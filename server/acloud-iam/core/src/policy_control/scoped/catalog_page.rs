@@ -451,7 +451,14 @@ pub(super) fn relations(g:&Graph,actor:&str,q:RelationQuery)->R<Value>{
                     let (target,id,name,arn,all)=row?;
                     if items.len()==q.limit{more=true;break 'scopes;}
                     last=Some((all,target.id.clone(),id.clone()));
-                    items.push(json!({"id":id,"name":name,"arn":arn,"scope":target.id,"scope_name":target.name,"all_projects":all}));
+                    let mut row=json!({"id":id,"name":name,"arn":arn,"scope":target.id,"scope_name":target.name,"all_projects":all});
+                    if wanted=="group"{
+                        if let Some(owner)=g.groups.get(id).and_then(|group|g.scopes.get(&group.owner)){
+                            row["owner_kind"]=json!(owner.kind);
+                            row["owner_name"]=json!(owner.name);
+                        }
+                    }
+                    items.push(row);
                 }
                 empty_stripe=items.len()==previous;
             }

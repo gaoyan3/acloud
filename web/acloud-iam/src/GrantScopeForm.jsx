@@ -10,6 +10,11 @@ export function roleOwnerLabel(kind,name){
   return '';
 }
 
+export function groupOwnerLabel(group){
+  const level={system:'系统级',account:'账号级',project:'项目级'}[group.owner_kind];
+  return level?[level,group.owner_name].filter(Boolean).join(' · '):'';
+}
+
 export function RemoteOptions({endpoint,params,label,testId,placeholder,selected,pick,disabled,multiple=false,format,include,emptyText,queryParam="query",clearSearchOnPick=false}){
   const [text,setText]=useState('');
   const [query,setQuery]=useState('');
@@ -181,7 +186,9 @@ export function GrantScopeForm({account,scope,scopes,activeRole,submit,close,sub
         <Form.Item label={kind==='group'?'用户组':fixedRole?'用户':'现有用户名'} required>
           {kind==='group'?<RemoteOptions key={'group'+optionKey} endpoint="/scoped/grant-options-page"
             params={params&&{...params,kind:'group'}} label="用户组" testId="grant-target-group"
-            selected={group} pick={setGroup} disabled={locked} placeholder="选择所有目标都可用的用户组"/>
+            selected={group} pick={setGroup} disabled={locked}
+            format={fixedRole?item=>[item.name,groupOwnerLabel(item)].filter(Boolean).join(' · '):undefined}
+            placeholder="选择所有目标都可用的用户组"/>
             :fixedRole?<RemoteOptions key={'user'+optionKey} endpoint="/scoped/workspace-members-page"
               params={userCandidateScope?{scope:userCandidateScope,active_role:activeRole??null}:null}
               label="选择用户" testId="grant-target-user" selected={pickedUser} pick={setPickedUser}

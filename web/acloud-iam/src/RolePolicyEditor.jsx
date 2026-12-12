@@ -4,7 +4,7 @@ import {Alert,Button} from '@arco-design/web-react';
 import {IconPlus} from '@arco-design/web-react/icon';
 import {EscapeModal as Modal} from '@acloud/console-shell';
 import {api,errorText} from './api.mjs';
-import {RemoteOptions} from './GrantScopeForm.jsx';
+import {RemoteOptions,groupOwnerLabel} from './GrantScopeForm.jsx';
 import {useItem,usePage} from './IamCatalogue.jsx';
 import {LinkedPolicyTable} from './LinkedPolicyTable.jsx';
 import './RolePolicyEditor.css';
@@ -147,6 +147,7 @@ export function RoleSubjectRevokeAction({role,subject,subjectKind,change,revisio
     cancelText={recheck?'关闭并核对授权':'取消'}>
     <p>{subjectKind==='group'?'用户组':'用户'}：<strong>{subject.name}</strong></p>
     <p>角色：<strong>{role.name}</strong></p>
+    {subjectKind==='group'&&groupOwnerLabel(subject)&&<p>用户组归属：{groupOwnerLabel(subject)}</p>}
     <p>生效范围：{subject.all_projects?'全部项目（*） · ':''}{scope}</p>
     <p>仅撤销这条授权，其他授权关系不变。</p>
     {error&&<Alert type={uncertain?'warning':'error'} content={error}/>}

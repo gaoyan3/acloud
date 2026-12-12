@@ -7,6 +7,7 @@ import {PolicyRules} from './PolicyDetails.jsx';
 import {LinkedPolicyTable} from './LinkedPolicyTable.jsx';
 import {ResourceName} from './ResourceName.jsx';
 import {RolePolicyHistory} from './RolePolicyHistory.jsx';
+import {groupOwnerLabel} from './GrantScopeForm.jsx';
 import './CatalogueDetail.css';
 
 import {IAM_LIST_PAGE_SIZE,IamListPager,IamListSearch,IamListText,IamTableTextAction,iamResourceColumn,useIamColumnSettings} from './IamList.jsx';
@@ -93,12 +94,14 @@ function CatalogueRelations({workspace,kind,item,relation,refresh,enabled,action
       <Table className="iam-list-table" tableLayoutFixed data={page.items} columns={[
         {title:label+'名称',dataIndex:'name',render:v=><IamListText value={v}/>},
         iamResourceColumn(265),
+        ...(relation==='groups'?[{title:'归属范围',dataIndex:'owner_kind',width:170,
+          render:(_,row)=><IamListText value={groupOwnerLabel(row)}/>}]:[]),
         {title:isRole?'归属范围':'生效范围',dataIndex:'scope_name',render:(value,row)=><IamListText value={row.all_projects?'全部项目（*） · '+(value||row.scope):value||row.scope}/>},
         ...(onRevoke?[{title:'操作',width:96,align:'right',render:(_,row)=><IamTableTextAction
           aria-label={'撤销授权 '+row.name} style={{'--iam-action-color':'rgb(var(--danger-6))'}}
           onClick={()=>onRevoke(relation==='groups'?'group':'user',item,row,page.result.revision)}>撤销授权</IamTableTextAction>}]:[]),
       ]} pagination={false} rowKey={row=>JSON.stringify([row.scope,row.id,Boolean(row.all_projects)])} border={false} size="small"
-        scroll={{x:570}} loading={!page.result} noDataElement={<Empty description={'当前没有可查看的关联'+label+'。'}/>}/>}
+        scroll={{x:relation==='groups'?740:570}} loading={!page.result} noDataElement={<Empty description={'当前没有可查看的关联'+label+'。'}/>}/>}
     <IamListPager label={'关联'+label+'分页'} number={page.number} count={page.items.length}
       hasPage={Boolean(page.result)} hasNext={Boolean(page.result?.next_cursor)} limit={page.limit}
       limitLabel={'关联'+label+'每页条数'} onLimit={page.size} onPrevious={page.previous} onNext={page.next}/>

@@ -48,7 +48,7 @@ const mockRole={id:'preview-fixture-role',owner:account.id,owner_kind:'account',
         assert.equal(r.status(),201,await r.text());
         const result=await r.json();revision=result.revision;return result.id;
       }
-      role=await write({kind:'role',scope:account.id,name:roleName,policies:[]});
+      role=await write({kind:'role',scope:account.id,name:roleName,reusable:true,policies:[]});
       const id=await write({kind:'policy',scope:account.id,name:policyName,document_json:JSON.stringify({
         Version:'2012-10-17',Statement:[{Effect:'Allow',Action:'docs:Get',Resource:'*'}],
       })});
@@ -276,7 +276,7 @@ const mockRole={id:'preview-fixture-role',owner:account.id,owner_kind:'account',
       assert.equal(page.url(),editUrl);
 
       await page.goto(url);
-      const fixtureGroup='Role tab grant fixture group';
+      const fixtureGroup='验收组（账号）';
       const createdGroup=await post('/scoped/changes',{expected_revision:restoredRevision,
         change:{kind:'group',scope:account.id,code:'role-tab-grant-fixture',name:fixtureGroup}});
       assert.equal(createdGroup.status(),201,await createdGroup.text());
@@ -303,7 +303,7 @@ const mockRole={id:'preview-fixture-role',owner:account.id,owner_kind:'account',
         }else{
           const group=grant.getByTestId('grant-target-group');
           await group.click();await group.locator('input').fill(fixtureGroup);
-          await page.getByRole('option',{name:fixtureGroup,exact:true}).click();
+          await page.getByRole('option',{name:fixtureGroup+' · 账号级 · default',exact:true}).click();
         }
         const saved=page.waitForResponse(r=>new URL(r.url()).pathname==='/api/scoped/changes');
         await grant.getByRole('button',{name:'确认授权',exact:true}).click();
@@ -316,6 +316,48 @@ const mockRole={id:'preview-fixture-role',owner:account.id,owner_kind:'account',
         await details.getByRole('region',{name:tab+'列表',exact:true}).getByText(kind==='user'?'admin':fixtureGroup,{exact:true}).waitFor();
         assert.equal(page.url(),url);
       }
+      const projectName='验收项目', projectGroup='验收组（项目）';
+      async function make(change){
+        const reply=await post('/scoped/changes',{expected_revision:grantRevision,change});
+        assert.equal(reply.status(),201,await reply.text());
+        const data=await reply.json();grantRevision=data.revision;return data.id;
+      }
+      const projectId=await make({kind:'project',account:account.id,code:'owner-review',name:projectName});
+      const projectGroupId=await make({kind:'group',scope:projectId,code:'owner-review-group',name:projectGroup});
+      const groups=details.getByRole('region',{name:'关联用户组列表',exact:true});
+      await groups.getByRole('button',{name:'授权用户组',exact:true}).click();
+      const groupGrant=page.getByRole('dialog',{name:'授权用户组',exact:true});
+      await groupGrant.getByTestId('grant-target-mode').click();
+      await page.getByRole('option',{name:'指定项目',exact:true}).click();
+      const projects=groupGrant.getByTestId('grant-target-projects');
+      await projects.click();await projects.locator('input').fill(projectName);
+      await page.getByRole('option',{name:new RegExp('^'+projectName+' · ')}).click();
+      await page.keyboard.press('Escape');
+      const groupPicker=groupGrant.getByTestId('grant-target-group');
+      await groupPicker.click();await groupPicker.locator('input').fill('验收组');
+      await page.getByRole('option',{name:fixtureGroup+' · 账号级 · default',exact:true}).waitFor();
+      const projectOption=page.getByRole('option',{name:projectGroup+' · 项目级 · '+projectName,exact:true});
+      await projectOption.waitFor();
+      const screenshots=process.env.ROLE_GROUP_OWNER_SHOTS;
+      if(screenshots)await page.screenshot({path:path.join(screenshots,'03-授权用户组-账号级和项目级.png'),animations:'disabled'});
+      await projectOption.click();
+      const grouped=page.waitForResponse(r=>new URL(r.url()).pathname==='/api/scoped/changes');
+      await groupGrant.getByRole('button',{name:'确认授权',exact:true}).click();
+      const groupedReply=await grouped;
+      assert.equal(groupedReply.status(),201,await groupedReply.text());
+      assert.deepEqual(groupedReply.request().postDataJSON().change,{kind:'grant_targets',account:account.id,
+        target:{kind:'projects',ids:[projectId]},subject_kind:'group',subject:projectGroupId,role});
+      grantRevision=(await groupedReply.json()).revision;
+      await groupGrant.waitFor({state:'hidden'});
+      await groups.getByRole('columnheader',{name:'归属范围',exact:true}).waitFor();
+      await groups.getByRole('columnheader',{name:'生效范围',exact:true}).waitFor();
+      await groups.getByRole('row').filter({hasText:fixtureGroup}).getByText('账号级 · default',{exact:true}).waitFor();
+      await groups.getByRole('row').filter({hasText:projectGroup}).getByText('项目级 · '+projectName,{exact:true}).waitFor();
+      if(screenshots){
+        await page.waitForFunction(()=>document.querySelectorAll('.arco-message').length===0);
+        await page.screenshot({path:path.join(screenshots,'04-关联用户组-归属范围和撤销.png'),animations:'disabled'});
+      }
+
       console.log('Role detail tabs: correct action, fixed role grant to real user and group, same tab refresh.');
 
       await details.getByRole('tab',{name:'关联策略',exact:true}).click();
@@ -357,7 +399,11 @@ const mockRole={id:'preview-fixture-role',owner:account.id,owner_kind:'account',
       console.log('Direct row detach: cancel writes nothing, refresh after unknown response without repeating write, policy preserved.');
 
       let afterRevoke=unlinkRevision;
-      for(const [kind,tab,name,id] of [['user','关联用户','admin',adminId],['group','关联用户组',fixtureGroup,groupId]]){
+      for(const [kind,tab,name,id,scope,left] of [
+        ['user','关联用户','admin',adminId,account.id,0],
+        ['group','关联用户组',fixtureGroup,groupId,account.id,1],
+        ['group','关联用户组',projectGroup,projectGroupId,projectId,0],
+      ]){
         await details.getByRole('tab',{name:tab,exact:true}).click();
         const button=details.getByRole('button',{name:'撤销授权 '+name,exact:true});
         await button.click();
@@ -372,11 +418,11 @@ const mockRole={id:'preview-fixture-role',owner:account.id,owner_kind:'account',
         const result=await response;
         assert.equal(result.status(),201,await result.text());
         assert.deepEqual(result.request().postDataJSON(),{expected_revision:afterRevoke,
-          change:{kind:'revoke',scope:account.id,subject_kind:kind,subject:id,role}});
+          change:{kind:'revoke',scope,subject_kind:kind,subject:id,role}});
         afterRevoke=(await result.json()).revision;
         await revoke.waitFor({state:'hidden'});
         const region=details.getByRole('region',{name:tab+'列表',exact:true});
-        await region.getByText('第 1 页 · 本页 0 条',{exact:true}).waitFor();
+        await region.getByText('第 1 页 · 本页 '+left+' 条',{exact:true}).waitFor();
         assert.equal(page.url(),url);
       }
       console.log('Direct exact user and group revocation: proper scope and subject, same tab stays open.');
