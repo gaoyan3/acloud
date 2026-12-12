@@ -751,8 +751,12 @@ def workflows(ports, unavailable, nodes, password, *, role_policy_details=True):
                                     payload={"username": reader_name, "password": reader_password}),
                             {502, 503, 504}, "Account outage credentials must not fall back")
         fixture.need("set-cookie" not in headers, "local credential fallback during Account outage")
-    login(reader_name, reader_password)
+    preserved_session = login(reader_name, reader_password)
     with unavailable("policy"):
+        _, headers = expect(request(iam, "/api/login", method="POST", cookie=preserved_session,
+                                    payload={"username": reader_name, "password": reader_password}),
+                            {503}, "Policy outage prevents session replacement")
+        fixture.need("set-cookie" not in headers, "failed login emitted a new session cookie")
         expect(request(account, "/api/account/profile", cookie=admin), {503},
                "unavailable Policy must not look like an account permission denial")
         for port, path, intent, body in (
@@ -764,6 +768,10 @@ def workflows(ports, unavailable, nodes, password, *, role_policy_details=True):
                    {502, 503, 504}, "Policy outage write must fail closed")
         fixture.need(snapshot == {key: nodes[key].root(sql) for key, sql in statements.items()},
                      "Policy outage changed product data")
+    session, _ = expect(request(iam, "/api/session", cookie=preserved_session), {200},
+                        "failed login must preserve the previous cookie")
+    fixture.need(session["authenticated"] and session["user"]["username"] == reader_name,
+                 "Policy recovery did not restore the existing authorized session")
     for suffix in ("dns-occupied", "kube-occupied", "dependency-down"):
         change({"kind": "project", "account": scope, "code": suffix, "name": suffix})
     dns_busy, kube_busy, dependency_down = (scope + "/" + name for name in

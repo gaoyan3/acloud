@@ -2317,19 +2317,19 @@ async fn core(s:&Arc<App>,req:Request)->R<Response>{
                 s.fails.lock().unwrap_or_else(|e|e.into_inner()).1+=1;
                 return Err(Fault(StatusCode::UNAUTHORIZED,"用户名或密码错误"));
             };
-            // Evaluate the compact response before creating the cookie and, in
-            // particular, never run Policy checks under the session-map lock.
-            let compact_data=if compact_home{
+            // Construct and authorize either session response before replacing
+            // the old cookie or taking the session-map lock. Failed logins do
+            // not consume session slots or invalidate an existing session.
+            let data=if compact_home{
                 let mut data=home_session(&s.live.load(),&user_id)?;
                 if let Some(b)=&s.bridge{data["products"]=json!({"iam":s.origin,"kubernetes":b.kube_origin});}
-                Some(data)
-            }else{None};
+                data
+            }else{bridge_catalog(s,user_id.clone())?};
             let keystr=URL_SAFE_NO_PAD.encode(random::<32>()?);
             let mut a=s.auth.lock().unwrap_or_else(|e|e.into_inner());
             if let Some(k)=key{a.remove(&k);}
             if a.len()>=1000{return Err(Fault(StatusCode::SERVICE_UNAVAILABLE,"会话容量已满"));}
-            a.insert(digest(&keystr),Session{user:user_id.clone(),expires:Instant::now()+Duration::from_secs(28800)});
-            let data=match compact_data{Some(data)=>data,None=>bridge_catalog(s,user_id)?};
+            a.insert(digest(&keystr),Session{user:user_id,expires:Instant::now()+Duration::from_secs(28800)});
             return Ok(([(header::SET_COOKIE,cookie(s,&keystr,28800,secure))],Json(data)).into_response());
         }
         (&Method::POST,"/api/logout")=>{
