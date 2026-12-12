@@ -102,7 +102,7 @@ function PersonTab({id,tab,onUser}){
     finally{setRevoking(false);}
   }
   const fields=columns(tab);
-  if(tab==='roles')fields.push({title:'操作',width:85,render:(_,row)=>row.scope_kind==='system'&&row.source==='user'?
+  if(tab==='roles')fields.push({title:'操作',width:85,render:(_,row)=>row.can_revoke===true?
     <Button type="text" size="mini" status="danger" onClick={()=>setRevocation({role:row,revision:page.data.revision})}>撤销</Button>:'—'});
   return <section className="account-user-directory" aria-label={label+'列表'}>
     <div className="account-user-toolbar">
@@ -112,7 +112,7 @@ function PersonTab({id,tab,onUser}){
       {tab==='roles'&&user&&<Button type="primary" onClick={()=>setPicker(true)}>授予系统角色</Button>}
     </div>
     {writeError&&<Alert type="error" content={writeError}/>}
-    {revocation&&<Modal title="撤销系统角色" visible focusLock maskClosable={false} confirmLoading={revoking}
+    {revocation&&<Modal title="撤销系统角色" okText="撤销" visible focusLock maskClosable={false} confirmLoading={revoking}
       onCancel={()=>{if(!revoking)setRevocation(null);}} onOk={revoke}>
       撤销 {user?.username??id} 的「{revocation.role.name}」系统角色？账号和项目的独立授权不受影响。
     </Modal>}

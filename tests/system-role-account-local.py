@@ -67,7 +67,7 @@ def verify(bin_dir, output):
                       "subject_kind":"user","subject":account_only},port=iam)
             local=login("rbac-local-admin")
             peer=login("rbac-recipient")
-            assert any(row["id"]==role and row["scope"]=="system" for row in grants("admin")["items"])
+            assert any(row["id"]==role and row["scope"]=="system" and row["can_revoke"] for row in grants("admin")["items"])
             assert [r["id"] for r in options(recipient,query="全局管理员")["items"]]==[role]
             assert all(row["id"]!="system/builtin-account-admin" for row in options(recipient)["items"])
             first=options(recipient,query="RBAC option")
@@ -99,6 +99,8 @@ def verify(bin_dir, output):
                                "Effect":"Deny","Action":"iam:RevokeRole","Resource":"*"}]})},port=iam)["id"]
             restricted=mutation({"kind":"role","scope":"system","name":"Revoke denied test","policies":[deny]},port=iam)["id"]
             mutation(dict(change,role=restricted))
+            assert not next(row for row in grants("admin",cookie=peer)["items"] if row["id"]==role)["can_revoke"]
+            assert next(row for row in grants("admin")["items"] if row["id"]==role)["can_revoke"]
             mutation(dict(change,kind="revoke"),cookie=peer,expect=403)
             mutation(dict(change,kind="revoke",role=restricted))
             mutation(dict(change,kind="revoke"))

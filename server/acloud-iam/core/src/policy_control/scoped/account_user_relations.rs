@@ -143,7 +143,21 @@ pub(super) fn page(g:&Graph,viewer:&str,q:Query)->R<Value>{
         Ok(position)
     }).transpose()?;
     let mut view=View{g,viewer,subject,user,arn:g.user_arn(subject),limit:q.page.limit,query,checked:BTreeMap::new()};
-    let (items,next)=match q.tab{Tab::Roles=>view.roles(after)?,Tab::Groups=>view.groups(after)?};
+    let (mut items,next)=match q.tab{Tab::Roles=>view.roles(after)?,Tab::Groups=>view.groups(after)?};
+    if matches!(q.tab,Tab::Roles){
+        // Consult the same Policy checks as the mutation, once for the
+        // visible page. Inherited and non-system links are not this action.
+        let direct_system=|row:&Value| row["scope_kind"]=="system"&&row["source"]=="user";
+        let permissions=default_roles::revoke_permissions(g,viewer,None,items.iter()
+            .filter(|row|direct_system(row))
+            .filter_map(|row|row["id"].as_str().and_then(|id|g.roles.get(id)))
+            .map(|role|("system",role.id.as_str(),false)))?;
+        for row in &mut items{
+            let can_revoke=direct_system(row)&&row["id"].as_str()
+                .is_some_and(|id|permissions.get(&("system",id,false))==Some(&true));
+            row["can_revoke"]=json!(can_revoke);
+        }
+    }
     let cursor=next.map(|key|serde_json::to_vec(&(&ctx,key)).map(|bytes|URL_SAFE_NO_PAD.encode(bytes))
         .map_err(|_|bad("分页位置无效"))).transpose()?;
     Ok(json!({"revision":g.revision,"user":{"id":subject,"name":view.user.name,"username":view.user.username},

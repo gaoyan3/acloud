@@ -79,7 +79,7 @@ const password=process.env.ACLOUD_CONSOLE_BROWSER_PASSWORD;
     assert.equal(firstEntry.id,first);
     const readOnlyPolicy=(await change({kind:'policy',scope:'system',name:'Role directory read only',
       document_json:JSON.stringify({Version:'2012-10-17',Statement:[{
-        Effect:'Allow',Action:['iam:ViewAccountConsole','iam:ListWorkspace','iam:GetRole','iam:ListRoleGrants'],
+        Effect:'Allow',Action:['iam:ViewAccountConsole','iam:ListWorkspace','iam:GetRole','iam:ListRoleGrants','iam:ListPersonalUsers','iam:GetUser','iam:ManageWorkspace','iam:ViewMemberPermissions'],
         Resource:'*',
       },{Effect:'Deny',Action:'iam:ListRoleGrants',Resource:firstEntry.arn}]})})).id;
     const readerRole=(await change({kind:'role',scope:'system',name:'Role directory reader',policies:[readOnlyPolicy]})).id;
@@ -102,6 +102,19 @@ const password=process.env.ACLOUD_CONSOLE_BROWSER_PASSWORD;
     assert.equal(await readerMembers.getByRole('button',{name:'添加角色成员'}).count(),0);
     assert.equal(await readerMembers.getByRole('button',{name:'更换 system-role-fixture-alice'}).count(),0);
     assert.equal(await readerMembers.getByRole('button',{name:'移除 system-role-fixture-alice'}).count(),0);
+    await readerMembers.getByRole('link',{name:'system-role-fixture-alice',exact:true}).click();
+    const readerRoles=reader.getByTestId('personal-user-details');
+    await readerRoles.getByRole('row').filter({hasText:secondName}).waitFor();
+    assert.equal(await readerRoles.getByRole('button',{name:'撤销',exact:true}).count(),0);
+
+    await page.goto(origin+'/account/admins');
+    await select(secondName);
+    await members.getByRole('link',{name:'system-role-fixture-alice',exact:true}).click();
+    const ownerRoleRow=page.getByTestId('personal-user-details').getByRole('row').filter({hasText:secondName});
+    await ownerRoleRow.getByRole('button',{name:'撤销',exact:true}).click();
+    await write(page.getByRole('dialog',{name:'撤销系统角色'}),'撤销',{...grantSecond,kind:'revoke'});
+    await ownerRoleRow.waitFor({state:'hidden'});
+    assert.deepEqual(await list(second),[]);
     console.log('Two custom system roles, independent grant/replace/revoke, and a Policy read-only member view verified.');
   }finally{await browser.close();}
 })().catch(error=>{console.error(error);process.exitCode=1;});
