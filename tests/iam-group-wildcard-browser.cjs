@@ -17,7 +17,11 @@ const {chromium}=require(process.env.PLAYWRIGHT_MODULE||'playwright-core');
     }
     const name='Reusable group browser role',local='Local group browser role';
     const {id:role}=await change({kind:'role',scope:account,name,reusable:true,policies:[]});
+    const localExtra='Second local role for batch';
+    const accountExtra='Second account role for batch';
     const {id:localRole}=await change({kind:'role',scope:project,name:local,policies:[]});
+    const {id:localExtraId}=await change({kind:'role',scope:project,name:localExtra,policies:[]});
+    const {id:accountExtraId}=await change({kind:'role',scope:account,name:accountExtra,policies:[]});
     const {id:group}=await change({kind:'group',scope:account,name:'Wildcard drawer group',code:'wildcard-drawer-account'});
     const {id:projectGroup}=await change({kind:'group',scope:project,name:'Project drawer group',code:'wildcard-drawer-project'});
     const panel=page.getByRole('tabpanel',{name:'角色',exact:true});
@@ -37,7 +41,14 @@ const {chromium}=require(process.env.PLAYWRIGHT_MODULE||'playwright-core');
     const rowBy=name=>drawer.getByRole('row').filter({hasText:name});
     const changeResponse=()=>expectResponse(r=>new URL(r.url()).pathname==='/api/scoped/changes');
     const open=()=>panel.getByRole('button',{name:'添加权限',exact:true}).click();
-    async function save(){const p=changeResponse();await drawer.getByRole('button',{name:'确认授权',exact:true}).click();const r=await p;assert.equal(r.status(),201,await r.text());return r.request().postDataJSON().change;}
+    async function save(){
+      const p=changeResponse();
+      await drawer.getByRole('button',{name:'确认授权',exact:true}).click();
+      const r=await p;assert.equal(r.status(),201,await r.text());
+      const change=r.request().postDataJSON().change;
+      if(change.roles)change.roles.sort();
+      return change;
+    }
     await page.goto(origin+'/iam/groups?account=default&project=&role=');
     const person=page.getByTestId('person-menu');
     await person.waitFor();
@@ -97,7 +108,8 @@ const {chromium}=require(process.env.PLAYWRIGHT_MODULE||'playwright-core');
     await open();
     await pickMode('账号：default');
     await rowBy(name).locator('label').click();
-    assert.deepEqual(await save(),{kind:'grant',scope:account,subject_kind:'group',subject:group,role});
+    await rowBy(accountExtra).locator('label').click();
+    assert.deepEqual(await save(),{kind:'group_role_grants',account,target:{kind:'account'},group,roles:[role,accountExtraId].sort()});
     await wildcard.getByRole('button',{name:'撤销角色 '+name,exact:true}).click();
     const pending=changeResponse();
     await page.getByRole('button',{name:'确定',exact:true}).click();
@@ -114,7 +126,8 @@ const {chromium}=require(process.env.PLAYWRIGHT_MODULE||'playwright-core');
     assert.deepEqual((await req).request().postDataJSON().target,{kind:'projects',ids:[project]});
     assert.equal(await drawer.getByText('全部项目（*）',{exact:true}).count(),0);
     await rowBy(local).locator('label').click();
-    assert.deepEqual(await save(),{kind:'grant',scope:project,subject_kind:'group',subject:projectGroup,role:localRole});
+    await rowBy(localExtra).locator('label').click();
+    assert.deepEqual(await save(),{kind:'group_role_grants',account,target:{kind:'projects',ids:[project]},group:projectGroup,roles:[localRole,localExtraId].sort()});
     await panel.getByText(local,{exact:true}).waitFor();
     // Test direct selection of one or multiple permitted projects from group detail.
     const peer='a/peer-owner-demo', peerProject=peer+'/scope-lab', peerRole='Peer project role';
@@ -122,6 +135,45 @@ const {chromium}=require(process.env.PLAYWRIGHT_MODULE||'playwright-core');
     const {id:peerRoleId}=await change({kind:'role',scope:peerProject,name:peerRole,policies:[]});
     const {id:peerOther}=await change({kind:'project',account:peer,code:'group-other',name:'Another group project'});
     const {id:peerReusable}=await change({kind:'role',scope:peer,name:'Shared group project role',reusable:true,policies:[]});
+    const secondName='Another reusable batch role';
+    const {id:secondReusable}=await change({kind:'role',scope:peer,name:secondName,reusable:true,policies:[]});
+    const roleCatalogue=await post('/scoped/catalog-page',{workspace:{scope:peer},kind:'role',limit:30,search:secondName});
+    assert.equal(roleCatalogue.status(),200,await roleCatalogue.text());
+    const blockedArn=(await roleCatalogue.json()).items.find(r=>r.id===secondReusable).arn;
+    const document_json=JSON.stringify({Version:'2012-10-17',Statement:[
+      {Effect:'Allow',Action:'*',Resource:'*'},
+      {Effect:'Deny',Action:'iam:GrantRole',Resource:blockedArn},
+    ]});
+    const {id:narrowPolicy}=await change({kind:'policy',scope:peer,name:'Batch fixture restricted grant policy',reusable:true,document_json});
+    const {id:narrow}=await change({kind:'role',scope:peer,name:'Batch fixture restricted grant role',policies:[narrowPolicy]});
+    await change({kind:'grant',scope:peer,role:narrow,subject_kind:'user',subject:'admin'});
+    const {id:unbound}=await change({kind:'role',scope:peer,name:'Still unbound after duplicate',reusable:true,policies:[]});
+    const {id:controlGroup}=await change({kind:'group',scope:peer,name:'Batch control group',code:'batch-control-group'});
+    const target={kind:'projects',ids:[peerProject,peerOther].sort()};
+    const roleBatch={kind:'group_role_grants',account:peer,target,group:peerGroup,roles:[peerReusable,secondReusable].sort()};
+    const active_role={account:peer,role:narrow};
+    const revision=async()=>(await (await page.request.get(origin+'/api/session')).json()).revision;
+    const narrowedGrant=await post('/scoped/changes',{expected_revision:await revision(),active_role,
+      change:{kind:'grant_targets',account:peer,target,subject_kind:'group',subject:controlGroup,role:peerReusable}});
+    assert.equal(narrowedGrant.status(),201,await narrowedGrant.text());
+    const beforeDenied=await revision();
+    const denied=await post('/scoped/changes',{expected_revision:beforeDenied,active_role,change:roleBatch});
+    assert.equal(denied.status(),403,await denied.text());
+    assert.equal(await revision(),beforeDenied,'one Policy deny rolls back the whole batch');
+    const deniedList=await post('/scoped/grants-page',{scope:peer,all_projects:true,group:peerGroup,limit:30});
+    assert.equal(deniedList.status(),200,await deniedList.text());
+    assert.deepEqual((await deniedList.json()).items,[]);
+    const malformed=await post('/scoped/changes',{expected_revision:beforeDenied,
+      change:{...roleBatch,roles:[peerReusable,peerReusable]}});
+    assert.equal(malformed.status(),400,await malformed.text());
+    assert.equal(await revision(),beforeDenied);
+    const crossAccount=await post('/scoped/changes',{expected_revision:beforeDenied,
+      change:{...roleBatch,target:{kind:'projects',ids:[peerProject,project]}}});
+    assert.equal(crossAccount.status(),403,await crossAccount.text());
+    const stale=await post('/scoped/changes',{expected_revision:beforeDenied-1,change:roleBatch});
+    assert.equal(stale.status(),409,await stale.text());
+    assert.equal(await revision(),beforeDenied);
+    await change({kind:'revoke',scope:peer,role:narrow,subject_kind:'user',subject:'admin'});
     await page.goto(origin+'/iam/groups?account=peer-owner-demo&project=&role=');
     await page.getByRole('link',{name:'peer-drawer-group',exact:true}).click();
     await page.getByRole('tab',{name:'角色',exact:true}).click();
@@ -155,14 +207,22 @@ const {chromium}=require(process.env.PLAYWRIGHT_MODULE||'playwright-core');
     await drawer.getByText('授权给用户组',{exact:true}).click();
     assert.equal(await drawer.getByRole('button',{name:'确认授权',exact:true}).isDisabled(),true);
     await rowBy('Shared group project role').locator('label').click();
-    const target={kind:'projects',ids:[peerProject,peerOther].sort()};
+    const roleSearch=drawer.getByRole('textbox',{name:'搜索可授予角色'});
+    const searched=expectResponse(r=>new URL(r.url()).pathname==='/api/scoped/grant-options-page'
+      &&r.request().postDataJSON()?.query===secondName);
+    await roleSearch.fill(secondName);
+    assert.equal((await searched).status(),200);
+    await rowBy('Shared group project role').waitFor({state:'hidden'});
+    await rowBy(secondName).locator('label').click();
+    await drawer.getByRole('complementary',{name:'已选角色'}).getByText('已选 2 项',{exact:true}).waitFor();
+    if(process.env.GROUP_BATCH_SCREENSHOT_OUT)await page.screenshot({path:process.env.GROUP_BATCH_SCREENSHOT_OUT});
     // Drop the browser's response only after the real, atomic grant commits.
     const changeEndpoint='**/api/scoped/changes';
     let attempts=0, committedRevision;
     await page.route(changeEndpoint,async route=>{
       attempts++;
       assert.deepEqual(route.request().postDataJSON().change,
-        {kind:'grant_targets',account:peer,target,subject_kind:'group',subject:peerGroup,role:peerReusable});
+        roleBatch);
       const result=await route.fetch({maxRetries:0});
       assert.equal(result.status(),201,await result.text());
       committedRevision=(await result.json()).revision;
@@ -181,6 +241,9 @@ const {chromium}=require(process.env.PLAYWRIGHT_MODULE||'playwright-core');
     assert.equal(list.status(),200,await list.text());
     const bindings=(await list.json()).items.filter(item=>item.role===peerReusable&&item.subject===peerGroup);
     assert.deepEqual(bindings.map(item=>item.scope).sort(),target.ids);
+    const otherBindings=(await post('/scoped/grants-page',{scope:peer,all_projects:true,group:peerGroup,limit:30}));
+    assert.equal(otherBindings.status(),200,await otherBindings.text());
+    assert.deepEqual((await otherBindings.json()).items.filter(item=>item.role===secondReusable).map(item=>item.scope).sort(),target.ids);
     assert.equal(attempts,1,'verification only reads');
     assert.ok(Number.isSafeInteger(committedRevision));
     await page.unroute(changeEndpoint);
@@ -189,8 +252,28 @@ const {chromium}=require(process.env.PLAYWRIGHT_MODULE||'playwright-core');
       assert.equal(audit.status(),200,await audit.text());
       const rows=(await audit.json()).items;
       assert.deepEqual(rows.map(row=>[row.revision,row.operation,row.scope,row.subject]),
-        [[committedRevision,'grant',scope,peerGroup]]);
+        [[committedRevision,'grant',scope,peerGroup],[beforeDenied,'grant',scope,controlGroup]]);
+      const readPage=async(cursor)=>{
+        const response=await post('/scoped/grant-audit-page',{scope,limit:1,...(cursor?{cursor}:{})});
+        assert.equal(response.status(),200,await response.text());
+        return response.json();
+      };
+      const first=await readPage();
+      const second=await readPage(first.next_cursor);
+      assert.deepEqual(new Set([first.items[0].role,second.items[0].role]),new Set([peerReusable,secondReusable]));
+      assert.equal(first.items[0].revision,committedRevision);
+      assert.equal(second.items[0].revision,committedRevision);
+      const third=await readPage(second.next_cursor);
+      assert.equal(third.items[0].revision,beforeDenied);
     }
+    const beforeDuplicate=await revision();
+    const duplicate=await post('/scoped/changes',{expected_revision:beforeDuplicate,
+      change:{...roleBatch,roles:[unbound,peerReusable]}});
+    assert.equal(duplicate.status(),409,await duplicate.text());
+    assert.equal(await revision(),beforeDuplicate);
+    const unchanged=await post('/scoped/grants-page',{scope:peer,all_projects:true,group:peerGroup,query:unbound,limit:30});
+    assert.equal(unchanged.status(),200,await unchanged.text());
+    assert.deepEqual((await unchanged.json()).items,[]);
     assert.equal(page.url(),location);
     console.log('Lost multi-project grant reply: one commit, exact bindings and audit in both projects, Escape only refreshes.');
 

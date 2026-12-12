@@ -59,7 +59,7 @@ export function GrantAuditPage({scope,scopeKind,scopeName,activeRole,toolbarActi
     </div>}
     {current?.error?<Alert type="error" content={current.error}/>:
       <Table className="iam-list-table" tableLayoutFixed size="small" border={false}
-        loading={!current} data={items} pagination={false} scroll={{x:910}} rowKey="revision" columns={[
+        loading={!current} data={items} pagination={false} scroll={{x:910}} rowKey={row=>JSON.stringify([row.revision,row.role])} columns={[
           {title:'时间（UTC）',dataIndex:'created_at',width:186,render:v=><span title={v}>{v?.slice(0,19).replace("T"," ")??"—"}</span>},
           {title:'变更',dataIndex:'operation',width:105,render:v=><Tag color={v==='grant'?'green':'orange'}>{v==='grant'?'新增授权':'撤销授权'}</Tag>},
           {title:'操作者',dataIndex:'actor_username',width:138,render:v=>matchingCell('actor',v,v)},

@@ -273,6 +273,40 @@ pub(super) fn authorize_change(g:&Graph,actor:&str,change:&Change,active:Option<
             }
             Ok(())
         }
+        Change::GroupRoleGrants{account,target,group:id,roles}=>{
+            let scopes=group_grant_scopes(g,actor,account,target,roles)?;
+            let group=g.groups.get(id).filter(|e|g.access(actor,&e.owner)
+                &&scopes.iter().all(|scope|g.contains(&e.owner,scope))).ok_or_else(forbidden)?;
+            for scope in &scopes{
+                if let Some(active)=active{g.selected_at(actor,active,scope)?;}
+                if !g.iam_entry_refs_read_checked(actor,scope,active,IamKind::Group,group)?{return Err(forbidden());}
+            }
+            let roles=roles.iter().map(|id|{
+                if is_workspace_admin(id){return Err(forbidden());}
+                let entry=role(id)?;
+                for scope in &scopes{
+                    check_role_scope(g,id,scope)?;
+                    if !g.can_reference(entry,scope){return Err(forbidden());}
+                }
+                Ok((entry,IamKind::Role))
+            }).collect::<R<Vec<_>>>()?;
+            if !grant_options_page::allowed_options(g,actor,active,&scopes,&roles)?.into_iter().all(|v|v){
+                return Err(forbidden());
+            }
+            let mut resources=Vec::with_capacity(roles.len()*scopes.len());
+            for (entry,_) in roles{
+                let arn=g.entry_arn(IamKind::Role,entry).ok_or_else(forbidden)?;
+                for scope in &scopes{
+                    resources.push(Resource{id:arn.clone(),owner:(*scope).to_owned(),name:String::new(),resource_type:"iam-target".into()});
+                }
+            }
+            let requests:Vec<_>=resources.iter().map(|r|("iam:GrantRole",r)).collect();
+            let decisions=evaluate_scoped_many(g,actor,&requests,active)?;
+            if decisions.len()!=requests.len()||decisions.contains(&Decision::Indeterminate){
+                return Err(Fault(StatusCode::SERVICE_UNAVAILABLE,"Policy 未能完成权限判定"));
+            }
+            if decisions.into_iter().all(|d|d==Decision::Allow){Ok(())}else{Err(forbidden())}
+        }
         Change::Resource{scope,..}=>check(scope,"iam:RegisterResource",None),
         Change::MoveResource{id,scope}=>{
             let target=g.resources.get(id).ok_or_else(not_found)?;

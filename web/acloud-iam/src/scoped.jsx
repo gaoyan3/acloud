@@ -457,6 +457,7 @@ export function ScopedConsole({session,logout}) {
     setIdentity(profile=>profile.entryKey===startingContext&&profile.revision<response.revision
       ?{...profile,revision:response.revision}:profile);
     if(announce&&entryKey(readWorkspace())===startingContext)Message.success(successMessage??(change.kind==='group_members'?'已添加 '+change.users.length+' 名用户':change.kind==='add_member'?'用户已添加'
+      :change.kind==='group_role_grants'?'已授予 '+change.roles.length+' 个角色'
       :change.kind==='grant_targets'&&change.target.kind==='projects'?'已授权 '+change.target.ids.length+' 个项目'
       :'已保存'));
     // The write was confirmed. A failed follow-up read must not turn it

@@ -658,6 +658,21 @@ fn random<const N:usize>()->Result<[u8;N],String>{
 #[serde(tag="kind",rename_all="snake_case",deny_unknown_fields)]
 enum GrantTarget { Account, Projects { ids: Vec<String> }, AllProjects }
 
+const MAX_GROUP_GRANT_ROLES:usize=20;
+
+fn group_grant_scopes<'a>(g:&Graph,actor:&str,account:&'a str,target:&'a GrantTarget,roles:&[String])->R<Vec<&'a str>>{
+    if !(2..=MAX_GROUP_GRANT_ROLES).contains(&roles.len())||
+        roles.iter().collect::<BTreeSet<_>>().len()!=roles.len(){
+        return Err(bad("请选择 2 至 20 个不同的角色"));
+    }
+    match target {
+        GrantTarget::AllProjects=>return Err(bad("请选择账号或指定项目")),
+        GrantTarget::Projects{ids} if ids.len()>50=>return Err(bad("一次最多选择 50 个项目")),
+        _=>{}
+    }
+    grant_scopes(g,actor,account,target)
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct GrantOptions { account:String, target:GrantTarget, #[serde(default)] active_role:Option<ActiveRole> }
@@ -759,6 +774,7 @@ enum Change {
     RemoveGroupMembers { group:String, users:Vec<String> },
     Grant { subject_kind:String, subject:String, role:String, scope:String },
     GrantTargets { account:String, target:GrantTarget, subject_kind:String, subject:String, role:String },
+    GroupRoleGrants { account:String, target:GrantTarget, group:String, roles:Vec<String> },
     RevokeAllProjects { account:String, subject_kind:String, subject:String, role:String },
     Revoke { subject_kind:String, subject:String, role:String, scope:String },
     ReplaceSystemRoleMember { role:String, previous:String, next:String },
@@ -1563,6 +1579,30 @@ fn write(
             db.exec(&format!("INSERT INTO scoped_grant_batch_log VALUES ({next},CONVERT({} USING utf8mb4))",bin(details.to_string())))?;
             ("grant_targets",format!("{account}:{subject_kind}:{canonical}:{role}:{}",scopes.len()))
         }
+        Change::GroupRoleGrants{account,target,group,roles}=>{
+            if !app.group_role_batch{
+                return Err(Fault(StatusCode::SERVICE_UNAVAILABLE,"当前 IAM 数据库未启用批量角色授权"));
+            }
+            let scopes=group_grant_scopes(g,actor,&account,&target,&roles)?;
+            for role in &roles{
+                for scope in &scopes{checked_grant(g,actor,"group",&group,role,scope)?;}
+            }
+            let group_value=bin(&group);
+            let mut rows=Vec::with_capacity(roles.len()*scopes.len());
+            for role in &roles{
+                for scope in &scopes{
+                    rows.push(format!("('group',{group_value},{},{})",bin(role),bin(*scope)));
+                }
+            }
+            for rows in rows.chunks(64){
+                db.exec(&format!("INSERT INTO scoped_grant VALUES {}",rows.join(",")))?;
+            }
+            grant_audit::record_group_batch(db,g,actor,&group,&roles,&scopes)?;
+            let next=g.revision.checked_add(1).ok_or_else(conflict)?;
+            let details=json!({"account":account,"scopes":scopes,"subject_kind":"group","subject":group,"roles":roles});
+            db.exec(&format!("INSERT INTO scoped_grant_batch_log VALUES ({next},CONVERT({} USING utf8mb4))",bin(details.to_string())))?;
+            ("group_role_grants",format!("{account}:{group}:{}:{}",roles.len(),scopes.len()))
+        }
         Change::Revoke{subject_kind,subject,role,scope}=>{
             allowed(g,actor,&scope)?;
             let subject=if subject_kind=="user"{g.user_id(&subject).ok_or_else(not_found)?.to_owned()}else{subject};
@@ -1693,7 +1733,7 @@ struct App {
     origin:String, host:String, dev_console:bool, sync_token:Option<String>, bridge:Option<ConsoleBridge>,
     identity:account_product::IdentityClient, lifecycle:workspace_lifecycle::Lifecycle,
     dns_iam_token:String, kube_iam_token:String,
-    remote:Remote, published:tokio::sync::watch::Sender<u64>, role_policy_audit:bool,
+    remote:Remote, published:tokio::sync::watch::Sender<u64>, role_policy_audit:bool, group_role_batch:bool,
     auth:Mutex<HashMap<[u8;32],Session>>, fails:Mutex<(Instant,usize)>,
     passwords:tokio::sync::Semaphore,
 }
@@ -2627,8 +2667,10 @@ async fn core(s:&Arc<App>,req:Request)->R<Response>{
     if method==Method::POST&&path=="/api/scoped/grant-options-page"{
         let q=body(req).await?;
         let g=s.live.load_full();
-        let value=blocking_with_policy_entry(move||grant_options_page::page(&g,&actor,q)).await
+        let group_role_batch=s.group_role_batch;
+        let mut value=blocking_with_policy_entry(move||grant_options_page::page(&g,&actor,q)).await
             .map_err(|_|Fault(StatusCode::SERVICE_UNAVAILABLE,"授权选项暂不可用"))??;
+        value["group_role_batch_supported"]=json!(group_role_batch);
         return Ok(Json(value).into_response());
     }
     if method==Method::POST&&path=="/api/scoped/workspace-members-page"{
@@ -2851,11 +2893,12 @@ fn serve_at(addr:SocketAddr,registry:&str,origin:String,host:String,dev_console:
     }
     let remote=Remote::from_env(check)?;
     startup.phase("mysql_schema");
-    let (view,role_policy_audit)=db.read_only(||{
+    let (view,role_policy_audit,group_role_batch)=db.read_only(||{
         verify_schema(&db)?;
         let role_policy_audit=role_policy_audit::available(&db)?;
+        let group_role_batch=grant_audit::supports_batch(&db)?;
         startup.phase("iam_snapshot");
-        Ok::<_,String>((load(&db,&registry,&remote)?,role_policy_audit))
+        Ok::<_,String>((load(&db,&registry,&remote)?,role_policy_audit,group_role_batch))
     })?;
     eprintln!("{}",json!({"event":"role_policy_audit_status","service":"acloud-iam-server",
         "status":if role_policy_audit{"enabled"}else{"legacy_schema"}}));
@@ -2868,7 +2911,7 @@ fn serve_at(addr:SocketAddr,registry:&str,origin:String,host:String,dev_console:
     }
     drop(db);
     let (published,_)=tokio::sync::watch::channel(view.revision);
-    let s=Arc::new(App{db:config,registry,live:ArcSwap::from_pointee(view),publisher:Mutex::new(()),origin,host,dev_console,sync_token,bridge,identity,lifecycle,dns_iam_token,kube_iam_token,remote,published,role_policy_audit,
+    let s=Arc::new(App{db:config,registry,live:ArcSwap::from_pointee(view),publisher:Mutex::new(()),origin,host,dev_console,sync_token,bridge,identity,lifecycle,dns_iam_token,kube_iam_token,remote,published,role_policy_audit,group_role_batch,
         auth:Mutex::new(HashMap::new()),fails:Mutex::new((Instant::now(),0)),passwords:tokio::sync::Semaphore::new(4)});
     startup.phase("runtime");
     tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build().map_err(|e|e.to_string())?.block_on(async {

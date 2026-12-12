@@ -4,7 +4,7 @@ import {EscapeDrawer as Drawer,EscapeSelect as Select} from '@acloud/console-she
 import {IconClose,IconRefresh,IconSearch} from '@arco-design/web-react/icon';
 import '@arco-design/web-react/es/Drawer/style/css.js';
 import {api,errorText} from './api.mjs';
-import {groupGrantCanSubmit,groupGrantHint} from './group-grant-state.mjs';
+import {groupGrantCanSubmit,groupGrantHint,MAX_GROUP_GRANT_ROLES} from './group-grant-state.mjs';
 import {IAM_LIST_PAGE_SIZE,IamListPager,IamListText} from './IamList.jsx';
 import './GroupMemberDrawer.css';
 import {RemoteOptions,roleOwnerLabel} from './GrantScopeForm.jsx';
@@ -12,7 +12,7 @@ import {RemoteOptions,roleOwnerLabel} from './GrantScopeForm.jsx';
 export function GroupPermissionPicker({group,scope,scopeName,account,activeRole,submit,close}){
   const [text,setText]=useState(''),[query,setQuery]=useState(''),[limit,setLimit]=useState(IAM_LIST_PAGE_SIZE);
   const [trail,setTrail]=useState([null]),[attempt,retry]=useState(0),[state,setState]=useState(null);
-  const [selected,setSelected]=useState(null),[pending,setPending]=useState(false),[error,setError]=useState('');
+  const [selected,setSelected]=useState(()=>new Map()),[supportsBatch,setSupportsBatch]=useState(false),[pending,setPending]=useState(false),[error,setError]=useState('');
   const [uncertain,setUncertain]=useState(false);
   const locked=pending||uncertain;
   const accountGroup=Boolean(account?.id&&scope===account.id&&group.owner===account.id);
@@ -27,7 +27,8 @@ export function GroupPermissionPicker({group,scope,scopeName,account,activeRole,
   const key=JSON.stringify([payload,attempt]);
   const current=state?.key===key?state:null;
   const data=current?.data;
-  const changed=selected&&data&&selected.revision!==data.revision;
+  const changed=selected.size>0&&data&&[...selected.values()].some(role=>role.revision!==data.revision);
+  const batchUnavailable=selected.size>1&&data&&data.group_role_batch_supported!==true;
   const canSubmit=groupGrantCanSubmit({pending:locked,target,selected,data});
   useEffect(()=>{
     const timer=setTimeout(()=>search(text),250);
@@ -37,7 +38,7 @@ export function GroupPermissionPicker({group,scope,scopeName,account,activeRole,
     if(!account?.id||!target)return;
     const ctrl=new AbortController();
     api('/scoped/grant-options-page',{method:'POST',signal:ctrl.signal,body:payload})
-      .then(data=>{if(!ctrl.signal.aborted)setState({key,data});})
+      .then(data=>{if(!ctrl.signal.aborted){setSupportsBatch(data.group_role_batch_supported===true);setState({key,data});}})
       .catch(e=>{if(!ctrl.signal.aborted)setState({key,error:errorText(e)});});
     return()=>ctrl.abort();
   },[key]);
@@ -46,15 +47,31 @@ export function GroupPermissionPicker({group,scope,scopeName,account,activeRole,
     if(q!==query){setQuery(q);setTrail([null]);}
   }
   function reset(){
-    setSelected(null);setError('');setTrail([null]);retry(n=>n+1);
+    setSelected(new Map());setError('');setTrail([null]);retry(n=>n+1);
+  }
+  function selectPage(keys){
+    setError('');
+    const page=data?.items??[];
+    const next=supportsBatch?new Map(selected):new Map();
+    for(const role of page)next.delete(role.id);
+    for(const role of page){
+      if(keys.includes(role.id))next.set(role.id,{...role,revision:data.revision});
+    }
+    if(next.size>MAX_GROUP_GRANT_ROLES){setError('每次最多选择 20 个角色。');return;}
+    setSelected(next);
+  }
+  function removeRole(id){
+    const next=new Map(selected);next.delete(id);setSelected(next);setError('');
   }
   async function save(){
     if(!canSubmit)return;
     setPending(true);setError('');
     try{
-      const binding={subject_kind:'group',subject:group.id,role:selected.id};
-      const change=accountGroup&&mode==='projects'?{kind:'grant_targets',account:account.id,target,...binding}:{kind:'grant',scope,...binding};
-      await submit(change,selected.revision);
+      const roles=[...selected.keys()].sort();
+      const binding={subject_kind:'group',subject:group.id,role:roles[0]};
+      const change=roles.length>1?{kind:'group_role_grants',account:account.id,target,group:group.id,roles}
+        :accountGroup&&mode==='projects'?{kind:'grant_targets',account:account.id,target,...binding}:{kind:'grant',scope,...binding};
+      await submit(change,data.revision);
       close();
     }
     catch(e){
@@ -88,17 +105,17 @@ export function GroupPermissionPicker({group,scope,scopeName,account,activeRole,
         }} multiple format={item=>item.name+(item.slug?' · '+item.slug:'')} disabled={locked} placeholder="搜索并选择项目"/>
       </div>
     </div>}
-    <p className="scope-ownership-hint">{groupGrantHint(accountGroup,mode)}</p>
-    {(error||current?.error||changed)&&<Alert type={uncertain?"warning":"error"} content={error||current?.error||'数据已更新，请刷新后重新选择。'}/>}
+    <p className="scope-ownership-hint">{groupGrantHint(accountGroup,mode,supportsBatch)}</p>
+    {(error||current?.error||changed||batchUnavailable)&&<Alert type={uncertain?"warning":"error"} content={error||current?.error||(batchUnavailable?'当前服务只支持单选，请减少已选角色。':'数据已更新，请刷新后重新选择。')}/>}
     {target&&<div className="iam-group-picker-grid">
       <section className="iam-group-picker-candidates" aria-label="可授予角色">
         <Input prefix={<IconSearch/>} allowClear aria-label="搜索可授予角色" placeholder="搜索角色名称或 ID"
           value={text} onChange={setText} onPressEnter={()=>search(text)} disabled={locked}/>
         <Table size="small" tableLayoutFixed pagination={false} rowKey="id" border={false} data={data?.items??[]} loading={!current}
           noDataElement={current?.error?'无法加载角色选项，请刷新重试。':data?(query?'没有匹配的可授予角色，请换个关键词。':'没有可授予的角色。'):undefined}
-          rowSelection={{type:'radio',selectedRowKeys:selected?[selected.id]:[],
-            checkboxProps:()=>({disabled:locked||Boolean(changed)}),
-            onChange:keys=>{const row=data?.items.find(r=>r.id===keys[0]);if(row)setSelected({...row,revision:data.revision});}}}
+          rowSelection={{type:supportsBatch?'checkbox':'radio',selectedRowKeys:(data?.items??[]).filter(r=>selected.has(r.id)).map(r=>r.id),
+            checkboxProps:row=>({disabled:locked||Boolean(changed)||(selected.size>=MAX_GROUP_GRANT_ROLES&&!selected.has(row.id))}),
+            onChange:selectPage}}
           columns={[{title:'角色名称',dataIndex:'name',render:v=><IamListText value={v}/>},
             {title:'角色归属',dataIndex:'owner_kind',render:(_,r)=><IamListText value={roleOwnerLabel(r.owner_kind,r.owner_name)||'—'}/>},
             {title:'角色 ID',dataIndex:'id',render:v=><IamListText value={v}/>}]} />
@@ -106,9 +123,9 @@ export function GroupPermissionPicker({group,scope,scopeName,account,activeRole,
           hasNext={Boolean(data?.next_cursor)&&!locked} limit={limit} onLimit={v=>{if(!locked){setLimit(v);setTrail([null]);}}}
           onPrevious={()=>{if(!locked)setTrail(t=>t.slice(0,-1));}} onNext={()=>setTrail(t=>[...t,data.next_cursor])}/>
       </section>
-      <aside className="iam-group-picker-selected" aria-label="已选角色"><div><strong aria-live="polite">已选 {selected?1:0} 项</strong></div>
-        {selected&&<div><IamListText value={selected.name}/><Button type="text" size="small" icon={<IconClose/>}
-          aria-label="清除已选角色" disabled={locked} onClick={()=>setSelected(null)}/></div>}</aside>
+      <aside className="iam-group-picker-selected" aria-label="已选角色"><div><strong aria-live="polite">已选 {selected.size} 项</strong></div>
+        {[...selected.values()].map(role=><div key={role.id}><IamListText value={role.name}/><Button type="text" size="small" icon={<IconClose/>}
+          aria-label={'移除 '+role.name} disabled={locked} onClick={()=>removeRole(role.id)}/></div>)}</aside>
     </div>}
   </Drawer>;
 }

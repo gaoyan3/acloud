@@ -166,7 +166,7 @@ CREATE TABLE IF NOT EXISTS scoped_role_grant_audit (
  subject_arn VARCHAR(600) CHARACTER SET ascii NOT NULL, subject_name VARCHAR(128) NOT NULL,
  role_id VARCHAR(200) CHARACTER SET ascii NOT NULL, role_arn VARCHAR(600) CHARACTER SET ascii NOT NULL, role_name VARCHAR(128) NOT NULL,
  created_at DATETIME(6) NOT NULL,
- PRIMARY KEY (scope_number,revision),
+ PRIMARY KEY (scope_number,revision,role_id),
  KEY operation_revision (scope_number,operation,revision),
  KEY actor_revision (scope_number,actor_username,revision)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;

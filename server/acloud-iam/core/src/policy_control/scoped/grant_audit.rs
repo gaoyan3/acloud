@@ -2,6 +2,12 @@
 //! Deliberately does not infer legacy history from overloaded audit target strings.
 use super::*;
 
+pub(super) fn supports_batch(db:&Db)->Result<bool,String>{
+    Ok(db.one("SELECT 1 FROM information_schema.STATISTICS WHERE TABLE_SCHEMA=DATABASE()
+        AND TABLE_NAME='scoped_role_grant_audit' AND INDEX_NAME='PRIMARY'
+        AND SEQ_IN_INDEX=3 AND COLUMN_NAME='role_id' LIMIT 1")?.is_some())
+}
+
 #[derive(Clone, Copy, Deserialize)]
 #[serde(rename_all="snake_case")]
 pub(super) enum Operation { Grant, Revoke }
@@ -17,16 +23,17 @@ fn scope_number<'a>(g:&'a Graph,scope:&str)->R<&'a str>{
 }
 
 pub(super) fn record(db:&Db,g:&Graph,actor:&str,operation:Operation,kind:&str,subject:&str,role:&str,scopes:&[&str])->R<()>{
-    record_inner(db,g,actor,operation,kind,subject,role,scopes,false)
+    record_roles(db,g,actor,operation,kind,subject,&[role],scopes,false)
+}
+pub(super) fn record_group_batch(db:&Db,g:&Graph,actor:&str,group:&str,roles:&[String],scopes:&[&str])->R<()>{
+    let roles=roles.iter().map(String::as_str).collect::<Vec<_>>();
+    record_roles(db,g,actor,Operation::Grant,"group",group,&roles,scopes,false)
 }
 pub(super) fn record_project_wildcard(db:&Db,g:&Graph,actor:&str,operation:Operation,kind:&str,subject:&str,role:&str,account:&str)->R<()>{
-    record_inner(db,g,actor,operation,kind,subject,role,&[account],true)
+    record_roles(db,g,actor,operation,kind,subject,&[role],&[account],true)
 }
-fn record_inner(db:&Db,g:&Graph,actor:&str,operation:Operation,kind:&str,subject:&str,role:&str,scopes:&[&str],all:bool)->R<()>{
-
+fn record_roles(db:&Db,g:&Graph,actor:&str,operation:Operation,kind:&str,subject:&str,roles:&[&str],scopes:&[&str],all:bool)->R<()>{
     let revision=g.revision.checked_add(1).ok_or_else(conflict)?;
-    let role_entry=g.roles.get(role).ok_or_else(forbidden)?;
-    let role_arn=g.entry_arn(IamKind::Role,role_entry).unwrap_or_default();
     let subject_arn=match kind{
         "user"=>g.user_arn(subject),
         "group"=>g.groups.get(subject).and_then(|r|g.entry_arn(IamKind::Group,r)),
@@ -35,12 +42,25 @@ fn record_inner(db:&Db,g:&Graph,actor:&str,operation:Operation,kind:&str,subject
     let subject_name=if kind=="user"{g.users.get(subject).map(|u|u.username.as_str())}
         else{g.groups.get(subject).map(|r|r.name.as_str())}.unwrap_or(subject);
     let username=g.users.get(actor).ok_or_else(forbidden)?.username.as_str();
-    for scope in scopes{
+    let event=format!("{},{},{},{},{},{},{}",bin(operation.label()),bin(actor),bin(username),bin(kind),bin(subject),bin(&subject_arn),bin(subject_name));
+    let scoped=scopes.iter().map(|scope|{
         let number=scope_number(g,scope)?;
         let target=if all{format!("{scope}/*")}else{scope.to_string()};
+        Ok(format!("{},{revision},{}",bin(number),bin(target)))
+    }).collect::<R<Vec<_>>>()?;
+    let mut rows=Vec::with_capacity(roles.len()*scoped.len());
+    for role in roles{
+        let role_entry=g.roles.get(*role).ok_or_else(forbidden)?;
+        let role_arn=g.entry_arn(IamKind::Role,role_entry).unwrap_or_default();
+        let role_values=format!("{},{},{}",bin(*role),bin(&role_arn),bin(&role_entry.name));
+        for prefix in &scoped{
+            rows.push(format!("({prefix},{event},{role_values},UTC_TIMESTAMP(6))"));
+        }
+    }
+    for rows in rows.chunks(64){
         db.exec(&format!(
-            "INSERT INTO scoped_role_grant_audit (scope_number,revision,scope_id,operation,actor,actor_username,subject_kind,subject_id,subject_arn,subject_name,role_id,role_arn,role_name,created_at) VALUES ({},{revision},{},{},{},{},{},{},{},{},{},{},{},UTC_TIMESTAMP(6))",
-            bin(number),bin(target),bin(operation.label()),bin(actor),bin(username),bin(kind),bin(subject),bin(&subject_arn),bin(subject_name),bin(role),bin(&role_arn),bin(&role_entry.name)))?;
+            "INSERT INTO scoped_role_grant_audit (scope_number,revision,scope_id,operation,actor,actor_username,subject_kind,subject_id,subject_arn,subject_name,role_id,role_arn,role_name,created_at) VALUES {}",
+            rows.join(",")))?;
     }
     Ok(())
 }
@@ -98,6 +118,16 @@ pub(super) fn decode_cursor(value:&str,key:&str)->R<u64>{
     Ok(revision)
 }
 
+fn audit_cursor(value:&str,key:&str)->R<(u64,Option<String>)>{
+    if let Ok(rev)=decode_cursor(value,key){return Ok((rev,None));}
+    let invalid=||bad("无效的变更记录游标");
+    if value.len()>512{return Err(invalid());}
+    let data=URL_SAFE_NO_PAD.decode(value).map_err(|_|invalid())?;
+    let (hash,revision,role):(String,u64,String)=serde_json::from_slice(&data).map_err(|_|invalid())?;
+    if hash!=key||revision==0||role.is_empty()||role.len()>200||!role.is_ascii(){return Err(invalid());}
+    Ok((revision,Some(role)))
+}
+
 pub(super) fn read(s:&App,actor:&str,q:Query)->R<Value>{
     if !(1..=100).contains(&q.limit){return Err(bad("每页数量必须为 1 到 100"));}
     let g=s.live.load_full();
@@ -113,9 +143,15 @@ pub(super) fn read(s:&App,actor:&str,q:Query)->R<Value>{
         Ok((f.field,value,f.match_kind))
     }).transpose()?;
     let key=cursor_key(actor,number,&q,filter);
-    let before=q.cursor.as_deref().map(|v|decode_cursor(v,&key)).transpose()?;
+    let before=q.cursor.as_deref().map(|v|audit_cursor(v,&key)).transpose()?;
     let mut filters=format!("scope_number={}",bin(number));
-    if let Some(marker)=before{filters.push_str(&format!(" AND revision<{marker}"));}
+    if let Some((marker,role))=before{
+        if let Some(role)=role{
+            filters.push_str(&format!(" AND (revision<{marker} OR (revision={marker} AND role_id<CONVERT({} USING ascii)))",bin(role)));
+        }else{
+            filters.push_str(&format!(" AND revision<{marker}"));
+        }
+    }
     if let Some(operation)=q.operation{filters.push_str(&format!(" AND operation={}",bin(operation.label())));}
     if let Some((field,value,kind))=filter{
         let literal=bin(value);
@@ -136,11 +172,11 @@ pub(super) fn read(s:&App,actor:&str,q:Query)->R<Value>{
         each(&db,&format!(
             "SELECT revision,operation,actor,actor_username,subject_kind,subject_id,subject_arn,subject_name,role_id,role_arn,role_name,scope_id,
                     DATE_FORMAT(created_at,'%Y-%m-%dT%H:%i:%s.%fZ')
-             FROM scoped_role_grant_audit WHERE {filters} ORDER BY revision DESC LIMIT {}",q.limit+1),|r|{
+             FROM scoped_role_grant_audit WHERE {filters} ORDER BY revision DESC,role_id DESC LIMIT {}",q.limit+1),|r|{
             let [rev,operation,actor,username,kind,subject,subject_arn,subject_name,role,role_arn,role_name,target_scope,created_at]:[String;13]=r.try_into()
                 .map_err(|_|"grant audit row shape")?;
             let rev=rev.parse::<u64>().map_err(|_|"invalid grant audit revision")?;
-            events.push((rev,json!({"revision":rev,"operation":operation,"scope":q.scope,"all_projects":target_scope.ends_with("/*"),"actor":actor,
+            events.push((rev,role.clone(),json!({"revision":rev,"operation":operation,"scope":q.scope,"all_projects":target_scope.ends_with("/*"),"actor":actor,
                 "actor_username":username,"subject_kind":kind,"subject":subject,"subject_arn":(!subject_arn.is_empty()).then_some(subject_arn),"subject_name":subject_name,
                 "role":role,"role_arn":(!role_arn.is_empty()).then_some(role_arn),"role_name":role_name,"created_at":created_at})));
             Ok(())
@@ -150,6 +186,6 @@ pub(super) fn read(s:&App,actor:&str,q:Query)->R<Value>{
     if found_revision!=g.revision||s.live.load().revision!=g.revision{return Err(conflict());}
     let more=events.len()>q.limit;
     if more{events.pop();}
-    let next_cursor=if more{events.last().map(|(rev,_)|URL_SAFE_NO_PAD.encode(json!([key,rev]).to_string()))}else{None};
-    Ok(json!({"revision":g.revision,"items":events.into_iter().map(|(_,row)|row).collect::<Vec<_>>(),"next_cursor":next_cursor}))
+    let next_cursor=if more{events.last().map(|(rev,role,_)|URL_SAFE_NO_PAD.encode(json!([key,rev,role]).to_string()))}else{None};
+    Ok(json!({"revision":g.revision,"items":events.into_iter().map(|(_,_,row)|row).collect::<Vec<_>>(),"next_cursor":next_cursor}))
 }
