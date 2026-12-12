@@ -9,7 +9,7 @@ const tabs = new Map(Object.entries(paths).map(([tab, path]) => [path, tab]));
 
 const actions = {
   members:{add_member:false},
-  groups:{members:true,manage_roles:true,edit_group:true,group:false,group_member:false},
+  groups:{members:true,edit_group:true,group:false,group_member:false},
   roles:{detail:true,role:false,manage_policies:true,edit_role:true},
   policies:{detail:true,policy:false,edit_policy:true},grants:{grant:false},
 };
@@ -30,11 +30,12 @@ export function readWorkspace(url = new URL(location.href)) {
   const projectMode=slug==='/projects/new'?'create':slug==='/projects/edit'?'edit':null;
   const detailTab=slug.startsWith('/projects/detail/')?slug.slice('/projects/detail/'.length):null;
   const projectDetail=projectDetailTabs.includes(detailTab)?detailTab:null;
-  const actionTab=actionTabs.get(slug), kind=url.searchParams.get('action');
+  const actionTab=actionTabs.get(slug), rawAction=url.searchParams.get('action');
+  const kind=actionTab==='groups'&&rawAction==='manage_roles'?'members':rawAction;
   const target=url.searchParams.get('id');
   const operation=actionTab&&Object.hasOwn(actions[actionTab],kind)&&(!actions[actionTab][kind]||target)
     ? {kind,id:actions[actionTab][kind]?target:null,
-      ...(['detail','members','manage_policies','manage_roles','edit_group','edit_policy','edit_role'].includes(kind)&&url.searchParams.get('resource_view')?{view:url.searchParams.get('resource_view')}: {})} : null;
+      ...(['detail','members','manage_policies','edit_group','edit_policy','edit_role'].includes(kind)&&url.searchParams.get('resource_view')?{view:url.searchParams.get('resource_view')}: {})} : null;
   return { tab: permissionUser ? 'members' : (projectMode||projectDetail?'projects':actionTab) || tabs.get(slug) || 'members',
     ...(operation ? {operation} : {}),
     ...(projectMode ? {projectMode} : {}),
@@ -126,6 +127,12 @@ export function workspaceEntryHref(url = new URL(location.href)) {
     for(const key of ['action','id','resource_view'])params.delete(key);
     params.set('user',user);
     return mount+paths.members+'/permissions?'+params+url.hash;
+  }
+  if(slug==='/groups/actions'&&url.searchParams.get('action')==='manage_roles'&&url.searchParams.get('id')){
+    const params=new URLSearchParams(url.searchParams);
+    params.set('action','members');
+    params.set('detail_tab','roles');
+    return mount+slug+'?'+params+url.hash;
   }
   const legacy = oldWorkspaceHref(url);
   if (legacy) return legacy;

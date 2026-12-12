@@ -295,22 +295,25 @@ const missing='arn:jaco:docs:::bucket/workflow/unregistered';
     admin.on('request',captureGroupEditor);
     await openGroupAction('管理角色');
     const grantRole=async kind=>{
-      const editor=admin.getByTestId(kind==='group'?'manage-relation-group':'permission-summary');
+      const editor=kind==='group'?admin.getByRole('tabpanel',{name:'角色',exact:true}):admin.getByTestId('permission-summary');
       assert.equal(await admin.getByTestId('grant-subject-role').count(),0);
-      await editor.getByRole('button',{name:'授予角色',exact:true}).click();
+      await editor.getByRole('button',{name:kind==='group'?'添加权限':'授予角色',exact:true}).click();
       const dialog=admin.getByRole('dialog',{name:'授予角色',exact:true});
-      await dialog.getByTestId('grant-subject-role').click();
-      await admin.getByRole('option',{name:/监控文档只读/}).click();
+      if(kind==='group')await dialog.getByRole('row').filter({hasText:'监控文档只读'}).locator('label').click();
+      else{
+        await dialog.getByTestId('grant-subject-role').click();
+        await admin.getByRole('option',{name:/监控文档只读/}).click();
+      }
       if(kind==='group')await admin.screenshot({path:path.join(out,'06-用户组授予角色弹窗.png'),animations:'disabled'});
       await dialog.getByRole('button',{name:'确认授权',exact:true}).click();
       await dialog.waitFor({state:'hidden'});
       await editor.getByRole('row').filter({hasText:'监控文档只读'}).filter(kind==='user'?{hasText:'用户授权'}:{}).waitFor();
       await admin.screenshot({path:path.join(out,kind==='group'?'06-用户组管理角色.png':'07-用户管理角色.png'),animations:'disabled'});
     };
-    await admin.waitForURL(u=>u.pathname==='/groups/actions'&&u.searchParams.get('action')==='manage_roles');
+    await admin.waitForURL(u=>u.pathname==='/groups/actions'&&u.searchParams.get('action')==='members'&&u.searchParams.get('detail_tab')==='roles');
     assert.equal(await admin.getByRole('region',{name:'用户组列表'}).count(),0);
     await admin.reload();
-    const groupEditor=admin.getByTestId('manage-relation-group');
+    const groupEditor=admin.getByRole('tabpanel',{name:'角色',exact:true});
     await groupEditor.getByRole('row').filter({hasText:'监控文档只读'}).waitFor();
     await groupEditor.getByText('第 1 页 · 本页 1 条',{exact:true}).waitFor();
     const groupRoleOptions={account:'a/research',target:{kind:'projects',ids:[project]},kind:'role',for_group:true,group:group.id,query:'监控文档只读',limit:15};
@@ -374,7 +377,7 @@ const missing='arn:jaco:docs:::bucket/workflow/unregistered';
     await addToGroup.waitFor({state:'hidden'});
 
 
-    await groupDetail.getByRole('tab',{name:'权限',exact:true}).click();
+    await groupDetail.getByRole('tab',{name:'角色',exact:true}).click();
     await admin.waitForURL(u=>u.searchParams.get('detail_tab')==='roles');
     await admin.reload();
     await groupDetail.getByRole('link',{name:'监控文档只读',exact:true}).waitFor();
@@ -568,7 +571,7 @@ const missing='arn:jaco:docs:::bucket/workflow/unregistered';
       await tab(admin,tabName);
       if(kind==='group')await openGroupAction('管理角色');
       else await admin.getByRole('link',{name:'管理角色 '+subject,exact:true}).click();
-      const editor=admin.getByTestId(kind==='group'?'manage-relation-group':'permission-summary');
+      const editor=kind==='group'?admin.getByRole('tabpanel',{name:'角色',exact:true}):admin.getByTestId('permission-summary');
       const action=editor.getByRole('button',{name:kind==='group'?'撤销角色 监控文档只读':'撤销授权 监控文档只读',exact:true});
       await action.click();
       await admin.getByRole('button',{name:kind==='group'?'确定':'确认撤销',exact:true}).click();

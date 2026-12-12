@@ -56,9 +56,24 @@ const account='a/default',project=account+'/scope-audit',role=account+'/account-
     context();
     await page.getByRole('button',{name:'更多操作 已更名用户组',exact:true}).click();
     await page.getByText('管理角色',{exact:true}).click();
-    await page.getByTestId('manage-relation-group').getByText('已更名用户组',{exact:true}).waitFor();
+    const groupDetail=page.getByTestId('iam-operation');
+    await groupDetail.getByRole('heading',{name:'用户组详情',exact:true}).waitFor();
+    await groupDetail.getByRole('tab',{name:'角色',selected:true}).waitFor();
+    await groupDetail.getByRole('button',{name:'添加权限',exact:true}).waitFor();
     context();
-    assert.equal(new URL(page.url()).searchParams.get('resource_view'),project);
+    const canonical=new URL(page.url());
+    assert.equal(canonical.searchParams.get('action'),'members');
+    assert.equal(canonical.searchParams.get('detail_tab'),'roles');
+    assert.equal(canonical.searchParams.get('resource_view'),project);
+    const old=new URL(canonical);
+    old.searchParams.set('action','manage_roles');
+    old.searchParams.delete('detail_tab');
+    await page.goto(old.href);
+    await page.waitForURL(u=>u.pathname===canonical.pathname&&u.searchParams.size===canonical.searchParams.size
+      &&[...canonical.searchParams].every(([key,value])=>u.searchParams.get(key)===value));
+    await groupDetail.getByRole('tab',{name:'角色',selected:true}).waitFor();
+    await groupDetail.getByRole('link',{name:'返回用户组列表',exact:true}).click();
+    context();
     await go('grants','scope-audit');
     await page.getByTestId('open-grant').click();
     await page.getByLabel('授权主体类型',{exact:true}).click();

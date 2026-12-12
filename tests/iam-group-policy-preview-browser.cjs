@@ -26,7 +26,7 @@ const {chromium}=require(process.env.PLAYWRIGHT_MODULE||'playwright-core');
     page.on('request',r=>{if(new URL(r.url()).pathname==='/api/scoped/changes')writes.push(r.postDataJSON());});
     await page.goto(origin+'/iam/groups?account=default&project=default&role=');
     await page.getByRole('link',{name:'preview-policy-fixture',exact:true}).click();
-    await page.getByRole('tab',{name:'权限',exact:true}).click();
+    await page.getByRole('tab',{name:'角色',exact:true}).click();
     const toggle=page.getByRole('button',{name:'关联策略 '+roleName,exact:true});
     assert.equal((await toggle.textContent()).trim(),'关联策略');
     assert.equal(await toggle.getAttribute('aria-expanded'),'false');

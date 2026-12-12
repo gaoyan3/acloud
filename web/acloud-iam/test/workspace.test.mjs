@@ -61,18 +61,24 @@ test('project create and edit are independent resumable paths with exact workspa
   }
 });
 
-test('the group role editor retains a bookmarkable target-bound path',()=>{
-  const base=new URL('https://iam.acloud.example.test');
-  const scope='a/engineering/obsi',id=scope+'/ops';
-  const href=operationHref(scope,'groups','manage_roles',id,null,base);
-  assert.match(href,/^\/groups\/actions[?]/);
-  assert.deepEqual(readWorkspace(new URL(href,base)).operation,{kind:'manage_roles',id});
-  assert.equal(new URL(workspaceReturnTarget('iam',base,href)).searchParams.get('id'),id);
-  assert.equal(readWorkspace(new URL('/groups/actions?action=manage_roles',base)).operation,undefined);
-  const create=operationHref('a/engineering','members','add_member',null,null,base);
-  assert.deepEqual(readWorkspace(new URL(create,base)).operation,{kind:'add_member',id:null});
+test('old group role manager links open the group detail Roles tab without changing scope',()=>{
+  const origin='https://iam.acloud.example.test';
+  for(const mount of ['', '/iam']){
+    const old=new URL(mount+'/groups/actions?account=engineering&project=&role=admin&action=manage_roles&id=g1&resource_view=a%2Fengineering%2Fobsi',origin);
+    const target=new URL(workspaceEntryHref(old),origin);
+    assert.equal(target.pathname,mount+'/groups/actions');
+    assert.equal(target.searchParams.get('detail_tab'),'roles');
+    assert.deepEqual(readWorkspace(target),readWorkspace(old));
+    assert.deepEqual(readWorkspace(target).operation,{kind:'members',id:'g1',view:'a/engineering/obsi'});
+    assert.equal(readWorkspace(target).scope,'a/engineering');
+    assert.equal(readWorkspace(target).role,'admin');
+    assert.equal(workspaceEntryHref(target),null);
+    if(!mount)assert.equal(new URL(workspaceReturnTarget('iam',origin,target.pathname+target.search)).searchParams.get('id'),'g1');
+    assert.equal(readWorkspace(new URL(mount+'/groups/actions?action=manage_roles',origin)).operation,undefined);
+  }
+  const create=operationHref('a/engineering','members','add_member',null,null,new URL(origin));
+  assert.deepEqual(readWorkspace(new URL(create,origin)).operation,{kind:'add_member',id:null});
 });
-
 
 test('bare IAM entries go to Users without changing account, project, or role',()=>{
   const q='?account=engineering&project=monitoring&role=a%2Fengineering%2Freader';
@@ -142,8 +148,5 @@ test('old user role management links open the canonical user detail with the sam
     assert.equal(readWorkspace(old).operation,undefined);
     old.searchParams.append('account','other');
     assert.ok(readWorkspace(new URL(workspaceEntryHref(old),old)).error);
-    const group=new URL(mount+'/groups/actions?account=engineering&action=manage_roles&id=g_example',old);
-    assert.equal(workspaceEntryHref(group),null);
-    assert.equal(readWorkspace(group).operation.kind,'manage_roles');
   }
 });

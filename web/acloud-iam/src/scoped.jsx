@@ -232,23 +232,6 @@ function revokeChange(r,subjectKind=r.kind,subject=r.subject){
     ...(r.all_projects?{account:r.scope}:{scope:r.scope}),subject_kind:subjectKind,subject,role:r.role};
 }
 
-function GroupRoleEditor({id,scope,scopeName,account,activeRole,refresh,submit}){
-  const [subjectName,setSubjectName]=useState(null);
-  const [open,setOpen]=useState(false),[verification,setVerification]=useState(0);
-  return <Card className="scope-form" title={subjectName??'用户组'}
-    extra={<Button type="primary" onClick={()=>setOpen(true)}>授予角色</Button>}
-    data-testid="manage-relation-group">
-    <p className="scope-ownership-hint">{scope===account.id
-      ?'这里显示该用户组在当前账号和可查看项目中的直接角色授权。'
-      :<>当前列表仅显示「{scopeName}」内的直接绑定。继承的权限不在这里撤销。</>}</p>
-    <GrantPage scope={scope} group={id} onSubject={setSubjectName}
-      accountScope={scope===account.id} accountName={account.name} activeRole={activeRole}
-      refresh={refresh+verification} compact onRevoke={(r,revision)=>submit(revokeChange(r,'group',id),revision)}/>
-    {open&&<GroupPermissionPicker group={{id,name:subjectName??id,owner:scope}} {...{scope,scopeName,account,activeRole,submit}}
-      close={verify=>{setOpen(false);if(verify)setVerification(n=>n+1);}}/>}
-  </Card>;
-}
-
 function GroupProfileForm({group,save,close}){
   const [busy,setBusy]=useState(false);
   const [error,setError]=useState('');
@@ -363,7 +346,7 @@ export function ScopedConsole({session,logout}) {
   const showGrantAudit=grantPage&&detailQuery.get('view')==='audit';
   detailQuery.sort();
   const detailPath=location.pathname+'?'+detailQuery;
-  const roleSourceKeys=['from_group','from_group_account','from_group_project','from_project',
+  const roleSourceKeys=['from_group','from_group_account','from_group_project','from_group_view','from_project',
     'from_user','source','grant_scope','q','view'];
   const roleSource=Object.fromEntries(roleSourceKeys.map(key=>[key,detailQuery.get(key)]));
   const [quickGroup,setQuickGroup]=useState(null);
@@ -399,8 +382,15 @@ export function ScopedConsole({session,logout}) {
     return withDetailParams(operationHref(target,'groups','members',group.id,role),
       {from_account:target!==scope&&scope===account?.id?scope:null});
   }
+  function groupRolesHref(group){
+    const owner=group.owner??scope;
+    if(scope!==account?.id&&owner!==scope) return withDetailParams(groupDetailHref(group),{detail_tab:'roles'});
+    return withDetailParams(operationHref(scope,'groups','members',group.id,role),
+      {detail_tab:'roles',resource_view:owner!==scope?owner:null});
+  }
   const groupBack=fromGroup?withDetailParams(operationHref(scope,'groups','members',fromGroup,role),
-    {detail_tab:'roles',from_account:detailQuery.get('from_group_account'),from_project:detailQuery.get('from_group_project')}):null;
+    {detail_tab:'roles',resource_view:detailQuery.get('from_group_view'),from_account:detailQuery.get('from_group_account'),
+      from_project:detailQuery.get('from_group_project')}):null;
   const projectBack=fromProject?projectDetailHref(scope,currentTab,role):null;
   function updateLocation(){
     checkRequest.current?.abort();
@@ -534,7 +524,7 @@ export function ScopedConsole({session,logout}) {
     onClick={()=>openAction(kind)}>{text}</Button>;
   const hint=pageDescriptions[currentTab];
   const operationTitles={add_member:'添加用户',group:'新建用户组',group_member:'添加组员',edit_group:'编辑用户组',
-    policy:'新建策略',role:'新建角色',grant:'新增授权',manage_roles:'管理角色',manage_policies:'管理关联策略',edit_policy:'编辑策略',edit_role:'编辑角色'};
+    policy:'新建策略',role:'新建角色',grant:'新增授权',manage_policies:'管理关联策略',edit_policy:'编辑策略',edit_role:'编辑角色'};
   const needsOptions=needsLegacyGroupOptions||needsLegacyGrantForm;
   const projectEditorProps={account,save:changeProject,follow,backHref:listHref,
     onSaved:message=>{if(entryKey(readWorkspace())===locKey&&readWorkspace().projectTarget===loc.projectTarget){
@@ -602,10 +592,6 @@ export function ScopedConsole({session,logout}) {
           scopeKind={selected?.kind} scopeName={ownerText(selected,byScope)} backHref={listHref} backLabel={'返回'+title+'列表'} follow={follow}>
           {!validGroupScope?<Alert type="warning" content="请选择当前账号下的用户组。"/>:
             needsOptions&&!catalog?(error?<Alert type="error" content={error}/>:<p role="status">正在加载选项…</p>):
-            currentTab==='groups'&&operation.kind==='manage_roles'?
-              (account&&validGroupScope?<GroupRoleEditor id={operation.id} scope={editingGroupScope}
-                scopeName={ownerText(byScope.get(editingGroupScope),byScope)||editingGroupScope} account={account} activeRole={activeRole} refresh={refresh}
-                submit={submit}/>:<Alert type="warning" content="请先选择账号或项目。"/>):
             operation.kind==='edit_group'?
               <GroupProfileEditor scope={editingGroupScope} id={operation.id} activeRole={activeRole}
                 save={submitForm} close={finishAction}/>:
@@ -661,7 +647,7 @@ export function ScopedConsole({session,logout}) {
           onAddMember={g=>setQuickGroup({type:'member',group:g,scope:g.owner??scope,context:deletionContext()})}
           onRemoveMembers={(users,revision,after)=>openDelete('members',{users},revision,{group:operation.id,after})}
           onRemoveMember={(entry,revision,after)=>openDelete('member',entry,revision,{group:operation.id,after})}
-          roleHref={row=>roleDetailHref(row.role,validGroupScope&&editingGroupScope!==scope?editingGroupScope:null,{from_group:operation.id,from_group_account:detailQuery.get('from_account'),from_group_project:projectBack?'1':null})}/>)
+          roleHref={row=>roleDetailHref(row.role,validGroupScope&&editingGroupScope!==scope?editingGroupScope:null,{from_group:operation.id,from_group_view:operation.view,from_group_account:detailQuery.get('from_account'),from_group_project:projectBack?'1':null})}/>)
         :groupDirectory&&scope?<><IamListHeading title={title} description="用户添加到用户组后，将继承该用户组在相应范围内通过角色授予的权限。可将权限相同的用户归入同一组，统一管理。"/>
           {error&&<p className="scope-error" role="alert">{error}</p>}
           <GroupDirectory key={JSON.stringify([contextKey,refresh])} scope={scope} allProjects={selected?.kind==='account'}
@@ -670,7 +656,7 @@ export function ScopedConsole({session,logout}) {
             onAddMember={(g,revision)=>setQuickGroup({type:'member',group:g,revision,scope:g.owner??scope,context:deletionContext()})}
             onGrant={g=>setQuickGroup({type:'permissionPicker',group:g,
               scope:selected?.kind==='account'&&g.owner?.startsWith(scope+'/')?g.owner:scope,context:deletionContext()})}
-            onRoleEdit={g=>openAction('manage_roles',g.id,selected?.kind==='account'&&g.owner?.startsWith(scope+'/')?g.owner:null,'groups')}
+            onRoleEdit={g=>navigate(groupRolesHref(g))}
             onEdit={editGroup} onDelete={deleteGroup}/>
         </>:isPolicyCatalogue&&scope?(operation?<OperationPage key={JSON.stringify([contextKey,operation.id])}
           title={catalogueKind==='role'?'角色详情':'策略详情'} scopeKind={selected?.kind} scopeName={catalogueKind==='role'?null:ownerText(selected,byScope)}

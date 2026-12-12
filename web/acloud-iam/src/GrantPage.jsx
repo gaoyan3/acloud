@@ -7,7 +7,7 @@ import {IconRight,IconSearch} from '@arco-design/web-react/icon';
 import {roleOwnerLabel} from './GrantScopeForm.jsx';
 import {GroupPermissionPolicies} from './GroupPermissionPolicies.jsx';
 
-export function GrantPage({scope,accountScope,accountName,activeRole,byScope,refresh,onRevoke,user,group,onSubject,roleHref,follow,compact=false,groupPermissions=null,toolbarActions}) {
+export function GrantPage({scope,accountScope,accountName,activeRole,byScope,refresh,onRevoke,user,group,roleHref,follow,compact=false,groupPermissions=null,toolbarActions}) {
   const [text,setText]=useState('');
   const [query,setQuery]=useState('');
   const [limit,setLimit]=useState(compact&&!groupPermissions&&!accountScope?15:IAM_LIST_PAGE_SIZE);
@@ -32,7 +32,7 @@ export function GrantPage({scope,accountScope,accountName,activeRole,byScope,ref
       ...(role?{active_role:{account:roleAccount,role}}:{})
     })}).then(data=>{
       if(abort.signal.aborted)return;
-      setState({key:requestKey,data});onSubject?.(data.subject_name??null);
+      setState({key:requestKey,data});
       // A successful read requested after a lost write reply is the only
       // thing that clears verification. An older or failed read cannot.
       setRecovery(current=>current?.requestedRetry!=null&&retry>=current.requestedRetry?null:current);
@@ -75,7 +75,7 @@ export function GrantPage({scope,accountScope,accountName,activeRole,byScope,ref
   }
   return <section className={'iam-list-panel'+(groupPermissions?' iam-group-list iam-group-detail-members':'')} aria-label="授权绑定列表">
     {groupPermissions?<IamListToolbar className="iam-group-toolbar" refreshLabel="刷新权限" refresh={reload}
-      actions={<Button type="primary" disabled={!groupPermissions.canAdd} onClick={groupPermissions.onAdd}>添加权限</Button>}>
+      actions={<Button type="primary" disabled={!groupPermissions.canAdd||!data?.subject_name} onClick={()=>groupPermissions.onAdd(data.subject_name)}>添加权限</Button>}>
       <Input className="iam-group-search" prefix={<IconSearch/>} aria-label="搜索角色授权" placeholder="搜索角色或生效范围"
         value={text} onChange={setText} onPressEnter={()=>{setQuery(text.trim());setTrail([null]);}} allowClear/>
     </IamListToolbar>:<IamListSearch name="搜索授权绑定" placeholder="搜索主体、角色或生效范围" value={text}

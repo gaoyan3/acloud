@@ -7,7 +7,10 @@ import {GrantPage} from './GrantPage.jsx';
 import {IAM_LIST_PAGE_SIZE,IamListPager,IamListText,IamTableTextAction} from './IamList.jsx';
 import './GroupMembersPage.css';
 
-const readTab=()=>new URLSearchParams(location.search).get('detail_tab')==='roles'?'roles':'members';
+function readTab(){
+  const params=new URLSearchParams(location.search);
+  return params.get('detail_tab')==='roles'||params.get('action')==='manage_roles'?'roles':'members';
+}
 const optional={name:'显示名称',description:'备注',added_at:'添加时间'};
 const toDate=value=>{
   if(!value)return '—';
@@ -34,6 +37,11 @@ export function GroupMembersPage({scope,group,activeRole,scopeName,backLabel,bac
   const picked=rows.filter(row=>selected.includes(row.id));
   const resetPage=()=>{setSelected([]);setPaging(p=>({...p,trail:[null]}));};
   useEffect(()=>setSelected([]),[key,tab]);
+  useEffect(()=>{
+    const restore=()=>setTab(readTab());
+    window.addEventListener('popstate',restore);
+    return()=>window.removeEventListener('popstate',restore);
+  },[]);
 
   useEffect(()=>{
     const timer=setTimeout(()=>{
@@ -84,7 +92,7 @@ export function GroupMembersPage({scope,group,activeRole,scopeName,backLabel,bac
         <Menu.Item key="delete" disabled={!page}>删除用户组</Menu.Item>
       </Menu>}><Button type="text" icon={<IconMore/>} aria-label="更多用户组操作"/></Dropdown>}
     </header>
-    {current?.error&&<Alert type="error" content={current.error}/>}
+    {tab==='members'&&current?.error&&<Alert type="error" content={current.error}/>}
     {meta&&<section className="iam-group-detail-basic" aria-label="基本信息">
       <h2>基本信息</h2>
       <dl>
@@ -129,10 +137,10 @@ export function GroupMembersPage({scope,group,activeRole,scopeName,backLabel,bac
           </div>
         </section>
       </Tabs.TabPane>
-      <Tabs.TabPane key="roles" title="权限">
+      <Tabs.TabPane key="roles" title="角色">
         {tab==='roles'&&<GrantPage scope={scope} group={group} accountScope={byScope?.get(scope)?.kind==='account'} activeRole={activeRole}
           refresh={refresh} compact roleHref={roleHref} follow={follow} byScope={byScope}
-          groupPermissions={{canAdd:Boolean(meta),onAdd:()=>onAddPermission(meta)}}
+          groupPermissions={{canAdd:Boolean(onAddPermission),onAdd:name=>onAddPermission(meta??{id:group,owner:scope,name})}}
           onRevoke={onRevokePermission}/>}
       </Tabs.TabPane>
     </Tabs>

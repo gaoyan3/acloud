@@ -20,7 +20,7 @@ const {chromium}=require(process.env.PLAYWRIGHT_MODULE||'playwright-core');
     const {id:localRole}=await change({kind:'role',scope:project,name:local,policies:[]});
     const {id:group}=await change({kind:'group',scope:account,name:'Wildcard drawer group',code:'wildcard-drawer-account'});
     const {id:projectGroup}=await change({kind:'group',scope:project,name:'Project drawer group',code:'wildcard-drawer-project'});
-    const panel=page.getByRole('tabpanel',{name:'权限',exact:true});
+    const panel=page.getByRole('tabpanel',{name:'角色',exact:true});
     const drawer=page.getByRole('dialog',{name:'授予角色',exact:true});
     function expectResponse(matches){
       const response=page.waitForResponse(matches);
@@ -32,7 +32,7 @@ const {chromium}=require(process.env.PLAYWRIGHT_MODULE||'playwright-core');
     async function openGroup(code,projectSlug=''){
       await page.goto(origin+'/iam/groups?account=default&project='+projectSlug+'&role=');
       await page.getByRole('link',{name:code,exact:true}).click();
-      await page.getByRole('tab',{name:'权限',exact:true}).click();
+      await page.getByRole('tab',{name:'角色',exact:true}).click();
     }
     const rowBy=name=>drawer.getByRole('row').filter({hasText:name});
     const changeResponse=()=>expectResponse(r=>new URL(r.url()).pathname==='/api/scoped/changes');
@@ -60,7 +60,9 @@ const {chromium}=require(process.env.PLAYWRIGHT_MODULE||'playwright-core');
     await drawer.waitFor({state:'hidden'});
     await page.getByLabel('更多操作 Wildcard drawer group',{exact:true}).click();
     await page.getByText('管理角色',{exact:true}).click();
-    await page.getByTestId('manage-relation-group').getByRole('button',{name:'授予角色',exact:true}).click();
+    await page.waitForURL(u=>u.searchParams.get('action')==='members'&&u.searchParams.get('detail_tab')==='roles');
+    await page.getByRole('tab',{name:'角色',selected:true}).waitFor();
+    await open();
     await drawer.getByTestId('group-permission-scope').waitFor();
     await drawer.getByRole('button',{name:'取消',exact:true}).click();
     await drawer.waitFor({state:'hidden'});
@@ -122,7 +124,7 @@ const {chromium}=require(process.env.PLAYWRIGHT_MODULE||'playwright-core');
     const {id:peerReusable}=await change({kind:'role',scope:peer,name:'Shared group project role',reusable:true,policies:[]});
     await page.goto(origin+'/iam/groups?account=peer-owner-demo&project=&role=');
     await page.getByRole('link',{name:'peer-drawer-group',exact:true}).click();
-    await page.getByRole('tab',{name:'权限',exact:true}).click();
+    await page.getByRole('tab',{name:'角色',exact:true}).click();
     const location=page.url();
     await open();
     await pickMode('指定项目（可多选）','账号：Peer owner fixture');
