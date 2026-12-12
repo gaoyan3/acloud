@@ -16,7 +16,7 @@ import {PersonDetails,readPersonDetail} from './PersonDetails.jsx';
 import {UserManagement} from './UserManagement.jsx';
 import {AccountDetails,accountDetailsHref,readAccountDetail} from './AccountDetails.jsx';
 import {WorkspaceManagement} from './WorkspaceManagement.jsx';
-import {Administrators} from './Administrators.jsx';
+import {SystemRoleAssignments} from './Administrators.jsx';
 import {api} from './api.mjs';
 import './styles.css';
 import '@acloud/console-shell/workspace-surface.css';
@@ -85,7 +85,7 @@ function App(){
           </a>
           <a href={adminsPath} className={adminsPage?'active':''} aria-current={adminsPage?'page':undefined}>
             <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" aria-hidden="true"><path d="m12 3 7 3v6c0 4-3 7-7 9-4-2-7-5-7-9V6l7-3Z"/><path d="m9 12 2 2 4-4"/></svg>
-            管理员
+            系统角色授权
           </a>
         </div>
       </nav>
@@ -98,7 +98,7 @@ function App(){
             <p>{error.message}</p>
             <a href={consoleHomeHref()}>{error.status===401?'前往 ACloud 登录':'返回 ACloud 首页'}</a>
           </section>:
-          adminsPage?<Administrators update={update} userPath={userPath}/>:person?<PersonDetails key={person.id} person={person} userPath={userPath} navigate={navigate}/>:usersPage?<UserManagement create={update} userPath={userPath}/>:detail?<AccountDetails key={detail.slug} accountPath={accountPath}
+          adminsPage?<SystemRoleAssignments update={update} userPath={userPath}/>:person?<PersonDetails key={person.id} person={person} userPath={userPath} navigate={navigate}/>:usersPage?<UserManagement create={update} userPath={userPath}/>:detail?<AccountDetails key={detail.slug} accountPath={accountPath}
             detail={detail} navigate={navigate}/>:<WorkspaceManagement createOrEdit={update} detailHref={slug=>accountDetailsHref(accountPath,slug)}/>}
       </div>
     </main>

@@ -1,0 +1,107 @@
+const assert=require('node:assert/strict');
+const {chromium}=require(process.env.PLAYWRIGHT_MODULE||'playwright-core');
+const origin=process.env.ACLOUD_SCOPE_UI;
+const password=process.env.ACLOUD_CONSOLE_BROWSER_PASSWORD;
+
+(async()=>{
+  const browser=await chromium.launch({executablePath:process.env.CHROMIUM_EXECUTABLE,args:['--no-sandbox','--disable-dev-shm-usage']});
+  try{
+    const page=await browser.newPage({viewport:{width:1440,height:960}});
+    const post=(path,data,who=page)=>who.request.post(origin+'/api'+path,
+      {data,headers:{Origin:origin,'X-ACloud-Intent':'account-admin'}});
+    const login=async(who,username)=>assert.equal((await post('/login',{username,password},who)).status(),200);
+    await login(page,'admin');
+    async function change(change,path='/scoped/changes'){
+      const expected_revision=(await (await page.request.get(origin+'/api/session')).json()).revision;
+      const response=await post(path,{change,expected_revision});
+      assert.equal(response.status(),201,await response.text());
+      return response.json();
+    }
+    const firstName='验收 · 支持值班', secondName='验收 · 审计值班';
+    const addRole=name=>change({kind:'role',scope:'system',name,policies:[]});
+    const first=(await addRole(firstName)).id, second=(await addRole(secondName)).id;
+    const alice=(await change({kind:'user',username:'system-role-fixture-alice',password},'/account/changes')).id;
+    const bob=(await change({kind:'user',username:'system-role-fixture-bob',password},'/account/changes')).id;
+    const grantSecond={kind:'grant',role:second,scope:'system',subject_kind:'user',subject:alice};
+    await change(grantSecond,'/account/changes');
+    const list=async role=>{
+      const response=await post('/account/system-role-members-page',{role,limit:15});
+      assert.equal(response.status(),200,await response.text());
+      return (await response.json()).items.map(r=>r.id);
+    };
+    const directory=page.getByTestId('system-role-directory');
+    const members=page.getByTestId('system-role-members');
+    await page.goto(origin+'/account/admins');
+    await directory.getByRole('heading',{name:'系统角色授权'}).waitFor();
+    assert.equal(await page.getByRole('button',{name:'添加角色成员'}).count(),0,'must choose a role');
+    const select=async name=>{
+      await directory.getByRole('textbox',{name:'搜索系统角色'}).fill(name);
+      await directory.getByRole('button',{name:'查看系统角色 '+name,exact:true}).click();
+      await members.getByRole('heading',{name,exact:true}).waitFor();
+    };
+    function pending(){
+      return page.waitForResponse(r=>new URL(r.url()).pathname==='/api/account/changes'
+        &&r.request().method()==='POST');
+    }
+    async function write(dialog,confirmation,expected){
+      const wait=pending();
+      await dialog.getByRole('button',{name:confirmation,exact:true}).click();
+      const response=await wait;
+      assert.equal(response.status(),201,await response.text());
+      assert.deepEqual(response.request().postDataJSON().change,expected);
+      await dialog.waitFor({state:'hidden'});
+    }
+    await select(secondName);
+    await members.getByRole('link',{name:'system-role-fixture-alice',exact:true}).waitFor();
+    await members.getByRole('button',{name:'返回系统角色'}).click();
+    await select(firstName);
+    await members.getByRole('button',{name:'添加角色成员'}).click();
+    const add=page.getByRole('dialog',{name:'添加角色成员'});
+    await add.getByRole('textbox',{name:'搜索可添加用户'}).fill('system-role-fixture-alice');
+    await add.getByRole('button',{name:'选择 system-role-fixture-alice'}).click();
+    await write(add,'确认授权',{...grantSecond,role:first});
+    await members.getByRole('button',{name:'更换 system-role-fixture-alice'}).click();
+    const replace=page.getByRole('dialog',{name:'更换角色成员'});
+    await replace.getByRole('textbox',{name:'搜索可添加用户'}).fill('system-role-fixture-bob');
+    await replace.getByRole('button',{name:'选择 system-role-fixture-bob'}).click();
+    await write(replace,'确认更换',{kind:'replace_system_role_member',role:first,previous:alice,next:bob});
+    assert.deepEqual(await list(first),[bob]);
+    assert.deepEqual(await list(second),[alice]);
+    await members.getByRole('button',{name:'移除 system-role-fixture-bob'}).click();
+    await write(page.getByRole('dialog',{name:'移除角色成员'}),'确认移除',
+      {...grantSecond,kind:'revoke',role:first,subject:bob});
+    assert.deepEqual(await list(first),[]);
+    assert.deepEqual(await list(second),[alice]);
+
+    const readable=await post('/account/system-role-directory-page',{query:firstName,limit:15});
+    assert.equal(readable.status(),200,await readable.text());
+    const [firstEntry]=(await readable.json()).items;
+    assert.equal(firstEntry.id,first);
+    const readOnlyPolicy=(await change({kind:'policy',scope:'system',name:'Role directory read only',
+      document_json:JSON.stringify({Version:'2012-10-17',Statement:[{
+        Effect:'Allow',Action:['iam:ViewAccountConsole','iam:ListWorkspace','iam:GetRole','iam:ListRoleGrants'],
+        Resource:'*',
+      },{Effect:'Deny',Action:'iam:ListRoleGrants',Resource:firstEntry.arn}]})})).id;
+    const readerRole=(await change({kind:'role',scope:'system',name:'Role directory reader',policies:[readOnlyPolicy]})).id;
+    await change({kind:'grant',role:readerRole,scope:'system',subject_kind:'user',subject:bob},'/account/changes');
+    const reader=await browser.newPage({viewport:{width:1440,height:960}});
+    await login(reader,'system-role-fixture-bob');
+    await reader.goto(origin+'/account/admins');
+    const blocked=reader.waitForResponse(r=>new URL(r.url()).pathname==='/api/account/system-role-directory-page'
+      &&r.request().postDataJSON()?.query===firstName);
+    await reader.getByRole('textbox',{name:'搜索系统角色'}).fill(firstName);
+    const hidden=await blocked;
+    assert.equal(hidden.status(),200);
+    assert.deepEqual((await hidden.json()).items,[]);
+    await reader.getByText('没有可查看的系统角色',{exact:true}).waitFor();
+    assert.equal((await post('/account/system-role-members-page',{role:first,limit:15},reader)).status(),403);
+    await reader.getByRole('textbox',{name:'搜索系统角色'}).fill(secondName);
+    await reader.getByRole('button',{name:'查看系统角色 '+secondName,exact:true}).click();
+    const readerMembers=reader.getByTestId('system-role-members');
+    await readerMembers.getByRole('link',{name:'system-role-fixture-alice',exact:true}).waitFor();
+    assert.equal(await readerMembers.getByRole('button',{name:'添加角色成员'}).count(),0);
+    assert.equal(await readerMembers.getByRole('button',{name:'更换 system-role-fixture-alice'}).count(),0);
+    assert.equal(await readerMembers.getByRole('button',{name:'移除 system-role-fixture-alice'}).count(),0);
+    console.log('Two custom system roles, independent grant/replace/revoke, and a Policy read-only member view verified.');
+  }finally{await browser.close();}
+})().catch(error=>{console.error(error);process.exitCode=1;});

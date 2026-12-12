@@ -29,7 +29,7 @@ CASES = ("iam-create-owner-account-browser.cjs", "iam-save-refresh-browser.cjs",
 
 
 @contextmanager
-def browser_origin(dist, ports, dns_dist=None):
+def browser_origin(dist, ports, dns_dist=None, account_dist=None):
     """Replay console routing on loopback; never forward to a client-supplied host."""
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *_):
@@ -60,8 +60,11 @@ def browser_origin(dist, ports, dns_dist=None):
                     payload = response.read()
                 finally:
                     connection.close()
-            elif self.command == "GET" and (path.startswith("/iam/") or dns_dist and path.startswith("/dns/")):
-                prefix, root = ("/dns/", dns_dist) if path.startswith("/dns/") else ("/iam/", dist)
+            elif self.command == "GET" and (prefix_root := next(
+                ((prefix, root) for prefix, root in (("/iam/", dist), ("/dns/", dns_dist), ("/account/", account_dist))
+                 if root is not None and path.startswith(prefix)), None
+            )):
+                prefix, root = prefix_root
                 relative = path.removeprefix(prefix)
                 asset = (root / relative).resolve()
                 if not asset.is_relative_to(root):
@@ -103,12 +106,16 @@ def run():
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--dist", type=Path, default=ROOT / "web/acloud-iam/dist")
     parser.add_argument("--dns-dist", type=Path, help="Built DNS Web for the cross-product role test")
+    parser.add_argument("--account-dist", type=Path, help="Built Account Web for system role management tests")
     parser.add_argument("--mysql-image", help="Run one disposable MySQL container")
     args = parser.parse_args()
     dist = args.dist.resolve()
     dns_dist = args.dns_dist.resolve() if args.dns_dist else None
     if dns_dist and not (dns_dist / "index.html").is_file():
         parser.error("build DNS Web with --base=/dns/ first")
+    account_dist = args.account_dist.resolve() if args.account_dist else None
+    if account_dist and not (account_dist / "index.html").is_file():
+        parser.error("build Account Web with --base=/account/ first")
     binaries = args.bin_dir.resolve()
     out = args.out.resolve()
     dependency = Path(os.environ.get("PLAYWRIGHT_MODULE", ROOT / "tests/iam-browser/node_modules/playwright-core"))
@@ -144,9 +151,10 @@ def run():
         with database as nodes:
             credentials = fixture.bootstrap(nodes, admin_hash=fixture.fixture_argon2id(password))
             with console.serve(binaries, nodes, credentials, out, fixture_password=password) as (ports, _):
-                with browser_origin(dist, ports, dns_dist) as origin:
+                with browser_origin(dist, ports, dns_dist, account_dist) as origin:
                     environment.update(ACLOUD_SCOPE_UI=origin, ACLOUD_CONSOLE_BROWSER_PASSWORD=password)
                     cases = CASES + (("dns-self-roles-browser.cjs",) if dns_dist else ())
+                    cases += (("account-system-roles-browser.cjs",) if account_dist else ())
                     for case in cases:
                         print(f"Running {case}", flush=True)
                         subprocess.run(["node", str(ROOT / "tests" / case)], check=True, env=environment, timeout=120)

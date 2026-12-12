@@ -7,7 +7,7 @@ use std::ops::Bound::{Excluded,Included,Unbounded};
 enum Tab { Roles, Groups }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Page { #[serde(default)] query:String, limit:usize, cursor:Option<String> }
+pub(super) struct Page { #[serde(default)] query:String, limit:usize, cursor:Option<String> }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Query { user:String, tab:Tab, page:Page }
@@ -198,6 +198,60 @@ pub(super) fn role_options(g:&Graph,viewer:&str,q:RoleOptionsQuery)->R<Value>{
     Ok(json!({"revision":g.revision,"items":items,"next_cursor":cursor}))
 }
 
+/// Readable system roles with readable direct bindings, not a named admin role.
+pub(super) fn role_directory(g:&Graph,viewer:&str,q:Page)->R<Value>{
+    if !matches!(q.limit,15|30|50)||q.query.len()>256{return Err(bad("分页或搜索参数无效"));}
+    let scope="system";
+    require_account_admin(g,viewer)?;
+    default_roles::require(g,viewer,scope,"iam:ListWorkspace",None,None)?;
+    let search=q.query.trim().to_lowercase();
+    let context=crate::scoped_policy::fingerprint(
+        &json!(["account_system_role_directory",viewer,&search]).to_string().into_bytes());
+    let after=q.cursor.as_deref().map(|raw|->R<String>{
+        if raw.len()>4096{return Err(bad("分页位置无效"));}
+        let bytes=URL_SAFE_NO_PAD.decode(raw).map_err(|_|bad("分页位置无效"))?;
+        let (ctx,rev,id):(String,u64,String)=serde_json::from_slice(&bytes).map_err(|_|bad("分页位置无效"))?;
+        if ctx!=context{return Err(bad("分页位置无效"));}
+        if rev!=g.revision{return Err(conflict());}
+        Ok(id)
+    }).transpose()?;
+    let candidates=g.catalog_index.roles_in(scope).into_iter().flat_map(|roles|
+        roles.range::<str,_>((after.as_deref().map_or(Unbounded,Excluded),Unbounded)))
+        .filter_map(|id|{
+            let role=g.roles.get(id)?;
+            if default_roles::check_role_scope(g,id,scope).is_err()
+                ||!search.is_empty()&&!role.name.to_lowercase().contains(&search)&&!id.contains(&search){return None;}
+            Some(Ok((role,read_batch::Check::entry(g,scope,IamKind::Role,role))))
+        });
+    let readable=read_batch::rows(g,viewer,None,q.limit,candidates);
+    let bindings=readable.map(|r|r.map(|role|(role,
+        read_batch::Check::target(scope,"iam:ListRoleGrants",g.entry_arn(IamKind::Role,role)))));
+    let mut items=Vec::with_capacity(q.limit);
+    let mut last=None;
+    let mut more=false;
+    for row in read_batch::rows(g,viewer,None,q.limit,bindings){
+        let role=row?;
+        if items.len()==q.limit{more=true;break;}
+        items.push(json!({"id":role.id,"name":role.name,"arn":g.entry_arn(IamKind::Role,role)}));
+        last=Some(&role.id);
+    }
+    let cursor=if more{Some(URL_SAFE_NO_PAD.encode(serde_json::to_vec(&(&context,g.revision,last))
+        .map_err(|_|bad("分页位置无效"))?))}else{None};
+    Ok(json!({"revision":g.revision,"items":items,"next_cursor":cursor}))
+}
+
+fn member_capability(g:&Graph,viewer:&str,role:&Entry,revoke:bool)->R<bool>{
+    let checks=match default_roles::binding_checks(g,viewer,"system",role,revoke,false,None){
+        Ok(checks)=>checks,
+        Err(Fault(StatusCode::FORBIDDEN|StatusCode::NOT_FOUND,_))=>return Ok(false),
+        Err(error)=>return Err(error),
+    };
+    let refs=checks.iter().collect::<Vec<_>>();
+    let decisions=read_batch::visibility(g,viewer,None,&refs)?;
+    if decisions.len()!=checks.len(){return Err(Fault(StatusCode::SERVICE_UNAVAILABLE,"Policy 判定不完整"));}
+    default_roles::check_outcome(&decisions)
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct RoleMembersQuery {
@@ -222,12 +276,13 @@ pub(super) fn members(g: &Graph, viewer: &str, q: RoleMembersQuery) -> R<Value> 
     default_roles::check_role_scope(g, &role.id, scope)?;
     let arn = g.entry_arn(IamKind::Role, role).ok_or_else(forbidden)?;
     if !g.iam_entry_refs_read_checked(viewer, scope, None, IamKind::Role, role)? { return Err(forbidden()); }
-    if q.available {
-        default_roles::require(g, viewer, scope, "iam:ListPersonalUsers", None, None)?;
-        default_roles::require(g, viewer, scope, "iam:GrantRole", Some(arn), None)?;
-    } else {
-        default_roles::require(g, viewer, scope, "iam:ListRoleGrants", Some(arn), None)?;
+    if !q.available {
+        default_roles::require(g,viewer,scope,"iam:ListRoleGrants",Some(arn),None)?;
     }
+    let can_grant=permitted(default_roles::require(g,viewer,scope,"iam:ListPersonalUsers",None,None))?
+        &&member_capability(g,viewer,role,false)?;
+    if q.available&&!can_grant{return Err(forbidden());}
+    let can_revoke=!q.available&&member_capability(g,viewer,role,true)?;
     let search = raw.trim().to_lowercase();
     let key = crate::scoped_policy::fingerprint(
         &json!(["system_role_members", viewer, &role.id, q.available, &search]).to_string().into_bytes());
@@ -266,5 +321,5 @@ pub(super) fn members(g: &Graph, viewer: &str, q: RoleMembersQuery) -> R<Value> 
             .map_err(|_| bad("分页位置无效"))?))
     } else { None };
     Ok(json!({"revision": g.revision, "role": {"id": role.id, "name": role.name},
-        "items": items, "next_cursor": next_cursor}))
+        "items": items, "next_cursor": next_cursor,"can_grant":can_grant,"can_revoke":can_revoke}))
 }

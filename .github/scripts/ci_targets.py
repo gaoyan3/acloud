@@ -72,13 +72,13 @@ def plan(paths, force=False):
 
 def browser_smoke(paths, force=False):
     """Run IAM browser regressions on their code, harness, or workflow dependencies."""
-    prefixes = ("web/acloud-iam/", "web/acloud-dns/", "web/packages/", "server/acloud-iam/",
+    prefixes = ("web/acloud-iam/", "web/acloud-dns/", "web/acloud-account/", "web/packages/", "server/acloud-iam/",
                 "server/acloud-dns/", "tools/", "tests/iam-browser/")
     files = {"Cargo.toml", "Cargo.lock", "rust-toolchain", "rust-toolchain.toml",
              ".github/workflows/ci.yml", ".github/scripts/ci_targets.py",
              # The disposable console fixture reads the inline action registry from this manifest.
              "deploy/k3s/server/acloud-iam-server.yaml",
-             "tests/iam-browser-smoke.py", "tests/dns-self-roles-browser.cjs", "tests/iam-wildcard-role-local.py",
+             "tests/iam-browser-smoke.py", "tests/dns-self-roles-browser.cjs", "tests/account-system-roles-browser.cjs", "tests/iam-wildcard-role-local.py",
              "tests/four-service-console-local.py",
              "tests/four-service-isolation-local.py", "tests/test_four_mysql_harness.py"}
     return force or any(

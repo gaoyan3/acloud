@@ -76,6 +76,11 @@ class Targets(unittest.TestCase):
         self.assertEqual(plan([registry]), (set(), set(), False))
         self.assertFalse(browser_smoke(["deploy/k3s/server/acloud-iam-policy.yaml"]))
 
+    def test_account_role_directory_triggers_browser(self):
+        self.assertTrue(browser_smoke(["web/acloud-account/src/Administrators.jsx"]))
+        self.assertTrue(browser_smoke(["tests/account-system-roles-browser.cjs"]))
+        self.assertFalse(browser_smoke(["web/acloud-account/README.md"]))
+
     def test_real_git_ranges_and_post_build_race(self):
         script = str(Path(__file__).with_name("ci_targets.py").resolve())
         with tempfile.TemporaryDirectory() as d:

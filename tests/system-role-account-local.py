@@ -125,6 +125,21 @@ def verify(bin_dir, output):
             assert members(query="not on the list")["items"]==[]
             assert [r["id"] for r in members(available=True,query="rbac-recipient")["items"]]==[recipient]
             assert members(available=True,query="admin")["items"]!=members(query="admin")["items"]
+            def directory(query="", cursor=None, cookie=admin, expect=200):
+                return request(account,"/api/account/system-role-directory-page",
+                               {"query":query,"limit":15,**({"cursor":cursor} if cursor else {})},
+                               cookie,expect)
+            assert [r["id"] for r in directory("Test system role")["items"]]==[arbitrary]
+            assert directory("账号管理员")["items"]==[]
+            directory(cookie=local,expect=403)
+            directory(cookie=None,expect=401)
+            directory_first=directory("RBAC option")
+            assert len(directory_first["items"])==15
+            directory_next=directory("RBAC option",directory_first["next_cursor"])
+            assert len(directory_next["items"])==2 and directory_next["next_cursor"] is None
+            directory("unmatched",directory_first["next_cursor"],expect=400)
+            directory("RBAC option","invalid",expect=400)
+            assert members(selected=arbitrary)["can_grant"] and members(selected=arbitrary)["can_revoke"]
             members(cookie=local,expect=403)
             members(cookie=local,expect=403,available=True)
             members(selected="system/builtin-account-admin",expect=400)
@@ -165,9 +180,10 @@ def verify(bin_dir, output):
             with offline("policy"):
                 options(recipient,expect=503)
                 members(expect=503)
+                directory(expect=503)
         print(json.dumps({"system-role-options":True,"ordinary-account-admin-denied":True,
                           "grant-revoke-same-session":True,"arbitrary-system-role":True,"explicit-deny-blocks-admin":True,
-                          "generic-role-member-page-and-atomic-replace":True,"authority-outage-closed":True},sort_keys=True))
+                          "generic-role-member-page-and-atomic-replace":True,"system-role-directory":True,"authority-outage-closed":True},sort_keys=True))
 
 if __name__=="__main__":
     cli=argparse.ArgumentParser(description=__doc__)

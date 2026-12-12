@@ -2402,6 +2402,10 @@ async fn core(s:&Arc<App>,req:Request)->R<Response>{
                 let q=body(req).await?;
                 return account_paging::read(s.live.load_full(),actor,move|g,actor|account_paging::owners(g,actor,q)).await;
             }
+            "/api/scoped/account-admin/system-role-directory-page"=>{
+                let q=body(req).await?;
+                return account_paging::read(s.live.load_full(),actor,move|g,actor|account_user_relations::role_directory(g,actor,q)).await;
+            }
             "/api/scoped/account-admin/system-role-members-page"=>{
                 let q=body(req).await?;
                 return account_paging::read(s.live.load_full(),actor,move|g,actor|account_user_relations::members(g,actor,q)).await;
@@ -2842,6 +2846,7 @@ fn scoped_log_route(path: &str) -> Route {
         "/api/scoped/account-admin/user-relations-page",
         "/api/scoped/account-admin/system-role-options-page",
         "/api/scoped/account-admin/system-role-members-page",
+        "/api/scoped/account-admin/system-role-directory-page",
         "/api/scoped/account-admin/profile",
         "/api/scoped/scopes",
         "/api/scoped/catalog-page",
