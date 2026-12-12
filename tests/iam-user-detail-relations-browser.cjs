@@ -272,6 +272,53 @@ const scope='a/default';
     assert.ok(!remainingIds.includes(childGroup)&&remainingIds.includes(siblingGroup)&&remainingIds.includes(group));
     console.log('All Projects can remove one project membership without switching scope, leaving account and sibling memberships intact; Policy denies an unauthorized role.');
 
+    const membershipWrite='**/api/scoped/changes';
+    const membershipRead='**/api/scoped/user-permissions-page';
+    let membershipWrites=0, membershipReads=0;
+    await page.route(membershipWrite,async route=>{
+      membershipWrites++;
+      assert.deepEqual(route.request().postDataJSON().change,{kind:'group_members',group:childGroup,users:[user]});
+      const real=await route.fetch({maxRetries:0});
+      assert.equal(real.status(),201,await real.text());
+      await route.abort('connectionreset');
+    });
+    await page.route(membershipRead,async route=>{
+      const query=route.request().postDataJSON();
+      if(query?.query!==childGroup)return route.continue();
+      membershipReads++;
+      assert.deepEqual(query,{user,scope,active_role:null,collection:'groups',all_projects:true,
+        query:childGroup,limit:1,cursor:null});
+      if(membershipReads===1)return route.fulfill({status:503,json:{error:'验收：临时读失败'}});
+      if(membershipReads===2)return route.fulfill({json:{items:[]}});
+      return route.continue();
+    });
+    await press(panel(),'添加到用户组');
+    await picker.click();
+    await picker.locator('input').fill(childGroupName);
+    await page.getByRole('option').filter({hasText:childGroupName}).click();
+    await press(add,'确认添加');
+    await add.getByText(/提交结果未知/).waitFor();
+    assert.equal(await add.getByRole('button',{name:'确认添加',exact:true}).count(),0);
+    assert.equal(await picker.locator('input').isDisabled(),true);
+    assert.equal(membershipReads,0);
+    await press(add,'核对是否已加入');
+    await add.getByText(/暂时无法核对/).waitFor();
+    assert.equal(await add.getByRole('button',{name:'确认添加',exact:true}).count(),0);
+    await press(add,'核对是否已加入');
+    await add.getByText(/无法确认是否已保存/).waitFor();
+    assert.equal(await add.getByRole('button',{name:'确认添加',exact:true}).count(),0);
+    await press(add,'核对是否已加入');
+    await add.getByText('已核对：该用户在所选用户组中。',{exact:true}).waitFor();
+    await press(add,'关闭');
+    await add.waitFor({state:'hidden'});
+    await projectMembership.waitFor();
+    assert.equal(page.url(),membershipUrl);
+    assert.equal(membershipWrites,1);
+    assert.equal(membershipReads,3);
+    await page.unroute(membershipWrite);
+    await page.unroute(membershipRead);
+    console.log('Lost group-add response: one write, exact read-only verification, failed read does not unlock submission.');
+
     await press(row(groupName),'移出用户组 '+groupName);
     // Simulate another administrator saving after this page was loaded.
     await change({kind:'group',scope,code:'relation-stale',name:'Relation stale'});

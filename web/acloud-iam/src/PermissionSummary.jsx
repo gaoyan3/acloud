@@ -1,4 +1,4 @@
-import React,{useEffect,useState} from 'react';
+import React,{useEffect,useRef,useState} from 'react';
 import '@arco-design/web-react/es/Tabs/style/css.js';
 import {Alert,Button,Empty,Form,Input,Table,Tabs,Tag} from '@arco-design/web-react';
 import {EscapeModal as Modal,EscapeSelect as Select} from '@acloud/console-shell';
@@ -77,8 +77,37 @@ function AddUserGroup({context,person,scopeKind,scopeName,user,close,reload}){
   const [busy,setBusy]=useState(false);
   const [error,setError]=useState('');
   const [attempt,setAttempt]=useState(0);
+  const [recovery,setRecovery]=useState(null);
+  const check=useRef(null);
+  useEffect(()=>()=>check.current?.abort(),[]);
+  async function verify(){
+    if(!selected||busy||check.current)return;
+    const ctrl=new AbortController();
+    check.current=ctrl;
+    setBusy(true);setError('');
+    try{
+      const result=await api('/scoped/user-permissions-page',{method:'POST',signal:ctrl.signal,body:JSON.stringify({
+        user,scope:context.scope,active_role:context.activeRole??null,collection:'groups',
+        ...(allProjects?{all_projects:true}:{}),query:selected.id,limit:1,cursor:null,
+      })});
+      if(ctrl.signal.aborted)return;
+      if(!Array.isArray(result?.items))throw new Error('无法识别用户组名单。');
+      if(result.items.some(item=>item.id===selected.id&&item.owner===selected.owner)){
+        setRecovery('verified');reload();
+      }else setError('当前可见的用户组中未找到这条成员关系，无法确认是否已保存。');
+    }catch(e){
+      if(!ctrl.signal.aborted)setError('暂时无法核对：'+errorText(e));
+    }finally{
+      check.current=null;
+      if(!ctrl.signal.aborted)setBusy(false);
+    }
+  }
+  function finish(){
+    if(recovery==='unknown')reload();
+    close();
+  }
   async function add(){
-    if(!selected||busy)return;
+    if(!selected||busy||recovery)return;
     setBusy(true);setError('');
     try{
       // Reuse the guarded bulk operation with a single user so duplicate
@@ -86,7 +115,10 @@ function AddUserGroup({context,person,scopeKind,scopeName,user,close,reload}){
       await context.submit({kind:'group_members',group:selected.id,users:[user]},selected.revision,true,'已添加到用户组');
       reload();close();
     }catch(e){
-      if(e.status===409){
+      if(e.uncertain){
+        setRecovery('unknown');
+        setError('提交结果未知。可以核对所选用户组，不会再次提交。');
+      }else if(e.status===409){
         setSelected(null);setAttempt(n=>n+1);reload();
         setError('用户组数据已更新，或该用户已在所选组中。请重新选择。');
       }else setError(errorText(e));
@@ -94,8 +126,12 @@ function AddUserGroup({context,person,scopeKind,scopeName,user,close,reload}){
   }
   return <Modal title="添加到用户组" visible maskClosable={false} closable={!busy} escToExit={!busy}
     style={{maxWidth:'calc(100vw - 32px)'}}
-    confirmLoading={busy} okText="确认添加" cancelText="取消"
-    okButtonProps={{disabled:!selected}} cancelButtonProps={{disabled:busy}} onOk={add} onCancel={close}>
+    confirmLoading={busy}
+    okText={recovery==='verified'?'关闭':recovery?'核对是否已加入':'确认添加'}
+    cancelText={recovery?'关闭弹窗':'取消'}
+    okButtonProps={{disabled:!selected}}
+    cancelButtonProps={{disabled:busy,style:recovery==='verified'?{display:'none'}:undefined}}
+    onOk={recovery==='verified'?finish:recovery?verify:add} onCancel={finish}>
     <Form layout="vertical">
       <Form.Item label="用户"><strong>{person?.name||user}</strong></Form.Item>
       <Form.Item label="浏览范围">{allProjects?scopeName+' · 全部项目':scopeName}</Form.Item>
@@ -103,7 +139,7 @@ function AddUserGroup({context,person,scopeKind,scopeName,user,close,reload}){
         <RemoteOptions key={attempt} endpoint="/scoped/groups-page"
           params={{scope:context.scope,active_role:context.activeRole,...(allProjects?{all_projects:true}:{project_only:true})}}
           label="选择用户组" testId="user-detail-group-picker" placeholder="搜索当前范围的用户组"
-          selected={selected} pick={setSelected} disabled={busy}
+          selected={selected} pick={setSelected} disabled={busy||Boolean(recovery)}
           include={allProjects?undefined:entry=>entry.owner===context.scope}
           format={groupOptionName}
           renderOption={entry=><span className="iam-group-option">
@@ -114,7 +150,8 @@ function AddUserGroup({context,person,scopeKind,scopeName,user,close,reload}){
           归属范围：{groupOptionOwner(selected)}
         </span>}
       </Form.Item>
-      {error&&<Alert type="error" content={error}/>}
+      {recovery==='verified'&&<Alert type="success" content="已核对：该用户在所选用户组中。"/>}
+      {error&&<Alert type={recovery?'warning':'error'} content={error}/>}
     </Form>
   </Modal>;
 }
