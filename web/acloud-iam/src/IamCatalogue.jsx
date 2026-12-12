@@ -4,6 +4,8 @@ import {Alert,Button,Card,Empty,Form,Input,Table,Tabs,Tag} from '@arco-design/we
 import {IconFile,IconSafe} from '@arco-design/web-react/icon';
 import {api,errorText} from './api.mjs';
 import {PolicyRules} from './PolicyDetails.jsx';
+import {PolicyJson} from './PolicyJson.jsx';
+import {formatPolicyJson} from './policy-json-tokens.mjs';
 import {LinkedPolicyTable} from './LinkedPolicyTable.jsx';
 import {ResourceName} from './ResourceName.jsx';
 import {RolePolicyHistory} from './RolePolicyHistory.jsx';
@@ -122,8 +124,11 @@ function CatalogueDetailTabs({workspace,kind,item,showOwner,refresh,policyHref,o
     <Tabs.TabPane key={main} title={role?'关联策略':'策略内容'}>
       {role?<LinkedPolicies workspace={workspace} role={item} showOwner={showOwner} refresh={refresh}
         policyHref={policyHref} onPolicyClick={onPolicyClick} initialPage={initialPage} actions={tab===main?actions:null} onPolicyDetach={tab===main?onPolicyDetach:null}/>:
-        <PolicyRules document={item.document} scopedResourceLabel/>}
+        <PolicyRules document={item.document} scopedResourceLabel actions={tab===main?actions:null}/>}
     </Tabs.TabPane>
+    {!role&&<Tabs.TabPane key="json" title="策略 JSON">
+      {tab==='json'&&(item.document?.trim()?<PolicyJson source={formatPolicyJson(item.document)}/>:<p role="status">当前没有可查看的策略文档。</p>)}
+    </Tabs.TabPane>}
     {(role?['users','groups']:['roles']).map(relation=>
       <Tabs.TabPane key={relation} title={'关联'+relationLabels[relation]}>
         <CatalogueRelations workspace={workspace} kind={kind} item={item} relation={relation}
@@ -143,7 +148,7 @@ const grantLevelLabels={
   project:['项目级','每条授权只覆盖绑定的项目，不覆盖其所属账号或其他项目。'],
 };
 
-function DetailScope({item,kind,showOwner,includeIdentity=false}){
+function DetailScope({item,kind,showOwner}){
   const level=Object.hasOwn(grantLevelLabels,item.required_grant_level)?grantLevelLabels[item.required_grant_level]:null;
   return <dl className="iam-detail-scope" aria-label="归属与授权范围">
     <div><dt>{kind==='policy'?'策略归属':'角色归属'}</dt><dd>{showOwner(item)}</dd></div>
@@ -151,8 +156,8 @@ function DetailScope({item,kind,showOwner,includeIdentity=false}){
       {level?<><Tag color="arcoblue">{level[0]}</Tag> <span>{level[1]}</span></>:
         <span>由角色的实际授权绑定决定，与当前浏览范围无关。</span>}
     </dd></div>
-    {includeIdentity&&item.arn&&<div><dt>资源名</dt><dd><code className="iam-role-arn">{item.arn}</code></dd></div>}
-    {includeIdentity&&item.description&&<div><dt>说明</dt><dd>{item.description}</dd></div>}
+    {item.arn&&<div><dt>资源名</dt><dd><code className="iam-detail-arn">{item.arn}</code></dd></div>}
+    {item.description&&<div><dt>说明</dt><dd>{item.description}</dd></div>}
   </dl>;
 }
 
@@ -167,25 +172,20 @@ export function PagedPolicyDetail({workspace,kind,id,view,showOwner,refresh,show
         onClick={()=>onRoleAction('delete',item,revision)}>删除</Button>
     </>}
   </>:null;
+  const policyActions=kind==='policy'&&item&&!item.metadata_protected&&(onMetadata||onDelete)?<>
+    {onMetadata&&<Button type="outline" onClick={()=>onMetadata(item)}>编辑</Button>}
+    {onDelete&&<Button type="text" status="danger" aria-label={'删除策略 '+item.name}
+      onClick={()=>onDelete(item,revision)}>删除</Button>}
+  </>:null;
   return <div className="scope-section policy-inspector" data-testid={kind==='role'?'role-policy-details':'policy-details'}>
     {error?<Alert type="error" content={error}/>:!item?<p role="status">正在加载详情…</p>:<>
-      {kind==='role'?<section className="iam-role-summary" aria-label="角色基本信息">
+      <section className="iam-catalogue-summary" aria-label={kind==='role'?'角色基本信息':'策略基本信息'}>
         {showName&&<h2 className="iam-catalogue-object-name">{item.name}</h2>}
-        <DetailScope item={item} kind={kind} showOwner={showOwner} includeIdentity/>
-      </section>:<>
-      <div className="scope-actions">
-        {showName&&<h2 className="iam-catalogue-object-name">{item.name}</h2>}
-        {kind==='policy'&&!item.metadata_protected&&onMetadata&&<Button type="text" size="mini" onClick={()=>onMetadata(item)}>编辑</Button>}
-        {kind==='policy'&&!item.metadata_protected&&onDelete&&<Button type="text" status="danger" size="mini"
-          aria-label={'删除策略 '+item.name} onClick={()=>onDelete(item,revision)}>删除</Button>}
-      </div>
-      <DetailScope item={item} kind={kind} showOwner={showOwner}/>
-      {item.description&&<p>{item.description}</p>}
-      <ResourceName arn={item.arn}/>
-      </>}
+        <DetailScope item={item} kind={kind} showOwner={showOwner}/>
+      </section>
       <CatalogueDetailTabs key={JSON.stringify([workspace,kind,item.id,item.view])} workspace={workspace}
         kind={kind} item={item} showOwner={showOwner} refresh={refresh}
-        policyHref={policyHref} onPolicyClick={onPolicyClick} initialPage={initialPage} actions={roleActions}
+        policyHref={policyHref} onPolicyClick={onPolicyClick} initialPage={initialPage} actions={roleActions||policyActions}
         onSubjectRevoke={onSubjectRevoke}
         onPolicyDetach={kind==='role'&&!item.metadata_protected&&!item.managed?onPolicyDetach:null}
         relationActions={kind==='role'&&onSubjectGrant?relation=><Button type="primary"

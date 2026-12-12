@@ -59,8 +59,8 @@ const readerPassword=require('node:crypto').randomBytes(24).toString('base64url'
     }
     await rules.getByText('1 组条件',{exact:true}).click();
     await rules.getByText('"ops-*"',{exact:true}).waitFor();
-    await policyDetail.getByText(/原始 JSON/).click();
-    assert.equal(await policyDetail.locator('pre').textContent(),sql);
+    await policyDetail.getByRole('tab',{name:'策略 JSON',exact:true}).click();
+    assert.deepEqual(JSON.parse(await policyDetail.locator('pre').textContent()),JSON.parse(sql));
     if(details){fs.mkdirSync(details,{recursive:true});await admin.screenshot({path:path.join(details,'ACloud-角色关联策略.png'),animations:'disabled'});}
     await admin.goto(iam('policies'));
     await admin.getByRole('link',{name:'查看策略 演示策略',exact:true}).click();

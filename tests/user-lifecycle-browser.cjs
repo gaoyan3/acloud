@@ -492,7 +492,7 @@ const missing='arn:jaco:docs:::bucket/workflow/unregistered';
     await policyName.click();
     const details=admin.getByTestId('policy-details');
     await details.getByRole('table',{name:'策略规则'}).waitFor();
-    await details.getByText(/^原始 JSON/).click();
+    await details.getByRole('tab',{name:'策略 JSON',exact:true}).click();
     await details.getByLabel('策略 JSON 文档').locator('.iam-json-key').first().waitFor();
     await admin.screenshot({path:path.join(out,'acloud-iam-role-policy-page.png'),animations:'disabled'});
     await admin.getByRole('link',{name:'返回角色详情',exact:true}).click();

@@ -9,15 +9,17 @@
 .iam-detail-scope dd{margin:0;overflow-wrap:anywhere}
 
 /* Keep the label and its value on the same line, including on narrow screens. */
-.iam-role-summary{display:grid;gap:10px;padding:0 0 14px;border-bottom:1px solid var(--color-border-2)}
-.iam-role-summary .iam-catalogue-object-name{margin:0;line-height:1.4}
-.iam-role-summary .iam-detail-scope{gap:8px;margin:2px 0 0}
-.iam-role-summary .iam-detail-scope>div{grid-template-columns:5.5em minmax(0,1fr);align-items:baseline}
-.iam-role-summary .iam-detail-scope dt{color:var(--color-text-3)}
-.iam-role-summary .iam-detail-scope dd{color:var(--color-text-1)}
-.iam-role-arn{padding:3px 6px;border-radius:4px;background:var(--color-fill-1);overflow-wrap:anywhere}
+.iam-catalogue-summary{display:grid;gap:10px;padding:0 0 14px;border-bottom:1px solid var(--color-border-2)}
+.iam-catalogue-summary .iam-catalogue-object-name{margin:0;line-height:1.4}
+.iam-catalogue-summary .iam-detail-scope{gap:8px;margin:2px 0 0}
+.iam-catalogue-summary .iam-detail-scope>div{align-items:baseline}
+.iam-catalogue-summary .iam-detail-scope dt{color:var(--color-text-3)}
+.iam-catalogue-summary .iam-detail-scope dd{color:var(--color-text-1)}
+.iam-detail-arn{padding:3px 6px;border-radius:4px;background:var(--color-fill-1);overflow-wrap:anywhere}
 
 .iam-role-history-references{list-style:none;margin:0;padding:0;display:grid;gap:4px}
 .iam-role-history-references code{white-space:normal;overflow-wrap:anywhere;word-break:normal}
 .iam-role-history-operation{display:grid;gap:4px;justify-items:start}
 .iam-role-history-operation>span:last-child:not(.arco-tag){font-size:12px;color:var(--color-text-3)}
+
+.iam-catalogue-detail-tabs .iam-policy-json{margin:0}

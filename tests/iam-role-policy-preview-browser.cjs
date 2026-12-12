@@ -1,11 +1,11 @@
 const assert=require('node:assert/strict');
 const {createServer}=require('node:http');
-const {readFile}=require('node:fs/promises');
+const {mkdir,readFile}=require('node:fs/promises');
 const path=require('node:path');
 const {chromium}=require(process.env.PLAYWRIGHT_MODULE||'playwright-core');
 const dist=process.env.ACLOUD_ROLE_PREVIEW_DIST;
 const account={kind:'account',id:'a/default',name:'default'};
-const roleName='Preview fixture role', policyName='Preview fixture read';
+const roleName='预览验收角色', policyName='文档只读策略（验收）';
 const policyFixture=[
   {id:'fixture-policy-one',name:policyName,arn:'arn:acloud:iam::100000000000:policy/fixture-read'},
   {id:'fixture-policy-two',name:policyName,arn:null},
@@ -103,6 +103,85 @@ const mockRole={id:'preview-fixture-role',owner:account.id,owner_kind:'account',
       await page.getByRole('link',{name:roleName,exact:true}).click();
       const details=page.getByTestId('role-policy-details');
       const url=page.url();
+      const readOnlyStart=writes.length;
+      const roleSummary=details.getByRole('region',{name:'角色基本信息',exact:true});
+      await roleSummary.getByText('角色归属',{exact:true}).waitFor();
+      await details.getByRole('link',{name:'查看策略 '+policyName,exact:true}).click();
+      const policyDetail=page.getByTestId('policy-details');
+      const policySummary=policyDetail.getByRole('region',{name:'策略基本信息',exact:true});
+      const policyArn=preview.attach[0].arn;
+      await policySummary.getByRole('heading',{name:policyName,exact:true}).waitFor();
+      await policySummary.getByText(policyArn,{exact:true}).waitFor();
+      await policySummary.getByText('策略归属',{exact:true}).waitFor();
+      await policySummary.getByText('授权范围',{exact:true}).waitFor();
+      assert.equal(await policySummary.locator('textarea,details,button').count(),0,'ARN is direct text, no extra card/action');
+      const policyRules=policyDetail.getByRole('table',{name:'策略规则',exact:true});
+      await policyRules.getByText('docs:Get',{exact:true}).waitFor();
+      await policyRules.getByText('授权范围内的所有资源',{exact:true}).waitFor();
+      const policyActions=policyDetail.getByRole('group',{name:'列表操作',exact:true});
+      await policyActions.getByRole('button',{name:'编辑',exact:true}).waitFor();
+      await policyActions.getByRole('button',{name:'删除策略 '+policyName,exact:true}).waitFor();
+      assert.equal(await policyDetail.getByText(/^原始 JSON/).count(),0);
+      const layoutOut=process.env.IAM_POLICY_LAYOUT_OUT;
+      if(layoutOut){
+        await mkdir(layoutOut,{recursive:true});
+        await page.locator('.arco-message').first().waitFor({state:'hidden'});
+        await page.mouse.move(3,3);
+        await page.screenshot({path:path.join(layoutOut,'iam-policy-rules.png'),animations:'disabled'});
+      }
+      await policyDetail.getByRole('tab',{name:'策略 JSON',exact:true}).click();
+      const json=policyDetail.getByLabel('策略 JSON 文档');
+      await json.locator('.iam-json-key').first().waitFor();
+      assert.deepEqual(JSON.parse(await json.textContent()),{
+        Version:'2012-10-17',Statement:[{Effect:'Allow',Action:'docs:Get',Resource:'*'}],
+      });
+      assert.equal(await policyRules.isVisible(),false);
+      if(layoutOut)await page.screenshot({path:path.join(layoutOut,'iam-policy-json.png'),animations:'disabled'});
+      await policyDetail.getByRole('tab',{name:'关联角色',exact:true}).click();
+      await policyDetail.getByRole('region',{name:'关联角色列表',exact:true}).getByText(roleName,{exact:true}).waitFor();
+      if(layoutOut)await page.screenshot({path:path.join(layoutOut,'iam-policy-roles.png'),animations:'disabled'});
+      await page.setViewportSize({width:390,height:844});
+      await policyDetail.getByRole('tab',{name:'策略内容',exact:true}).click();
+      await policyRules.waitFor();
+      const fits=await policySummary.evaluate(node=>{
+        const pageWidth=document.documentElement.clientWidth;
+        const arn=node.querySelector('code');
+        const scroll=node.parentElement.querySelector('.iam-policy-rules-table .arco-table-content-inner');
+        return node.getBoundingClientRect().right<=pageWidth+1
+          && arn.getBoundingClientRect().right<=pageWidth+1
+          && scroll.scrollWidth>scroll.clientWidth;
+      });
+      assert.equal(fits,true,'mobile keeps ARN in view and scrolls only the rules table');
+      if(layoutOut)await page.screenshot({path:path.join(layoutOut,'iam-policy-mobile.png'),animations:'disabled'});
+      await page.setViewportSize({width:1380,height:900});
+      await page.getByRole('link',{name:'返回角色详情',exact:true}).click();
+      await roleSummary.waitFor();
+      assert.equal(page.url(),url);
+      await page.goto(origin+'/iam/policies?account=default&project=&role=');
+      await page.getByRole('link',{name:'查看策略 '+policyName,exact:true}).click();
+      await policyRules.waitFor();
+      await page.getByRole('link',{name:'返回策略列表',exact:true}).click();
+      await page.getByRole('link',{name:'查看策略 '+policyName,exact:true}).waitFor();
+      const systemPolicySearch=await post('/scoped/catalog-page',{
+        workspace:{scope:account.id,all_projects:true},kind:'policy',search:'账号管理员',limit:15,
+      });
+      assert.equal(systemPolicySearch.status(),200,await systemPolicySearch.text());
+      const systemPolicy=(await systemPolicySearch.json()).items.find(p=>p.id==='system/builtin-account-admin');
+      assert.ok(systemPolicy);
+      await page.goto(origin+'/iam/policies/actions?'+new URLSearchParams({
+        account:'default',project:'',role:'',action:'detail',id:systemPolicy.id,...(systemPolicy.view?{resource_view:systemPolicy.view}:{}),
+      }));
+      await policySummary.getByRole('heading',{name:'账号管理员',exact:true}).waitFor();
+      await policySummary.getByText('适用授权级别',{exact:true}).waitFor();
+      await policySummary.getByText('系统级',{exact:true}).waitFor();
+      await policySummary.getByText('账号级',{exact:true}).waitFor();
+      await policyRules.getByText('授权范围内的所有资源',{exact:true}).waitFor();
+      assert.equal(await policyActions.count(),0,'built-in policy remains uneditable');
+      if(layoutOut)await page.screenshot({path:path.join(layoutOut,'iam-policy-built-in.png'),animations:'disabled'});
+      assert.equal(writes.length,readOnlyStart,'reading any policy tab never writes');
+      await page.goto(url);
+      await roleSummary.waitFor();
+      console.log('Policy detail: shared role summary, direct ARN, Arco rule table, syntax-highlighted JSON, related roles, both round trips and mobile fit verified.');
       let tableToolbar;
       for(const [tab,searchName,action] of [['关联策略','搜索关联策略','关联策略'],['关联用户','搜索关联用户','授权用户'],
         ['关联用户组','搜索关联用户组','授权用户组'],['关联策略','搜索关联策略','关联策略']]){

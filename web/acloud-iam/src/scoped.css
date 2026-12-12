@@ -204,19 +204,20 @@
 .policy-inspector{color:#273953}
 .policy-meta{margin-top:0;display:flex;align-items:center;gap:10px}
 .policy-inspector h3{font-size:16px;margin:20px 0 12px}
-.policy-muted,.policy-rules small{color:#51647d;font-size:12px}
-.policy-rules{margin:12px 0}
-.policy-rule-scroll{overflow-x:auto;max-width:100%}
-.policy-rule-scroll table{min-width:620px}
-.policy-rule-scroll th,.policy-rule-scroll td{padding:8px 10px;vertical-align:top}
-.policy-rule-scroll td{overflow-wrap:anywhere}
-.policy-rule-scroll ul{margin:5px 0;padding:0;list-style:none}
-.policy-rule-scroll li+li{margin-top:4px}
-.policy-rule-scroll dd{margin:4px 0 4px 6px}
-.policy-rule-scroll details{margin-top:4px}
+.policy-muted,.iam-policy-rules-table small{color:var(--color-text-2);font-size:12px}
+/* Only multi-valued rule cells wrap; use the same table baseline as the IAM directories. */
+.scope-app .iam-policy-rules-table .arco-table-td,
+.iam-policy-rules-table .arco-table-td{
+  white-space:normal;overflow-wrap:anywhere;vertical-align:top
+}
+.iam-policy-rules-table ul{margin:5px 0;padding:0;list-style:none}
+.iam-policy-rules-table li+li{margin-top:4px}
+.iam-policy-rules-table dd{margin:4px 0 4px 6px}
+.iam-policy-rules-table details{margin-top:4px}
+.iam-policy-rules-table summary{cursor:pointer}
 .policy-sid{display:block;margin-top:4px}
-.policy-inspector summary{cursor:pointer}
-.policy-raw{margin-top:12px}
+.iam-policy-rule-note{margin:0;color:var(--color-text-2);font-size:12px}
+.iam-policy-rule-empty{padding:0 14px}
 
 .grant-paging-tools { margin: 12px 0; gap: 8px; }
 .grant-paging-tools .arco-input-inner-wrapper { width: min(280px, 75vw); }

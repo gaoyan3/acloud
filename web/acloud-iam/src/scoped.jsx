@@ -660,7 +660,7 @@ export function ScopedConsole({session,logout}) {
             onRoleEdit={g=>navigate(groupRolesHref(g))}
             onEdit={editGroup} onDelete={deleteGroup}/>
         </>:isPolicyCatalogue&&scope?(operation?<OperationPage key={JSON.stringify([contextKey,operation.id])}
-          title={catalogueKind==='role'?'角色详情':'策略详情'} scopeKind={selected?.kind} scopeName={catalogueKind==='role'?null:ownerText(selected,byScope)}
+          title={catalogueKind==='role'?'角色详情':'策略详情'}
           backLabel={roleBack?'返回角色详情':traceBack?'返回用户权限':groupBack?'返回用户组':projectBack?'返回项目详情':catalogueKind==='role'?'返回角色列表':'返回策略列表'}
           backHref={catalogueBack} follow={follow}>
           <PagedPolicyDetail workspace={catalogueWorkspace} kind={catalogueKind} id={operation.id}
