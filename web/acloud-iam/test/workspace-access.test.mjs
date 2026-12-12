@@ -16,3 +16,14 @@ test('a different account is not substituted in presentation',()=>{
   assert.deepEqual(availableRoles({[account.id]:[one]},account,{id:'a/foreign/dev',parent:'a/foreign'}),[]);
   assert.deepEqual(availableRoles({},account,project),[]);
 });
+
+test('member controls require exact server decisions, not an aggregate or scope assumption',async()=>{
+  const {memberActionCapabilities:caps}=await import('../src/workspace.mjs');
+  const noActions={canToggle:false,canRemoveAccount:false,canRemoveProject:false};
+  const legacy={can_manage_account_access:true};
+  assert.deepEqual(caps('account',legacy),noActions);
+  assert.deepEqual(caps('account',{...legacy,can_set_account_access:true}),{...noActions,canToggle:true});
+  assert.deepEqual(caps('account',{...legacy,can_set_account_access:false,can_remove_account_member:true}),{...noActions,canRemoveAccount:true});
+  assert.deepEqual(caps('project',{...legacy,can_set_account_access:true,can_remove_account_member:true,can_remove_project_member:true}),{...noActions,canRemoveProject:true});
+  assert.deepEqual(caps('account',{can_set_account_access:'true',can_remove_project_member:true}),noActions);
+});
