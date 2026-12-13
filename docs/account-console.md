@@ -2,7 +2,7 @@
 
 - `account.acloud.example.test`：账号的创建、编辑、删除由独立前端 `web/acloud-account` 提供。后端是 `acloud-account-server`，在独立进程运行，不直接访问 MySQL；它把当前登录会话交给统一 IAM 权限和事务层。没有第二套账户、密码、权限或数据库。
 - 平台管理员可管理所有账号；账号管理员只可维护自己的账号。项目管理员、普通成员不能进入账号管理。账号管理服务端会再次检查目标账号，不依赖页面隐藏按钮。
-- `iam.acloud.example.test/entitlements`：授权全览包括生效范围、授权主体、角色和关联策略，可反查各策略被哪些角色引用及未授权的角色/未引用策略。系统范围可查询有权查看的账号与项目；账号范围含有权查看的旗下项目；项目范围仅涵盖该项目。页面呈现配置关系，不代替一次实际请求的 Allow 或 Deny 判定。 分页授权全览按工作区检查 `iam:ViewEntitlements`，不要求 `iam:ManageWorkspace`。关联的角色、策略、主体仍需相应对象读取权限。 API 只提供 `POST /api/scoped/entitlements-page`，不再提供一次性导出全部关系的旧接口。
+- `iam.acloud.example.test/entitlements`：授权全览包括生效范围、授权主体、角色和关联策略，可反查各策略被哪些角色引用及未授权的角色/未引用策略。系统范围可查询有权查看的账号与项目；账号范围含有权查看的旗下项目；项目范围仅涵盖该项目。页面呈现配置关系，不代替一次实际请求的 Allow 或 Deny 判定。 分页授权全览按工作区检查 `iam:ViewEntitlements`。关联的角色、策略、主体仍需相应对象读取权限。 API 只提供 `POST /api/scoped/entitlements-page`，不再提供一次性导出全部关系的旧接口。
 - IAM 继续负责用户、用户组、角色、策略、授权、账号/项目切换和项目管理。账号负责人在 IAM 创建、编辑或删除本账号的项目；账号服务不接受项目变更。IAM 不再提供账号管理或手工登记业务资源的菜单。查看权限和角色切换不需要进入账号管理。
 - 平台首页只为管理员显示账号管理产品入口，已登录的管理员跨域进入不用重复输密码。生产接入时为 `account.acloud.example.test` 配置现有 Gateway 对应的 DNS，HTTPRoute 本身不创建 DNS。后端 `acloud-account-server` 用 IAM API 镜像的 `account-console` 启动模式，前端有独立镜像 `acloud-account-web`。
 - 本地验收启动模式：`ACLOUD_TEST_PRODUCT_DOMAINS=1 ACLOUD_TEST_ACCOUNT_PRODUCT=1` 和 `ACLOUD_TEST_PRODUCT_DOMAINS=1 ACLOUD_TEST_ENTITLEMENTS=1`，沿用 `tests/default-console-local.py` 的真实 MySQL + Chromium 测试环境。

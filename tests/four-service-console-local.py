@@ -325,7 +325,7 @@ def workflows(ports, unavailable, nodes, password, *, role_policy_details=True):
                                intent="account-admin", payload={"limit": 15}), {200}, "Account people page")
     fixture.need(any(user["username"]=="admin" for user in people["users"])
                  and all("platform_admin" not in user for user in people["users"]),
-                 "a person listing must not infer an administrator badge from ManageWorkspace")
+                 "a person listing must not infer an administrator badge from unrelated management privileges")
 
     def change(payload, statuses=frozenset({201}), *, account_api=False, actor=admin, active_role=None):
         doc, _ = expect(request(iam, "/api/session", cookie=admin), {200}, "IAM session revision")
@@ -447,7 +447,7 @@ def workflows(ports, unavailable, nodes, password, *, role_policy_details=True):
     change(dict(exact,kind="grant"))
     member = login(member_name, password)
     fixture.need(account_role_ids(member_id) == [], "account membership minted a role")
-    # A system-directory reader gets the exact user action, not ManageWorkspace.
+    # A system-directory reader gets the exact user action.
     # The same exact Allow must not substitute for target membership in a tenant.
     foreign_user = identities[0][0]
     foreign_arn = "arn:acloud:iam:::user/" + foreign_user
@@ -1034,7 +1034,7 @@ def workflows(ports, unavailable, nodes, password, *, role_policy_details=True):
             "document_json":json.dumps({"Version":"2012-10-17","Statement":statements})})[0]["id"]
         return change({"kind":"role","scope":capability_scope,"name":name,"policies":[policy]})[0]["id"]
     read_actions = ["iam:GetAccount","iam:GetUser","iam:GetRole","iam:ListWorkspace",
-                    "iam:ListRoleGrants","iam:ListScopeRoleGrants","iam:ListUsers","iam:ManageWorkspace"]
+                    "iam:ListRoleGrants","iam:ListScopeRoleGrants","iam:ListUsers"]
     action_role = capability_role("Exact capability actions", [
         {"Effect":"Allow","Action":read_actions+["iam:SetAccountMemberAccess"],"Resource":"*"},
         {"Effect":"Deny","Action":["iam:RevokeRole","iam:RemoveAccountMember"],"Resource":"*"},
@@ -1059,11 +1059,11 @@ def workflows(ports, unavailable, nodes, password, *, role_policy_details=True):
     relation_read=expect(request(iam,"/api/scoped/catalog-item",method="POST",cookie=operator,
         payload={"workspace":relation_scope,"kind":"role","id":relation_role}),{200},"exact target role ARN")[0]
     relation_arn=relation_read["item"]["arn"]
-    relation_rows(relation_role,"users",403)  # ManageWorkspace + ListRoleGrants is not enough.
+    relation_rows(relation_role,"users",403)  # ListRoleGrants alone is not enough.
     observer_name="Exact role subject reader"
     observer_policy={"Effect":"Allow","Action":"iam:ListRoleSubjects","Resource":relation_arn}
     observer=capability_role(observer_name,[
-        {"Effect":"Allow","Action":[a for a in read_actions if a not in ["iam:ManageWorkspace","iam:ListScopeRoleGrants"]]+["iam:GetGroup"],"Resource":"*"},
+        {"Effect":"Allow","Action":[a for a in read_actions if a != "iam:ListScopeRoleGrants"]+["iam:GetGroup"],"Resource":"*"},
         observer_policy])
     observer_binding=dict(action_grant,role=observer)
     change(observer_binding)
@@ -1125,7 +1125,7 @@ def workflows(ports, unavailable, nodes, password, *, role_policy_details=True):
     grants_for(observer,403,user=other_subject)
     grants_for(observer,403,group=relation_group)
     scope_auditor=capability_role("Scope bindings reader without workspace management",[
-        {"Effect":"Allow","Action":[a for a in read_actions if a!="iam:ManageWorkspace"]+["iam:GetGroup"],"Resource":"*"}])
+        {"Effect":"Allow","Action":read_actions+["iam:GetGroup"],"Resource":"*"}])
     scope_auditor_binding=dict(action_grant,role=scope_auditor)
     change(scope_auditor_binding)
     fixture.need(any(r["role"]==relation_role and not r["can_revoke"] for r in grants_for(scope_auditor,user=other_subject)),
@@ -1152,7 +1152,7 @@ def workflows(ports, unavailable, nodes, password, *, role_policy_details=True):
     change(dict(action_grant,kind="revoke",role=relation_role,subject_kind="group",subject=relation_group))
     row = capability_member()
     fixture.need(row["can_set_account_access"] and not row["can_remove_account_member"],
-                 "member menu authorization must not infer remove from toggle or ManageWorkspace")
+                 "member menu authorization must not infer remove from toggle")
     toggle = {"kind":"set_account_access","account":capability_scope,"user":"capability-subject","disabled":True}
     change(toggle, actor=operator)
     fixture.need(capability_member()["disabled"], "toggle was granted but did not take effect")
@@ -1228,7 +1228,7 @@ def workflows(ports, unavailable, nodes, password, *, role_policy_details=True):
     change(removal,actor=operator,active_role=removal_selection)
     change(dict(attached,kind="revoke"),{404})
     change(dict(removal_binding,kind="revoke"))
-    # Exact SetMember is sufficient; no system or ManageWorkspace gate.
+    # Exact SetMember is sufficient; no additional system authorization.
     new_login="exact-membership-subject"
     new_person=change({"kind":"user","username":new_login,"password":password},account_api=True)[0]["id"]
     member_arn="arn:acloud:iam:::user/"+new_person
@@ -1347,7 +1347,7 @@ def workflows(ports, unavailable, nodes, password, *, role_policy_details=True):
     selected_user_picker={"account":capability_scope,"role":user_picker_role}
     fixture.need(user_options(subject,selected_user_picker)==set(target_roles),"selected role alone cannot list target options")
     change(wanted)
-    fixture.need(user_options(subject,selected_user_picker)=={target_roles[1]},"existing binding reappeared without ManageWorkspace")
+    fixture.need(user_options(subject,selected_user_picker)=={target_roles[1]},"existing binding reappeared with exact list permissions alone")
     user_options(subject,picker_selection,403)  # Group-only role cannot borrow GetUser from other roles.
     change({"kind":"user","username":"picker-unrelated-user","password":password}, account_api=True)
     user_options("picker-unrelated-user",selected_user_picker,403)  # No target membership.

@@ -261,7 +261,7 @@ const tabs={users:'用户',projects:'项目',groups:'用户组',roles:'角色',p
     await create({kind:'user',username:delegateUser,password});
     const observerPolicy=await policy('system','目录范围观察员',[
       {Effect:'Allow',Action:['iam:ListPersonalUsers','iam:GetUser','iam:ViewAccountConsole','iam:GetAccount','iam:GetProject',
-        'iam:ManageWorkspace','iam:ViewMemberPermissions','iam:GetGroup','iam:GetRole'],Resource:'*'},
+        'iam:ViewMemberPermissions','iam:GetGroup','iam:GetRole'],Resource:'*'},
       {Effect:'Deny',Action:'iam:GetProject',Resource:hiddenArn}
     ]);
     const observerRole=await create({kind:'role',scope:'system',name:'目录范围观察员',policies:[observerPolicy]});

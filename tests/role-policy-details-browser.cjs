@@ -111,6 +111,6 @@ const readerPassword=require('node:crypto').randomBytes(24).toString('base64url'
     const projectResult=await onProject;
     assert.equal(projectResult.status(),403);
     assert.deepEqual(projectResult.request().postDataJSON().active_role,{account:scope,role:delegated});
-    console.log('Role and policy details and server-only action availability passed: denied CreateRole -> delegated 201 without ManageWorkspace, role-narrowed project request -> 403');
+    console.log('Role and policy details and server-only action availability passed: denied CreateRole -> delegated 201 with exact Policy action, role-narrowed project request -> 403');
   } finally {await browser.close();}
 })().catch(e=>{console.error(e);process.exit(1);});

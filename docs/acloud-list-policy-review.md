@@ -56,4 +56,4 @@
 
 MySQL + Chromium 夹具按父账号名称搜索，匹配 18 条项目、默认项目置顶，跨两页且隐藏项目不返回。各版本测 15 次第一页：Policy 请求 **7→6**，实际判定 **22→21**，第一页 JSON 都是 **4,646 字节**。这不是延迟基准。精确拒绝账号读权限时仍返回 403；独立选择器收窄到仅项目读取角色时可以看项目，但不能查看或搜索父账号标签。复现：`ACLOUD_TEST_PRODUCT_DOMAINS=1 ACLOUD_TEST_ACCOUNT_DETAILS=1 ACLOUD_TEST_ACCOUNT_PROJECT_DEDUP=before|after`。
 
-角色关联用户/用户组页按角色检查 `ListRoleSubjects`，按目标工作区检查 `ListRoleGrants`，仅关联用户额外检查 `ListUsers`。这些是独立权限，不再检查 `ManageWorkspace`。合批只减少 Policy 请求，不改变判定范围。
+角色关联用户/用户组页按角色检查 `ListRoleSubjects`，按目标工作区检查 `ListRoleGrants`，仅关联用户额外检查 `ListUsers`。这些是独立权限。旧的 `iam:ManageWorkspace` 不再是受支持的请求动作。合批只减少 Policy 请求，不改变判定范围。

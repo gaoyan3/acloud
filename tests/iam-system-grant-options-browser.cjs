@@ -38,7 +38,7 @@ const password=process.env.ACLOUD_CONSOLE_BROWSER_PASSWORD;
     const statements=[
       {Effect:'Allow',Action:['iam:GetOwnSession','iam:ListOwnWorkspaces'],Resource:'arn:acloud:iam:::user/'+operator},
       {Effect:'Allow',Action:['iam:ListWorkspace','iam:ListGrantOptions','iam:ListRoleGrants'],Resource:'arn:acloud:iam:::workspace/system'},
-      {Effect:'Deny',Action:['iam:ManageWorkspace','iam:ViewAccountConsole'],Resource:'*'},
+      {Effect:'Deny',Action:'iam:ViewAccountConsole',Resource:'*'},
       {Effect:'Allow',Action:'iam:GetRole',Resource:roleIds.filter(id=>id!==noRead).map(arn)},
       {Effect:'Allow',...resource,Condition:{StringEquals:{
         'acloud:roleownerkind':'system','acloud:bindingtargetkind':'system','acloud:bindingmode':'direct',

@@ -8,7 +8,7 @@ const WORKSPACE_ACTIONS: &[&str] = &["iam:RemoveMember", "iam:SetMember",
     "iam:CreatePolicy", "iam:UpdatePolicy", "iam:DeletePolicy", "iam:CreateRole", "iam:UpdateRole", "iam:DeleteRole", "iam:AttachRolePolicy", "iam:AttachPolicy", "iam:DetachPolicy", "iam:CreateGroup", "iam:UpdateGroup", "iam:DeleteGroup",
     "iam:AddGroupMember", "iam:RemoveGroupMember", "iam:GrantRole", "iam:RevokeRole", "iam:RegisterResource", "iam:MoveResource",
     "kubernetes:RegisterCluster","iam:ViewEntitlements","iam:ViewMemberPermissions",
-    "iam:ListGrantOptions","iam:ManageWorkspace"];
+    "iam:ListGrantOptions"];
 const ACCOUNT_ACTIONS: &[&str] = &["iam:CreateProject", "iam:UpdateProject", "iam:DeleteProject",
     "iam:SetAccountMemberAccess", "iam:RemoveAccountMember", "iam:UpdateAccount", "iam:ViewAccountConsole","iam:DelegateWorkspaceAdmin"];
 pub(super) fn registry(registry:&mut Value)->Result<(),String>{
@@ -336,5 +336,21 @@ pub(super) fn authorize_change(g:&Graph,actor:&str,change:&Change,active:Option<
             check(&target.owner,"iam:MoveResource",None)?;
             check(scope,"iam:MoveResource",None)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn iam_registry_contains_exact_actions_not_retired_workspace_management() {
+        let mut value = json!({"actions":{}});
+        registry(&mut value).unwrap();
+        let actions = value["actions"].as_object().unwrap();
+        for action in ["iam:ListUsers", "iam:ListRoleSubjects", "iam:GrantRole", "iam:RevokeRole"] {
+            assert!(actions.contains_key(action), "{action} missing");
+        }
+        assert!(!actions.contains_key("iam:ManageWorkspace"));
     }
 }

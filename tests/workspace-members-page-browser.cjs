@@ -109,7 +109,7 @@ const route='/api/scoped/workspace-members-page';
       const detailBase={scope:account,collection:'roles',limit:15};
       const detail='/api/scoped/user-permissions-page';
       const detailPolicy=await change({kind:'policy',scope:account,name:'详情验证权限',document_json:JSON.stringify({
-        Version:'2012-10-17',Statement:[{Effect:'Allow',Action:['iam:ManageWorkspace','iam:ViewMemberPermissions','iam:GetUser'],Resource:'*'}]
+        Version:'2012-10-17',Statement:[{Effect:'Allow',Action:['iam:ViewMemberPermissions','iam:GetUser'],Resource:'*'}]
       })});
       const detailRole=await change({kind:'role',scope:account,name:'详情验证角色',policies:[detailPolicy]});
       await change({kind:'grant',scope:account,subject_kind:'user',subject:identities[1].id,role:detailRole});
@@ -139,7 +139,7 @@ const route='/api/scoped/workspace-members-page';
     })});
     const getOnly=await rolePolicy('可读对象但不能列用户',[{Effect:'Allow',Action:[
       'iam:GetAccount','iam:GetProject','iam:GetUser','iam:GetGroup','iam:GetRole','iam:ListWorkspace',
-      'iam:ListRoleGrants','iam:ListRoleSubjects','iam:ManageWorkspace'
+      'iam:ListRoleGrants','iam:ListRoleSubjects'
     ],Resource:'*'}]);
     if(process.env.ACLOUD_TEST_LIST_SCOPE_BASELINE!=='1'){
       const listOnlyPolicy=await rolePolicy('只允许列用户',[{Effect:'Allow',Action:'iam:ListUsers',Resource:'*'}]);
