@@ -117,6 +117,16 @@ const scopeLevels=[
     await write({kind:'add_member',username:'reader-user',scope:project});
     await write({kind:'grant',scope:project,subject_kind:'user',subject:'reader-user',role:'system/builtin-project-reader'});
     await write({kind:'grant',scope:project,subject_kind:'user',subject:'reader-user',role:'system/reader'});
+    const metadataName='监控资源归属读取';
+    await write({kind:'policy',scope:project,name:metadataName,document_json:JSON.stringify({
+      Version:'2012-10-17',Statement:[{Effect:'Allow',Action:'iam:GetResource',Resource:'*'}]
+    })});
+    const metadataPolicy=(await list(project,'policy')).find(item=>item.name===metadataName);
+    assert.ok(metadataPolicy);
+    await write({kind:'role',scope:project,name:metadataName,policies:[metadataPolicy.id]});
+    const metadataRole=(await list(project,'role')).find(item=>item.name===metadataName);
+    assert.ok(metadataRole);
+    await write({kind:'grant',scope:project,subject_kind:'user',subject:'reader-user',role:metadataRole.id});
     const guest=await browser.newPage();
     await login(guest,'reader-user');
     const membersIn=scope=>api(guest,'/scoped/workspace-members-page',{scope,limit:15});

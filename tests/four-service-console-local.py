@@ -638,6 +638,52 @@ def workflows(ports, unavailable, nodes, password, *, role_policy_details=True):
     member_page(reader, project, {403})
     expect(request(account, "/api/account/profile", cookie=reader), {403},
            "a project-only reader cannot open the account profile")
+    probe_arn = "arn:jaco:docs:::bucket/policy-metadata-fixture/report"
+    change({"kind": "resource", "scope": project, "id": probe_arn,
+            "name": "Policy metadata fixture", "resource_type": "object"})
+
+    def simulation_binding(name, effect, action, grant_scope=project):
+        arn = probe_arn if action == "docs:Get" else "*"
+        policy, _ = change({"kind": "policy", "scope": grant_scope, "name": name, "document_json": json.dumps({
+            "Version": "2012-10-17", "Statement": [{"Effect": effect, "Action": action, "Resource": arn}]
+        })})
+        role, _ = change({"kind": "role", "scope": grant_scope, "name": name, "policies": [policy["id"]]})
+        grant = {"role": role["id"], "scope": grant_scope, "subject_kind": "user", "subject": reader_name}
+        change(dict(grant, kind="grant"))
+        return grant
+
+    def simulation_result(cookie=reader, role=None, resources=None):
+        payload = {"action": "docs:Get", "resources": resources or [probe_arn]}
+        if role:
+            payload["active_role"] = {"account": scope, "role": role}
+        result, _ = expect(request(iam, "/api/scoped/check", method="POST", cookie=cookie,
+                                   payload=payload), {200}, "browser simulation metadata")
+        return [(row["decision"], row["scope"]) for row in result["checks"]]
+
+    fixture.need(simulation_result() == [("implicit_deny", None)],
+                 "simulation alone exposed resource ownership")
+    use = simulation_binding("Use synthetic document without metadata", "Allow", "docs:Get")
+    fixture.need(simulation_result() == [("allow", None)], "use permission was treated as metadata permission")
+    metadata = simulation_binding("Read synthetic project resource metadata", "Allow", "iam:GetResource")
+    fixture.need(simulation_result() == [("allow", project)], "exact metadata policy did not restore project scope")
+    fixture.need(simulation_result(role=use["role"]) == [("allow", None)], "selected role borrowed metadata permissions")
+    fixture.need(simulation_result(role=metadata["role"]) == [("implicit_deny", project)],
+                 "metadata permission must not confer a business action")
+    deny = simulation_binding("Deny synthetic project resource metadata", "Deny", "iam:GetResource")
+    fixture.need(simulation_result() == [("allow", None)], "explicit metadata deny did not hide scope")
+    fixture.need(simulation_result(role=metadata["role"]) == [("implicit_deny", None)],
+                 "selected metadata role bypassed global explicit deny")
+    fixture.need(simulation_result(admin) == [("allow", project)], "metadata deny escaped the subject")
+    expect(request(iam, "/api/scoped/check", method="POST", cookie=reader,
+                   payload={"action": "docs:Get", "resources": [probe_arn], "user": "admin"}),
+           {403}, "simulation permission does not grant permission to impersonate")
+    delegated, _ = expect(request(iam, "/api/scoped/check", method="POST", cookie=admin,
+                                  payload={"action": "docs:Get", "resources": [probe_arn], "user": reader_name}),
+                          {200}, "explicitly authorized delegated simulation")
+    fixture.need([(r["decision"],r["scope"]) for r in delegated["checks"]] == [("allow",project)],
+                 "delegated simulation must project metadata using the viewer, not the subject")
+    for grant in (deny, metadata, use):
+        change(dict(grant, kind="revoke"))
     zone_path = "/api/dns/zones?" + urlencode({"scope": project})
     cluster_path = "/api/kubernetes/clusters?" + urlencode({"scope": project})
 

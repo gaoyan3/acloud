@@ -1835,6 +1835,27 @@ fn simulate(g:&Graph,viewer:&str,q:Check)->R<Value>{
     }).collect();
     Ok(json!({"revision":g.revision,"user":actor,"active_role":q.active_role.as_ref().map(|s|s.role.as_str()),"checks":checks}))
 }
+// Simulation permission authorizes a verdict, not metadata about a resource.
+// The browser projects scope separately; edge and product authorization keep
+// their internal response contract.
+fn simulate_for_browser(g:&Graph,viewer:&str,q:Check)->R<Value>{
+    let active=q.active_role.as_ref().map(|role|ActiveRole{account:role.account.clone(),role:role.role.clone()});
+    let mut result=simulate(g,viewer,q)?;
+    let checks=result["checks"].as_array_mut()
+        .ok_or_else(||Fault(StatusCode::SERVICE_UNAVAILABLE,"Policy 判定不完整"))?;
+    let scopes:BTreeSet<String>=checks.iter().filter_map(|row|row["scope"].as_str().map(str::to_owned)).collect();
+    let views:Vec<_>=scopes.iter().filter_map(|id|g.scopes.get(id)).filter(|scope|
+        active.as_ref().is_none_or(|role|g.selected_at(viewer,role,&scope.id).is_ok())
+    ).collect();
+    let requests:Vec<_>=views.iter().map(|scope|read_batch::Check::workspace(g,scope,"iam:GetResource")).collect();
+    let verdicts=read_batch::visibility(g,viewer,active.as_ref(),&requests.iter().collect::<Vec<_>>())?;
+    let readable:BTreeSet<_>=views.iter().zip(verdicts).filter_map(|(scope,verdict)|
+        (verdict==Decision::Allow).then_some(scope.id.as_str())).collect();
+    for row in checks{
+        if row["scope"].as_str().is_some_and(|id|!readable.contains(id)){row["scope"]=Value::Null;}
+    }
+    Ok(result)
+}
 impl Graph {
     fn registry_action(&self, action:&str)->bool {
         match &self.evaluator{
@@ -2457,11 +2478,11 @@ async fn core(s:&Arc<App>,req:Request)->R<Response>{
             if check.active_role.is_some(){
                 return Err(Fault(StatusCode::FORBIDDEN,"选定角色时只能验证自己的权限。验证其他用户请先切换到「全部角色」，并且需要相应权限。"));
             }
-            default_roles::require(&g,&actor,"system","iam:SimulateUserAccess",None,None)?;
+            // simulate() is the single Policy gate for delegated simulation.
         }else{
             default_roles::require_self(&g,&actor,"iam:SimulateOwnAccess")?;
         }
-        return simulate(&g,&actor,check).map(|value|Json(value).into_response());
+        return simulate_for_browser(&g,&actor,check).map(|value|Json(value).into_response());
     }
     if method==Method::POST&&path=="/api/scoped/role-policy-preview"{
         let q:Mutation=body(req).await?;

@@ -31,7 +31,7 @@
 | POST | `/api/scoped/catalog-page`、`/api/scoped/catalog-item` | 分页读取角色或策略，以及按 ID 读取详情 |
 | POST | `/api/scoped/workspace-members-page`、`/api/scoped/groups-page`、`/api/scoped/grants-page` | 分页读取成员、用户组和授权绑定，各自执行相应的策略检查 |
 | POST | `/api/scoped/changes` | `{expected_revision,change}`；账号、项目、用户、成员、政策、角色、组、角色授权和资源的变更 |
-| POST | `/api/scoped/check` | `{action,resources,user?,revision_floor?,active_role?:{account,role}}`；管理员可代指定用户进行验证 |
+| POST | `/api/scoped/check` | `{action,resources,user?,revision_floor?,active_role?:{account,role}}`；代他人验证需 `iam:SimulateUserAccess`，查询者须有 `iam:GetResource` 才返回资源归属 |
 | GET | `/internal/scoped/snapshot/{after}` | 仅同步凭据允许；版本未前进则 204；不包含密码哈希 |
 | GET | `/v1/scoped/status`（边缘） | 生效版本 |
 | POST | `/v1/scoped/check`（边缘） | 独立网关凭据，指定用户，校验最低生效版本 |
