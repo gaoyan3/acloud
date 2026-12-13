@@ -732,7 +732,6 @@ enum Change {
     RemoveWorkspace { id:String },
     User { id:Option<String>, username:Option<String>, #[serde(default)] name:String, password:String, #[serde(default)] scope:Option<String>, #[serde(default)] details:PersonDetails },
     EditPerson { user:String, name:String, details:PersonDetails },
-    Member { user:String, scope:String },
     AddMember { username:String, scope:String },
     RemoveMember { user:String, scope:String },
     SetAccountAccess { account:String, user:String, disabled:bool },
@@ -1252,18 +1251,6 @@ fn write(
             // Retire any historical pending row for this exact user and workspace.
             db.exec(&format!("DELETE FROM scoped_invitation WHERE scope_id={q_scope} AND user_id={q_user}"))?;
             ("add_member",format!("{scope}:{user}"))
-        }
-        Change::Member{user,scope}=>{
-            allowed(g,actor,&scope)?;
-            if !matches!(g.scopes[&scope].kind.as_str(),"account"|"project"){
-                return Err(bad("请选择要加入的账号或项目"));
-            }
-            let user=g.user_id(&user).ok_or_else(||bad("请选择现有用户和账号或项目"))?;
-            let (u,t)=(bin(user),bin(&scope));
-            if !g.members.get(user).is_some_and(|m|m.contains_key(&scope)){
-                db.exec(&format!("INSERT INTO scoped_member VALUES ({u},{t},FALSE)"))?;
-            }
-            ("member",format!("{scope}:{user}"))
         }
         Change::RemoveMember{user,scope}=>{
             allowed(g,actor,&scope)?;
@@ -2658,13 +2645,6 @@ async fn core(s:&Arc<App>,req:Request)->R<Response>{
                 let rev=revision(&db,true)?;
                 if rev!=q.expected_revision||rev!=g.revision{return Err(conflict());}
                 if account_admin{account_admin_change(&g,&actor,&q.change)?;}
-                if s.dev_console&&!g.manages(&actor,"system"){
-                    if let Change::Member{scope,user,..}=&q.change{
-                        if !g.user_id(user).and_then(|u|g.members.get(u)).is_some_and(|m|m.contains_key(scope)){
-                            return Err(Fault(StatusCode::FORBIDDEN,"请通过添加用户将已有用户加入账号或项目"));
-                        }
-                    }
-                }
                 default_roles::authorize_change(&g,&actor,&q.change,q.active_role.as_ref())?;
                 let (op,target)=write(&s,&db,&g,&actor,q.change,q.active_role.as_ref())?;
                 let id=match op{

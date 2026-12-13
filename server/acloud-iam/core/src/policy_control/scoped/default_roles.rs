@@ -179,7 +179,6 @@ pub(super) fn authorize_change(g:&Graph,actor:&str,change:&Change,active:Option<
             Ok(())
         }
         Change::EditPerson{user:id,..}=>check("system","iam:UpdateUser",user(id)),
-        Change::Member{user:id,scope}=>check(scope,"iam:SetMember",user(id)),
         Change::AddMember{username,scope}=>{
             let arn=g.login_ids.get(username.trim()).and_then(|id|g.user_arn(id));
             check(scope,"iam:SetMember",arn)

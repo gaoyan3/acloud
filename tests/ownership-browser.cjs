@@ -106,7 +106,7 @@ const scopeLevels=[
     await page.keyboard.press('Escape');
     await page.getByTestId('form-role').getByRole('button',{name:'取消',exact:true}).click();
     await write({kind:'user',id:'reader-user',name:'监控访客',password});
-    await write({kind:'member',user:'reader-user',scope:project});
+    await write({kind:'add_member',username:'reader-user',scope:project});
     await write({kind:'grant',scope:project,subject_kind:'user',subject:'reader-user',role:'system/reader'});
     const guest=await browser.newPage();
     await login(guest,'reader-user');

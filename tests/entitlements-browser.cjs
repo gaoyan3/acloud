@@ -51,10 +51,10 @@ async function api(page,url,data){
     const pw=randomBytes(24).toString('base64url');
     const adminId=await change({kind:'user',username:'ops-admin',name:'平台管理员',password:pw});
     const bobId=await change({kind:'user',username:'entitlements-reader',name:'目录读者',password:pw});
-    await change({kind:'member',user:adminId,scope:account});
+    await change({kind:'add_member',username:'ops-admin',scope:account});
     await change({kind:'grant',subject_kind:'user',subject:adminId,scope:account,role:'system/builtin-account-admin'});
-    await change({kind:'member',user:bobId,scope:account});
-    await change({kind:'member',user:bobId,scope:elsewhere});
+    await change({kind:'add_member',username:'entitlements-reader',scope:account});
+    await change({kind:'add_member',username:'entitlements-reader',scope:elsewhere});
     const group=await change({kind:'group',scope:account,code:'operators',name:'平台运营组'});
     await change({kind:'group_member',group,user:bobId});
     const doc=await change({kind:'policy',scope:account,name:'平台文档查看',document_json:policyDoc,reusable:true});
@@ -167,7 +167,7 @@ async function api(page,url,data){
 
     // Exercise the actual grant UI against a login which has no previously assigned custom roles.
     const batchUser=await change({kind:'user',username:'batch-reader',name:'批量授权测试',password:pw});
-    await change({kind:'member',user:batchUser,scope:account});
+    await change({kind:'add_member',username:'batch-reader',scope:account});
     await change({kind:'project',account:elsewhere,code:'foreign-project',name:'外部项目'});
     const batchDoc=await change({kind:'policy',scope:account,name:'批量文档权限',document_json:JSON.stringify({
       Version:'2012-10-17',Statement:[{Effect:'Allow',Action:'docs:Get',Resource:'arn:jaco:docs:::bucket/batch/*'}],

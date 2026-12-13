@@ -174,7 +174,7 @@ const one='a/engineering',two='a/delivery';
 
     rev=(await api(admin,'/session')).data.revision;
     await writeAs(admin,{kind:'remove_member',user:'portal-owner',scope:one},409);
-    await writeAs(admin,{kind:'member',user:'portal-owner',scope:one,admin:false},400);
+    await writeAs(admin,{kind:'member',user:'portal-owner',scope:one},400);
     await login(owner,'portal-owner',pw);
     assert.equal((await memberPage(owner,one)).status,403);
     await writeAs(admin,{kind:'grant',scope:one,role:'system/builtin-account-admin',subject_kind:'user',subject:'portal-owner'});
@@ -201,7 +201,8 @@ const one='a/engineering',two='a/delivery';
     assert.equal(await owner.getByRole('columnheader',{name:'成员资格',exact:true}).count(),0);
     assert.equal(await inheritedRow.getByText('移除项目成员',{exact:true}).count(),0);
 
-    await writeAs(owner,{kind:'member',user:'portal-member',scope:one},403);
+    // Establish the direct project membership before adding its ancestor.
+    await write({kind:'add_member',scope:project,username:'portal-member'});
     await writeAs(owner,{kind:'add_member',username:'portal-member',scope:one});
     const reader=await writeAs(owner,{kind:'policy',scope:one,name:'账号查看',document_json:JSON.stringify({
       Version:'2012-10-17',Statement:[{Effect:'Allow',Action:['iam:GetAccount','iam:GetProject','iam:GetRole','iam:ListWorkspace'],Resource:'*'}]
@@ -223,7 +224,7 @@ const one='a/engineering',two='a/delivery';
     await picker.getByTestId('account-choice-'+one).click();
     await member.getByTestId('person-menu').click();
     await member.getByTestId('current-account').getByText('研发平台',{exact:true}).waitFor();
-    await write({kind:'member',user:'portal-project-admin',scope:one+'/observability'});
+    await write({kind:'add_member',username:'portal-project-admin',scope:one+'/observability'});
     await write({kind:'grant',subject_kind:'user',subject:'portal-project-admin',scope:one+'/observability',role:'system/builtin-project-admin'});
 
     for(const [page,user] of [[member,'portal-member'],[projectAdmin,'portal-project-admin']]){
@@ -281,7 +282,6 @@ const one='a/engineering',two='a/delivery';
     await write({kind:'revoke',...updateBlock});
     await write({kind:'add_member',scope:two,username:'portal-member'});
     await write({kind:'grant',scope:two,subject_kind:'user',subject:'portal-member',role:'system/builtin-account-reader'});
-    await write({kind:'member',scope:one+'/observability',user:'portal-member'});
     await admin.goto(host('account')+'/users');
     await admin.getByRole('heading',{name:'个人用户',exact:true}).waitFor();
     const requested=async user=>{

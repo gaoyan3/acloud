@@ -53,8 +53,8 @@ const body=(...Statement)=>JSON.stringify({Version:'2012-10-17',Statement});
     for(const username of ['inventory-operator','inventory-reader']){
       await write({kind:'user',username,password});
     }
-    await write({kind:'member',user:'inventory-operator',scope:account});
-    await write({kind:'member',user:'inventory-reader',scope:obsi});
+    await write({kind:'add_member',username:'inventory-operator',scope:account});
+    await write({kind:'add_member',username:'inventory-reader',scope:obsi});
     await write({kind:'group',scope:account,id:'ops',name:'平台集群组'});
     await write({kind:'group_member',group:account+'/ops',user:'inventory-operator'});
     async function role(scope,id,statements,reusable=false){

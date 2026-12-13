@@ -48,7 +48,7 @@ const uri=(tail='',workspace=scope)=>'/api/dns/zones'+tail+'?'+new URLSearchPara
     await write({kind:'account',code:'infra',name:'基础设施',owner_user:adminName});
     await write({kind:'account',code:'foreign',name:'隔离账号',owner_user:adminName});
     await write({kind:'user',username:'dns-view-only',name:'普通成员',password});
-    await write({kind:'member',scope,user:'dns-view-only'});
+    await write({kind:'add_member',scope,username:'dns-view-only'});
     await viewer.goto(dns.href);
     assert.equal((await req(viewer,uri())).status,401);
     await login(viewer,'dns-view-only',password);
@@ -132,7 +132,7 @@ const uri=(tail='',workspace=scope)=>'/api/dns/zones'+tail+'?'+new URLSearchPara
       assert.equal(added.status,201);
       assert.equal((await req(viewer,uri(persistedRecords+'/'+added.data.id),'DELETE',{version:1})).status,204);
       assert.equal((await req(viewer,uri(),'POST',{name:'records-only.internal'})).status,403);
-      await write({kind:'member',scope:'a/infra',user:'dns-view-only'});
+      await write({kind:'add_member',scope:'a/infra',username:'dns-view-only'});
       await write({kind:'grant',subject_kind:'user',subject:'dns-view-only',role:'system/dns-admin',scope:'a/infra'});
       assert.equal((await req(viewer,uri('','a/infra'),'POST',{name:'account-level.internal'})).status,201);
       const inherited=await req(viewer,uri(),'POST',{name:'project-level.internal'});
@@ -141,7 +141,7 @@ const uri=(tail='',workspace=scope)=>'/api/dns/zones'+tail+'?'+new URLSearchPara
       assert.equal((await req(viewer,uri('',other),'POST',{name:'cross-account.internal'})).status,403);
       // Same identity can reach the foreign project, but its DNS administrator
       // role in infra must not authorize operations there.
-      await write({kind:'member',scope:other,user:'dns-view-only'});
+      await write({kind:'add_member',scope:other,username:'dns-view-only'});
       assert.equal((await req(viewer,uri('',other),'POST',{name:'cross-account.internal'})).status,403);
       const futureTarget='arn:jaco:docs:::bucket/dns-bootstrap/future';
       await write({kind:'resource',scope,id:futureTarget,name:'Future DNS action fixture',resource_type:'object'});
@@ -179,7 +179,7 @@ const uri=(tail='',workspace=scope)=>'/api/dns/zones'+tail+'?'+new URLSearchPara
     for(const [level,username] of Object.entries(names)){
       const label=level==='writer'?'DNS 域名编辑员':'DNS 域名只读员';
       await write({kind:'user',username,name:label,password:loginPassword});
-      await write({kind:'member',scope,user:username});
+      await write({kind:'add_member',scope,username});
       const id='dns-domain-'+level;
       const actions=level==='writer'?['dns:ListZones','dns:CreateZone','dns:UpdateZone','dns:ListRecords','dns:UpdateRecord']:['dns:ListZones'];
       await write({kind:'policy',scope,id,name:label,document_json:JSON.stringify({
@@ -395,7 +395,7 @@ const uri=(tail='',workspace=scope)=>'/api/dns/zones'+tail+'?'+new URLSearchPara
       revision=(await req(admin,'/api/session')).data.revision;
       for(const code of all)await write({kind:'project',account:'a/infra',code,name:'范围验收 '+code});
       await write({kind:'user',username:readerName,name:'仅一个项目',password});
-      await write({kind:'member',scope:deep,user:readerName});
+      await write({kind:'add_member',scope:deep,username:readerName});
       await write({kind:'grant',subject_kind:'user',subject:readerName,role:'system/dns-reader',scope:deep});
 
       const get=(page,endpoint,params={})=>req(page,'/api/dns/'+endpoint+'?'+new URLSearchParams(params));
@@ -468,7 +468,6 @@ const uri=(tail='',workspace=scope)=>'/api/dns/zones'+tail+'?'+new URLSearchPara
         +' legacy → '+Buffer.byteLength(JSON.stringify(compact.data))+' compact.');
       await admin.goto(iam.href);revision=(await req(admin,'/api/session')).data.revision;
     }
-    await write({kind:'member',scope,user:'dns-view-only'});
     await write({kind:'grant',scope,subject_kind:'user',subject:'dns-view-only',role:'system/builtin-project-admin'});
     const delegated=(await req(viewer,'/api/dns/profile')).data;
     assert.deepEqual(delegated.scopes.map(s=>s.id),[scope]);

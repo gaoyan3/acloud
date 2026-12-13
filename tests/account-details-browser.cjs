@@ -51,10 +51,10 @@ const tabs={users:'用户',projects:'项目',groups:'用户组',roles:'角色',p
       await create({kind:'project',account:parent,code,name});
     }
     const foreign=other+'/foreign';
-    await create({kind:'member',scope:account,user:'details-overlap'});
-    await create({kind:'member',scope:project,user:'details-overlap'});
-    await create({kind:'member',scope:project,user:'details-project-only'});
-    await create({kind:'member',scope:hidden,user:'details-hidden-only'});
+    await create({kind:'add_member',scope:project,username:'details-overlap'});
+    await create({kind:'add_member',scope:account,username:'details-overlap'});
+    await create({kind:'add_member',scope:project,username:'details-project-only'});
+    await create({kind:'add_member',scope:hidden,username:'details-hidden-only'});
     async function policy(scope,name,statements=[{Effect:'Allow',Action:'docs:Get',Resource:'*'}],reusable=false){
       return create({kind:'policy',scope,name,document_json:JSON.stringify({Version:'2012-10-17',Statement:statements}),reusable});
     }
@@ -144,7 +144,7 @@ const tabs={users:'用户',projects:'项目',groups:'用户组',roles:'角色',p
       await create({kind:'project',account,code,name:code});
     }
     for(const scope of [firstChild,secondChild]){
-      await create({kind:'member',scope,user:person});
+      await create({kind:'add_member',scope,username:person});
     }
     const usersQ={...q,tab:'users',query:person};
     const userRow=async()=>((await api(owner,post,usersQ)).items);
@@ -159,7 +159,7 @@ const tabs={users:'用户',projects:'项目',groups:'用户组',roles:'角色',p
     assert.deepEqual((await userRow()).map(row=>[row.id,row.scope_kind]),[[original.id,'project']]);
     await create({kind:'remove_member',scope:secondChild,user:person});
     assert.deepEqual(await userRow(),[]);
-    await create({kind:'member',scope:account,user:person});
+    await create({kind:'add_member',scope:account,username:person});
     assert.deepEqual((await userRow()).map(row=>[row.id,row.scope_kind]),[[original.id,'account']]);
     console.log('Account user fallback: scoped Deny in A does not hide Allow in B; removal hides the row, direct membership restores one account row.');
     const first=await api(owner,post,{...q,tab:'policies'});
@@ -246,7 +246,7 @@ const tabs={users:'用户',projects:'项目',groups:'用户组',roles:'角色',p
     const inherited=await create({kind:'role',scope:project,name:'用户组继承样本'});
     const group=await create({kind:'group',scope:project,code:'visible-members',name:'可见项目成员组'});
     const hiddenGroup=await create({kind:'group',scope:hidden,code:'hidden-members',name:'受限项目成员组'});
-    await create({kind:'member',scope:hidden,user:subject});
+    await create({kind:'add_member',scope:hidden,username:subject});
     await create({kind:'group_member',group,user:subject});
     await create({kind:'group_member',group:hiddenGroup,user:subject});
     await create({kind:'grant',scope:project,subject_kind:'group',subject:group,role:inherited});

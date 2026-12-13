@@ -120,9 +120,9 @@ const deny='{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Action":"docs
     const reader=localPassword(), guest=localPassword();
     await mut({kind:'user',id:'review-reader',name:'李守信',password:reader});
     await mut({kind:'user',id:'review-guest',name:'项目成员',password:guest});
-    await mut({kind:'member',scope:scopes.one,user:'review-reader'});
-    await mut({kind:'member',scope:scopes.mon,user:'review-guest'});
-    await mut({kind:'member',scope:scopes.client,user:'review-guest'});
+    await mut({kind:'add_member',scope:scopes.one,username:'review-reader'});
+    await mut({kind:'add_member',scope:scopes.mon,username:'review-guest'});
+    await mut({kind:'add_member',scope:scopes.client,username:'review-guest'});
     await mut({kind:'group',scope:scopes.one,id:'operators',name:'研发观察组'});
     await mut({kind:'group_member',group:scopes.one+'/operators',user:'review-reader'});
     await mut({kind:'grant',scope:scopes.mon,subject_kind:'group',subject:scopes.one+'/operators',role:scopes.one+'/reader'});
@@ -199,7 +199,7 @@ const deny='{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Action":"docs
     const devRole=scopes.one+'/developer',opsRole=scopes.one+'/operations';
     const active_role={account:scopes.one,role:devRole};
     await mut({kind:'user',id:'role-reviewer',name:'林可',password:rolePassword});
-    await mut({kind:'member',scope:scopes.one,user:'role-reviewer'});
+    await mut({kind:'add_member',scope:scopes.one,username:'role-reviewer'});
     await mut({kind:'grant',scope:scopes.one,subject_kind:'user',subject:'role-reviewer',role:'system/builtin-account-admin'});
     await mut({kind:'role',scope:scopes.one,id:'developer',name:'开发',reusable:true,policies:['system/readonly']});
     await mut({kind:'role',scope:scopes.one,id:'operations',name:'运维',reusable:true,policies:['system/readonly']});

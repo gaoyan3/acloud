@@ -99,8 +99,8 @@ function policy(effect,actions,resource){return JSON.stringify({
       console.log('Kubernetes lifecycle: live cluster blocks IAM deletion, removal permits deletion, and reusing the project name does not restore authorization for an older generation.');
     }
     for(const username of ['directory-operator','directory-viewer'])await write({kind:'user',username,name:username,password:pw});
-    await write({kind:'member',user:'directory-operator',scope:account});
-    await write({kind:'member',user:'directory-viewer',scope:obsi});
+    await write({kind:'add_member',username:'directory-operator',scope:account});
+    await write({kind:'add_member',username:'directory-viewer',scope:obsi});
     await write({kind:'group',scope:account,id:'operators',name:'平台运维组'});
     await write({kind:'group_member',group:account+'/operators',user:'directory-operator'});
     async function addRole(scope,id,name,effect,actions,resources,reusable=false){

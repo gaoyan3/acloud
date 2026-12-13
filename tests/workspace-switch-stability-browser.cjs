@@ -52,7 +52,7 @@ const person='switch-probe-person';
       revision=data.revision;return data.id;
     }
     await edit({kind:'project',account:one,code:'alpha',name:'切换测试 Alpha'});
-    await edit({kind:'member',scope:one,user:person});
+    await edit({kind:'add_member',scope:one,username:person});
     const p=await edit({kind:'policy',scope:one,name:'切换测试只读策略',document_json:JSON.stringify({
       Version:'2012-10-17',Statement:[{Effect:'Allow',Action:[
         'iam:GetAccount','iam:GetProject','iam:GetRole','iam:ListWorkspace','iam:ListUsers',

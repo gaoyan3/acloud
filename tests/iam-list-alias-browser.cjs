@@ -34,7 +34,7 @@ const iam=new URL(home);iam.hostname='iam.acloud.example.test';
     await change({kind:'project',account,code:'example',name:'别名项目'});
     const password=randomBytes(24).toString('base64url');
     const subject=await change({kind:'user',username:'alias-reader',name:'别名读取者',password});
-    await change({kind:'member',user:subject,scope});
+    await change({kind:'add_member',username:'alias-reader',scope});
     const group=await change({kind:'group',scope,id:'legacy',name:'批量别名验证'});
     const raw=await api(actor,'/api/scoped/groups-page',{scope,limit:15});
     const oldArn=raw.data.items.find(r=>r.id===group)?.arn;

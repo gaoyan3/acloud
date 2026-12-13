@@ -45,7 +45,7 @@ const shot=name=>path.join(out,name);
     await write({kind:'role',scope:one,id:'ops-clusters',name:'运维',reusable:true,policies:['system/cluster-reader']});
     await write({kind:'role',scope:two,id:'client-clusters',name:'交付',reusable:true,policies:['system/cluster-reader']});
     await write({kind:'user',id:'review-developer',name:'林可',password:reader});
-    for(const scope of [one,client])await write({kind:'member',user:'review-developer',scope});
+    for(const scope of [client,one])await write({kind:'add_member',username:'review-developer',scope});
     for(const [scope,role] of [[mon,devRole],[net,one+'/ops-clusters'],[client,two+'/client-clusters']])
       await write({kind:'grant',subject_kind:'user',subject:'review-developer',scope,role});
     for(const [scope,id,name] of [[mon,'engineering-monitoring','监控集群'],[net,'engineering-network','网络联调集群'],[client,'customer-monitoring','客户交付集群']])

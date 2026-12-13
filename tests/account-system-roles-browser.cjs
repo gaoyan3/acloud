@@ -92,8 +92,8 @@ const password=process.env.ACLOUD_CONSOLE_BROWSER_PASSWORD;
     const teamName='个人关联验收组';
     const group=(await change({kind:'group',scope:project,code:'relations',name:teamName})).id;
     // Both users are in the same group; only Alice is readable as an association target.
+    await change({kind:'add_member',scope:project,username:'system-role-fixture-bob'});
     for(const subject of [alice,bob]){
-      await change({kind:'member',scope:project,user:subject});
       await change({kind:'group_member',group,user:subject});
     }
     const aliceArn='arn:acloud:iam:::user/'+alice;

@@ -155,7 +155,7 @@ const route='/api/scoped/workspace-members-page';
       const sibling=account+'/sibling',siblingOnly='workspace-sibling-person';
       await change({kind:'project',account,code:'sibling',name:'兄弟项目'});
       await change({kind:'user',username:siblingOnly,name:'其他项目的人',password});
-      await change({kind:'member',scope:sibling,user:siblingOnly});
+      await change({kind:'add_member',scope:sibling,username:siblingOnly});
       const inProject=(await request(reader,route,{scope:project,limit:50,active_role:selected})).items;
       assert.ok(inProject.some(row=>row.direct_membership)&&inProject.some(row=>row.inherited_from_account));
       await request(guest,route,{scope:sibling,limit:15},403);

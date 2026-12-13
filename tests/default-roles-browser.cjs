@@ -46,7 +46,7 @@ const builtin=type=>'system/builtin-'+type;
     await write(root,{kind:'grant',scope,role:builtin('account-admin'),subject_kind:'user',subject:'account-owner'});
     await write(owner,{kind:'project',account:scope,code:'dev'},201,builtin('account-admin'));
     for(const [user,s,admin] of [['account-reader',scope,false],['project-owner',project,true],['project-reader',project,false]]){
-      await write(root,{kind:'member',scope:s,user});
+      await write(root,{kind:'add_member',scope:s,username:user});
       if(admin)await write(root,{kind:'grant',scope:s,subject_kind:'user',subject:user,role:builtin('project-admin')});
       if(!admin)await write(root,{kind:'grant',scope:s,subject_kind:'user',subject:user,
         role:builtin(s===scope?'account-reader':'project-reader')});
@@ -73,7 +73,7 @@ const builtin=type=>'system/builtin-'+type;
     const targetHere='arn:jaco:docs:::bucket/account-admin-scope/here';
     const targetThere='arn:jaco:docs:::bucket/account-admin-scope/there';
     const targetSystem='arn:jaco:docs:::bucket/account-admin-scope/system';
-    await write(root,{kind:'member',scope:foreign,user:'account-owner'});
+    await write(root,{kind:'add_member',scope:foreign,username:'account-owner'});
     for(const [id,scope] of [[targetHere,project],[targetThere,foreign+'/default'],[targetSystem,'system']])
       await write(root,{kind:'resource',scope,id,name:'Wildcard boundary fixture',resource_type:'object'});
     const decision=async(page,id)=>{const r=await api(page,'/scoped/check',{action:'docs:Get',resources:[id]});

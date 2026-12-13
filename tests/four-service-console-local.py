@@ -610,15 +610,19 @@ def workflows(ports, unavailable, nodes, password, *, role_policy_details=True):
                       "role":"system/builtin-account-admin"}
     for target in (scope,project):
         for val in (True,False,None):
-            change({"kind":"member","scope":target,"user":member_id,"admin":val},{400})
+            change({"kind":"add_member","scope":target,"username":member_name,"admin":val},{400})
     fixture.need(account_role_ids(member_id) == [("system/builtin-account-reader",)],
                  "legacy admin fields must not change the stored grants")
     change(explicit_admin)
     fixture.need(account_role_ids(member_id) == [("system/builtin-account-admin",), ("system/builtin-account-reader",)],
                  "explicit admin grant silently replaced reader")
-    change({"kind":"member","scope":scope,"user":member_id})
-    change({"kind":"member","scope":scope,"user":member_id,"admin":False},{400})
-    fixture.need(len(account_role_ids(member_id)) == 2, "membership update implicitly changed grants")
+    # No compatibility endpoint or payload can create a different kind of membership.
+    before_retired = nodes["iam"].root("SELECT revision FROM `acloud-iam`.scoped_revision;")
+    change({"kind":"member","scope":scope,"user":member_id},{400})
+    change({"kind":"add_member","scope":scope,"username":member_name},{409})
+    fixture.need(nodes["iam"].root("SELECT revision FROM `acloud-iam`.scoped_revision;")==before_retired,
+                 "retired or duplicate membership write advanced the revision")
+    fixture.need(len(account_role_ids(member_id)) == 2, "membership rejection changed grants")
     change(dict(explicit_admin,kind="revoke"))
     fixture.need(account_role_ids(member_id) == [("system/builtin-account-reader",)],
                  "revoking the explicit admin binding did not preserve the existing reader")
@@ -945,8 +949,13 @@ def workflows(ports, unavailable, nodes, password, *, role_policy_details=True):
     capability_scope = "a/policy-capability-fixture"
     change({"kind":"account","code":"policy-capability-fixture","name":"Policy capability fixture",
             "owner_user":"admin"})
+    grant_projects = [change({"kind":"project","account":capability_scope,
+        "code":f"delegation-{index}","name":f"Delegation target {index}"})[0]["id"] for index in range(2)]
+    allowed_project, denied_project = grant_projects
     for name in ("capability-operator","capability-subject"):
         change({"kind":"user","username":name,"password":password}, account_api=True)
+        if name=="capability-subject":
+            change({"kind":"add_member","scope":allowed_project,"username":name})
         change({"kind":"add_member","scope":capability_scope,"username":name})
     grant_fixture_session("capability-operator")
     operator = login("capability-operator",password)
@@ -1084,23 +1093,14 @@ def workflows(ports, unavailable, nodes, password, *, role_policy_details=True):
     fixture.need(not capability_member()["can_set_account_access"],"old account toggle Allow is still visible")
     change(dict(action_grant,kind="revoke"),actor=operator)
     member_page(operator,capability_scope,{403})
-    # A Deny in one project must prevent the whole request, and must survive
-    # selection of the otherwise allowed role. Test the ordinary and both
-    # explicit-scope batch forms against the same real Policy and audit revision.
-    grant_projects = [change({"kind":"project","account":capability_scope,
-        "code":f"delegation-{index}","name":f"Delegation target {index}"})[0]["id"] for index in range(2)]
-    allowed_project, denied_project = grant_projects
-
     # Membership removal must not silently revoke a custom role that this
     # operator cannot revoke explicitly. Verify both user-directory surfaces.
     removable_role = change({"kind":"role","scope":allowed_project,
         "name":"Membership lifecycle test role"})[0]["id"]
-    membership = {"kind":"member","scope":allowed_project,"user":"capability-subject"}
-    change(membership)
+    removal = {"kind":"remove_member","scope":allowed_project,"user":"capability-subject"}
     attached = {"kind":"grant","scope":allowed_project,"role":removable_role,
         "subject_kind":"user","subject":"capability-subject"}
     change(attached)
-    removal = dict(membership,kind="remove_member")
     removal_allow = {"Effect":"Allow",
         "Action":read_actions+["iam:GetProject","iam:RemoveMember","iam:RevokeRole"],"Resource":"*"}
     removal_deny = {"Effect":"Deny","Action":"iam:RevokeRole","Resource":"*"}
@@ -1127,6 +1127,39 @@ def workflows(ports, unavailable, nodes, password, *, role_policy_details=True):
     change(removal,actor=operator,active_role=removal_selection)
     change(dict(attached,kind="revoke"),{404})
     change(dict(removal_binding,kind="revoke"))
+    # Exact SetMember is sufficient; no system or ManageWorkspace gate.
+    new_login="exact-membership-subject"
+    new_person=change({"kind":"user","username":new_login,"password":password},account_api=True)[0]["id"]
+    member_arn="arn:acloud:iam:::user/"+new_person
+    scoped_add={"kind":"add_member","scope":allowed_project,"username":new_login}
+    allowed_number=nodes["iam"].root("SELECT public_id FROM `acloud-iam`.scoped_workspace_number "
+                                    f"WHERE scope_id='{allowed_project}';")[0][0]
+    member_statement={"Effect":"Allow","Action":"iam:SetMember","Resource":member_arn,
+                      "Condition":{"StringEquals":{"acloud:workspaceproject":allowed_number}}}
+    member_writer=capability_role("Exact membership writer",[member_statement])
+    member_binding=dict(action_grant,role=member_writer)
+    member_active={"account":capability_scope,"role":member_writer}
+    change(member_binding)
+    blocking_role=capability_role("Exact membership deny",[dict(member_statement,Effect="Deny")])
+    blocking_binding=dict(action_grant,role=blocking_role)
+    change(blocking_binding)
+    before_add=nodes["iam"].root("SELECT revision FROM `acloud-iam`.scoped_revision;")
+    change(scoped_add,{403},actor=operator,active_role=member_active)
+    fixture.need(nodes["iam"].root("SELECT revision FROM `acloud-iam`.scoped_revision;")==before_add,
+                 "denied membership creation changed revision")
+    change(dict(blocking_binding,kind="revoke"))
+    change(dict(scoped_add,scope=denied_project),{403},actor=operator,active_role=member_active)
+    change(scoped_add,actor=operator,active_role=member_active)
+    fixture.need(nodes["iam"].root("SELECT scope_id FROM `acloud-iam`.scoped_member "
+                 f"WHERE user_id='{new_person}';")==[(allowed_project,)],
+                 "exact scoped SetMember did not create exactly one membership")
+    fixture.need(not nodes["iam"].root("SELECT role_id FROM `acloud-iam`.scoped_grant "
+                                      f"WHERE subject_kind='user' AND subject_id='{new_person}';"),
+                 "membership automatically granted a role")
+    change(dict(member_binding,kind="revoke"))
+    # A Deny in one project must prevent the whole request, and must survive
+    # selection of the otherwise allowed role. Test the ordinary and both
+    # explicit-scope batch forms against the same real Policy and audit revision.
     delegation_role = capability_role("Delegation fixture writer", [
         {"Effect":"Allow","Action":read_actions+["iam:GetGroup","iam:GetProject","iam:GrantRole","iam:RevokeRole"],
          "Resource":"*"}
