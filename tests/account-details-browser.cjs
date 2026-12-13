@@ -271,8 +271,9 @@ const tabs={users:'用户',projects:'项目',groups:'用户组',roles:'角色',p
     await login(observer,delegateUser,password);
     await observer.goto(host('account')+'/users');
     const directory=await api(observer,'/account/users-page',{limit:15,query:'details-'});
-    assert.equal(directory.users.find(row=>row.username===delegateUser)?.platform_admin,true);
-    assert.equal(directory.users.find(row=>row.username===subject)?.platform_admin,false);
+    assert.ok(directory.users.some(row=>row.username===delegateUser));
+    assert.ok(directory.users.some(row=>row.username===subject));
+    assert.ok(directory.users.every(row=>!Object.hasOwn(row,'platform_admin')));
     await api(outside,'/account/users-page',{limit:15,query:subject},403);
     const relations='/account/user-relations-page';
     const query=(tab,extra={})=>({user:subject,tab,page:{limit:15,...extra}});

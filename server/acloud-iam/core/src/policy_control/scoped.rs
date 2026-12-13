@@ -405,7 +405,6 @@ impl Graph {
         }else{Err(Fault(StatusCode::FORBIDDEN,"角色在此账号或项目不可用"))}
     }
     fn catalog(&self, user:&str) -> Value {
-        let platform=self.manages(user,"system");
         let readable_projects:BTreeSet<_>=self.scopes.values().filter(|scope|scope.kind=="project"
             &&self.iam_read(user,&scope.id,None,IamKind::Project,self.scope_arn(scope).as_deref()))
             .map(|s|s.id.as_str()).collect();
@@ -423,7 +422,7 @@ impl Graph {
                 json!({"id":s.id,"name":s.name,"parent":s.parent,"kind":s.kind,"slug":s.slug,
                     "description":if read{s.description.as_str()}else{""},"public_id":s.public_id,"arn":arn,
                     "is_default":s.is_default_project(),
-                    "access":read,"can_manage":self.manages(user,&s.id)})
+                    "access":read})
             }).collect();
         let default_scope=visible.iter().find(|s|s["id"]=="system"&&s["access"]==true)
             .or_else(||visible.iter().find(|s|s["kind"]=="account"))
@@ -441,7 +440,7 @@ impl Graph {
             }).collect();
             (!items.is_empty()).then_some((&a.id,items))
         }).collect();
-        json!({"authenticated":true,"mode":"scoped-db","user":{"id":user,"arn":self.user_arn(user),"username":self.users[user].username,"display_name":self.users[user].name,"platform_admin":platform},
+        json!({"authenticated":true,"mode":"scoped-db","user":{"id":user,"arn":self.user_arn(user),"username":self.users[user].username,"display_name":self.users[user].name},
             "revision":self.revision,"scopes":visible,"default_scope":default_scope,"roles_by_account":roles})
     }
     fn can_reference(&self, e:&Entry, scope:&str)->bool {
@@ -804,13 +803,10 @@ fn account_profile_batch(g:&Graph,actor:&str,checks:&[read_batch::Check<'_>])->R
 }
 fn account_admin_profile(g:&Graph,actor:&str)->R<Value>{
     let user=g.users.get(actor).ok_or_else(forbidden)?;
-    let system=g.scopes.get("system").ok_or_else(not_found)?;
     let mut checks=Vec::new();
-    let platform_slot=checks.len();
-    checks.push(read_batch::Check::workspace(g,system,"iam:ManageWorkspace"));
     struct Row<'a>{
         scope:&'a Scope, arn:Option<String>, get:Option<usize>, enter:usize,
-        manage:usize, owner:Option<(&'a String,usize)>,
+        owner:Option<(&'a String,usize)>,
     }
     let mut rows=Vec::new();
     for scope in g.scopes.values().filter(|s|matches!(s.kind.as_str(),"system"|"account")&&g.access(actor,&s.id)){
@@ -822,30 +818,23 @@ fn account_admin_profile(g:&Graph,actor:&str)->R<Value>{
         });
         let enter=checks.len();
         checks.push(read_batch::Check::workspace(g,scope,"iam:ViewAccountConsole"));
-        let manage=if scope.kind=="system"{platform_slot}else{
-            let i=checks.len();
-            checks.push(read_batch::Check::workspace(g,scope,"iam:ManageWorkspace"));
-            i
-        };
         let owner=g.account_owners.get(&scope.id).map(|id|{
             let i=checks.len();
             checks.push(read_batch::Check::one(&scope.id,IamKind::User,g.user_arn(id)));
             (id,i)
         });
-        rows.push(Row{scope,arn,get,enter,manage,owner});
+        rows.push(Row{scope,arn,get,enter,owner});
     }
     if rows.is_empty(){return Err(forbidden());}
     let decisions=account_profile_batch(g,actor,&checks)?;
-    let platform=account_profile_bit(&decisions,platform_slot)?;
     let mut scopes=Vec::new();
-    for Row{scope,arn,get,enter,manage,owner} in rows{
+    for Row{scope,arn,get,enter,owner} in rows{
         // No decision for another account can authorize this row. Only fields
         // of an admitted row use its own independently authorized metadata.
         if let Some(get)=get{
             if !account_profile_bit(&decisions,get)?{continue;}
         }
         if !account_profile_bit(&decisions,enter)?{continue;}
-        let can_manage=account_profile_bit(&decisions,manage)?;
         let owner=match owner{
             Some((id,i)) if account_profile_bit(&decisions,i)?=>
                 g.users.get(id).map(|u|json!({"id":id,"username":u.username,"name":u.name})),
@@ -853,30 +842,16 @@ fn account_admin_profile(g:&Graph,actor:&str)->R<Value>{
         };
         scopes.push(json!({"id":scope.id,"name":scope.name,"parent":scope.parent,"kind":scope.kind,"slug":scope.slug,
             "description":scope.description,"public_id":scope.public_id,"arn":arn,"is_default":scope.is_default_project(),
-            "access":true,"can_manage":can_manage,"owner":owner}));
+            "access":true,"owner":owner}));
     }
     if scopes.is_empty(){return Err(forbidden());}
     let default_scope=scopes.iter().find(|s|s["id"]=="system").or_else(||scopes.first())
         .and_then(|s|s["id"].as_str());
-    let mut profile=json!({"authenticated":true,"mode":"scoped-db","user":{"id":actor,"arn":g.user_arn(actor),
-        "username":user.username,"display_name":user.name,"platform_admin":platform},
-        "revision":g.revision,"scopes":scopes,"default_scope":default_scope});
-    if platform{
-        // Load only after Policy confirmed system management. Each candidate
-        // independently requires GetUser. Keep the same snapshot across both passes.
-        let checks=g.users.keys().map(|id|read_batch::Check::one("system",IamKind::User,g.user_arn(id)))
-            .collect::<Vec<_>>();
-        let decisions=account_profile_batch(g,actor,&checks)?;
-        let mut owners=Vec::new();
-        for (i,(id,u)) in g.users.iter().enumerate(){
-            if account_profile_bit(&decisions,i)?{
-                owners.push(json!({"id":id,"username":u.username,"name":u.name}));
-            }
-        }
-        profile["owner_candidates"]=json!(owners);
-    }
-    Ok(profile)
+    Ok(json!({"authenticated":true,"mode":"scoped-db","user":{"id":actor,"arn":g.user_arn(actor),
+        "username":user.username,"display_name":user.name},
+        "revision":g.revision,"scopes":scopes,"default_scope":default_scope}))
 }
+
 #[test]
 fn account_console_admission_distinguishes_denial_and_incomplete_policy(){
     let stale=||Fault(StatusCode::SERVICE_UNAVAILABLE,"Policy 边缘未确认当前权限版本");
@@ -888,15 +863,15 @@ fn account_console_admission_distinguishes_denial_and_incomplete_policy(){
     assert!(account_profile_bit(&[Decision::Allow],0).unwrap());
     assert!(!account_profile_bit(&[Decision::ExplicitDeny],0).unwrap());
 }
-fn account_person_row(g:&Graph,id:&str,u:&User,platform_admin:bool)->Value{
-    json!({"id":id,"username":u.username,"name":u.name,"platform_admin":platform_admin,
+fn account_person_row(g:&Graph,id:&str,u:&User)->Value{
+    json!({"id":id,"username":u.username,"name":u.name,
            "details":g.personal_details.get(id)})
 }
 fn account_users(g:&Graph,actor:&str)->R<Value>{
     allowed(g,actor,"system")?;
     default_roles::require(g,actor,"system","iam:ListPersonalUsers",None,None)?;
     let users:Vec<_>=g.users.iter().filter(|(id,_)|g.iam_read(actor,"system",None,IamKind::User,g.user_arn(id).as_deref()))
-        .map(|(id,u)|account_person_row(g,id,u,g.manages(id,"system"))).collect();
+        .map(|(id,u)|account_person_row(g,id,u)).collect();
     Ok(json!({"revision":g.revision,"users":users}))
 }
 #[derive(Deserialize)]
@@ -920,7 +895,7 @@ fn account_users_page(g:&Graph,actor:&str,q:AccountUsersPage)->R<Value>{
         if !q.query.is_empty()||q.after.is_some(){return Err(bad("个人用户查询不能与列表筛选同时使用"));}
         let u=g.users.get(id).ok_or_else(forbidden)?;
         if !g.iam_read_checked(actor,"system",None,IamKind::User,g.user_arn(id).as_deref())?{return Err(forbidden());}
-        return Ok(json!({"revision":g.revision,"users":[account_person_row(g,id,u,g.manages(id,"system"))],"next_after":null}));
+        return Ok(json!({"revision":g.revision,"users":[account_person_row(g,id,u)],"next_after":null}));
     }
     let query=q.query.trim().to_lowercase();
     let after=q.after.as_deref().unwrap_or("");
@@ -934,18 +909,12 @@ fn account_users_page(g:&Graph,actor:&str,q:AccountUsersPage)->R<Value>{
         if !query.is_empty()&&!login.to_lowercase().contains(&query)&&!u.name.to_lowercase().contains(&query){return None;}
         Some(Ok(((login,id,u),read_batch::Check::one("system",IamKind::User,g.user_arn(id)))))
     });
-    let mut authorized=Vec::with_capacity(q.limit);
     for row in read_batch::collection_rows(g,actor,None,q.limit,candidates){
         let (login,id,u)=row?;
-        if authorized.len()==q.limit{next=last_visible;break;}
-        authorized.push((id,u));
+        if users.len()==q.limit{next=last_visible;break;}
+        users.push(account_person_row(g,id,u));
         last_visible=Some(login);
     }
-    let system=&g.scopes["system"];
-    let admin_checks=authorized.iter().map(|&(id,_)|Ok((id,
-        read_batch::Check::workspace(g,system,"iam:ManageWorkspace").for_subject(id))));
-    let admins=read_batch::rows(g,actor,None,q.limit,admin_checks).collect::<R<BTreeSet<_>>>()?;
-    for (id,u) in authorized{users.push(account_person_row(g,id,u,admins.contains(id)));}
     Ok(json!({"revision":g.revision,"users":users,"next_after":next}))
 }
 #[derive(Deserialize)]

@@ -25,6 +25,11 @@ const password=process.env.ACLOUD_CONSOLE_BROWSER_PASSWORD;
     for(const subject of [alice,bob]){
       await change({kind:'grant',role:'system/personal-self-service',scope:'system',subject_kind:'user',subject});
     }
+    await page.goto(origin+'/account/users');
+    const personTable=page.getByRole('region',{name:'用户列表',exact:true});
+    await personTable.getByRole('row').filter({hasText:'system-role-fixture-alice'}).waitFor();
+    assert.equal(await personTable.getByRole('columnheader',{name:'类型',exact:true}).count(),0);
+    assert.equal(await personTable.getByText('平台管理员',{exact:true}).count(),0);
     const grantSecond={kind:'grant',role:second,scope:'system',subject_kind:'user',subject:alice};
     await change(grantSecond,'/account/changes');
     const list=async role=>{

@@ -42,8 +42,8 @@ const pw=process.env.ACLOUD_CONSOLE_BROWSER_PASSWORD;
     const grant=(mode,role,scope=system)=>({kind:mode,scope,role,subject_kind:'user',subject:ordinary});
     const initial=(await api(owner,'/session')).data;
     assert.equal(initial.user.username,'admin');
-    assert.equal(initial.user.platform_admin,false);
-    assert.equal(initial.scopes.find(s=>s.id===legacy).can_manage,false);
+    assert.ok(!Object.hasOwn(initial.user,'platform_admin'));
+    assert.ok((initial.scopes??[]).every(scope=>!Object.hasOwn(scope,'can_manage')));
     await change(owner,account('flag-bypass'),403);
     await change(owner,project('owner-bypass'),403);
     await change(root,{kind:'role',scope:system,id:'empty-admin',name:'无策略角色'});
@@ -52,12 +52,10 @@ const pw=process.env.ACLOUD_CONSOLE_BROWSER_PASSWORD;
 
     await change(root,grant('grant','system/builtin-account-admin',legacy));
     await change(owner,project('with-account-role'));
-    assert.equal((await api(owner,'/session')).data.scopes.find(s=>s.id===legacy).can_manage,true);
     await change(root,grant('revoke','system/builtin-account-admin',legacy));
     await change(owner,project('account-role-revoked'),403);
 
     await change(root,grant('grant','system/platform-admin'));
-    assert.equal((await api(owner,'/session')).data.user.platform_admin,true);
     await change(owner,account('with-system-role'));
     const deny=(await change(root,{kind:'policy',scope:system,name:'禁止创建账号',
       document_json:JSON.stringify({Version:'2012-10-17',Statement:[{Effect:'Deny',Action:'iam:CreateAccount',Resource:'*'}]})})).id;
@@ -67,7 +65,6 @@ const pw=process.env.ACLOUD_CONSOLE_BROWSER_PASSWORD;
     await change(root,grant('revoke',role));
     await change(root,grant('revoke','system/platform-admin'));
     await change(owner,account('after-revoke'),403);
-    assert.equal((await api(owner,'/session')).data.user.platform_admin,false);
     await owner.goto(host('account')+'/');
     await owner.getByRole('heading',{name:'没有账号管理权限'}).waitFor();
     assert.equal((await api(owner,'/account/profile')).status,403);

@@ -1,5 +1,5 @@
 import React,{useEffect,useState} from 'react';
-import {Alert,Button,Card,Empty,Form,Input,Table,Tag} from '@arco-design/web-react';
+import {Alert,Button,Card,Empty,Form,Input,Table} from '@arco-design/web-react';
 import {EscapeSelect as Select} from '@acloud/console-shell';
 import {api,errorText} from './api.mjs';
 import {personDetailsHref} from './PersonDetails.jsx';
@@ -54,7 +54,6 @@ export function UserManagement({create,userPath}){
     {title:'邮箱',width:184,render:(_,user)=>contact(user.details?.email)},
     {title:'手机号',width:129,render:(_,user)=>contact(user.details?.phone)},
     {title:'描述',render:(_,user)=>contact(user.details?.description)},
-    {title:'类型',width:101,dataIndex:'platform_admin',render:value=>value?<Tag color="arcoblue">平台管理员</Tag>:<Tag>个人用户</Tag>},
     {title:'操作',width:86,align:'center',fixed:'right',render:(_,user)=><div className="account-user-actions">
       <Button type="text" size="small" title="账号访问" aria-label={'查看账号访问 '+user.username} href={personDetailsHref(userPath,user.id)}>
         <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7">

@@ -317,7 +317,15 @@ def workflows(ports, unavailable, nodes, password, *, role_policy_details=True):
            {401}, "invalid password")
     expect(request(account, "/internal/account/verify-password", method="POST",
                    payload={"username": "admin", "password": password}), {401, 403}, "Account private authentication")
-    expect(request(account, "/api/account/profile", cookie=admin), {200}, "shared Account session")
+    profile, _ = expect(request(account, "/api/account/profile", cookie=admin), {200}, "shared Account session")
+    fixture.need("platform_admin" not in profile["user"] and "owner_candidates" not in profile
+                 and all("can_manage" not in scope for scope in profile["scopes"]),
+                 "Account profile cannot classify people or grant operations with broad admin flags")
+    people, _ = expect(request(account, "/api/account/users-page", method="POST", cookie=admin,
+                               intent="account-admin", payload={"limit": 15}), {200}, "Account people page")
+    fixture.need(any(user["username"]=="admin" for user in people["users"])
+                 and all("platform_admin" not in user for user in people["users"]),
+                 "a person listing must not infer an administrator badge from ManageWorkspace")
 
     def change(payload, statuses=frozenset({201}), *, account_api=False, actor=admin, active_role=None):
         doc, _ = expect(request(iam, "/api/session", cookie=admin), {200}, "IAM session revision")
