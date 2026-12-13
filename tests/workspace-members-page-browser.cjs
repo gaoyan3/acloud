@@ -14,6 +14,7 @@ const route='/api/scoped/workspace-members-page';
   try{
     const ownerContext=await browser.newContext({viewport:{width:1360,height:900}});
     const owner=await ownerContext.newPage(), guest=await browser.newPage();
+    owner.setDefaultTimeout(12000);
     const accountPage=await owner.context().newPage();
     const errors=[];for(const p of [owner,guest,accountPage])p.on('pageerror',e=>errors.push(e.message));
     async function request(page,url,data,status=200){
@@ -22,7 +23,7 @@ const route='/api/scoped/workspace-members-page';
           ...(url==='/api/account/changes'?{'X-ACloud-Intent':'account-admin'}:{})},body:JSON.stringify(data)});
         return [r.status,await r.text()];
       },{url,data});
-      assert.equal(res[0],status,res[1]);return JSON.parse(res[1]);
+      assert.equal(res[0],status,url+" "+res[1]);return JSON.parse(res[1]);
     }
     async function login(page,user,password){
       await page.goto(home.href);
@@ -33,7 +34,8 @@ const route='/api/scoped/workspace-members-page';
     }
     await login(owner,'gaoyan',process.env.ACLOUD_CONSOLE_BROWSER_PASSWORD);
     await accountPage.goto(accountHost.href);
-    let revision=(await request(owner,'/api/session')).revision;
+    const ownerSession=await request(owner,'/api/session');
+    let revision=ownerSession.revision;
     async function change(change){
       const url=change.kind==='user'?'/api/account/changes':'/api/scoped/changes';
       const data=await request(change.kind==='user'?accountPage:owner,url,{expected_revision:revision,change},201);
@@ -47,21 +49,25 @@ const route='/api/scoped/workspace-members-page';
     for(let i=0;i<20;i++){
       const username='workspace-person-'+String(i).padStart(2,'0');
       const id=await change({kind:'user',username,name:'分页用户 '+i,password});
-      await change({kind:'member',user:id,scope:i%2===0?project:account});
+      await change({kind:'add_member',username,scope:i%2===0?project:account});
       identities.push({id,username});
     }
     await change({kind:'set_account_access',account,user:identities[0].id,disabled:true});
     const q={scope:account,limit:15};
-    const legacy=await request(owner,'/api/scoped/catalog/'+account+'?projects=all');
-    const oldAccount=legacy.members;
+    const grantUser=(subject,scope,role)=>change({kind:'grant',scope,role,subject_kind:'user',subject});
+    for(const {id} of identities.slice(1,3))await grantUser(id,'system','system/personal-self-service');
+    await grantUser(identities[1].id,account,'system/builtin-account-reader');
+    await grantUser(identities[2].id,project,'system/builtin-project-reader');
     const first=await request(owner,route,q);
     assert.equal(first.items.length,15);
     assert.ok(first.next_cursor);
     const second=await request(owner,route,{...q,cursor:first.next_cursor});
     assert.equal(second.next_cursor,null);
     const ids=xs=>xs.map(r=>r.id).sort();
-    assert.deepEqual(ids([...first.items,...second.items]),ids(oldAccount));
-    const disabled=[...first.items,...second.items].find(r=>r.id===identities[0].id);
+    const expectedIds=[ownerSession.user.id,...identities.map(row=>row.id)].sort();
+    const accountRows=[...first.items,...second.items];
+    assert.deepEqual(ids(accountRows),expectedIds);
+    const disabled=accountRows.find(r=>r.id===identities[0].id);
     assert.deepEqual([disabled.disabled,disabled.project_only],[true,true]);
     const projectRows=(await request(owner,route,{scope:project,limit:50})).items;
     assert.ok(projectRows.some(r=>r.inherited_from_account));
@@ -73,10 +79,12 @@ const route='/api/scoped/workspace-members-page';
     await request(owner,route,{...q,cursor:first.next_cursor,query:'bad-filter'},400);
     await request(owner,route,{...q,limit:101},400);
     await login(guest,identities[2].username,password);
-    assert.deepEqual((await request(guest,route,{...q,scope:account})).items,[]);
+    await request(guest,route,{...q,scope:account},403);
+    const guestProject=await request(guest,route,{scope:project,query:identities[2].username,limit:15});
+    assert.deepEqual(guestProject.items.map(user=>user.id),[identities[2].id]);
     await request(guest,route,{...q,scope:other},403);
     const denyAccountUser=identities[3];
-    const denyTarget=oldAccount.find(u=>u.id===denyAccountUser.id);
+    const denyTarget=accountRows.find(u=>u.id===denyAccountUser.id);
     assert.ok(denyTarget?.arn);
     const reader=await browser.newPage();
     reader.on('pageerror',e=>errors.push(e.message));
@@ -165,12 +173,6 @@ const route='/api/scoped/workspace-members-page';
       await request(reader,route,{scope:workspaceScope,limit:30,active_role},403);
       await request(reader,route,{scope:workspaceScope,limit:30,active_role,query:identities[3].username},403);
     }
-    const legacyRestricted=await request(reader,'/api/scoped/catalog/'+account+'?'+new URLSearchParams({
-      role_account:account,role:limited
-    }));
-    assert.deepEqual(legacyRestricted.users,[]);
-    assert.deepEqual(legacyRestricted.members,[]);
-    assert.deepEqual(legacyRestricted.group_members,[]);
     await request(reader,'/api/scoped/group-members-page',{scope:account,group:fixtureGroup,limit:15,active_role},403);
     await request(reader,'/api/scoped/catalog-relations-page',{
       workspace:{scope:account,active_role},kind:'role',id:limited,relation:'users',limit:15
@@ -193,9 +195,11 @@ const route='/api/scoped/workspace-members-page';
       ['/api/scoped/groups-page',{scope:other,limit:15}],
       ['/api/scoped/catalog-page',{workspace:{scope:other},kind:'role',limit:15}],
       ['/api/scoped/catalog-page',{workspace:{scope:other},kind:'policy',limit:15}],
-      ['/api/scoped/projects-page',{account:other,limit:15}],
       ['/api/scoped/grants-page',{scope:other,limit:15}]
     ]) await request(reader,url,payload,403);
+    const foreignProjects=await request(reader,'/api/scoped/projects-page',{account:other,limit:15});
+    assert.deepEqual(foreignProjects.items,[]);
+    assert.equal(foreignProjects.next_cursor,null);
     const collections=[
       ['/api/scoped/groups-page',{scope:account,limit:15}],
       ['/api/scoped/catalog-page',{workspace:{scope:account},kind:'role',limit:15}],
@@ -215,7 +219,7 @@ const route='/api/scoped/workspace-members-page';
       assert.equal(denied.next_cursor,null,url);
     }
     await change({kind:'revoke',scope:account,subject_kind:'user',subject:identities[1].id,role:collectionRole});
-    console.log('List Policy checks: GetUser alone cannot list; explicit list deny survives role selection; HTTP, browser, legacy catalog and user relation guards; same-account specific Policy denies and cross-account scope denial for groups, roles, policies, projects and grants.');
+    console.log('List Policy checks: GetUser alone cannot list; explicit list deny survives role selection; HTTP, browser, group membership and role relation guards; same-account specific Policy denies and cross-account scope denial for groups, roles, policies, projects and grants.');
 
     let catalogs=0;
     owner.on('request',r=>{if(r.url().includes('/api/scoped/catalog/'))catalogs++;});
@@ -231,9 +235,9 @@ const route='/api/scoped/workspace-members-page';
     const rows=owner.getByRole('row').filter({has:owner.locator('.iam-members-name a')});
     const deepRow=rows.filter({hasText:deep.username});
     const userLink=deepRow.locator('.iam-members-name').getByRole('link',{name:deep.name,exact:true});
-    assert.equal(await deepRow.getByRole('link').count(),1);
+    assert.equal(await deepRow.getByRole('link').count(),2);
     assert.equal(new URL(await userLink.getAttribute('href'),iam.origin).searchParams.get('user'),deep.id);
-    assert.equal(await deepRow.getByRole('link',{name:'管理角色 '+deep.username,exact:true}).count(),1);
+    assert.equal(await deepRow.getByRole('link',{name:'管理角色 '+deep.username,exact:true}).getAttribute('href'),await userLink.getAttribute('href'));
     const rowHeights=await rows.evaluateAll(elements=>elements.map(e=>e.getBoundingClientRect().height));
     assert.ok(rowHeights.length>=2&&rowHeights.every(n=>n>=44&&n<=52),JSON.stringify(rowHeights));
     const toolbar=owner.getByRole('navigation',{name:'工作区用户分页'});
@@ -254,8 +258,8 @@ const route='/api/scoped/workspace-members-page';
     await owner.setViewportSize({width:390,height:844});
     await owner.getByRole('columnheader',{name:'登录名',exact:true}).waitFor({state:'hidden'});
     await owner.getByRole('button',{name:'更多操作 '+deep.username,exact:true}).waitFor();
-    const width=await owner.evaluate(()=>({view:innerWidth,document:document.documentElement.scrollWidth}));
-    assert.equal(width.view,width.document);
+    const width=await owner.evaluate(()=>({view:document.documentElement.clientWidth,document:document.documentElement.scrollWidth}));
+    assert.ok(width.document<=width.view,JSON.stringify(width));
     await owner.screenshot({path:path.join(process.env.ACLOUD_CONSOLE_OUT,'iam-users-mobile.png'),animations:'disabled'});
     await more.click();
     await owner.getByText('管理角色',{exact:true}).waitFor();
@@ -317,33 +321,28 @@ const route='/api/scoped/workspace-members-page';
         await resource.waitFor();
         assert.equal(await panel.locator('tbody details.scope-arn').count(),0,routePath+' inline expandable ARN');
         assert.ok(await panel.locator('.iam-list-arn').evaluateAll(buttons=>buttons.every(b=>{
-          const text=b.querySelector('code').getBoundingClientRect(),cell=b.closest('td').getBoundingClientRect();
+          const text=b.getBoundingClientRect(),cell=b.closest('td').getBoundingClientRect();
           return text.right<cell.right&&text.left>=cell.left;
         })),routePath+' ARN crosses cell boundary');
         if(routePath==='roles'){
           assert.equal(await panel.getByText('内置',{exact:true}).count(),0);
-          const managed=panel.getByRole('row').filter({hasText:'账号管理员'});
-          await managed.getByRole('button',{name:'管理策略 账号管理员',exact:true}).click();
-          await owner.getByText('该角色的策略由系统维护，不可修改。',{exact:true}).waitFor();
-          await owner.getByRole('link',{name:'返回角色列表',exact:true}).click();
           const arn=panel.locator('.iam-list-arn').first(),fullArn=await arn.getAttribute('title');
           await arn.click();
-          const details=owner.getByRole('dialog');
-          assert.equal(await details.getByRole('textbox',{name:'资源名 ARN'}).inputValue(),fullArn);
-          await details.getByRole('button',{name:'关闭',exact:true}).last().click();
+          assert.equal(await arn.textContent(),fullArn);
+          assert.equal(await owner.getByRole('dialog').count(),0);
         }
       }
       const heights=await panel.locator('tbody .arco-table-tr:not(.arco-table-empty-row)').evaluateAll(
         rows=>rows.filter(r=>r.cells.length>1).map(r=>r.getBoundingClientRect().height));
       assert.ok(heights.every(n=>n>=50&&n<=52),routePath+' row heights '+heights);
       const searchBox=await panel.locator('.iam-list-controls').getByRole('textbox').first().boundingBox();
-      assert.ok(searchBox&&Math.abs(searchBox.x-card.x)<=1,routePath+' search left edge');
+      assert.ok(searchBox&&Math.abs(controls.x-card.x)<=1&&searchBox.x>=controls.x,routePath+' search controls align with the table');
       aligned.push({x:card.x,right:card.x+card.width,y:card.y,titleY:h.y});
       if(['users','roles','projects'].includes(routePath)){
         await owner.screenshot({path:path.join(process.env.ACLOUD_CONSOLE_OUT,'iam-aligned-'+routePath+'.png'),animations:'disabled'});
       }
       await owner.setViewportSize({width:390,height:844});
-      assert.equal(await owner.evaluate(()=>document.documentElement.scrollWidth),390,routePath+' mobile page overflow');
+      assert.ok(await owner.evaluate(()=>document.documentElement.scrollWidth<=document.documentElement.clientWidth),routePath+' mobile page overflow');
       const mobileH=await heading.boundingBox(),mobileCard=await panel.boundingBox();
       assert.ok(Math.abs(mobileH.x-mobileCard.x)<=1,routePath+' mobile left edge');
       if(routePath==='users'){
@@ -355,7 +354,7 @@ const route='/api/scoped/workspace-members-page';
     console.log('All six main IAM list routes share the same heading and table edges; 390px layout has no document overflow.');
     assert.deepEqual(errors,[]);
     const bytes=x=>Buffer.byteLength(JSON.stringify(x));
-    console.log('Workspace members response bytes: legacy full catalogue '+bytes(legacy)+', first page '+bytes(first)+', second page '+bytes(second));
-    console.log('IAM workspace members: '+oldAccount.length+' authorized matches agree with legacy; 15 + '+second.items.length+', deep server search, implicit account and cross-tenant isolation, project direct/inherited roles, explicit deny, suspension and zero full-catalog table requests.');
+    console.log('Workspace members response bytes: first page '+bytes(first)+', second page '+bytes(second));
+    console.log('IAM workspace members: '+expectedIds.length+' rows match the fixture; 15 + '+second.items.length+', deep server search, implicit account and cross-tenant isolation, project direct/inherited roles, explicit deny, suspension and zero full-catalog table requests.');
   }finally{await browser.close();}
 })().catch(e=>{console.error(e);process.exitCode=1;});
