@@ -9,8 +9,12 @@ export function UserManagement({create,userPath}){
   const params=new URLSearchParams(location.search);
   const editing=params.get('edit'), creating=!editing&&params.get('new')==='1';
   const inForm=Boolean(editing||creating);
+  const saved=params.get('saved');
+  const createdIds=params.getAll('created');
+  const createdId=saved==='new'&&createdIds.length===1&&/^[a-z0-9_-]{1,48}$/.test(createdIds[0])?createdIds[0]:null;
   const [result,setResult]=useState(null),[busy,setBusy]=useState(false);
-  const [query,setQuery]=useState(''),[error,setError]=useState(''),[loadError,setLoadError]=useState(''),[notice,setNotice]=useState(()=>params.get('saved')==='profile'?'已保存个人资料':params.get('saved')==='new'?'已创建个人用户。要授予账号或项目访问，请在 IAM 添加该用户。':'');
+  const [query,setQuery]=useState(''),[error,setError]=useState(''),[loadError,setLoadError]=useState(''),[notice,setNotice]=useState('');
+  const savedNotice=saved==='profile'?'已保存个人资料':saved==='new'?'已创建个人用户。账号或项目访问仍需在 IAM 单独授权。':'';
   const [limit,setLimit]=useState(15),[trail,setTrail]=useState([]),[reloadKey,setReloadKey]=useState(0);
   const search=query.trim(),page=trail.length+1;
   const cursor=trail.at(-1);
@@ -66,9 +70,11 @@ export function UserManagement({create,userPath}){
     try{
       const details={description:description??'',email:email??'',phone:phone??''};
       const label=name.trim();
-      await create(editUser?{kind:'edit_person',user:editUser.id,name:label,details}
+      const written=await create(editUser?{kind:'edit_person',user:editUser.id,name:label,details}
         :{kind:'user',username:username.trim(),name:label,password,details},data?.revision);
-      location.assign(userPath+'?saved='+(editUser?'profile':'new'));
+      const followup=new URLSearchParams({saved:editUser?'profile':'new'});
+      if(!editUser&&typeof written?.id==='string'&&/^[a-z0-9_-]{1,48}$/.test(written.id))followup.set('created',written.id);
+      location.assign(userPath+'?'+followup);
     }catch(e){setError(errorText(e));}finally{setBusy(false);}
   }
   if(inForm)return <section data-testid="personal-user-editor">
@@ -113,7 +119,9 @@ export function UserManagement({create,userPath}){
       </div>
     </div>
     {error&&<div role="alert"><Alert type="error" content={error}/></div>}
-    {notice&&<p className="scope-notice" role="status">{notice}</p>}
+    {(notice||savedNotice)&&<p className="scope-notice" role="status">{notice||savedNotice}
+      {!notice&&createdId&&<> <a href={personDetailsHref(userPath,createdId,'roles')}>查看新用户的角色</a></>}
+    </p>}
     <section className="account-user-directory" aria-label="用户列表">
       <div className="account-user-toolbar">
         <Input aria-label="搜索个人用户" value={query} onChange={changeQuery}

@@ -55,6 +55,7 @@ function App(){
       'Content-Type':'application/json','X-ACloud-Intent':'account-admin'
     },body:JSON.stringify({expected_revision:revision,change})});
     setState(prev=>prev.data?{data:{...prev.data,revision:response.revision}}:prev);
+    return response;
   }
   async function logout(){
     try{await api('/logout',{method:'POST'});}finally{location.assign(consoleHomeHref());}
