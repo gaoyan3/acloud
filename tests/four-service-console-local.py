@@ -958,6 +958,46 @@ def workflows(ports, unavailable, nodes, password, *, role_policy_details=True):
     def capability_member():
         return next(r for r in member_page(operator,capability_scope,{200})["items"]
                     if r["username"]=="capability-subject")
+    relation_role=change({"kind":"role","scope":capability_scope,"name":"Exact relation target"})[0]["id"]
+    other_relation_role=change({"kind":"role","scope":capability_scope,"name":"Unlisted relation target"})[0]["id"]
+    relation_group=change({"kind":"group","scope":capability_scope,"name":"Relation group","code":"relation-probe"})[0]["id"]
+    change(dict(action_grant,role=relation_role,subject="capability-subject"))
+    change(dict(action_grant,role=relation_role,subject_kind="group",subject=relation_group))
+    relation_scope={"scope":capability_scope}
+    relation_path="/api/scoped/catalog-relations-page"
+    def relation_rows(role,relation,status=200,active=None):
+        return expect(request(iam,relation_path,method="POST",cookie=operator,payload={
+            "workspace":dict(relation_scope,**({"active_role":active} if active else {})),
+            "kind":"role","id":role,"relation":relation,"limit":15}),{status},"exact role subject list")[0]
+    relation_read=expect(request(iam,"/api/scoped/catalog-item",method="POST",cookie=operator,
+        payload={"workspace":relation_scope,"kind":"role","id":relation_role}),{200},"exact target role ARN")[0]
+    relation_arn=relation_read["item"]["arn"]
+    relation_rows(relation_role,"users",403)  # ManageWorkspace + ListRoleGrants is not enough.
+    observer_name="Exact role subject reader"
+    observer_policy={"Effect":"Allow","Action":"iam:ListRoleSubjects","Resource":relation_arn}
+    observer=capability_role(observer_name,[
+        {"Effect":"Allow","Action":[a for a in read_actions if a!="iam:ManageWorkspace"]+["iam:GetGroup"],"Resource":"*"},
+        observer_policy])
+    observer_binding=dict(action_grant,role=observer)
+    change(observer_binding)
+    change(dict(action_grant,kind="revoke"))
+    selected_observer={"account":capability_scope,"role":observer}
+    for relation in ("users","groups"):
+        items=relation_rows(relation_role,relation,active=selected_observer)["items"]
+        fixture.need(len(items)==1 and not items[0]["can_revoke"],"exact role subject viewer not read-only")
+    relation_rows(other_relation_role,"users",403,active=selected_observer)
+    deny_observer=capability_role("Exact role list denied",[
+        {"Effect":"Deny","Action":"iam:ListRoleSubjects","Resource":relation_arn}])
+    deny_observer_binding=dict(action_grant,role=deny_observer)
+    change(deny_observer_binding)
+    relation_rows(relation_role,"users",403,active=selected_observer)
+    change(dict(deny_observer_binding,kind="revoke"))
+    relation_rows(relation_role,"users",active=selected_observer)
+    change(dict(observer_binding,kind="revoke"))
+    change(action_grant)
+    relation_rows(relation_role,"users",403)
+    change(dict(action_grant,kind="revoke",role=relation_role,subject="capability-subject"))
+    change(dict(action_grant,kind="revoke",role=relation_role,subject_kind="group",subject=relation_group))
     row = capability_member()
     fixture.need(row["can_set_account_access"] and not row["can_remove_account_member"],
                  "member menu authorization must not infer remove from toggle or ManageWorkspace")

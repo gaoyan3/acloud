@@ -35,7 +35,7 @@ def seed(cur):
     observer=ACCOUNT+"/auditor"
     narrow=ACCOUNT+"/narrow"
     allow=["iam:GetAccount","iam:GetProject","iam:GetRole","iam:GetPolicy","iam:GetUser","iam:GetGroup",
-        "iam:ListWorkspace","iam:ManageWorkspace","iam:ListRoleGrants","iam:ListUsers"]
+        "iam:ListWorkspace","iam:ListRoleSubjects","iam:ListRoleGrants","iam:ListUsers"]
     arn=lambda i: f"arn:acloud:iam::{NUMBER}:project/{PROJECTS[i][1]}"
     policy(observer,[
         {"Effect":"Allow","Action":allow,"Resource":"*"},
@@ -46,10 +46,10 @@ def seed(cur):
         {"Effect":"Deny","Action":"iam:GetRole","Resource":arn(4)+"/role/local-role"},
     ])
     policy(narrow,[
-        {"Effect":"Allow","Action":[a for a in allow if a not in {"iam:ManageWorkspace","iam:GetProject","iam:ListWorkspace"}],"Resource":"*"},
+        {"Effect":"Allow","Action":[a for a in allow if a not in {"iam:ListRoleSubjects","iam:GetProject","iam:ListWorkspace"}],"Resource":"*"},
         *[{"Effect":"Allow","Action":action,"Resource":"*",
            "Condition":{"StringNotEquals":{"acloud:workspaceproject":PROJECTS[i][1]}}}
-          for action,i in [("iam:ManageWorkspace",6),("iam:GetProject",7)]],
+          for action,i in [("iam:ListRoleSubjects",6),("iam:GetProject",7)]],
     ])
     for role in (ROLE,observer,narrow):
         cur.execute("INSERT INTO scoped_role VALUES (%s,%s,%s,TRUE)", (role,ACCOUNT,role.rsplit("/",1)[-1]))

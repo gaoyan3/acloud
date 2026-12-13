@@ -284,7 +284,7 @@ fn relation_gate(result:R<()>)->R<bool>{
     }
 }
 
-// Keep the existing order of mandatory gates. An explicit denial of an
+// Require an exact role-subject permission, independently of workspace management. An explicit denial of an
 // earlier gate omits the scope without consulting the later prerequisites.
 fn relation_subject_scopes<'a>(
     g:&'a Graph,actor:&str,active:Option<&ActiveRole>,role:&Entry,
@@ -292,9 +292,12 @@ fn relation_subject_scopes<'a>(
 )->R<BTreeSet<&'a str>>{
     let mut targets:Vec<_>=scopes.filter(|s|g.access(actor,&s.id)
         && active.is_none_or(|a|g.selected_at(actor,a,&s.id).is_ok())).collect();
-    for action in ["iam:ManageWorkspace","iam:ListRoleGrants","iam:ListUsers"]{
+    let role_arn=g.entry_arn(IamKind::Role,role).ok_or_else(forbidden)?;
+    for action in ["iam:ListRoleSubjects","iam:ListRoleGrants","iam:ListUsers"]{
         if targets.is_empty() || (action=="iam:ListUsers"&&!users){break;}
-        let checks:Vec<_>=targets.iter().map(|scope|read_batch::Check::workspace(g,scope,action)).collect();
+        let checks:Vec<_>=targets.iter().map(|scope|if action=="iam:ListRoleSubjects"{
+            read_batch::Check::target(&scope.id,action,Some(role_arn.clone()))
+        }else{read_batch::Check::workspace(g,scope,action)}).collect();
         let verdicts=read_batch::visibility(g,actor,active,&checks.iter().collect::<Vec<_>>())?;
         targets=targets.into_iter().zip(verdicts).filter_map(|(target,verdict)|match verdict{
             Decision::Allow=>Some(Ok(target)),
@@ -386,7 +389,8 @@ pub(super) fn relations(g:&Graph,actor:&str,q:RelationQuery)->R<Value>{
         }
         relation=>{
             let wanted=if matches!(relation,Relation::Users){"user"}else{"group"};
-            if !(relation_gate(default_roles::require(g,actor,view,"iam:ManageWorkspace",None,active))?
+            let role_arn=g.entry_arn(IamKind::Role,entry).ok_or_else(forbidden)?;
+            if !(relation_gate(default_roles::require(g,actor,view,"iam:ListRoleSubjects",Some(role_arn),active))?
                 &&relation_gate(default_roles::require(g,actor,view,"iam:ListRoleGrants",None,active))?
                 &&(wanted!="user"||relation_gate(default_roles::require(g,actor,view,"iam:ListUsers",None,active))?)){
                 return Err(forbidden());

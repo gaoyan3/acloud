@@ -131,7 +131,7 @@ const route='/api/scoped/workspace-members-page';
     })});
     const getOnly=await rolePolicy('可读对象但不能列用户',[{Effect:'Allow',Action:[
       'iam:GetAccount','iam:GetProject','iam:GetUser','iam:GetGroup','iam:GetRole','iam:ListWorkspace',
-      'iam:ListRoleGrants','iam:ManageWorkspace'
+      'iam:ListRoleGrants','iam:ListRoleSubjects','iam:ManageWorkspace'
     ],Resource:'*'}]);
     if(process.env.ACLOUD_TEST_LIST_SCOPE_BASELINE!=='1'){
       const listOnlyPolicy=await rolePolicy('只允许列用户',[{Effect:'Allow',Action:'iam:ListUsers',Resource:'*'}]);
