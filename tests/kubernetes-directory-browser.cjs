@@ -98,7 +98,10 @@ function policy(effect,actions,resource){return JSON.stringify({
       await write(removeProject);
       console.log('Kubernetes lifecycle: live cluster blocks IAM deletion, removal permits deletion, and reusing the project name does not restore authorization for an older generation.');
     }
-    for(const username of ['directory-operator','directory-viewer'])await write({kind:'user',username,name:username,password:pw});
+    for(const username of ['directory-operator','directory-viewer']){
+      await write({kind:'user',username,name:username,password:pw});
+      await write({kind:'grant',scope:'system',subject_kind:'user',subject:username,role:'system/personal-self-service'});
+    }
     await write({kind:'add_member',username:'directory-operator',scope:account});
     await write({kind:'add_member',username:'directory-viewer',scope:obsi});
     await write({kind:'group',scope:account,id:'operators',name:'平台运维组'});
@@ -142,9 +145,6 @@ function policy(effect,actions,resource){return JSON.stringify({
     const projectWriter=obsi+'/obsi-edit';
     assert.equal((await request(operator,href(obsi,'',projectWriter))).status,200);
     assert.equal((await request(operator,href(sandbox,'',projectWriter))).status,403);
-    const scopedRoleQuery='?'+new URLSearchParams({role_account:account,role:projectWriter});
-    assert.equal((await request(operator,'/api/scoped/catalog/'+sandbox+scopedRoleQuery)).status,403);
-    assert.equal((await request(operator,'/api/scoped/catalog/'+obsi+scopedRoleQuery)).status,200);
     const limited=await request(operator,href(account,'',accountReader));
     assert.deepEqual(limited.data.items.map(i=>[i.id,i.can_update,i.can_delete]),[[alpha,false,false],[beta,false,false]].sort(byId));
     assert.equal((await request(operator,href(account,alpha,accountReader),'PATCH',{version:0,name:'只读角色不能改'})).status,403);

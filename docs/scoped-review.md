@@ -27,7 +27,9 @@
 | POST | `/api/login` | JSON `{username,password}` |
 | POST | `/api/logout` | 清除当前会话 |
 | GET | `/api/scoped/scopes` | 可切换的账号/项目及进入权限 |
-| GET | `/api/scoped/catalog/{scope}` | 当前作用域数据和版本；可选 `role_account` + `role`，进入单角色视图 |
+| POST | `/api/scoped/workspace-context` | 当前产品的账号、项目与所选角色 |
+| POST | `/api/scoped/catalog-page`、`/api/scoped/catalog-item` | 分页读取角色或策略，以及按 ID 读取详情 |
+| POST | `/api/scoped/workspace-members-page`、`/api/scoped/groups-page`、`/api/scoped/grants-page` | 分页读取成员、用户组和授权绑定，各自执行相应的策略检查 |
 | POST | `/api/scoped/changes` | `{expected_revision,change}`；账号、项目、用户、成员、政策、角色、组、角色授权和资源的变更 |
 | POST | `/api/scoped/check` | `{action,resources,user?,revision_floor?,active_role?:{account,role}}`；管理员可代指定用户进行验证 |
 | GET | `/internal/scoped/snapshot/{after}` | 仅同步凭据允许；版本未前进则 204；不包含密码哈希 |

@@ -48,8 +48,10 @@ const deny='{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Action":"docs
     await login(page,'review-admin',admin,go(scopes.sys));
     if(process.argv.includes('--restart')){
       await chooseAccount(page,scopes.one);
-      const saved=await req(page,'scoped/catalog/'+scopes.mon);
-      assert(saved.roles.some(r=>r.id===scopes.one+'/reader'));
+      const saved=await req(page,'scoped/catalog-item',200,{
+        workspace:{scope:scopes.mon,all_projects:false},kind:'role',id:scopes.one+'/reader'
+      });
+      assert.equal(saved.item.id,scopes.one+'/reader');
       const result=await req(page,'scoped/check',200,{user:'review-reader',action:'docs:Get',resources:[a,b,c]});
       assert.deepEqual(result.checks.map(x=>x.decision),['implicit_deny','implicit_deny','implicit_deny']);
       console.log('Restart: database scopes, roles, memberships and resource move reloaded.');
@@ -68,7 +70,10 @@ const deny='{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Action":"docs
       await f.getByRole('button',{name:'保存'}).click();
       await f.waitFor({state:'hidden'});
     };
-    const get=async (scope=scopes.sys)=>await req(page,'scoped/catalog/'+scope);
+    const get=()=>req(page,'session');
+    const list=(scope,kind,extra={})=>req(page,'scoped/catalog-page',200,{
+      workspace:{scope,all_projects:false},kind,limit:30,...extra
+    });
     const mut=async (change,status=201,expected)=>{
       const rev=expected??(await get()).revision;
       const value=await req(page,'scoped/changes',status,{expected_revision:rev,change});
@@ -171,7 +176,7 @@ const deny='{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Action":"docs
     await optionsFor(gp,'监控平台').waitFor();
     assert.equal(await optionsFor(gp,'网络服务').count(),0);
     await gp.keyboard.press('Escape');
-    const account=await req(gp,'scoped/catalog/'+scopes.one,403);
+    const account=await req(gp,'scoped/workspace-members-page',403,{scope:scopes.one,limit:15});
     assert.equal(account.error,'没有此作用域的权限');
     await chooseAccount(gp,scopes.two);
     await gp.getByTestId('project-switch').getByText('全部项目',{exact:true}).waitFor();
@@ -226,9 +231,7 @@ const deny='{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Action":"docs
     await rp.getByTestId('active-role').getByText('开发',{exact:true}).waitFor();
     assert.deepEqual(await roleDecisions(active_role),['allow','implicit_deny']);
     assert.deepEqual(await roleDecisions(active_role,[ops,dev]),['implicit_deny','allow']);
-    const restricted=await req(rp,'scoped/catalog/'+scopes.one+'?'+new URLSearchParams({role_account:scopes.one,role:devRole}));
-    assert.equal(restricted.can_manage,false);
-    assert.deepEqual(restricted.users,[]);
+    await req(rp,'scoped/workspace-members-page',403,{scope:scopes.one,active_role,limit:15});
     await rp.getByRole('link',{name:'用户',exact:true}).click();
     await rp.getByRole('heading',{name:'用户',exact:true}).waitFor();
     assert.equal(await rp.getByTestId('open-project').count(),0);
@@ -270,7 +273,7 @@ const deny='{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Action":"docs
     await page.getByTestId('open-policy').click();
     const policyForm=page.getByTestId('form-policy');
     await policyForm.getByRole('button',{name:'保存'}).click();
-    assert.equal((await get(scopes.two)).policies.some(p=>p.name==='界面创建的策略'),false);
+    assert.equal((await list(scopes.two,'policy',{search:'界面创建的策略'})).items.some(p=>p.name==='界面创建的策略'),false);
     assert.equal(await policyForm.locator('[name=id]').count(),0);
     await policyForm.locator('[name=name]').fill('界面创建的策略');
     await policyForm.locator('[name=document_json]').fill(allow);
@@ -278,7 +281,7 @@ const deny='{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Action":"docs
     await page.screenshot({path:path.join(out,'09-Arco策略表单.png')});
     await policyForm.getByRole('button',{name:'保存'}).click();
     await policyForm.waitFor({state:'hidden'});
-    const uiPolicy=(await get(scopes.two)).policies.find(p=>p.name==='界面创建的策略');
+    const uiPolicy=(await list(scopes.two,'policy',{search:'界面创建的策略'})).items.find(p=>p.name==='界面创建的策略');
     assert(uiPolicy.reusable);
     assert.match(uiPolicy.id,/\/p_[0-9a-f]{32}$/);
     await page.getByRole('link',{name:'角色',exact:true}).click();
@@ -290,9 +293,9 @@ const deny='{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Action":"docs
     await page.keyboard.press('Escape');
     await roleForm.getByRole('button',{name:'保存'}).click();
     await roleForm.waitFor({state:'hidden'});
-    const uiRole=(await get(scopes.two)).roles.find(r=>r.name==='界面创建的角色');
+    const uiRole=(await list(scopes.two,'role',{search:'界面创建的角色'})).items.find(r=>r.name==='界面创建的角色');
     assert.match(uiRole.id,/\/r_[0-9a-f]{32}$/);
-    assert.deepEqual(uiRole.policies,[uiPolicy.id]);
+    assert.deepEqual((await list(scopes.two,'policy',{linked_role:uiRole.id})).items.map(x=>x.id),[uiPolicy.id]);
     console.log('Arco: Form validation, checkbox, multi-select, catalog table and both context selectors verified.');
     const polishContext=await browser.newContext({viewport:{width:1380,height:880},deviceScaleFactor:1});
     const polish=await polishContext.newPage();

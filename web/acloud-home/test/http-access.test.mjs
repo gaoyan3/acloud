@@ -4,7 +4,7 @@ import {EventEmitter} from 'node:events';
 import {requestRoute,createAccessLogger} from '../../packages/http-access.mjs';
 
 test('request logging uses a fixed label without identity, queries or secrets',()=>{
-  assert.equal(requestRoute('/api/scoped/catalog/a/very-private?code=TOKEN'),'/api/scoped/catalog/:scope');
+  assert.equal(requestRoute('/api/scoped/catalog/a/very-private?code=TOKEN'),'/api/:other');
   assert.equal(requestRoute('/api/dns/zones/private.domain/record/123'),'/api/dns/zones/:resource');
   assert.equal(requestRoute('/api/scoped/console/authorize?private=1'),'/api/scoped/console/authorize');
   assert.equal(requestRoute('/api/path-with-private-value'),'/api/:other');

@@ -40,6 +40,7 @@ const readerPassword=require('node:crypto').randomBytes(24).toString('base64url'
     await write({kind:'role',scope,name:'演示角色',policies:[policy]});
     await write({kind:'role',scope,name:'空角色',policies:[]});
     await write({kind:'user',username:'details-reader',password:readerPassword});
+    await write({kind:'grant',scope:'system',subject_kind:'user',subject:'details-reader',role:'system/personal-self-service'});
     await write({kind:'add_member',scope,username:'details-reader'});
     const iam=(tab)=>home+'/iam/'+tab+'?scope='+encodeURIComponent(scope);
     await admin.goto(iam('roles'));
@@ -96,7 +97,11 @@ const readerPassword=require('node:crypto').randomBytes(24).toString('base64url'
     const allowed=await submitRole(reader,'细粒度授权新建角色',201);
     assert.deepEqual(allowed.active_role,{account:scope,role:delegated});
     await reader.getByText('已保存',{exact:true}).waitFor();
-    assert.ok((await call(admin,'/scoped/catalog/'+scope)).body.roles.some(r=>r.name==='细粒度授权新建角色'));
+    const saved=await call(admin,'/scoped/catalog-page',{
+      workspace:{scope,all_projects:false},kind:'role',search:'细粒度授权新建角色',limit:15
+    });
+    assert.equal(saved.status,200);
+    assert.deepEqual(saved.body.items.map(r=>r.name),['细粒度授权新建角色']);
     await reader.goto(iam('projects')+'&role='+encodeURIComponent(delegated));
     await reader.getByRole('button',{name:'新建项目',exact:true}).click();
     const project=reader.locator('form');

@@ -27,6 +27,20 @@ const builtin=type=>'system/builtin-'+type;
         return {status:response.status,data:await response.json().catch(()=>null)};
       },{url,data});
     }
+    const pageFor=(page,scope,kind='role')=>api(page,'/scoped/catalog-page',{
+      workspace:{scope,all_projects:false},kind,limit:100
+    });
+    async function list(page,scope,kind){
+      const result=await pageFor(page,scope,kind);
+      assert.equal(result.status,200,JSON.stringify(result));
+      assert.equal(result.data.next_cursor,null);
+      return result.data.items;
+    }
+    async function item(page,scope,kind,id){
+      const result=await api(page,'/scoped/catalog-item',{workspace:{scope,all_projects:false},kind,id});
+      assert.equal(result.status,200,JSON.stringify(result));
+      return result.data.item;
+    }
     const root=await login('gaoyan',process.env.ACLOUD_CONSOLE_BROWSER_PASSWORD);
     let rev=(await api(root,'/session')).data.revision;
     async function write(page,change,status=201,role){
@@ -37,8 +51,10 @@ const builtin=type=>'system/builtin-'+type;
       else assert.equal((await api(root,'/session')).data.revision,rev);
       return result.data;
     }
-    for(const username of ['account-owner','account-reader','project-owner','project-reader'])
+    for(const username of ['account-owner','account-reader','project-owner','project-reader']){
       await write(root,{kind:'user',username,password:pw});
+      await write(root,{kind:'grant',scope:'system',role:'system/personal-self-service',subject_kind:'user',subject:username});
+    }
     await write(root,{kind:'account',code:'ops',owner_user:'account-owner'});
     await write(root,{kind:'account',code:'foreign',owner_user:'gaoyan'});
     const owner=await login('account-owner');
@@ -55,8 +71,8 @@ const builtin=type=>'system/builtin-'+type;
       const page=await login(user);
       const session=(await api(page,'/session')).data;
       assert.deepEqual(session.roles_by_account[scope].map(x=>x.id),[builtin(id)]);
-      assert.equal((await api(page,'/scoped/catalog/'+foreign)).status,403);
-      assert.equal((await api(page,'/scoped/catalog/'+project)).status,200);
+      assert.equal((await pageFor(page,foreign)).status,403);
+      assert.equal((await pageFor(page,project)).status,200);
       if(id.endsWith('reader')){
         await write(page,{kind:'group',scope:project,code:'must-not-write',name:'Denied'},403);
         await write(page,{kind:'project',account:scope,code:'must-not-create'},403);
@@ -96,10 +112,14 @@ const builtin=type=>'system/builtin-'+type;
     await write(root,{kind:'revoke',subject_kind:'user',subject:'account-reader',role:wildcard,scope});
     assert.equal(await decision(reader,targetHere),'implicit_deny');
     console.log('Account wildcard: previously unlisted action allowed inside the account; sibling/system denied, wrong scope and template copying rejected, revoke effective.');
-    const required=(await api(owner,'/scoped/catalog/'+scope)).data;
-    assert.equal(required.roles.filter(x=>x.managed).length,4);
-    assert.equal(required.policies.filter(x=>x.managed).length,4);
-    assert.ok(required.grants.some(x=>x.role===builtin('account-admin')&&x.can_revoke));
+    for(const kind of ['role','policy']){
+      const ids=new Set((await list(owner,scope,kind)).map(x=>x.id));
+      for(const template of ['account-admin','account-reader','project-admin','project-reader'])
+        assert.ok(ids.has(builtin(template)),`missing ${kind} template: ${template}`);
+    }
+    const grants=await api(owner,'/scoped/grants-page',{scope,limit:30});
+    assert.equal(grants.status,200);
+    assert.ok(grants.data.items.some(x=>x.role===builtin('account-admin')&&x.can_revoke));
     await owner.goto(host('iam')+'/?scope='+encodeURIComponent(scope));
     await owner.getByRole('heading',{name:'用户',exact:true}).waitFor();
     const nav=owner.getByRole('navigation',{name:'管理工作区'});
@@ -136,7 +156,7 @@ const builtin=type=>'system/builtin-'+type;
     await write(root,{kind:'grant',subject_kind:'user',subject:'account-owner',role:readDeny,scope:project});
     const checks=[];
     for(const [url,body] of [
-      ['/scoped/catalog/'+project,undefined],
+      ['/scoped/catalog-page',{workspace:{scope:project,all_projects:false},kind:'role',limit:15}],
       ['/scoped/entitlements-page',{scope:project,tab:'grants',limit:15}],
       ['/scoped/grant-options-page',{account:scope,target:{kind:'projects',ids:[project]},kind:'role',limit:20}],
       ['/scoped/user-permissions-page',{scope:project,user:'project-reader',collection:'roles'}]
@@ -145,22 +165,21 @@ const builtin=type=>'system/builtin-'+type;
       assert.equal(response.status,403,JSON.stringify({url,response}));
       checks.push({url,status:response.status,response:response.data});
     }
-    assert.equal((await api(owner,'/scoped/catalog/'+scope)).status,200);
+    assert.equal((await pageFor(owner,scope)).status,200);
     await owner.goto(host('iam')+'/users?scope='+encodeURIComponent(project));
     await owner.getByText('当前角色没有查看此范围用户列表的权限。',{exact:true}).waitFor();
     await owner.screenshot({path:path.join(process.env.ACLOUD_CONSOLE_OUT,'03-IAM后端拒绝目录读取.png'),animations:'disabled'});
     require('node:fs').writeFileSync(path.join(process.env.ACLOUD_CONSOLE_OUT,'iam-denied-read-responses.json'),JSON.stringify(checks,null,2));
     await write(root,{kind:'revoke',subject_kind:'user',subject:'account-owner',role:readDeny,scope:project});
-    assert.equal((await api(owner,'/scoped/catalog/'+project)).status,200);
+    assert.equal((await pageFor(owner,project)).status,200);
     // Source each exact native IAM ARN from the authority; don't match on ID substrings.
     const sampleBody=JSON.stringify({Version:'2012-10-17',Statement:[{Effect:'Allow',Action:'docs:Get',Resource:'*'}]});
     const protectedPolicy=(await write(root,{kind:'policy',scope:project,name:'受保护策略',document_json:sampleBody})).id;
     const allowedPolicy=(await write(root,{kind:'policy',scope:project,name:'普通策略',document_json:sampleBody})).id;
     const protectedRole=(await write(root,{kind:'role',scope:project,name:'受保护角色'})).id;
     const allowedRole=(await write(root,{kind:'role',scope:project,name:'普通角色'})).id;
-    const catalog=(await api(owner,'/scoped/catalog/'+project)).data;
-    const policyArn=catalog.policies.find(x=>x.id===protectedPolicy).arn;
-    const roleArn=catalog.roles.find(x=>x.id===protectedRole).arn;
+    const policyArn=(await item(owner,project,'policy',protectedPolicy)).arn;
+    const roleArn=(await item(owner,project,'role',protectedRole)).arn;
     const accountScope=(await api(owner,'/session')).data.scopes.find(x=>x.id===project);
     const objectRules=(await write(root,{kind:'policy',scope,name:'仅禁止指定 IAM 对象',reusable:true,
       document_json:JSON.stringify({Version:'2012-10-17',Statement:[
@@ -174,11 +193,12 @@ const builtin=type=>'system/builtin-'+type;
     await write(owner,{kind:'role_policies',role:protectedRole,policies:[allowedPolicy]},403);
     await write(owner,{kind:'role_policies',role:allowedRole,policies:[protectedPolicy]},403);
     await write(owner,{kind:'role_policies',role:allowedRole,policies:[allowedPolicy]},201);
-    const filtered=(await api(owner,'/scoped/catalog/'+project)).data;
-    assert(!filtered.roles.some(x=>x.id===protectedRole));
-    assert(!filtered.policies.some(x=>x.id===protectedPolicy));
-    assert(filtered.roles.some(x=>x.id===allowedRole));
-    assert(filtered.policies.some(x=>x.id===allowedPolicy));
+    const filteredRoles=await list(owner,project,'role');
+    const filteredPolicies=await list(owner,project,'policy');
+    assert(!filteredRoles.some(x=>x.id===protectedRole));
+    assert(!filteredPolicies.some(x=>x.id===protectedPolicy));
+    assert(filteredRoles.some(x=>x.id===allowedRole));
+    assert(filteredPolicies.some(x=>x.id===allowedPolicy));
     const hiddenDefault=(await api(owner,'/session')).data.scopes.find(x=>x.id===scope+'/default');
     const hidePolicy=(await write(root,{kind:'policy',scope,name:'禁止查看指定项目',
       document_json:JSON.stringify({Version:'2012-10-17',Statement:[
@@ -187,8 +207,8 @@ const builtin=type=>'system/builtin-'+type;
     const hideRole=(await write(root,{kind:'role',scope,name:'限制项目查看',policies:[hidePolicy]})).id;
     await write(root,{kind:'grant',subject_kind:'user',subject:'account-owner',role:hideRole,scope});
     assert(!(await api(owner,'/session')).data.scopes.some(x=>x.id===scope+'/default'));
-    assert.equal((await api(owner,'/scoped/catalog/'+scope+'/default')).status,403);
-    assert.equal((await api(owner,'/scoped/catalog/'+project)).status,200);
+    assert.equal((await pageFor(owner,scope+'/default')).status,403);
+    assert.equal((await pageFor(owner,project)).status,200);
     console.log('IAM exact ARNs: blocked only the targeted project read and edit, role edit and policy attachment; unrelated objects remain available');
     await write(root,{kind:'role_policies',role:builtin('account-admin'),policies:[]},400);
     await write(root,{kind:'revoke',scope:project,subject_kind:'user',subject:'project-owner',role:builtin('project-admin')});

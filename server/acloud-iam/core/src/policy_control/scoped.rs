@@ -220,10 +220,6 @@ impl Graph {
             scope=="system"&&self.roles.get(role).is_some_and(|entry|self.can_reference(entry,scope))
             &&self.role_policies.get(role).is_some_and(|policies|!policies.is_empty()))
     }
-    fn manages(&self, user:&str, scope:&str)->bool {
-        // UI capability and delegation guards use the same PDP as mutations.
-        default_roles::require(self,user,scope,"iam:ManageWorkspace",None,None).is_ok()
-    }
     fn workspace_member(&self,user:&str,scope:&str)->bool{
         self.members.get(user).is_some_and(|members|self.ancestry(scope).iter().any(|id|members.contains_key(*id)))
     }
@@ -2159,25 +2155,7 @@ async fn core(s:&Arc<App>,req:Request)->R<Response>{
         return Ok(Json(json!({"status":"ok"})).into_response());
     }
     let secure=browser_request(s,req.headers(),method==Method::POST)?;
-    let (active,all_projects,omit_memberships)=if let Some(query)=req.uri().query() {
-        if method!=Method::GET||!path.starts_with("/api/scoped/catalog/") {return Err(bad("此接口不接受查询参数"));}
-        let url=reqwest::Url::parse(&format!("http://localhost/?{query}")).map_err(|_|bad("筛选参数无效"))?;
-        let (mut account,mut role,mut all_projects,mut omit_memberships)=(None,None,false,false);
-        for (key,value) in url.query_pairs(){
-            match key.as_ref(){
-                "role_account" if account.is_none()=>account=Some(value.into_owned()),
-                "role" if role.is_none()=>role=Some(value.into_owned()),
-                "projects" if !all_projects&&value=="all"=>all_projects=true,
-                "memberships" if !omit_memberships&&value=="omit"=>omit_memberships=true,
-                _=>return Err(bad("筛选参数无效")),
-            }
-        }
-        let active=match (account,role){
-            (None,None)=>None,(Some(account),Some(role))=>Some(ActiveRole{account,role}),
-            _=>return Err(bad("角色与账号必须同时提供")),
-        };
-        (active,all_projects,omit_memberships)
-    }else{(None,false,false)};
+    if req.uri().query().is_some(){return Err(bad("此接口不接受查询参数"));}
     let key=token(req.headers());
     let me={
         let mut auth=s.auth.lock().unwrap_or_else(|e|e.into_inner());
@@ -2328,143 +2306,6 @@ async fn core(s:&Arc<App>,req:Request)->R<Response>{
     if method==Method::GET&&path=="/api/scoped/scopes"{
         default_roles::require_self(&s.live.load(),&actor,"iam:ListOwnWorkspaces")?;
         return Ok(Json(bridge_catalog(s,actor)?).into_response());
-    }
-    if method==Method::GET{
-        if let Some(scope)=path.strip_prefix("/api/scoped/catalog/"){
-            let g=&**s.live.load();
-            let scope_obj=g.scopes.get(scope).ok_or_else(forbidden)?;
-            if all_projects&&scope_obj.kind!="account"{return Err(bad("全部项目筛选仅适用于账号"));}
-            let local_access=g.access(&actor,scope);
-            if local_access{
-                let kind=if scope_obj.kind=="project"{Some(IamKind::Project)}else if scope_obj.kind=="account"{Some(IamKind::Account)}else{None};
-                if kind.is_some_and(|k|!g.iam_read(&actor,scope,None,k,g.scope_arn(scope_obj).as_deref())){
-                    return Err(forbidden());
-                }
-                default_roles::require(g,&actor,scope,"iam:ListWorkspace",None,None)?;
-            }else if !(all_projects&&g.account_visible(&actor,scope)&&g.scopes.values().any(|child|child.parent==scope
-                &&default_roles::require(g,&actor,&child.id,"iam:ListWorkspace",None,None).is_ok())){
-                return Err(forbidden());
-            }
-            if let Some(selection)=&active {
-                g.selected_at(&actor,selection,scope)?;
-            }
-            let manager=local_access&&active.is_none()&&g.manages(&actor,scope);
-            let platform=active.is_none()&&g.manages(&actor,"system");
-            let visible=local_access&&active.is_none();
-            let viewerscope=active.as_ref();
-            let list_users=if !local_access{false}else{
-                match default_roles::require(g,&actor,scope,"iam:ListUsers",None,viewerscope){
-                    Ok(())=>true,
-                    Err(Fault(StatusCode::FORBIDDEN,_))=>false,
-                    Err(err)=>return Err(err),
-                }
-            };
-            let user_visible=|id:&str|list_users&&g.iam_read(&actor,scope,viewerscope,IamKind::User,g.user_arn(id).as_deref());
-            let users:Vec<_>=g.users.iter().filter(|(id,_)|{
-                let (direct,inherited)=g.scoped_membership(id,scope);
-                ((scope=="system"&&platform)||direct||(inherited&&g.access(id,scope)))&&user_visible(id)
-            }).map(|(id,u)|json!({"id":id,"arn":g.user_arn(id),"username":u.username,"name":u.name})).collect();
-            let candidates:BTreeSet<_>=g.members.keys().chain(g.disabled_accounts.keys()).collect();
-            let (member_ids,mut members):(Vec<_>,Vec<_>)=candidates.into_iter().filter_map(|id|{
-                let (direct,inherited)=g.scoped_membership(id,scope);
-                let account_manager=scope_obj.kind=="account"&&manager;
-                let project_only=!direct&&account_manager&&g.has_account_membership(id,scope);
-                let disabled=g.account_disabled(id,scope);
-                if (!direct&&!inherited&&!project_only&&!(account_manager&&disabled))||!user_visible(id){return None;}
-                let owner_scope=if scope_obj.kind=="project"{&scope_obj.parent}else{&scope_obj.id};
-                Some((id.as_str(),json!({"id":id,"arn":g.user_arn(id),"username":g.users[id].username,"name":g.users[id].name,
-                    "project_only":project_only,"disabled":disabled,
-                    "inherited_from_account":inherited,"direct_membership":direct,
-                    "is_account_owner":g.account_owners.get(owner_scope)==Some(id),
-                    "can_remove_project_member":false,
-                    "can_manage_account_access":manager&&scope_obj.kind=="account"})))
-            }).unzip();
-            if scope_obj.kind=="project"{
-                workspace_members::append_capabilities(g,&actor,scope_obj,viewerscope,&member_ids,&mut members)?;
-            }
-            let description=|kind:&str,id:&str|g.descriptions.get(&(kind.to_owned(),id.to_owned())).map_or("",String::as_str);
-            let policy_json=|(p,d):&(Entry,String)|json!({"id":p.id,"arn":g.entry_arn(IamKind::Policy,p),"owner":p.owner,
-                "ownership":g.ownership(&p.owner),"name":p.name,"description":description("policy",&p.id),"reusable":p.reusable,"document":d});
-            let role_json=|r:&Entry, view:&str|json!({"id":r.id,"arn":g.entry_arn(IamKind::Role,r),"owner":r.owner,
-                "ownership":g.ownership(&r.owner),"name":r.name,"description":description("role",&r.id),"reusable":r.reusable,"policies":g.role_policies.get(&r.id).map(|ids|ids.iter().filter(|id|g.policies.get(*id)
-                    .is_some_and(|(p,_)|g.iam_entry_read(&actor,view,viewerscope,IamKind::Policy,p))).collect::<Vec<_>>())});
-            let group_json=|p:&Entry|json!({"id":p.id,"arn":g.entry_arn(IamKind::Group,p),"owner":p.owner,
-                "ownership":g.ownership(&p.owner),"name":p.name,"code":g.group_codes.get(&p.id),
-                "description":description("group",&p.id),"reusable":p.reusable});
-            let policies:Vec<_>=g.policies.values().filter(|(p,_)|g.iam_entry_read(&actor,scope,viewerscope,IamKind::Policy,p)).map(policy_json).collect();
-            let roles:Vec<_>=g.roles.values().filter(|r|g.iam_entry_read(&actor,scope,viewerscope,IamKind::Role,r)).map(|r|role_json(r,scope)).collect();
-            let group_allowed=|p:&Entry|p.owner==scope&&g.iam_entry_read(&actor,scope,viewerscope,IamKind::Group,p);
-            let groups:Vec<_>=g.groups.values().filter(|p|group_allowed(p)).map(group_json).collect();
-            let inherited_grant_groups:Vec<_>=if manager {
-                let ancestors=g.ancestry(scope);
-                g.groups.values().filter(|p|p.owner!=scope&&ancestors.contains(&p.owner.as_str())&&g.access(&actor,&p.owner)
-                    &&g.iam_entry_refs_read(&actor,&p.owner,None,IamKind::Group,p)).map(group_json).collect()
-            }else{vec![]};
-            let group_members:Vec<_>=if omit_memberships{vec![]}else{g.user_groups.iter().flat_map(|(user,groups)|groups.iter()
-                .filter(|id|g.groups.get(*id).is_some_and(|p|group_allowed(p))&&user_visible(user))
-                .map(move|id|json!({"group":id,"user":user,"username":g.users[user].username}))).collect()};
-            let grant_json=|kind:&str,subject:&str,role:&str,target:&str|{
-                let subject_name=if kind=="user"{g.users.get(subject).map(|u|u.username.as_str())}
-                    else{g.groups.get(subject).map(|group|group.name.as_str())}.unwrap_or(subject);
-                json!({"kind":kind,"subject":subject,"subject_name":subject_name,"role":role,
-                    "role_name":g.roles.get(role).map(|r|r.name.as_str()).unwrap_or(role),"scope":target})
-            };
-            let mut grants=Vec::new();
-            let mut grant_keys=Vec::new();
-            let mut may_list=BTreeMap::new();
-            for ((kind,subject),rows) in &g.grants{
-                for (role,target) in rows{
-                    let direct=target==scope&&visible&&(manager||(kind=="user"&&subject==&actor));
-                    let child=active.is_none()&&all_projects&&g.scopes.get(target).is_some_and(|s|s.parent==scope)
-                        &&g.manages(&actor,target);
-                    if !(direct||child)||!*may_list.entry(target).or_insert_with(||
-                        default_roles::require(g,&actor,target,"iam:ListRoleGrants",None,viewerscope).is_ok()){continue;}
-                    let role_read=g.roles.get(role).is_some_and(|r|g.iam_entry_read(&actor,target,viewerscope,IamKind::Role,r));
-                    let subject_read=if kind=="user"{g.iam_read(&actor,target,viewerscope,IamKind::User,g.user_arn(subject).as_deref())}
-                        else{g.groups.get(subject).is_some_and(|e|g.iam_entry_refs_read(&actor,target,viewerscope,IamKind::Group,e))};
-                    if role_read&&subject_read{
-                        grants.push(grant_json(kind,subject,role,target));
-                        grant_keys.push((target.as_str(),role.as_str(),false));
-                    }
-                }
-            }
-            let allowed=default_roles::revoke_permissions(g,&actor,viewerscope,grant_keys.iter().copied())?;
-            for (row,key) in grants.iter_mut().zip(grant_keys){row["can_revoke"]=json!(allowed[&key]);}
-            let may_list_resources=local_access&&default_roles::require(g,&actor,scope,"iam:GetResource",None,viewerscope).is_ok();
-            let resources:Vec<_>=g.resources.values().filter(|r|may_list_resources&&r.owner==scope)
-                .map(|r|json!({"id":r.id,"owner":r.owner,"ownership":g.ownership(&r.owner),"name":r.name,"resource_type":r.resource_type})).collect();
-            let project_items=all_projects.then(||{
-                let children:BTreeSet<&str>=g.scopes.values().filter(|s|s.kind=="project"&&s.parent==scope
-                    &&g.iam_read(&actor,&s.id,viewerscope,IamKind::Project,g.scope_arn(s).as_deref())
-                    &&default_roles::require(g,&actor,&s.id,"iam:ListWorkspace",None,None).is_ok())
-                    .map(|s|s.id.as_str()).collect();
-                let allowed=|kind,e:&Entry|children.contains(e.owner.as_str())&&g.iam_entry_read(&actor,&e.owner,viewerscope,kind,e);
-                let policies:Vec<_>=g.policies.values().filter(|(e,_)|allowed(IamKind::Policy,e)).map(policy_json).collect();
-                let roles:Vec<_>=g.roles.values().filter(|e|allowed(IamKind::Role,e)).map(|r|role_json(r,&r.owner)).collect();
-                let groups:Vec<_>=g.groups.values().filter(|e|allowed(IamKind::Group,e)).map(group_json).collect();
-                let user_scopes:BTreeSet<_>=if omit_memberships{BTreeSet::new()}else{children.iter().copied()
-                    .filter(|s|default_roles::require(g,&actor,s,"iam:ListUsers",None,viewerscope).is_ok()).collect()};
-                let group_members:Vec<_>=if user_scopes.is_empty(){vec![]}else{g.user_groups.iter().flat_map(|(user,groups)|groups.iter()
-                    .filter(|id|g.groups.get(*id).is_some_and(|p|user_scopes.contains(p.owner.as_str())&&allowed(IamKind::Group,p)
-                        &&g.iam_read(&actor,&p.owner,viewerscope,IamKind::User,g.user_arn(user).as_deref())))
-                    .map(move |id|json!({"group":id,"user":user,"username":g.users[user].username}))).collect()};
-                let resource_scopes:BTreeSet<_>=children.iter().copied().filter(|s|
-                    default_roles::require(g,&actor,s,"iam:GetResource",None,viewerscope).is_ok()).collect();
-                let resources:Vec<_>=g.resources.values().filter(|e|resource_scopes.contains(e.owner.as_str()))
-                    .map(|e|json!({"id":e.id,"owner":e.owner,"ownership":g.ownership(&e.owner),"name":e.name,"resource_type":e.resource_type})).collect();
-                json!({"policies":policies,"roles":roles,"groups":groups,"group_members":group_members,"resources":resources})
-            });
-            let scope_arn=g.scope_arn(scope_obj);
-            let scope_kind=if scope_obj.kind=="project"{IamKind::Project}else{IamKind::Account};
-            let scope_description=if scope_obj.kind=="system"||g.iam_read(&actor,scope,viewerscope,scope_kind,scope_arn.as_deref()){
-                scope_obj.description.as_str()
-            }else{""};
-            let scope_display=json!({"id":scope_obj.id,"parent":scope_obj.parent,"kind":scope_obj.kind,
-                "slug":scope_obj.slug,"name":scope_obj.name,"description":scope_description,"public_id":scope_obj.public_id,"arn":scope_arn});
-            return Ok(Json(json!({"revision":g.revision,"scope":scope_display,"can_manage":manager,"users":users,"members":members,
-                "roles":roles,"policies":policies,"groups":groups,"group_members":group_members,"grants":grants,"resources":resources,
-                "inherited_grant_groups":inherited_grant_groups,"project_items":project_items})).into_response());
-        }
     }
     if method==Method::POST&&path=="/api/scoped/group-members-page"{
         let q=body(req).await?;
@@ -2696,9 +2537,6 @@ fn scoped_log_route(path: &str) -> Route {
     ];
     if let Some(&route) = quiet.iter().find(|&&route| path == route) {
         return Route::quiet(route);
-    }
-    if path.starts_with("/api/scoped/catalog/") {
-        return Route::named("/api/scoped/catalog/{scope}");
     }
     if path.strip_prefix("/internal/scoped/snapshot/").is_some_and(|n| n.parse::<u64>().is_ok()) {
         return Route::quiet("/internal/scoped/snapshot/{revision}");

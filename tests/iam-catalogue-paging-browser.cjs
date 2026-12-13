@@ -61,6 +61,7 @@ const [route,object]=['/scoped/catalog-page','/scoped/catalog-item'];
     })});
     const denyRole=await write({kind:'role',scope,name:'精确拒绝读取',policies:[deny]});
     await write({kind:'user',username:'catalogue-reader',password:readerPassword});
+    await write({kind:'grant',scope:'system',subject_kind:'user',subject:'catalogue-reader',role:'system/personal-self-service'});
     await write({kind:'add_member',scope,username:'catalogue-reader'});
     await write({kind:'grant',scope,subject_kind:'user',subject:'catalogue-reader',role:denyRole});
     for(const [code,name] of [['relation-a','关联组甲'],['relation-b','关联组乙']]){
@@ -68,6 +69,12 @@ const [route,object]=['/scoped/catalog-page','/scoped/catalog-item'];
       await write({kind:'grant',scope,subject_kind:'group',subject:id,role:parentRole});
     }
     await write({kind:'grant',scope,subject_kind:'user',subject:'catalogue-reader',role:parentRole});
+    const viewerPolicy=await write({kind:'policy',scope,name:'分页目录查看规则',document_json:JSON.stringify({
+      Version:'2012-10-17',Statement:[{Effect:'Allow',
+        Action:['iam:GetAccount','iam:GetProject','iam:ListWorkspace','iam:GetRole','iam:GetPolicy'],Resource:'*'}]
+    })});
+    const viewerRole=await write({kind:'role',scope,name:'分页目录查看',policies:[viewerPolicy]});
+    await write({kind:'grant',scope,subject_kind:'user',subject:'catalogue-reader',role:viewerRole});
     await write({kind:'role',scope:scope+'/child',name:'子项目关联角色',policies:[child]});
     await write({kind:'role',scope,name:'另一关联角色',policies:[linked[0]]});
     const relations='/scoped/catalog-relations-page';
@@ -163,7 +170,6 @@ const [route,object]=['/scoped/catalog-page','/scoped/catalog-item'];
     assert.ok(requests.includes('/api/scoped/catalog-page')&&requests.includes('/api/scoped/catalog-item'));
     assert.ok(!requests.some(p=>p.startsWith('/api/scoped/catalog/')),JSON.stringify(requests));
     const page=await call(admin,route,{workspace,kind:'policy',limit:15});
-    const full=await call(admin,'/scoped/catalog/'+scope+'?projects=all');
     assert.equal(page.status,200);assert.equal(page.body.items.length,15);
     assert.ok(page.body.items.every(r=>!('document' in r)));assert.ok(page.body.next_cursor);
     const changed=await call(admin,route,{workspace,kind:'role',limit:15,cursor:page.body.next_cursor});
@@ -251,6 +257,6 @@ const [route,object]=['/scoped/catalog-page','/scoped/catalog-item'];
     assert.deepEqual(new Set(await roleIds(workspace)),new Set([homeRole,roleB]));
     console.log('Catalogue relations: base gate 403, secondary scope skipped, duplicate subject preserves each scope, ancestor retained, ListUsers only for users, child role visibility respected.');
     console.log(JSON.stringify({checks:'roles/policies/34 linked policies; scoped child search; live cursor; forged context; deny; no aggregate requests',
-      first_page_bytes:page.bytes,legacy_catalog_bytes:full.bytes,linked_role:parentRole,requests}));
+      first_page_bytes:page.bytes,linked_role:parentRole,requests}));
   }finally{await browser.close();}
 })().catch(e=>{console.error(e);process.exit(1);});

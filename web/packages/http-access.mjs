@@ -12,7 +12,6 @@ export function requestRoute(url=''){
   if(path==='/api/health'||path==='/health'||path==='/ready'||path==='/healthz')return null;
   if(/^\/(?:iam\/|account\/|kubernetes\/|dns\/)?assets\//.test(path))return '/assets/:file';
   if(fixedRoutes.has(path))return path;
-  if(path.startsWith('/api/scoped/catalog/'))return '/api/scoped/catalog/:scope';
   if(path.startsWith('/api/dns/zones/'))return '/api/dns/zones/:resource';
   if(path.startsWith('/api/kubernetes/clusters/'))return '/api/kubernetes/clusters/:resource';
   return path.startsWith('/api/')?'/api/:other':'/:other';

@@ -57,7 +57,7 @@ const account='a/engineering',project=account+'/monitoring';
     assert.ok(!nav.includes('系统资源'));
     assert.equal(await page.getByTestId('open-account').count(),0);
     const update=async(change)=>{
-      const version=(await api('/api/scoped/catalog/system')).revision;
+      const version=(await api('/api/session')).revision;
       return api('/api/scoped/changes',201,{expected_revision:version,change});
     };
     await update({kind:'account',owner_user:'gaoyan',id:'engineering',name:'研发中心'});

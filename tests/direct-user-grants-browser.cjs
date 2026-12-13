@@ -59,11 +59,11 @@ async function call(page,path,body,status=200){
     await call(admin,options,{...optionQuery,user:second,cursor:menu.next_cursor},400);
     const measures=[];
     for(let i=0;i<5;i++){
-      const before=await call(admin,'/api/scoped/catalog/'+scope+'?memberships=omit');
       const list=await call(admin,publicRoute,pageQuery);
       const choices=await call(admin,options,optionQuery);
-      assert.equal(before.value.roles.filter(x=>x.id.startsWith(scope+'/r-')).length,1000);
-      measures.push({legacy:{ms:before.ms,bytes:before.bytes},bindings:{ms:list.ms,bytes:list.bytes},choices:{ms:choices.ms,bytes:choices.bytes}});
+      assert.equal(list.value.items.length,pageQuery.limit);
+      assert.equal(choices.value.items.length,optionQuery.limit);
+      measures.push({bindings:{ms:list.ms,bytes:list.bytes},choices:{ms:choices.ms,bytes:choices.bytes}});
     }
     console.log('DIRECT_GRANTS_SCALE '+JSON.stringify(measures));
     const userPage=await login(subject);

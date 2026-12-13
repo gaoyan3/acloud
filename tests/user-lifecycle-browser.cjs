@@ -36,6 +36,31 @@ const missing='arn:jaco:docs:::bucket/workflow/unregistered';
       });
       return {status:r.status,data:await r.json()};
     },{url,body});
+    const workspace={scope:project,all_projects:false};
+    const members=p=>api(p,'/scoped/workspace-members-page',{scope:project,limit:30});
+    const items=async(url,body)=>{
+      const rows=[];
+      let cursor;
+      do{
+        const reply=await api(admin,url,{...body,...(cursor?{cursor}:{})});
+        assert.equal(reply.status,200,JSON.stringify(reply.data));
+        rows.push(...reply.data.items);
+        cursor=reply.data.next_cursor;
+      }while(cursor);
+      return rows;
+    };
+    const catalog=(kind,extra)=>items('/scoped/catalog-page',{workspace,kind,limit:30,...extra});
+    const groupItem=async()=> (await items('/scoped/groups-page',{
+      scope:project,query:'monitor-readers',limit:30
+    })).find(x=>x.id===project+'/monitor-readers');
+    const object=async(kind,id)=>{
+      const reply=await api(admin,'/scoped/catalog-item',{workspace,kind,id});
+      assert.equal(reply.status,200,JSON.stringify(reply.data));
+      return reply.data.item;
+    };
+    const policyLinks=async role=>(await catalog('policy',{linked_role:role})).map(p=>p.id);
+    const grantLinks=async()=> (await items('/scoped/grants-page',{scope:project,limit:30}))
+      .map(x=>[x.kind,x.subject,x.role]);
     const tab=(p,name)=>p.getByRole('navigation',{name:'管理工作区'}).getByRole('link',{name,exact:true}).click();
     const form=id=>id?admin.getByTestId('form-'+id):admin.locator('form');
     const field=(f,n,v)=>f.locator('[name="'+n+'"]').fill(v);
@@ -102,9 +127,14 @@ const missing='arn:jaco:docs:::bucket/workflow/unregistered';
     assert.equal((await accountPerson(admin,{expected_revision:profile.revision,
       change:{kind:'user',username:'monitor-reader',password:pw}})).status,409);
     await admin.goto(iam.origin+'/users?'+new URLSearchParams({scope:project}));
+    const loginGrant=await api(admin,'/scoped/changes',{
+      expected_revision:(await api(admin,'/session')).data.revision,
+      change:{kind:'grant',scope:'system',subject_kind:'user',subject:'monitor-reader',role:'system/personal-self-service'}
+    });
+    assert.equal(loginGrant.status,201,JSON.stringify(loginGrant.data));
     await login(guest,'monitor-reader',pw,true);
     assert.equal((await api(guest,'/session')).data.scopes.some(s=>s.id===project),false);
-    assert.equal((await api(guest,'/scoped/catalog/'+project)).status,403);
+    assert.equal((await members(guest)).status,403);
     const second=await accountPerson(admin,{expected_revision:(await api(admin,'/session')).data.revision,
       change:{kind:'user',username:'unadded-reader',name:'未添加用户',password:pw}});
     assert.equal(second.status,201);
@@ -126,7 +156,7 @@ const missing='arn:jaco:docs:::bucket/workflow/unregistered';
     const legacy=await api(admin,'/scoped/changes',{expected_revision:currentRev,
       change:{kind:'reply_invitation',scope:project,accept:true}});
     assert.ok([400,422].includes(legacy.status),JSON.stringify(legacy));
-    assert.equal((await api(guest,'/scoped/catalog/'+project)).status,403);
+    assert.equal((await members(guest)).status,403);
     await admin.goto(iam.origin+'/users?'+new URLSearchParams({scope:project}));
     const userBefore=await api(admin,'/scoped/user-permissions-page',{scope:project,user:'monitor-reader',collection:'roles'});
     assert.equal(userBefore.status,200);
@@ -137,9 +167,9 @@ const missing='arn:jaco:docs:::bucket/workflow/unregistered';
       change:{kind:'grant',scope:project,subject_kind:'user',subject:'monitor-reader',role:'system/builtin-project-reader'}});
     assert.equal(grantedReader.status,201);
     assert.equal((await api(guest,'/session')).data.scopes.some(s=>s.id===project),true);
-    const guestCatalog=await api(guest,'/scoped/catalog/'+project);
-    assert.equal(guestCatalog.status,200);
-    assert.equal(JSON.stringify(guestCatalog.data).includes('monitor-reader@example.com'),false);
+    const guestMembers=await members(guest);
+    assert.equal(guestMembers.status,200);
+    assert.equal(JSON.stringify(guestMembers.data).includes('monitor-reader@example.com'),false);
     console.log('IAM direct add creates membership only; an explicit reader grant updates the existing session; duplicates and unauthorized adds denied');
 
     await tab(admin,'策略');
@@ -158,8 +188,8 @@ const missing='arn:jaco:docs:::bucket/workflow/unregistered';
     await field(form('role'),'description','仅允许指定文档的读取');
     await admin.screenshot({path:path.join(out,'04-新建角色.png'),animations:'disabled'});
     await saved(form('role'));
-    const empty=(await api(admin,'/scoped/catalog/'+project)).data.roles.find(x=>x.name==='监控文档只读');
-    assert.deepEqual(empty.policies??[],[]);
+    const empty=(await catalog('role',{search:'监控文档只读'})).find(x=>x.name==='监控文档只读');
+    assert.deepEqual(await policyLinks(empty.id),[]);
     await admin.getByRole('button',{name:'管理策略 监控文档只读',exact:true}).click();
     const editingEmpty=admin.getByTestId('manage-relation-role');
     await editingEmpty.getByRole('button',{name:'关联策略',exact:true}).click();
@@ -179,10 +209,9 @@ const missing='arn:jaco:docs:::bucket/workflow/unregistered';
     await field(form('group'),'description','监控项目文档读者');
     await admin.screenshot({path:path.join(out,'05-新建用户组.png'),animations:'disabled'});
     await saved(form('group'));
-    const created=await api(admin,'/scoped/catalog/'+project);
-    const group=created.data.groups.find(x=>x.name==='监控读者组');
-    const role=created.data.roles.find(x=>x.name==='监控文档只读');
-    const policyId=created.data.policies.find(x=>x.name==='监控文档规则').id;
+    const group=await groupItem();
+    const role=await object('role',empty.id);
+    const policyId=(await catalog('policy',{search:'监控文档规则'})).find(x=>x.name==='监控文档规则').id;
     assert.match(policyId,/\/p_[0-9a-f]{32}$/);
     assert.equal(group.id,project+'/monitor-readers');
     assert.match(group.arn,/\/group\/monitor-readers$/);
@@ -200,7 +229,7 @@ const missing='arn:jaco:docs:::bucket/workflow/unregistered';
     const groupEdit=admin.getByTestId('form-group-profile');
     await field(groupEdit,'description','更新后的组说明');
     await saved(groupEdit);
-    assert.equal((await api(admin,'/scoped/catalog/'+project)).data.groups.find(g=>g.id===group.id).description,'更新后的组说明');
+    assert.equal((await groupItem()).description,'更新后的组说明');
     const groupList=admin.getByRole('region',{name:'用户组列表'});
     const groupsUrl=admin.url();
     const groupSearch=groupList.getByRole('textbox',{name:'搜索用户组'});
@@ -275,8 +304,8 @@ const missing='arn:jaco:docs:::bucket/workflow/unregistered';
     assert.equal(admin.url(),groupsUrl);
     await groupList.getByRole('button',{name:'添加权限 监控读者组',exact:true}).click();
     const quickGrant=admin.getByRole('dialog',{name:'授予角色',exact:true});
-    await quickGrant.getByTestId('grant-subject-role').click();
-    await admin.getByRole('option',{name:/监控文档只读/}).click();
+    await quickGrant.getByRole('textbox',{name:'搜索可授予角色'}).fill('监控文档只读');
+    await quickGrant.getByRole('row').filter({hasText:'监控文档只读'}).locator('label').click();
     await admin.screenshot({path:path.join(out,'IAM-添加权限.png'),animations:'disabled'});
     await quickGrant.getByRole('button',{name:'确认授权',exact:true}).click();
     await quickGrant.waitFor({state:'hidden'});
@@ -371,7 +400,7 @@ const missing='arn:jaco:docs:::bucket/workflow/unregistered';
     await detailMembers.getByRole('button',{name:'添加用户',exact:true}).click();
     await addToGroup.getByRole('complementary',{name:'已选用户'}).getByText('已选 0 项 / 200 项',{exact:true}).waitFor();
     const reopened=addToGroup.getByRole('region',{name:'候选用户'});
-    await reopened.getByText('gaoyan',{exact:true}).waitFor();
+    await reopened.getByRole('row').filter({hasText:'gaoyan'}).waitFor();
     assert.equal(await reopened.getByText('monitor-reader',{exact:true}).count(),0);
     await admin.screenshot({path:path.join(out,'IAM-详情添加用户.png'),animations:'disabled'});
     await addToGroup.getByRole('button',{name:'取消',exact:true}).click();
@@ -520,16 +549,16 @@ const missing='arn:jaco:docs:::bucket/workflow/unregistered';
     await guest.getByRole('button',{name:'我的权限',exact:true}).click();
     await guest.getByTestId('permission-summary').getByText('用户组授权',{exact:true}).waitFor();
 
-    const roleBefore=(await api(admin,'/scoped/catalog/'+project)).data;
-    const beforeLinks=roleBefore.grants.map(x=>[x.kind,x.subject,x.role]);
+    const roleRevision=(await api(admin,'/session')).data.revision;
+    const beforeLinks=await grantLinks();
     assert.equal(beforeLinks.filter(x=>x[2]===role.id).length,2);
-    const denyChange=await api(guest,'/scoped/changes',{expected_revision:roleBefore.revision,
+    const denyChange=await api(guest,'/scoped/changes',{expected_revision:roleRevision,
       change:{kind:'role_policies',role:role.id,policies:[]}});
     assert.equal(denyChange.status,403);
-    const invalidChange=await api(admin,'/scoped/changes',{expected_revision:roleBefore.revision,
+    const invalidChange=await api(admin,'/scoped/changes',{expected_revision:roleRevision,
       change:{kind:'role_policies',role:role.id,policies:['a/other/private-policy']}});
     assert.equal(invalidChange.status,403);
-    assert.deepEqual((await api(admin,'/scoped/catalog/'+project)).data.roles.find(r=>r.id===role.id).policies,[policyId]);
+    assert.deepEqual(await policyLinks(role.id),[policyId]);
 
     await tab(admin,'角色');
     const openRole=async()=>{
@@ -544,11 +573,10 @@ const missing='arn:jaco:docs:::bucket/workflow/unregistered';
     await removePolicy.waitFor({state:'hidden'});
     await admin.getByRole('link',{name:'返回角色列表',exact:true}).click();
     await edit.waitFor({state:'hidden'});
-    const roleWithout=(await api(admin,'/scoped/catalog/'+project)).data;
-    assert.deepEqual(roleWithout.roles.find(r=>r.id===role.id).policies??[],[]);
-    assert.deepEqual(roleWithout.grants.map(x=>[x.kind,x.subject,x.role]),beforeLinks);
+    assert.deepEqual(await policyLinks(role.id),[]);
+    assert.deepEqual(await grantLinks(),beforeLinks);
     assert.equal((await api(guest,'/scoped/check',{action:'docs:Get',resources:[allowed]})).data.checks[0].decision,'implicit_deny');
-    const staleEdit=await api(admin,'/scoped/changes',{expected_revision:roleBefore.revision,
+    const staleEdit=await api(admin,'/scoped/changes',{expected_revision:roleRevision,
       change:{kind:'role_policies',role:role.id,policies:[policyId]}});
     assert.equal(staleEdit.status,409);
     edit=await openRole();
@@ -586,7 +614,7 @@ const missing='arn:jaco:docs:::bucket/workflow/unregistered';
       return version;
     };
     await update(admin,{kind:'grant',scope:project,subject_kind:'user',subject:'monitor-reader',role:role.id},201);
-    const policyBefore=(await api(admin,'/scoped/catalog/'+project)).data.policies.find(p=>p.id===policyId);
+    const policyBefore=await object('policy',policyId);
     const document_json=JSON.stringify({Version:'2012-10-17',Statement:[{Effect:'Deny',Action:'docs:Get',Resource:allowed}]});
     const change={kind:'edit_policy',policy:policyId,name:'监控文档限制',description:'拒绝该资源',document_json};
     await update(guest,change,403);
@@ -606,7 +634,7 @@ const missing='arn:jaco:docs:::bucket/workflow/unregistered';
     await saved(policyForm);
     await admin.getByRole('row').filter({hasText:'监控文档限制'}).waitFor();
     assert.equal((await api(guest,'/scoped/check',{action:'docs:Get',resources:[allowed]})).data.checks[0].decision,'explicit_deny');
-    const policyAfter=(await api(admin,'/scoped/catalog/'+project)).data.policies.find(p=>p.id===policyId);
+    const policyAfter=await object('policy',policyId);
     assert.equal(policyAfter.arn,policyBefore.arn);
     assert.equal(policyAfter.description,change.description);
     assert.equal(policyAfter.document,document_json);
@@ -622,10 +650,9 @@ const missing='arn:jaco:docs:::bucket/workflow/unregistered';
     await field(roleForm,'description',roleChange.description);
     await admin.screenshot({path:path.join(out,'10-编辑角色.png'),animations:'disabled'});
     await saved(roleForm);
-    const graph=(await api(admin,'/scoped/catalog/'+project)).data;
-    assert.equal(graph.roles.find(r=>r.id===role.id).description,roleChange.description);
-    assert.deepEqual(graph.roles.find(r=>r.id===role.id).policies,[policyId]);
-    assert.ok(graph.grants.some(g=>g.role===role.id&&g.subject===userBefore.data.user.id));
+    assert.equal((await object('role',role.id)).description,roleChange.description);
+    assert.deepEqual(await policyLinks(role.id),[policyId]);
+    assert.ok((await grantLinks()).some(([,subject,id])=>id===role.id&&subject===userBefore.data.user.id));
     assert.equal((await api(guest,'/scoped/check',{action:'docs:Get',resources:[allowed]})).data.checks[0].decision,'explicit_deny');
     await update(admin,{kind:'grant',scope:project,subject_kind:'user',subject:'monitor-reader',role:'system/builtin-project-admin'},201);
     await update(guest,{...roleChange,description:'项目管理员可编辑本项目角色'},201);

@@ -295,13 +295,21 @@ with tempfile.TemporaryDirectory(prefix="acloud-products-") as d,contextlib.Exit
                 observer=scope+"/observer"
                 prefix="arn:acloud:iam::886100000001:project/8861000000000001/role/"
                 visibility={"Version":"2012-10-17","Statement":[
-                    {"Effect":"Allow","Action":["iam:GetAccount","iam:GetProject","iam:ListWorkspace","iam:ManageWorkspace",
+                    {"Effect":"Allow","Action":["iam:GetAccount","iam:GetProject","iam:ListWorkspace",
                         "iam:ListRoleGrants","iam:ListGrantOptions","iam:GetUser","iam:GetRole"],"Resource":"*"},
                     {"Effect":"Deny","Action":"iam:GetRole","Resource":[prefix+"r-0001",prefix+"r-0998"]}]}
                 cur.execute("INSERT INTO scoped_role VALUES (%s,%s,'受限管理视图',FALSE)",(observer,scope))
                 cur.execute("INSERT INTO scoped_policy VALUES (%s,%s,'受限管理视图',FALSE,%s)",(observer,scope,json.dumps(visibility)))
                 cur.execute("INSERT INTO scoped_role_policy VALUES (%s,%s)",(observer,observer))
                 cur.execute("INSERT INTO scoped_grant VALUES ('user','direct-observer',%s,%s)",(observer,scope))
+                scope_listing=scope+"/observer-scope-list"
+                listing={"Version":"2012-10-17","Statement":[
+                    {"Effect":"Allow","Action":"iam:ListScopeRoleGrants","Resource":"*"}]}
+                cur.execute("INSERT INTO scoped_role VALUES (%s,%s,'查看项目授权列表',FALSE)",(scope_listing,scope))
+                cur.execute("INSERT INTO scoped_policy VALUES (%s,%s,'查看项目授权列表',FALSE,%s)",
+                            (scope_listing,scope,json.dumps(listing)))
+                cur.execute("INSERT INTO scoped_role_policy VALUES (%s,%s)",(scope_listing,scope_listing))
+                cur.execute("INSERT INTO scoped_grant VALUES ('user','direct-observer',%s,%s)",(scope_listing,scope))
         strict_admin=os.environ.get("ACLOUD_TEST_STRICT_ADMIN")=="1"
         if strict_admin:
             assert not seeded

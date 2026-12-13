@@ -34,7 +34,7 @@ const shot=name=>path.join(out,name);
     await login(system,'review-owner',owner);
     await system.getByTestId('home-iam').click();
     await system.getByTestId('person-menu').waitFor();
-    const rev=async()=> (await read(system,'/api/scoped/catalog/system')).revision;
+    const rev=async()=> (await read(system,'/api/session')).revision;
     const write=async change=>read(system,'/api/scoped/changes',201,{expected_revision:await rev(),change});
     for(const [id,name] of [['engineering','研发中心'],['customer','客户交付']])await write({kind:'account',owner_user:'review-owner',id,name});
     for(const [account,id,name] of [[one,'monitoring','监控平台'],[one,'network','网络服务'],[two,'monitoring','客户监控']])

@@ -43,9 +43,19 @@ const scopeLevels=[
       const result=await (change.kind==='user'?accountPerson(p,{expected_revision:session.revision,change}):api(p,'/scoped/changes',{expected_revision:session.revision,change}));
       assert.equal(result.status,status,JSON.stringify(result));
     };
-    const catalog=async(scope,p=page)=>{
-      const r=await api(p,'/scoped/catalog/'+scope);
-      assert.equal(r.status,200,JSON.stringify(r));return r.data;
+    const list=async(scope,kind,p=page,all_projects=false)=>{
+      const request=kind==='group'
+        ?api(p,'/scoped/groups-page',{scope,all_projects,limit:30})
+        :api(p,'/scoped/catalog-page',{workspace:{scope,all_projects},kind,limit:30});
+      const result=await request;
+      assert.equal(result.status,200,JSON.stringify(result));
+      assert.equal(result.data.next_cursor,null);
+      return result.data.items;
+    };
+    const resourceScope=async(id,p=page)=>{
+      const result=await api(p,'/scoped/check',{action:'docs:Get',resources:[id]});
+      assert.equal(result.status,200,JSON.stringify(result));
+      return result.data.checks[0].scope;
     };
     const tab=async(name)=>page.getByRole('navigation',{name:'管理工作区'}).getByRole('link',{name,exact:true}).click();
     await login(page,'gaoyan');
@@ -59,30 +69,29 @@ const scopeLevels=[
       await write({kind:'role',scope,id:'reader',name:'角色'+ownership.level,reusable:true,policies:[scope+'/reader']});
       await write({kind:'group',scope,id:'reader',name:'用户组'+ownership.level});
       await write({kind:'resource',scope,id:arn(ownership.level),name:'资源'+ownership.level,resource_type:'object'});
-      const contents=await catalog(scope);
-      for(const list of ['policies','roles','groups','resources']){
-        const object=contents[list].find(item=>item.owner===scope);
-        assert.ok(object,list+' missing in '+scope);
+      for(const kind of ['policy','role','group']){
+        const object=(await list(scope,kind)).find(item=>item.owner===scope&&item.name.endsWith(ownership.level));
+        assert.ok(object,kind+' missing in '+scope);
         assert.deepEqual(object.ownership,ownership);
       }
+      assert.equal(await resourceScope(arn(ownership.level)),scope);
     }
-    const projected=await catalog(project);
-    for(const inherited of projected.policies.filter(p=>p.owner!==project)){
+    const inheritedPolicies=(await list(project,'policy')).filter(p=>p.owner!==project);
+    assert.ok(inheritedPolicies.some(p=>p.id==='system/reader'));
+    for(const inherited of inheritedPolicies){
       assert.equal(inherited.ownership.scope_id,inherited.owner);
       assert.notEqual(inherited.ownership.level,'project');
     }
     await write({kind:'resource',scope:other,id:arn('other'),name:'外部项目资源',resource_type:'object'});
     await write({kind:'project',account,id:'network',name:'网络项目'});
     await write({kind:'resource',scope:account+'/network',id:arn('net'),name:'网络报表',resource_type:'object'});
-    const aggregated=await api(page,'/scoped/catalog/'+account+'?projects=all');
-    assert.equal(aggregated.status,200);
-    assert.deepEqual(aggregated.data.project_items.resources.map(r=>r.id).sort(),[arn('net'),arn('project')]);
-
+    assert.deepEqual(await Promise.all(['net','project','other'].map(id=>resourceScope(arn(id)))),
+      [account+'/network',project,other]);
     await write({kind:'resource',scope:project,id:arn('manual'),name:'监控报表',resource_type:'object'});
     await page.goto(iam.origin+'/?'+new URLSearchParams({scope:account}));
     await page.getByRole('heading',{name:'用户',exact:true}).waitFor();
     assert.equal(await page.getByRole('navigation',{name:'管理工作区'}).getByRole('link',{name:'资源',exact:true}).count(),0);
-    assert.deepEqual((await catalog(project)).resources.find(e=>e.id===arn('manual')).ownership,scopeLevels[2].ownership);
+    assert.equal(await resourceScope(arn('manual')),project);
     const projectFilter=page.getByTestId('project-switch');
     assert.match(await projectFilter.textContent(),/全部项目/);
     await page.getByTestId('person-menu').click();
@@ -93,30 +102,28 @@ const scopeLevels=[
     await page.getByRole('option',{name:'监控项目',exact:true}).click();
     await page.waitForURL(url=>urlScope(url)===project);
     assert.equal(urlScope(page.url()),project);
-    assert.equal((await catalog(project)).resources.some(e=>e.id===arn('net')),false);
 
-    await tab('角色');
+    // Switch to the owning account; role creation must not offer another account as an owner.
+    await page.goto(iam.origin+'/roles?'+new URLSearchParams({scope:'a/customer'}));
     await page.getByTestId('open-role').click();
-    await page.getByTestId('owner-scope').click();
-    await page.getByRole('option',{name:'账号级 · 交付中心',exact:true}).click();
     const opts=page.getByTestId('field-select-policies');
     await opts.click();
     await page.getByRole('option',{name:/只读system/}).waitFor();
     assert.equal(await page.getByRole('option',{name:/只读project|只读account/}).count(),0);
     await page.keyboard.press('Escape');
     await page.getByTestId('form-role').getByRole('button',{name:'取消',exact:true}).click();
-    await write({kind:'user',id:'reader-user',name:'监控访客',password});
+    await write({kind:'user',username:'reader-user',name:'监控访客',password});
+    await write({kind:'grant',scope:'system',subject_kind:'user',subject:'reader-user',role:'system/personal-self-service'});
     await write({kind:'add_member',username:'reader-user',scope:project});
+    await write({kind:'grant',scope:project,subject_kind:'user',subject:'reader-user',role:'system/builtin-project-reader'});
     await write({kind:'grant',scope:project,subject_kind:'user',subject:'reader-user',role:'system/reader'});
     const guest=await browser.newPage();
     await login(guest,'reader-user');
-    const guestView=await api(guest,'/scoped/catalog/'+account+'?projects=all');
-    assert.equal(guestView.status,200);
-    assert.equal(guestView.data.can_manage,false);
-    assert.equal(guestView.data.resources.length,0);
-    assert.deepEqual(guestView.data.project_items.resources.map(r=>r.owner),[project,project]);
-    assert.equal((await api(guest,'/scoped/catalog/'+account+'/network')).status,403);
-    assert.equal((await api(guest,'/scoped/catalog/'+account)).status,403);
+    const membersIn=scope=>api(guest,'/scoped/workspace-members-page',{scope,limit:15});
+    assert.equal((await membersIn(account+'/network')).status,403);
+    assert.equal((await membersIn(account)).status,403);
+    assert.equal(await resourceScope(arn('manual'),guest),project);
+    assert.equal(await resourceScope(arn('net'),guest),null);
     assert.match(await guest.getByTestId('project-switch').textContent(),/全部项目/);
 
     await write({kind:'resource',scope:other,id:arn('bad'),name:'错误归属',resource_type:'object'},403,guest);
