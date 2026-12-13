@@ -63,6 +63,7 @@ def verify(bin_dir, output):
                 return request(account,"/api/account/system-role-options-page",{"user":subject,"page":p},cookie,expect)
 
             role="system/platform-admin"
+            self_role="system/personal-self-service"
             recipient=add("rbac-recipient")
             account_only=add("rbac-local-admin")
             mutation({"kind":"add_member","scope":"a/default","username":"rbac-local-admin"},port=iam)
@@ -104,10 +105,13 @@ def verify(bin_dir, output):
             mutation(dict(change,role=restricted))
             assert not next(row for row in grants("admin",cookie=peer)["items"] if row["id"]==role)["can_revoke"]
             assert next(row for row in grants("admin")["items"] if row["id"]==role)["can_revoke"]
+            assert not next(row for row in grants("admin",cookie=peer)["items"] if row["id"]==self_role)["can_revoke"]
+            assert next(row for row in grants("admin")["items"] if row["id"]==self_role)["can_revoke"]
+            mutation(dict(change,kind="revoke",role=self_role),cookie=peer,expect=403)
             mutation(dict(change,kind="revoke"),cookie=peer,expect=403)
             mutation(dict(change,kind="revoke",role=restricted))
             mutation(dict(change,kind="revoke"))
-            assert grants(recipient)["items"]==[]
+            assert [row["id"] for row in grants(recipient)["items"]]==[self_role]
             grants("admin",cookie=peer,expect=403)
 
             # The API accepts other system-owned roles with the same checks.
@@ -117,7 +121,7 @@ def verify(bin_dir, output):
             mutation(dict(change,role=arbitrary))
             assert any(row["id"]==arbitrary for row in grants(recipient)["items"])
             mutation(dict(change,role=arbitrary,kind="revoke"))
-            assert not grants(recipient)["items"]
+            assert [row["id"] for row in grants(recipient)["items"]]==[self_role]
             # The role-centric page is generic and lists bindings by exact
             # system role. Ordinary account admins cannot read or replace them.
             def members(*, cookie=admin, expect=200, available=False, query="", cursor=None, selected=role):

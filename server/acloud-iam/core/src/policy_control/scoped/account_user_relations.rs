@@ -109,7 +109,6 @@ impl View<'_>{
                 .filter(|(scope,id)|offset.is_none_or(|k|!k.2||(scope,id)>(&k.4,&k.3)))
                 .map(|(scope,id)|(id,scope,true));
             let candidates=ordinary.chain(all).filter_map(|(id,scope_id,all)| (||->R<_>{
-                if id==default_roles::PERSONAL{return Ok(None);}
                 let (Some(role),Some(scope))=(g.roles.get(id),g.scopes.get(scope_id))else{return Ok(None);};
                 if !g.can_reference(role,scope_id)||!self.matches(&[id,&role.name,&scope.id,&scope.name,
                     group.map_or("",|e|e.name.as_str()),if all{"全部项目 *"}else{""}])||!self.scope_visible(scope_id)?{return Ok(None);}
