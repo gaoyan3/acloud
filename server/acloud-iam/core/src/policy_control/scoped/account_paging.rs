@@ -129,9 +129,9 @@ pub(super) fn accounts(g:&Graph,actor:&str,q:Page)->R<Value>{
 }
 
 pub(super) fn owners(g:&Graph,actor:&str,q:Page)->R<Value>{
-    // Preserve the same gates as the former account profile's owner_candidates.
+    // This picker serves account creation; require the same Policy actions as the write.
     require_console(g,actor)?;
-    default_roles::require(g,actor,"system","iam:ManageWorkspace",None,None)?;
+    default_roles::require(g,actor,"system","iam:CreateAccount",None,None)?;
     let query=q.validate(g,slug)?;
     let mut rows=Vec::with_capacity(q.limit);
     let mut last=None;
@@ -141,7 +141,11 @@ pub(super) fn owners(g:&Graph,actor:&str,q:Page)->R<Value>{
         matches_query(&query,&[login,&u.name]).then(||Ok(((login,id,u),
             read_batch::Check::one("system",IamKind::User,g.user_arn(id)))))
     });
-    for row in read_batch::rows(g,actor,None,q.limit,candidates){
+    let delegatable=read_batch::rows(g,actor,None,q.limit,candidates).map(|row|row.map(|(login,id,u)|{
+        let check=read_batch::Check::target("system","iam:DelegateWorkspaceAdmin",g.user_arn(id));
+        ((login,id,u),check)
+    }));
+    for row in read_batch::rows(g,actor,None,q.limit,delegatable){
         let (login,id,u)=row?;
         if rows.len()==q.limit{next=last;break;}
         rows.push(json!({"id":id,"username":login,"name":u.name}));

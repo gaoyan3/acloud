@@ -232,6 +232,43 @@ const password=process.env.ACLOUD_CONSOLE_BROWSER_PASSWORD;
     await login(newcomerPage,newcomer);
     await change({...binding,kind:'revoke'},'/account/changes');
     assert.equal((await newcomerPage.request.get(origin+'/api/session')).status(),403);
-    console.log('Custom system role lifecycle and explicit-only authority after Account console creation verified.');
+    // The existing directory reader cannot see owner choices without the create action.
+    const ownerOptions=(query,who=reader)=>post('/account/owner-options-page',{query,limit:15},who);
+    assert.equal((await ownerOptions('system-role-fixture-')).status(),403);
+    const creatorName='验收 · 委派创建账号';
+    const creatorPolicy=(await change({kind:'policy',scope:'system',name:creatorName,document_json:document([
+      {Effect:'Allow',Action:'iam:CreateAccount',Resource:'arn:acloud:iam:::workspace/system'},
+      {Effect:'Allow',Action:'iam:DelegateWorkspaceAdmin',Resource:[aliceArn,'arn:acloud:iam:::user/'+bob]},
+      {Effect:'Deny',Action:'iam:DelegateWorkspaceAdmin',Resource:'arn:acloud:iam:::user/'+bob},
+    ])})).id;
+    const creatorRole=(await change({kind:'role',scope:'system',name:creatorName,policies:[creatorPolicy]})).id;
+    const creatorBinding={kind:'grant',scope:'system',subject_kind:'user',subject:bob,role:creatorRole};
+    await change(creatorBinding);
+    const choices=await ownerOptions('system-role-fixture-');
+    assert.equal(choices.status(),200,await choices.text());
+    assert.deepEqual((await choices.json()).users.map(user=>user.id),[alice]);
+    let rev=(await (await page.request.get(origin+'/api/session')).json()).revision;
+    const invalid=(await post('/account/changes',{expected_revision:rev,
+      change:{kind:'account',code:'denied-delegation-test',name:'Denied owner fixture',owner_user:bob}},reader));
+    assert.equal(invalid.status(),403);
+    assert.equal((await (await page.request.get(origin+'/api/session')).json()).revision,rev);
+
+    await reader.goto(origin+'/account/');
+    await reader.getByRole('button',{name:'新建账号',exact:true}).click();
+    const delegatedForm=reader.locator('form').filter({has:reader.locator('[name=id]')});
+    await delegatedForm.locator('[name=id]').fill('delegated-owner-fixture');
+    const delegatedPicker=reader.getByRole('combobox',{name:'账号负责人'});
+    await delegatedPicker.click();
+    await delegatedPicker.locator('input').fill('system-role-fixture-');
+    await reader.getByRole('option',{name:/system-role-fixture-alice/}).click();
+    const createdByReader=reader.waitForResponse(r=>new URL(r.url()).pathname==='/api/account/changes'
+      &&r.request().method()==='POST');
+    await delegatedForm.getByRole('button',{name:'保存',exact:true}).click();
+    const accepted=await createdByReader;
+    assert.equal(accepted.status(),201,await accepted.text());
+    assert.equal(accepted.request().postDataJSON().change.owner_user,alice);
+    await change({...creatorBinding,kind:'revoke'});
+    assert.equal((await ownerOptions('system-role-fixture-')).status(),403);
+    console.log('Custom system role lifecycle, exact owner picker and explicit-only authority after Account console creation verified.');
   }finally{await browser.close();}
 })().catch(error=>{console.error(error);process.exitCode=1;});
