@@ -100,13 +100,15 @@ def seed(cur):
         rule(["iam:GetProject","iam:ListUsers","iam:GetUser"],projects=(0,)),
         rule(["iam:GetAccount","iam:ListWorkspace"],"Deny",resource=acct_arn)]),scopes[:1],account_member=True)
 
-    user("account-meta",role("account-meta",[
+    metadata_reader=user("account-meta",role("account-meta",[
         rule("iam:GetAccount"),rule("iam:GetProject",projects=(0,)),
     ]),scopes[:1],account_member=True)
 
     user("inherited-project",role("inherited-project",[
         rule("iam:GetProject",projects=(0,)),
     ]),[],account_member=True)
+
+    grant(metadata_reader,ACCOUNT+"/inherited-project",ACCOUNT)
 
     role_arn=lambda id: f"arn:acloud:iam::{NUMBER}:role/{id}"
     shared=role("shared-proof")
@@ -144,6 +146,7 @@ def verify(backend,password,log,*,navigation=False):
         accounts="/api/scoped/workspace-accounts-page"
         context="/api/scoped/workspace-context"
         choices="/api/scoped/workspace-choices-page"
+        projects="/api/scoped/projects-page"
         project=PROJECTS[0][0]
         display_name="Project view account"
         for code,expected in [("get-only",False),("direct",False),("inherited-project",False),("account-meta",True)]:
@@ -178,6 +181,17 @@ def verify(backend,password,log,*,navigation=False):
                 page=call(choices,{"query":"project-view","within":project,"include_ancestors":True,"limit":4},
                           cookie=cookie)[0]
                 assert [row["id"] for row in page["items"]]==[ACCOUNT,project]
+            for query,match in [("Proof project 00",True),("project-view",True),(display_name,expected)]:
+                results=call(projects,{"account":ACCOUNT,"query":query,"limit":4},cookie=cookie)[0]["items"]
+                assert [row["id"] for row in results]==([project] if match else [])
+                assert all(r["account_name"]==(display_name if expected else None) for r in results)
+        cookie=login("account-meta")
+        active={"account":ACCOUNT,"role":ACCOUNT+"/inherited-project"}
+        args={"account":ACCOUNT,"query":"Proof project 00","active_role":active,"limit":4}
+        selected=call(projects,args,cookie=cookie)[0]["items"]
+        assert [(r["id"],r["account_name"]) for r in selected]==[(project,None)]
+        assert call(projects,{**args,"query":display_name},cookie=cookie)[0]["items"]==[]
+        print("Project picker: exact project reads preserved; account labels/search follow GetAccount, including with a selected role.",flush=True)
         print("Parent navigation: full session, IAM/Kubernetes entry, and both workspace pickers agree; "
               "project-only and explicit account Deny get slug only, exact GetAccount restores fields and search.",flush=True)
 
@@ -218,6 +232,8 @@ def verify(backend,password,log,*,navigation=False):
             call(accounts,{"query":"project-view","limit":1},expected,cookie)
             call(context,{"product":"iam","scope":project},expected,cookie)
             call(choices,{"within":project,"include_ancestors":True,"limit":4},expected,cookie)
+            result,_=call(projects,{"account":ACCOUNT,"query":"Proof project 00","limit":4},expected,cookie)
+            if expected!=200: assert "items" not in result
         return navigation_outage
 
     def check(code,role_status,member_status):

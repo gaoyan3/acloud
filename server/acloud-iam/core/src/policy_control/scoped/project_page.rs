@@ -52,6 +52,14 @@ fn page_with_parent(g:&Graph,actor:&str,q:Query,readable_parent:Option<&Scope>)-
     // labels and project checks still use the caller's own view.
     let parent_read=std::cell::RefCell::new(BTreeMap::<&str,bool>::from_iter(
         readable_parent.filter(|p|active.is_none()&&account==Some(p.id.as_str())).map(|p|(p.id.as_str(),true))));
+    let read_parent=|parent_id:&str|->R<bool>{
+        let parent=&g.scopes[parent_id];
+        match parent_read.borrow_mut().entry(&parent.id){
+            std::collections::btree_map::Entry::Occupied(e)=>Ok(*e.get()),
+            std::collections::btree_map::Entry::Vacant(e)=>Ok(*e.insert(
+                g.iam_read_checked(actor,&parent.id,active,IamKind::Account,g.scope_arn(parent).as_deref())?)),
+        }
+    };
     'pages:for ordinary in [false,true]{
         if after.as_ref().is_some_and(|k|ordinary<k.0){continue;}
         let start=after.as_ref().filter(|k|ordinary==k.0).map(|k|k.1.as_str()).unwrap_or(&prefix);
@@ -81,13 +89,10 @@ fn page_with_parent(g:&Graph,actor:&str,q:Query,readable_parent:Option<&Scope>)-
                 .into_iter().flatten().any(|v|v.to_lowercase().contains(&query));
             if !own_match{
                 let p=&g.scopes[&s.parent];
-                if !p.name.to_lowercase().contains(&query){return Ok(None);}
-                let can_read=match parent_read.borrow_mut().entry(&p.id){
-                    std::collections::btree_map::Entry::Occupied(e)=>*e.get(),
-                    std::collections::btree_map::Entry::Vacant(e)=>*e.insert(!g.access(actor,&p.id)
-                        ||g.iam_read_checked(actor,&p.id,active,IamKind::Account,g.scope_arn(p).as_deref())?),
-                };
-                if !can_read{return Ok(None);}
+                // The slug is safe navigation. Search by the full display
+                // name only after the same GetAccount proof used to render it.
+                if !p.slug.to_lowercase().contains(&query)
+                    &&(!p.name.to_lowercase().contains(&query)||!read_parent(&p.id)?){return Ok(None);}
             }
             let arn=g.scope_arn(s);
             Ok(Some(((id,s,arn.clone()),read_batch::Check::one(id,IamKind::Project,arn))))
@@ -102,11 +107,7 @@ fn page_with_parent(g:&Graph,actor:&str,q:Query,readable_parent:Option<&Scope>)-
                 break 'pages;
             }
             let parent=&g.scopes[&s.parent];
-            let label=match parent_read.borrow_mut().entry(&parent.id){
-                std::collections::btree_map::Entry::Occupied(e)=>*e.get(),
-                std::collections::btree_map::Entry::Vacant(e)=>*e.insert(!g.access(actor,&parent.id)
-                    ||g.iam_read_checked(actor,&parent.id,active,IamKind::Account,g.scope_arn(parent).as_deref())?),
-            }.then_some(&parent.name);
+            let label=read_parent(&parent.id)?.then_some(&parent.name);
             items.push(json!({"id":s.id,"parent":s.parent,"account_name":label,"kind":s.kind,"slug":s.slug,"name":s.name,
                 "description":s.description,"public_id":s.public_id,"arn":arn,"is_default":s.is_default_project()}));
             last=Some((ordinary,id.clone()));
