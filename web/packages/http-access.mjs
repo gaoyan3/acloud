@@ -2,7 +2,7 @@ const methods=new Set(['GET','HEAD','POST','PUT','PATCH','DELETE','OPTIONS','CON
 const fixedRoutes=new Set([
   '/', '/iam/', '/account/', '/kubernetes/', '/dns/',
   '/iam/projects','/iam/users','/iam/groups','/iam/policies','/iam/roles','/iam/grants','/iam/entitlements','/iam/checks',
-  '/api/login','/api/logout','/api/session','/api/scoped/scopes','/api/scoped/changes','/api/scoped/console/authorize',
+  '/api/login','/api/logout','/api/session','/api/scoped/changes','/api/scoped/console/authorize',
   '/api/account/profile','/api/account/changes','/api/dns/zones','/api/kubernetes/clusters',
   '/api/scoped/role-policy-preview','/api/scoped/entitlements-page',
 ]);

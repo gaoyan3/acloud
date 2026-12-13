@@ -138,7 +138,7 @@ const deny='{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Action":"docs
     const rev=(await get()).revision;
     await req(page,'scoped/changes',409,{expected_revision:rev-1,change:{kind:'account',owner_user:'review-admin',id:'stale',name:'不应提交'}});
     assert.equal((await get()).revision,rev);
-    assert(!(await req(page,'scoped/scopes')).scopes.some(s=>s.id==='a/stale'));
+    assert(!(await req(page,'session')).scopes.some(s=>s.id==='a/stale'));
     const check=async(resources,extra={})=>await req(page,'scoped/check',200,{user:'review-reader',action:'docs:Get',resources,...extra});
     const edge=process.env.ACLOUD_SCOPE_EDGE;
     const edgeHeaders={Authorization:'Bearer '+process.env.ACLOUD_SCOPE_EDGE_TOKEN};
@@ -216,9 +216,9 @@ const deny='{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Action":"docs
     const rp=await roleContext.newPage();
     await login(rp,'role-reviewer',rolePassword,go(scopes.one,'members'));
     await rp.getByTestId('active-role').getByText('全部角色',{exact:true}).waitFor();
-    const options=(await req(rp,'scoped/scopes')).roles_by_account[scopes.one].map(r=>r.id);
+    const options=(await req(rp,'session')).roles_by_account[scopes.one].map(r=>r.id);
     assert.deepEqual(options,[devRole,opsRole]);
-    assert(!(await req(gp,'scoped/scopes')).roles_by_account[scopes.one].some(r=>r.id===devRole));
+    assert(!(await req(gp,'session')).roles_by_account[scopes.one].some(r=>r.id===devRole));
     const roleCheck=(active,resources=[dev,ops])=>req(rp,'scoped/check',200,{action:'docs:Get',resources,...(active?{active_role:active}:{})});
     const roleDecisions=async(active,resources)=> (await roleCheck(active,resources)).checks.map(x=>x.decision);
     assert.deepEqual(await roleDecisions(null),['allow','allow']);

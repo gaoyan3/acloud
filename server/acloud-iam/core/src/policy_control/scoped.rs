@@ -2333,10 +2333,6 @@ async fn core(s:&Arc<App>,req:Request)->R<Response>{
     if s.dev_console&&method==Method::GET&&path=="/api/scoped/account-admin/profile"{
         return account_paging::read(s.live.load_full(),actor,account_admin_profile).await;
     }
-    if method==Method::GET&&path=="/api/scoped/scopes"{
-        default_roles::require_self(&s.live.load(),&actor,"iam:ListOwnWorkspaces")?;
-        return Ok(Json(bridge_catalog(s,actor)?).into_response());
-    }
     if method==Method::POST&&path=="/api/scoped/group-members-page"{
         let q=body(req).await?;
         let g=s.live.load_full();
@@ -2598,7 +2594,6 @@ fn scoped_log_route(path: &str) -> Route {
         "/api/scoped/account-admin/system-role-members-page",
         "/api/scoped/account-admin/system-role-directory-page",
         "/api/scoped/account-admin/profile",
-        "/api/scoped/scopes",
         "/api/scoped/catalog-page",
         "/api/scoped/catalog-item",
         "/api/scoped/catalog-relations-page",

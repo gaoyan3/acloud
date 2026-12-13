@@ -26,7 +26,7 @@
 | GET | `/api/session` | 当前会话、身份和可见作用域 |
 | POST | `/api/login` | JSON `{username,password}` |
 | POST | `/api/logout` | 清除当前会话 |
-| GET | `/api/scoped/scopes` | 可切换的账号/项目及进入权限 |
+| POST | `/api/scoped/workspace-accounts-page`、`/api/scoped/workspace-choices-page` | 分页读取可切换的账号和项目 |
 | POST | `/api/scoped/workspace-context` | 当前产品的账号、项目与所选角色 |
 | POST | `/api/scoped/catalog-page`、`/api/scoped/catalog-item` | 分页读取角色或策略，以及按 ID 读取详情 |
 | POST | `/api/scoped/workspace-members-page`、`/api/scoped/groups-page`、`/api/scoped/grants-page` | 分页读取成员、用户组和授权绑定，各自执行相应的策略检查 |

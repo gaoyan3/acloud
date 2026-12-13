@@ -79,16 +79,25 @@ try{
   assert.equal(privateChoices.status,200);assert.deepEqual(privateChoices.body.items,[]);
   const guestChoices=await api(guest,choiceApi,{limit:15,within:account,include_ancestors:false});
   assert.deepEqual(guestChoices.body.items.map(v=>v.id),[account,project]);
-  // Create-role's owner choice is also filled by a server search; its target
-  // is far outside the first page. Leave the fixture unchanged.
-  await admin.goto(site('iam')+'/roles');
-  await admin.getByTestId('open-role').click();
-  const owner=admin.getByTestId('owner-scope');
-  await owner.click();
+  // Create-role searches only within the current account, even for staff
+  // who could switch to the other account themselves.
+  const initialAccount='a/compact-00000';
   const target=account.split('/').at(-1);
-  const search=admin.waitForResponse(r=>r.url().endsWith(choiceApi)&&r.request().postDataJSON()?.query===target);
-  await owner.locator('input').fill(target);
-  await search;
+  const owners=async(scope,within)=>{
+    await admin.goto(site('iam')+'/roles?'+new URLSearchParams({scope}));
+    await admin.getByTestId('open-role').click();
+    const owner=admin.getByTestId('owner-scope');
+    await owner.click();
+    const search=admin.waitForResponse(r=>{
+      if(!r.url().endsWith(choiceApi))return false;
+      const q=r.request().postDataJSON();
+      return q?.query===target&&q.within===within;
+    });
+    await owner.locator('input').fill(target);
+    return (await search).json();
+  };
+  assert.deepEqual((await owners(initialAccount,initialAccount)).items,[]);
+  assert.ok((await owners(project,account)).items.some(item=>item.id===account));
   await admin.getByRole('option',{name:'账号级 · 范围 '+target,exact:true}).click();
   await admin.getByRole('button',{name:'取消',exact:true}).click();
   assert.equal(routes.filter(p=>legacy.has(p)).length,0,JSON.stringify(routes));
