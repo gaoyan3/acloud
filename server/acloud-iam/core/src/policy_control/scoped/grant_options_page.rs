@@ -177,8 +177,8 @@ pub(super) fn page(g:&Graph,actor:&str,q:Query)->R<Value>{
             if !query.is_empty()&&![item.id.as_str(),item.name.as_str()].into_iter().any(|v|v.to_lowercase().contains(&query)){
                 return None;
             }
-            if kind==IamKind::Role&&(all&&!project_wildcard::eligible_role(item,&q.account)||q.for_group&&default_roles::is_workspace_admin(id)
-                ||scopes.iter().any(|s|default_roles::check_role_scope(g,id,s).is_err()||!g.can_reference(item,s))){
+            if kind==IamKind::Role&&(all&&!project_wildcard::eligible_role(item,&q.account)
+                ||scopes.iter().any(|s|!g.can_reference(item,s))){
                 return None;
             }
             Some((item,kind))

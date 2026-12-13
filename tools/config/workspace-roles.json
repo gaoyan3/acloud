@@ -8,7 +8,12 @@
         {
           "Effect": "Allow",
           "Action": "*",
-          "Resource": "*"
+          "Resource": "*",
+          "Condition": {
+            "Null": {
+              "acloud:workspaceaccount": "false"
+            }
+          }
         }
       ]
     }
@@ -33,7 +38,12 @@
             "iam:ListRoleGrants",
             "iam:ListUsers"
           ],
-          "Resource": "*"
+          "Resource": "*",
+          "Condition": {
+            "Null": {
+              "acloud:workspaceaccount": "false"
+            }
+          }
         }
       ]
     }
@@ -47,7 +57,12 @@
         {
           "Effect": "Allow",
           "Action": "*",
-          "Resource": "*"
+          "Resource": "*",
+          "Condition": {
+            "Null": {
+              "acloud:workspaceproject": "false"
+            }
+          }
         }
       ]
     }
@@ -72,7 +87,12 @@
             "iam:ListRoleGrants",
             "iam:ListUsers"
           ],
-          "Resource": "*"
+          "Resource": "*",
+          "Condition": {
+            "Null": {
+              "acloud:workspaceproject": "false"
+            }
+          }
         }
       ]
     }
@@ -94,6 +114,7 @@
           "Resource": "arn:acloud:iam:::user/*"
         }
       ]
-    }
+    },
+    "reusable": false
   }
 ]

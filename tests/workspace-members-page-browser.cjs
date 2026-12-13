@@ -94,7 +94,8 @@ const route='/api/scoped/workspace-members-page';
     }else{
       assert.deepEqual(filtered,baseline,'GetUser is not an ordinary list permission');
       assert.deepEqual((await request(reader,route,{scope:account,limit:15,query:denyAccountUser.username})).items.map(u=>u.id),[denyAccountUser.id]);
-      assert.deepEqual(Object.keys(filtered[0]).sort(),['admin','arn','can_manage_account_access',
+      assert.deepEqual(Object.keys(filtered[0]).sort(),['arn','can_manage_account_access',
+        'can_set_account_access','can_remove_account_member',
         'can_remove_project_member','direct_membership','disabled','id','inherited_from_account',
         'is_account_owner','name','project_only','username'].sort());
       const detailBase={scope:account,collection:'roles',limit:15};

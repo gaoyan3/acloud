@@ -52,8 +52,8 @@ fn authorize(g:&Graph,actor:&str,scope:&Scope,active:Option<&ActiveRole>)->R<()>
     default_roles::require(g,actor,&scope.id,"iam:ListUsers",Some(workspace_target(g,scope).ok_or_else(forbidden)?.id),active)
 }
 
-fn append_capabilities(g:&Graph,actor:&str,scope:&Scope,active:Option<&ActiveRole>,
-    ids:&[&String],items:&mut [Value])->R<()>{
+pub(super) fn append_capabilities(g:&Graph,actor:&str,scope:&Scope,active:Option<&ActiveRole>,
+    ids:&[&str],items:&mut [Value])->R<()>{
     let is_account=scope.kind=="account";
     let mut plans=Vec::new();
     let mut checks=Vec::new();
@@ -71,16 +71,17 @@ fn append_capabilities(g:&Graph,actor:&str,scope:&Scope,active:Option<&ActiveRol
         };
         if is_account {
             add(&scope.id,"iam:SetAccountMemberAccess","can_set_account_access");
-            if !g.account_owners.get(&scope.id).is_some_and(|owner|owner==*id){
+            if !g.account_owners.get(&scope.id).is_some_and(|owner|owner.as_str()==*id){
                 add(&scope.id,"iam:RemoveAccountMember","can_remove_account_member");
             }
         }else if row["direct_membership"]==true {
-            let delegates=g.direct_admin_binding(id,&scope.id);
-            if !delegates||eligible(&scope.parent).is_some(){
-                add(&scope.id,"iam:RemoveMember","can_remove_project_member");
-                if delegates{
-                    add(&scope.parent,"iam:DelegateWorkspaceAdmin","can_remove_project_member");
+            match default_roles::member_removal_checks(g,actor,id,&scope.id,active){
+                Ok(removals)=>{
+                    plan.extend(removals.iter().map(|_|"can_remove_project_member".to_owned()));
+                    checks.extend(removals);
                 }
+                Err(Fault(StatusCode::FORBIDDEN|StatusCode::NOT_FOUND,_))=>{},
+                Err(error)=>return Err(error),
             }
         }
         plans.push(plan);
@@ -159,12 +160,12 @@ pub(super) fn page(g:&Graph,actor:&str,q:Query)->R<Value>{
         if !query.is_empty()&&!u.username.to_lowercase().contains(&query)&&!u.name.to_lowercase().contains(&query)
             &&!details.is_some_and(|d|d.description.to_lowercase().contains(&query)){return None;}
         if let Some(group)=q.for_group.as_ref(){
-            if !g.access(id,scope)||g.members_by_group.get(group).is_some_and(|ids|ids.contains(id)){return None;}
+            if !g.tenant_binding_recipient(id,scope)||g.members_by_group.get(group).is_some_and(|ids|ids.contains(id)){return None;}
         }
         let (direct,inherited)=g.scoped_membership(id,scope);
-        let project_only=is_account&&direct.is_none()&&g.has_account_membership(id,scope);
+        let project_only=is_account&&!direct&&g.has_account_membership(id,scope);
         let disabled=g.account_disabled(id,scope);
-        if direct.is_none()&&inherited.is_none()&&!project_only&&!(is_account&&disabled){return None;}
+        if !direct&&!inherited&&!project_only&&!(is_account&&disabled){return None;}
         Some((id,u,direct,inherited,project_only,disabled,details))
     });
     for (id,u,direct,inherited,project_only,disabled,details) in candidates{
@@ -180,11 +181,11 @@ pub(super) fn page(g:&Graph,actor:&str,q:Query)->R<Value>{
         ids.push(id);
         let owner_scope=if is_account{scope}else{&obj.parent};
         items.push(json!({"id":id,"arn":g.user_arn(id),"username":u.username,"name":u.name,
-            "admin":direct.unwrap_or(false)||inherited.unwrap_or(false),"project_only":project_only,"disabled":disabled,
-            "inherited_from_account":inherited.is_some(),"direct_membership":direct.is_some(),
+            "project_only":project_only,"disabled":disabled,
+            "inherited_from_account":inherited,"direct_membership":direct,
             "is_account_owner":g.account_owners.get(owner_scope)==Some(id)}));
         last=Some(id);
     }
-    if q.for_group.is_none(){append_capabilities(g,actor,obj,active,&ids,&mut items)?;}
+    if q.for_group.is_none(){append_capabilities(g,actor,obj,active,&ids.iter().map(|id|id.as_str()).collect::<Vec<_>>(),&mut items)?;}
     Ok(json!({"revision":g.revision,"items":items,"next_cursor":next_cursor}))
 }

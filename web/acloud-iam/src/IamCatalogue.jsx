@@ -142,20 +142,10 @@ function CatalogueDetailTabs({workspace,kind,item,showOwner,refresh,policyHref,o
   </Tabs>;
 }
 
-const grantLevelLabels={
-  system:['系统级','该模板用于系统级授权。'],
-  account:['账号级','每条授权覆盖绑定的账号及其下项目。'],
-  project:['项目级','每条授权只覆盖绑定的项目，不覆盖其所属账号或其他项目。'],
-};
-
 function DetailScope({item,kind,showOwner}){
-  const level=Object.hasOwn(grantLevelLabels,item.required_grant_level)?grantLevelLabels[item.required_grant_level]:null;
   return <dl className="iam-detail-scope" aria-label="归属与授权范围">
     <div><dt>{kind==='policy'?'策略归属':'角色归属'}</dt><dd>{showOwner(item)}</dd></div>
-    <div><dt>{level?'适用授权级别':'授权范围'}</dt><dd>
-      {level?<><Tag color="arcoblue">{level[0]}</Tag> <span>{level[1]}</span></>:
-        <span>由角色的实际授权绑定决定，与当前浏览范围无关。</span>}
-    </dd></div>
+    <div><dt>授权范围</dt><dd>由实际授权绑定和策略条件决定，与当前浏览范围无关。</dd></div>
     {item.arn&&<div><dt>资源名</dt><dd><code className="iam-detail-arn">{item.arn}</code></dd></div>}
     {item.description&&<div><dt>说明</dt><dd>{item.description}</dd></div>}
   </dl>;

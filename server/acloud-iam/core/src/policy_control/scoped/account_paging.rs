@@ -201,7 +201,7 @@ pub(super) fn user_access(g:&Graph,viewer:&str,request:UserAccessPage)->R<Value>
         let direct=visible.iter().filter(|(id,_)|!g.account_disabled(subject,id)).map(|&(id,scope)|
             Ok((id,read_batch::Check::one(id,IamKind::Account,g.scope_arn(scope)).for_subject(subject))));
         let direct=read_batch::rows(g,viewer,None,63,direct).collect::<R<BTreeSet<_>>>()?;
-        let projects=visible.iter().filter(|(id,_)|!g.account_disabled(subject,id)&&!direct.contains(id)&&!g.access(subject,id))
+        let projects=visible.iter().filter(|(id,_)|!g.account_disabled(subject,id)&&!direct.contains(id))
             .flat_map(|&(id,_)|member_scopes.get(id).into_iter().flatten().filter_map(move |p|{
                 let p=&g.scopes[*p];
                 (p.kind=="project").then(||Ok((id,read_batch::Check::one(&p.id,IamKind::Project,g.scope_arn(p)).for_subject(subject))))

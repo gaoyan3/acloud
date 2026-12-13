@@ -350,7 +350,7 @@ def workflows(ports, unavailable, nodes, password, *, role_policy_details=True):
                          {200}, f"read account-owned {kind}")
         fixture.need(not item["item"]["metadata_protected"], f"protected default {kind}")
         fixture.need(item["item"]["ownership"]["level"] == "account"
-                     and item["item"]["required_grant_level"] is None,
+                     and "required_grant_level" not in item["item"],
                      f"default {kind} must not be mislabeled as a template")
         body = {"kind": edit, kind: owned, "name": "Fixture account admin " + kind,
                 "description": "Edited using the ordinary IAM endpoint"}
@@ -359,14 +359,13 @@ def workflows(ports, unavailable, nodes, password, *, role_policy_details=True):
                 {"Effect": "Allow", "Action": "*", "Resource": "*"}]})
         change(body, active_role=selected)
     for kind in ("role", "policy"):
-        for template, level in (("system/builtin-project-admin", "project"),
-                                ("system/builtin-account-admin", "account")):
+        for template in ("system/builtin-project-admin", "system/builtin-account-admin"):
             doc, _ = expect(request(iam, "/api/scoped/catalog-item", method="POST", cookie=admin,
                                     payload={"workspace": {"scope": default}, "kind": kind, "id": template}),
                             {200}, f"read template {kind}")
             item = doc["item"]
-            fixture.need(item["ownership"]["level"] == "system" and item["required_grant_level"] == level,
-                         f"template ownership vs grant level: {item}")
+            fixture.need(item["ownership"]["level"] == "system" and "required_grant_level" not in item,
+                         f"stored template misclassified by role ID: {item}")
     identities = []
     for suffix in ("user", "group"):
         username = f"fixture-owned-admin-{suffix}"
@@ -452,6 +451,17 @@ def workflows(ports, unavailable, nodes, password, *, role_policy_details=True):
     fixture.need(own_session["user"]["id"]==member_id and not own_session["scopes"] and not own_session["roles_by_account"],
                  "own session permission alone exposed workspace selection")
     member_page(member,scope,{403})
+    change({"kind":"grant","scope":scope,"role":"system/personal-self-service",
+            "subject_kind":"user","subject":member_id},{403})
+    # System-defined project reader is ordinary authorization data. At a
+    # wider binding scope its own Policy cannot read the account's resources.
+    scope_role={"kind":"grant","scope":scope,"role":"system/builtin-project-reader",
+                "subject_kind":"user","subject":member_id}
+    change(scope_role)
+    member_page(member,scope,{403})
+    member_page(member,project,{200})
+    change(dict(scope_role,kind="revoke"))
+    member_page(member,project,{403})
 
     # A custom system role allows login but is not membership in another tenant.
     binding_role, _ = change({"kind":"role","scope":default,"name":"Membership boundary fixture","reusable":True})
@@ -469,6 +479,9 @@ def workflows(ports, unavailable, nodes, password, *, role_policy_details=True):
         }),{403},"binding picker requires actual tenant membership")
     for operation in (account_binding,project_binding,group_join,group_batch):
         change(operation,{403})
+    expect(request(iam,"/api/scoped/user-permissions-page",method="POST",cookie=admin,payload={
+        "scope":default,"user":member_id,"collection":"roles","limit":30,
+    }),{403},"membership inspection must not treat login as tenant membership")
     change({"kind":"add_member","scope":default,"username":member_name})
     change(account_binding)
     change(project_binding)
@@ -948,6 +961,45 @@ def workflows(ports, unavailable, nodes, password, *, role_policy_details=True):
     grant_projects = [change({"kind":"project","account":capability_scope,
         "code":f"delegation-{index}","name":f"Delegation target {index}"})[0]["id"] for index in range(2)]
     allowed_project, denied_project = grant_projects
+
+    # Membership removal must not silently revoke a custom role that this
+    # operator cannot revoke explicitly. Verify both user-directory surfaces.
+    removable_role = change({"kind":"role","scope":allowed_project,
+        "name":"Membership lifecycle test role"})[0]["id"]
+    membership = {"kind":"member","scope":allowed_project,"user":"capability-subject"}
+    change(membership)
+    attached = {"kind":"grant","scope":allowed_project,"role":removable_role,
+        "subject_kind":"user","subject":"capability-subject"}
+    change(attached)
+    removal = dict(membership,kind="remove_member")
+    removal_allow = {"Effect":"Allow",
+        "Action":read_actions+["iam:GetProject","iam:RemoveMember","iam:RevokeRole"],"Resource":"*"}
+    removal_deny = {"Effect":"Deny","Action":"iam:RevokeRole","Resource":"*"}
+    removal_role = capability_role("Membership lifecycle operator",[removal_allow,removal_deny])
+    removal_binding = dict(action_grant,role=removal_role)
+    change(removal_binding)
+    removal_selection = {"account":capability_scope,"role":removal_role}
+    def removal_hints():
+        page,_=expect(request(iam,"/api/scoped/workspace-members-page",method="POST",cookie=operator,
+            payload={"scope":allowed_project,"limit":30,"active_role":removal_selection}),{200},"member removal hint")
+        legacy,_=expect(request(iam,"/api/scoped/catalog/"+allowed_project,cookie=operator),
+                       {200},"catalog member removal hint")
+        return [next(row["can_remove_project_member"] for row in rows
+            if row["username"]=="capability-subject") for rows in (page["items"],legacy["members"])]
+    fixture.need(removal_hints()==[False,False],"member removal action ignored the revoke denial")
+    before_remove=nodes["iam"].root("SELECT revision FROM `acloud-iam`.scoped_revision;")
+    change(removal,{403},actor=operator,active_role=removal_selection)
+    fixture.need(nodes["iam"].root("SELECT revision FROM `acloud-iam`.scoped_revision;")==before_remove,
+                 "denied member removal changed the revision")
+    removal_policy = nodes["iam"].root("SELECT policy_id FROM `acloud-iam`.scoped_role_policy "
+                                       f"WHERE role_id='{removal_role}';")[0][0]
+    change({"kind":"edit_policy","policy":removal_policy,"name":"Membership lifecycle operator",
+            "description":"fixture","document_json":json.dumps(
+                {"Version":"2012-10-17","Statement":[removal_allow]})})
+    fixture.need(removal_hints()==[True,True],"same session did not receive the revised revoke permission")
+    change(removal,actor=operator,active_role=removal_selection)
+    change(dict(attached,kind="revoke"),{404})
+    change(dict(removal_binding,kind="revoke"))
     delegation_role = capability_role("Delegation fixture writer", [
         {"Effect":"Allow","Action":read_actions+["iam:GetGroup","iam:GetProject","iam:GrantRole","iam:RevokeRole"],
          "Resource":"*"}

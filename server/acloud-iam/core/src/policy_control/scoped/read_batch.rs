@@ -86,7 +86,7 @@ impl std::io::Write for JsonSize {
     fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
 }
 
-fn run(g: &Graph, actor: &str, active: Option<&ActiveRole>, basis: char, inputs: Vec<Value>) -> R<Vec<Decision>> {
+pub(super) fn run(g: &Graph, actor: &str, active: Option<&ActiveRole>, basis: char, inputs: Vec<Value>) -> R<Vec<Decision>> {
     let mut decisions = Vec::with_capacity(inputs.len());
     let mut batch = Vec::new();
     let mut bytes = 0;

@@ -130,7 +130,7 @@ fn summary(g:&Graph,kind:Kind,e:&Entry,view:&str)->Value{
     let ty=match kind{Kind::Role=>"role",Kind::Policy=>"policy"};
     let description=g.descriptions.get(&(ty.to_owned(),e.id.clone())).map_or("",String::as_str);
     json!({"id":e.id,"arn":g.entry_arn(kind.iam(),e),"owner":e.owner,"view":view,"ownership":g.ownership(&e.owner),
-        "name":e.name,"managed":default_roles::managed(&e.id),"metadata_protected":false,"description":description,"reusable":e.reusable})
+        "name":e.name,"metadata_protected":false,"description":description,"reusable":e.reusable})
 }
 fn matches(search:&str,e:&Entry)->bool{
     search.is_empty()||e.name.to_lowercase().contains(search)||e.id.to_ascii_lowercase().contains(search)
@@ -158,14 +158,14 @@ fn encode(context:&str,key:&Key)->R<String>{
 
 #[derive(Clone,Copy)]
 struct Scan<'a>{
-    g:&'a Graph, kind:Kind, term:&'a str, assignable:bool, attaching_to:Option<&'a str>, excluded:Option<&'a BTreeSet<String>>,
+    g:&'a Graph, kind:Kind, term:&'a str, assignable:bool, excluded:Option<&'a BTreeSet<String>>,
 }
 type Candidate<'a>=((&'a str,&'a str,&'a String,&'a Entry),read_batch::Check<'a>);
 impl<'a> Scan<'a>{
     fn candidates(self,view:&'a str,owner:&'a str,ids:&'a BTreeSet<String>,after:&str)->impl Iterator<Item=R<Candidate<'a>>>+'a + use<'a>{
         ids.range::<str,_>((Excluded(after),Unbounded)).filter_map(move|id|{
             let e=self.kind.find(self.g,id)?;
-            if self.assignable&&((default_roles::managed(&e.id)&&self.attaching_to!=Some(e.id.as_str()))||self.excluded.is_some_and(|links|links.contains(id))){return None;}
+            if self.assignable&&(self.excluded.is_some_and(|links|links.contains(id))){return None;}
             if !matches(self.term,e)||!self.g.can_reference(e,view){return None;}
             Some(Ok(((view,owner,id,e),read_batch::Check::entry(self.g,view,self.kind.iam(),e))))
         })
@@ -198,7 +198,7 @@ pub(super) fn page(g:&Graph,actor:&str,q:Query)->R<Value>{
     let bounds=key.as_ref();
     let kind=q.kind;
     let active=q.workspace.active_role.as_ref();
-    let scan=Scan{g,kind,term:&search,assignable:q.assignable,attaching_to:q.exclude_linked_role.as_deref(),excluded};
+    let scan=Scan{g,kind,term:&search,assignable:q.assignable,excluded};
     let project_only=q.project_only;
     let list:Box<dyn Iterator<Item=R<_>>+'_>=if let Some(role_id)=q.linked_role.as_deref(){
         let role=g.roles.get(role_id).ok_or_else(forbidden)?;
@@ -258,7 +258,6 @@ pub(super) fn item(g:&Graph,actor:&str,q:ItemQuery)->R<Value>{
     let mut result=summary(g,q.kind,entry,view);
     // Managed policy and role templates share their id; the grant-level
     // constraint is distinct from template ownership or the requested view.
-    result["required_grant_level"]=json!(default_roles::required_grant_level(&entry.id));
     if matches!(q.kind,Kind::Policy){result["document"]=json!(g.policies[&q.id].1);}
     Ok(json!({"revision":g.revision,"item":result}))
 }

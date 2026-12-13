@@ -511,9 +511,9 @@ EXECUTE acloud_seed_stmt;
 DEALLOCATE PREPARE acloud_seed_stmt;
 
 SET @acloud_stmt = IF(@acloud_seed_iam, 'INSERT INTO scoped_policy (id,owner,name,reusable,doc) VALUES
-  (''system/builtin-project-admin'',''system'',''项目管理员'',1,''{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"*","Resource":"*"}]}''),
-  (''system/builtin-project-reader'',''system'',''项目只读'',1,''{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["iam:GetAccount","iam:GetProject","iam:GetUser","iam:GetGroup","iam:GetRole","iam:GetPolicy","iam:GetResource","iam:ListWorkspace","iam:ListRoleGrants","iam:ListUsers"],"Resource":"*"}]}''),
-  (''system/personal-self-service'',''system'',''个人自助'',1,''{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["iam:GetOwnSession","iam:ListOwnWorkspaces","iam:SimulateOwnAccess","iam:ViewOwnPermissions"],"Resource":"arn:acloud:iam:::user/*"}]}''),
+  (''system/builtin-project-admin'',''system'',''项目管理员'',1,''{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"*","Resource":"*","Condition":{"Null":{"acloud:workspaceproject":"false"}}}]}''),
+  (''system/builtin-project-reader'',''system'',''项目只读'',1,''{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["iam:GetAccount","iam:GetProject","iam:GetUser","iam:GetGroup","iam:GetRole","iam:GetPolicy","iam:GetResource","iam:ListWorkspace","iam:ListRoleGrants","iam:ListUsers"],"Resource":"*","Condition":{"Null":{"acloud:workspaceproject":"false"}}}]}''),
+  (''system/personal-self-service'',''system'',''个人自助'',0,''{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["iam:GetOwnSession","iam:ListOwnWorkspaces","iam:SimulateOwnAccess","iam:ViewOwnPermissions"],"Resource":"arn:acloud:iam:::user/*"}]}''),
   (''system/iam-reader'',''system'',''IAM 只读'',1,''{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["iam:GetAccount","iam:GetProject","iam:GetUser","iam:GetGroup","iam:GetRole","iam:GetPolicy","iam:ListUsers"],"Resource":"*"}]}'')', 'DO 0');
 
 PREPARE acloud_seed_stmt FROM @acloud_stmt;
@@ -525,7 +525,7 @@ DEALLOCATE PREPARE acloud_seed_stmt;
 SET @acloud_stmt = IF(@acloud_seed_iam, 'INSERT INTO scoped_role (id,owner,name,reusable) VALUES
   (''system/builtin-project-admin'',''system'',''项目管理员'',1),
   (''system/builtin-project-reader'',''system'',''项目只读'',1),
-  (''system/personal-self-service'',''system'',''个人自助'',1),
+  (''system/personal-self-service'',''system'',''个人自助'',0),
   (''system/iam-reader'',''system'',''IAM 只读'',1)', 'DO 0');
 
 PREPARE acloud_seed_stmt FROM @acloud_stmt;
@@ -585,8 +585,8 @@ EXECUTE acloud_seed_stmt;
 DEALLOCATE PREPARE acloud_seed_stmt;
 
 SET @acloud_stmt = IF(@acloud_seed_account, 'INSERT INTO scoped_policy (id,owner,name,reusable,doc) VALUES
-  (''system/builtin-account-admin'',''system'',''账号管理员'',1,''{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"*","Resource":"*"}]}''),
-  (''system/builtin-account-reader'',''system'',''账号只读'',1,''{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["iam:GetAccount","iam:GetProject","iam:GetUser","iam:GetGroup","iam:GetRole","iam:GetPolicy","iam:GetResource","iam:ListWorkspace","iam:ListRoleGrants","iam:ListUsers"],"Resource":"*"}]}'')', 'DO 0');
+  (''system/builtin-account-admin'',''system'',''账号管理员'',1,''{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"*","Resource":"*","Condition":{"Null":{"acloud:workspaceaccount":"false"}}}]}''),
+  (''system/builtin-account-reader'',''system'',''账号只读'',1,''{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["iam:GetAccount","iam:GetProject","iam:GetUser","iam:GetGroup","iam:GetRole","iam:GetPolicy","iam:GetResource","iam:ListWorkspace","iam:ListRoleGrants","iam:ListUsers"],"Resource":"*","Condition":{"Null":{"acloud:workspaceaccount":"false"}}}]}'')', 'DO 0');
 
 PREPARE acloud_seed_stmt FROM @acloud_stmt;
 

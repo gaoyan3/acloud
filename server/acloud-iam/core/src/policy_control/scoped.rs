@@ -206,11 +206,10 @@ impl Graph {
         self.members.get(user).is_some_and(|m|m.keys().any(|id|
             id==account||self.scopes.get(id).is_some_and(|p|p.kind=="project"&&p.parent==account)))
     }
-    fn scoped_membership(&self,user:&str,scope:&str)->(Option<bool>,Option<bool>){
-        let Some(membership)=self.members.get(user) else{return (None,None);};
-        let direct=membership.contains_key(scope).then(||self.direct_admin_binding(user,scope));
-        let inherited=self.scopes.get(scope).filter(|s|s.kind=="project"&&membership.contains_key(&s.parent))
-            .map(|s|self.direct_admin_binding(user,&s.parent));
+    fn scoped_membership(&self,user:&str,scope:&str)->(bool,bool){
+        let Some(membership)=self.members.get(user) else{return (false,false);};
+        let direct=membership.contains_key(scope);
+        let inherited=self.scopes.get(scope).is_some_and(|s|s.kind=="project"&&membership.contains_key(&s.parent));
         (direct,inherited)
     }
     fn has_direct_role(&self,user:&str,role:&str,scope:&str)->bool{
@@ -218,12 +217,8 @@ impl Graph {
     }
     fn system_principal(&self,user:&str)->bool{
         self.grants.get(&("user".into(),user.into())).into_iter().flatten().any(|(role,scope)|
-            scope=="system"&&role!=default_roles::PERSONAL&&!default_roles::is_workspace_admin(role)
+            scope=="system"&&self.roles.get(role).is_some_and(|entry|self.can_reference(entry,scope))
             &&self.role_policies.get(role).is_some_and(|policies|!policies.is_empty()))
-    }
-    fn direct_admin_binding(&self,user:&str,scope:&str)->bool{
-        self.scopes.get(scope).and_then(|s|default_roles::member_admin_role(&s.kind).ok())
-            .is_some_and(|role|self.has_direct_role(user,role,scope))
     }
     fn manages(&self, user:&str, scope:&str)->bool {
         // UI capability and delegation guards use the same PDP as mutations.
@@ -246,9 +241,8 @@ impl Graph {
     // an account revokes its use, but does not delete the subject's membership
     // or the role and group bindings a permitted operator needs to inspect.
     fn member_scope_for_inspection(&self,viewer:&str,subject:&str,scope:&str)->bool{
-        self.access(subject,scope)||(viewer!=subject&&self.account_disabled(subject,scope)
-            &&self.members.get(subject).is_some_and(|members|
-                self.ancestry(scope).iter().any(|id|members.contains_key(*id))))
+        if scope=="system"{return self.access(subject,scope);}
+        self.workspace_member(subject,scope)&&(viewer!=subject||!self.account_disabled(subject,scope))
     }
     fn account_visible(&self, user:&str, account:&str)->bool {
         self.scopes.get(account).is_some_and(|s|s.kind=="account")
@@ -368,15 +362,18 @@ impl Graph {
         self.can_reference(e,view)&&self.iam_entry_refs_read(actor,view,active,kind,e)
     }
     fn bindings(&self,user:&str)->impl Iterator<Item=(&str,&str)>+'_ {
-        let user=user.to_owned();
+        let recipient=user.to_owned();
+        let user=recipient.clone();
         std::iter::once(("user",user.clone())).chain(self.user_groups.get(&user).into_iter()
-            .flatten().filter(move|g|self.groups.get(*g).is_some_and(|g|self.access(&user,&g.owner)))
+            .flatten().filter(move|g|self.groups.get(*g).is_some_and(|g|self.tenant_binding_recipient(&user,&g.owner)))
             .map(|g|("group",g.clone())))
             .flat_map(move|(kind,id)|self.grants.get(&(kind.into(),id)).into_iter().flatten())
+            .filter(move|(role,scope)|self.roles.get(role).is_some_and(|entry|self.can_reference(entry,scope))
+                &&(scope=="system"||self.tenant_binding_recipient(&recipient,scope)))
             .map(|(role,scope)|(role.as_str(),scope.as_str()))
     }
     fn role_bindings(&self,user:&str,account:&Scope,id:&str)->BTreeSet<&str>{
-        if id==default_roles::PERSONAL||!self.account_visible(user,&account.id){return BTreeSet::new();}
+        if !self.account_visible(user,&account.id){return BTreeSet::new();}
         self.bindings(user).filter_map(|(role,scope)|
             (role==id&&(scope=="system"||self.account_of(scope)==Some(account.id.as_str()))&&self.access(user,scope))
                 .then_some(scope)).collect()
@@ -385,7 +382,7 @@ impl Graph {
         let mut result=BTreeMap::<&str,BTreeSet<&str>>::new();
         if !self.account_visible(user,account){return result;}
         for (role,scope) in self.bindings(user){
-            if role!=default_roles::PERSONAL&&(scope=="system"||self.account_of(scope)==Some(account))&&self.access(user,scope)&&self.roles.contains_key(role){
+            if (scope=="system"||self.account_of(scope)==Some(account))&&self.access(user,scope)&&self.roles.contains_key(role){
                 result.entry(role).or_default().insert(scope);
             }
         }
@@ -415,8 +412,8 @@ impl Graph {
         let visible:Vec<_>=self.scopes.values().filter(|s|match s.kind.as_str(){
             "project"=>readable_projects.contains(s.id.as_str()),
             "account"=>self.iam_read(user,&s.id,None,IamKind::Account,self.scope_arn(s).as_deref())
-                ||(!self.access(user,&s.id)&&readable_projects.iter().any(|p|self.scopes[*p].parent==s.id)),
-            "system"=>self.access(user,&s.id)||self.members.get(user).is_some_and(|m|m.keys().any(|id|self.access(user,id))),
+                ||readable_projects.iter().any(|p|self.scopes[*p].parent==s.id),
+            "system"=>default_roles::require(self,user,&s.id,"iam:ListWorkspace",None,None).is_ok(),
             _=>false,
         })
             .map(|s|{
@@ -426,7 +423,7 @@ impl Graph {
                 json!({"id":s.id,"name":s.name,"parent":s.parent,"kind":s.kind,"slug":s.slug,
                     "description":if read{s.description.as_str()}else{""},"public_id":s.public_id,"arn":arn,
                     "is_default":s.is_default_project(),
-                    "access":self.access(user,&s.id),"can_manage":self.manages(user,&s.id)})
+                    "access":read,"can_manage":self.manages(user,&s.id)})
             }).collect();
         let default_scope=visible.iter().find(|s|s["id"]=="system"&&s["access"]==true)
             .or_else(||visible.iter().find(|s|s["kind"]=="account"))
@@ -448,20 +445,18 @@ impl Graph {
             "revision":self.revision,"scopes":visible,"default_scope":default_scope,"roles_by_account":roles})
     }
     fn can_reference(&self, e:&Entry, scope:&str)->bool {
-        if e.id==default_roles::PERSONAL{return scope=="system";}
         e.owner==scope || (e.reusable && self.contains(&e.owner,scope))
+    }
+    fn linked_policy_ids<'a>(&'a self,role:&'a Entry)->impl Iterator<Item=&'a str>+'a{
+        self.role_policies.get(&role.id).into_iter().flatten().filter(|id|
+            self.policies.get(*id).is_some_and(|(policy,_)|self.can_reference(policy,&role.owner)))
+            .map(String::as_str)
     }
     fn own_session_policies(&self,user:&str,resource:&Resource)->Vec<&str>{
         // The caller constructs the resource from the authenticated user.
         // A direct role bound at system scope can describe self-service without
         // making the user a workspace member or changing normal role selection.
-        let mut policies:BTreeSet<_>=self.resolve(user,resource,None).into_iter().collect();
-        for (role,scope) in self.grants.get(&("user".into(),user.into())).into_iter().flatten(){
-            if scope!="system"||default_roles::check_role_scope(self,role,scope).is_err(){continue;}
-            policies.extend(self.role_policies.get(role).into_iter().flatten().map(String::as_str)
-                .filter(|id|!default_roles::is_workspace_admin(id)));
-        }
-        policies.into_iter().collect()
+        self.resolve(user,resource,None)
     }
     fn resolve(&self,user:&str,resource:&Resource, selection:Option<&ActiveRole>)->Vec<&str> {
         if !self.access(user,&resource.owner) {return vec![];}
@@ -469,15 +464,10 @@ impl Graph {
         let ancestors=self.ancestry(&resource.owner);
         let mut scopes=BTreeSet::new();
         for (role,scope) in self.bindings(user) {
-            if role==default_roles::PERSONAL||selection.is_some_and(|s|s.role!=role){continue;}
+            if selection.is_some_and(|s|s.role!=role){continue;}
             if ancestors.contains(&scope) && self.access(user,scope) {
-                if let Some(ids)=self.role_policies.get(role) {
-                    // The wildcard template is not portable to other roles or
-                    // scope kinds, including when old rows bypassed the API.
-                    scopes.extend(ids.iter().map(String::as_str).filter(|id|
-                        !default_roles::is_workspace_admin(id) ||
-                        (*id==role && default_roles::check_role_scope(self,role,scope).is_ok() &&
-                            self.has_direct_role(user,role,scope))));
+                if let Some(entry)=self.roles.get(role){
+                    scopes.extend(self.linked_policy_ids(entry));
                 }
             }
         }
@@ -486,8 +476,9 @@ impl Graph {
         if let Some(project)=self.scopes.get(&resource.owner).filter(|s|s.kind=="project"){
             for role in project_wildcard::roles(self,user,project){
                 if selection.is_some_and(|s|s.role!=role){continue;}
-                scopes.extend(self.role_policies.get(role).into_iter().flatten().map(String::as_str)
-                    .filter(|id|!default_roles::managed(id)));
+                if let Some(entry)=self.roles.get(role){
+                    scopes.extend(self.linked_policy_ids(entry));
+                }
             }
         }
         scopes.into_iter().collect()
@@ -712,9 +703,8 @@ fn grant_scopes<'a>(g:&Graph,actor:&str,account:&'a str,target:&'a GrantTarget)-
 
 fn checked_grant<'a>(g:&'a Graph,actor:&str,subject_kind:&str,subject:&str,role:&str,scope:&str)->R<&'a str>{
     allowed(g,actor,scope)?;
-    default_roles::check_role_scope(g,role,scope)?;
-    if subject_kind=="group"&&(scope=="system"||default_roles::is_workspace_admin(role)){
-        return Err(bad("系统和内置管理员角色必须直接绑定给个人"));
+    if subject_kind=="group"&&scope=="system"{
+        return Err(bad("系统授权需要个人身份"));
     }
     let e=g.roles.get(role).ok_or_else(not_found)?;
     if !g.can_reference(e,scope){return Err(forbidden());}
@@ -987,7 +977,7 @@ fn account_user_access(g:&Graph,viewer:&str,q:AccountUserAccess)->R<Value>{
         let status=if g.account_disabled(subject,id){"suspended"}
         else if g.iam_read(subject,id,None,IamKind::Account,auth_arn.as_deref()){"account"}
         // Same project-only fallback as the user's session account switcher.
-        else if !g.access(subject,id)&&member_scopes.get(id).is_some_and(|scopes|scopes.iter().any(|p|
+        else if member_scopes.get(id).is_some_and(|scopes|scopes.iter().any(|p|
             p.kind=="project"&&g.iam_read(subject,&p.id,None,IamKind::Project,g.scope_arn(p).as_deref()))){"projects"}
         // A stored relationship does not prove that Policy currently allows access.
         else if member_scopes.contains_key(id){"restricted"}else{continue;};
@@ -1142,8 +1132,8 @@ fn occupied_workspace(g:&Graph,id:&str,except_child:Option<&str>,except_member:O
         ||g.roles.values().any(|r|r.owner==id)
         ||g.groups.values().any(|r|r.owner==id)
         ||g.resources.values().any(|r|r.owner==id)
-        ||g.grants.iter().any(|((kind,subject),rows)|rows.iter().any(|(role,scope)|
-            scope==id&&!(kind=="user"&&Some(subject.as_str())==except_member&&default_roles::managed(role))))
+        ||g.grants.values().any(|rows|rows.iter().any(|(_,scope)|scope==id))
+        ||g.project_wildcards.values().any(|rows|rows.iter().any(|(account,_)|account==id))
 }
 fn write(
     app:&App, db:&Db, g:&Graph, actor:&str, change:Change, active:Option<&ActiveRole>
@@ -1376,7 +1366,6 @@ fn write(
                 let id=id_in(&scope,&id);absent(g.roles.contains_key(&id))?;id
             }else{allocate_identity_id(|token|id_in(&scope,&format!("r_{token}")),|id|g.roles.contains_key(id))?};
             let links=role_policy_links(g,&scope,policies)?;
-            if links.iter().any(|id|default_roles::managed(id)){return Err(forbidden());}
             db.exec(&format!("INSERT INTO scoped_role VALUES ({},{},{},{})",bin(&id),bin(scope),bin(name),u8::from(reusable)))?;
             if !description.is_empty(){db.exec(&format!("INSERT INTO scoped_role_description VALUES ({},{})",bin(&id),bin(description)))?;}
             for p in links {db.exec(&format!("INSERT INTO scoped_role_policy VALUES ({},{})",bin(&id),bin(p)))?;}
@@ -1402,7 +1391,6 @@ fn write(
             let links=role_policy_links(g,&entry.owner,policies)?;
             let empty=BTreeSet::new();
             let previous=g.role_policies.get(&role).unwrap_or(&empty);
-            if links.difference(previous).any(|id|id!=&role&&default_roles::managed(id)){return Err(forbidden());}
             for id in previous.difference(&links){
                 db.exec(&format!("DELETE FROM scoped_role_policy WHERE role_id={} AND policy_id={}",bin(&role),bin(id)))?;
             }
@@ -1798,7 +1786,7 @@ fn identity_read(g:&Graph,actor:&str,q:IdentityRead)->R<Value>{
         let user=g.users.get(parsed.id).filter(|_|view=="system"&&g.manages(actor,view)
             ||{
                 let (direct,inherited)=g.scoped_membership(parsed.id,view);
-                direct.is_some()||inherited.is_some()
+                direct||inherited
             }).ok_or_else(denied)?;
         if !g.iam_read(actor,view,active,action,Some(&q.arn)){return Err(denied());}
         return Ok(json!({"arn":q.arn,"id":parsed.id,"name":user.name,"username":user.username}));
@@ -2404,30 +2392,31 @@ async fn core(s:&Arc<App>,req:Request)->R<Response>{
             let user_visible=|id:&str|list_users&&g.iam_read(&actor,scope,viewerscope,IamKind::User,g.user_arn(id).as_deref());
             let users:Vec<_>=g.users.iter().filter(|(id,_)|{
                 let (direct,inherited)=g.scoped_membership(id,scope);
-                ((scope=="system"&&platform)||direct.is_some()||(inherited.is_some()&&g.access(id,scope)))&&user_visible(id)
+                ((scope=="system"&&platform)||direct||(inherited&&g.access(id,scope)))&&user_visible(id)
             }).map(|(id,u)|json!({"id":id,"arn":g.user_arn(id),"username":u.username,"name":u.name})).collect();
             let candidates:BTreeSet<_>=g.members.keys().chain(g.disabled_accounts.keys()).collect();
-            let members:Vec<_>=candidates.into_iter().filter_map(|id|{
+            let (member_ids,mut members):(Vec<_>,Vec<_>)=candidates.into_iter().filter_map(|id|{
                 let (direct,inherited)=g.scoped_membership(id,scope);
                 let account_manager=scope_obj.kind=="account"&&manager;
-                let project_only=direct.is_none()&&account_manager&&g.has_account_membership(id,scope);
+                let project_only=!direct&&account_manager&&g.has_account_membership(id,scope);
                 let disabled=g.account_disabled(id,scope);
-                if (direct.is_none()&&inherited.is_none()&&!project_only&&!(account_manager&&disabled))||!user_visible(id){return None;}
+                if (!direct&&!inherited&&!project_only&&!(account_manager&&disabled))||!user_visible(id){return None;}
                 let owner_scope=if scope_obj.kind=="project"{&scope_obj.parent}else{&scope_obj.id};
-                let can_remove_project_member=scope_obj.kind=="project"&&manager
-                    &&direct.is_some_and(|admin|!admin||g.manages(&actor,&scope_obj.parent));
-                Some(json!({"id":id,"arn":g.user_arn(id),"username":g.users[id].username,"name":g.users[id].name,
-                    "admin":direct.unwrap_or(false)||inherited.unwrap_or(false),"project_only":project_only,"disabled":disabled,
-                    "inherited_from_account":inherited.is_some(),"direct_membership":direct.is_some(),
+                Some((id.as_str(),json!({"id":id,"arn":g.user_arn(id),"username":g.users[id].username,"name":g.users[id].name,
+                    "project_only":project_only,"disabled":disabled,
+                    "inherited_from_account":inherited,"direct_membership":direct,
                     "is_account_owner":g.account_owners.get(owner_scope)==Some(id),
-                    "can_remove_project_member":can_remove_project_member,
-                    "can_manage_account_access":manager&&scope_obj.kind=="account"}))
-            }).collect();
+                    "can_remove_project_member":false,
+                    "can_manage_account_access":manager&&scope_obj.kind=="account"})))
+            }).unzip();
+            if scope_obj.kind=="project"{
+                workspace_members::append_capabilities(g,&actor,scope_obj,viewerscope,&member_ids,&mut members)?;
+            }
             let description=|kind:&str,id:&str|g.descriptions.get(&(kind.to_owned(),id.to_owned())).map_or("",String::as_str);
             let policy_json=|(p,d):&(Entry,String)|json!({"id":p.id,"arn":g.entry_arn(IamKind::Policy,p),"owner":p.owner,
-                "ownership":g.ownership(&p.owner),"name":p.name,"managed":default_roles::managed(&p.id),"description":description("policy",&p.id),"reusable":p.reusable,"document":d});
+                "ownership":g.ownership(&p.owner),"name":p.name,"description":description("policy",&p.id),"reusable":p.reusable,"document":d});
             let role_json=|r:&Entry, view:&str|json!({"id":r.id,"arn":g.entry_arn(IamKind::Role,r),"owner":r.owner,
-                "ownership":g.ownership(&r.owner),"name":r.name,"managed":default_roles::managed(&r.id),"description":description("role",&r.id),"reusable":r.reusable,"policies":g.role_policies.get(&r.id).map(|ids|ids.iter().filter(|id|g.policies.get(*id)
+                "ownership":g.ownership(&r.owner),"name":r.name,"description":description("role",&r.id),"reusable":r.reusable,"policies":g.role_policies.get(&r.id).map(|ids|ids.iter().filter(|id|g.policies.get(*id)
                     .is_some_and(|(p,_)|g.iam_entry_read(&actor,view,viewerscope,IamKind::Policy,p))).collect::<Vec<_>>())});
             let group_json=|p:&Entry|json!({"id":p.id,"arn":g.entry_arn(IamKind::Group,p),"owner":p.owner,
                 "ownership":g.ownership(&p.owner),"name":p.name,"code":g.group_codes.get(&p.id),

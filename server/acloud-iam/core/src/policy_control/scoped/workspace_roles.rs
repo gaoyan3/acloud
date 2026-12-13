@@ -42,7 +42,7 @@ fn workspace<'a>(g:&'a Graph,actor:&str,q:&Query)->R<&'a Scope>{
     if read_scope(g,actor,scope)?{return Ok(scope);}
     // A project-only member can open the parent picker, but rows still
     // need their own project and GetRole proof in one binding scope.
-    if scope.id==account.id&&!g.access(actor,&account.id)
+    if scope.id==account.id&&g.has_account_membership(actor,&account.id)
         &&read_batch::any_readable_project(g,actor,&account.id)?{return Ok(scope);}
     Err(forbidden())
 }
@@ -116,31 +116,55 @@ pub(super) fn page(g:&Graph,actor:&str,q:&Query)->R<Value>{
         }
     }
     if q.product.is_some(){
-        // Product-only self view: no role ARN, policy document, or metadata
-        // from another workspace. An option is not an authorization result:
-        // each DNS request still evaluates the selected role and all denies.
+        // The all-roles workspace proof above has already enforced carried
+        // Deny. Now prove each option can list this scope on its own. This
+        // keeps session-only roles out without recognizing their names.
+        let resource=dns_resource(g,actor,at,None).ok_or_else(forbidden)?;
         let applies=|role:&Entry,bindings:&BTreeSet<&str>|bindings.iter().any(|binding|
             g.contains(binding,&at.id)&&g.can_reference(role,binding));
         let row=|id:&str,role:&Entry|json!({"id":id,"name":role.name});
-        let selected=q.selected_role.as_deref().and_then(|id|candidates.get(id).map(|scopes|(id,scopes)))
-            .and_then(|(id,scopes)|g.roles.get(id).filter(|role|applies(role,scopes)).map(|role|row(id,role)));
+        let verdicts=|roles:&[&Entry]|->R<Vec<Decision>>{
+            let batch=roles.iter().map(|role|{
+                let policies:Vec<_>=g.linked_policy_ids(role).collect();
+                attachment_input(g,actor,"dns:ListZones",&resource,&policies)
+            }).collect();
+            let decisions=read_batch::run(g,actor,None,'s',batch)?;
+            if decisions.len()!=roles.len()
+                ||decisions.iter().any(|d|matches!(d,Decision::Indeterminate|Decision::Stale|Decision::Cancelled)){
+                return Err(Fault(StatusCode::SERVICE_UNAVAILABLE,"Policy 未能完成 DNS 角色鉴权"));
+            }
+            Ok(decisions)
+        };
+        let mut selected=None;
+        if let Some((id,role))=q.selected_role.as_deref().and_then(|id|
+            candidates.get(id).zip(g.roles.get(id)).filter(|(bindings,role)|applies(role,bindings))
+                .map(|(_,role)|(id,role))){
+            if verdicts(&[role])?[0]==Decision::Allow{selected=Some(row(id,role));}
+        }
         let mut items=Vec::with_capacity(q.limit);
         let mut last=None;
         let mut next=None;
-        for (&id,bindings) in candidates.range::<&str,_>((Excluded(after.as_str()),Unbounded)){
+        let mut roles=candidates.range::<&str,_>((Excluded(after.as_str()),Unbounded)).filter_map(|(&id,bindings)|{
             let role=&g.roles[id];
-            if !applies(role,bindings)||!query.is_empty()&&![id,role.name.as_str()].iter().any(|v|v.to_lowercase().contains(&query)){
-                continue;
+            (applies(role,bindings)&&(query.is_empty()||
+                [id,role.name.as_str()].iter().any(|v|v.to_lowercase().contains(&query)))).then_some(role)
+        });
+        'pages:loop{
+            let batch:Vec<_>=roles.by_ref().take((q.limit-items.len()+1).clamp(16,64)).collect();
+            if batch.is_empty(){break;}
+            for (role,decision) in batch.iter().zip(verdicts(&batch)?){
+                if decision!=Decision::Allow{continue;}
+                if items.len()==q.limit{
+                    let token=serde_json::to_vec(&(&context,last)).map_err(|_|bad("分页位置无效"))?;
+                    next=Some(URL_SAFE_NO_PAD.encode(token));break 'pages;
+                }
+                items.push(row(&role.id,role));
+                last=Some(role.id.as_str());
             }
-            if items.len()==q.limit{
-                let token=serde_json::to_vec(&(&context,last)).map_err(|_|bad("分页位置无效"))?;
-                next=Some(URL_SAFE_NO_PAD.encode(token));break;
-            }
-            items.push(row(id,role));
-            last=Some(id);
         }
         return Ok(json!({"revision":g.revision,"items":items,"next_cursor":next,"selected_role":selected}));
     }
+
     let row=|id:&str,role:&Entry|json!({"id":id,"name":role.name,"arn":g.entry_arn(IamKind::Role,role)});
     let mut scope_cache=BTreeMap::new();
     let mut selected=None;

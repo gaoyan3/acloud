@@ -130,9 +130,21 @@ with database as nodes:
         private=change('role',scope='system',name='Shared project role',reusable=False,policies=[sys_policy])['id']
         choices=api('grant-options-page',dict(account=home,target={'kind':'all_projects'},limit=100,kind='role',user=sam))['items']
         assert any(r['id']==shared and r['owner_kind']=='system' for r in choices),choices
-        assert not {r['id'] for r in choices}.intersection({private,'system/platform-admin','system/builtin-project-admin','system/builtin-account-admin'})
-        for excluded in (private,'system/platform-admin','system/builtin-project-admin'):
+        visible={r['id'] for r in choices}
+        assert not visible.intersection({private,'system/platform-admin','system/personal-self-service'})
+        assert {'system/builtin-project-admin','system/builtin-account-admin'} <= visible
+        for excluded in (private,'system/platform-admin','system/personal-self-service'):
             change('grant_targets',status=403,**dict(spec,role=excluded))
+        seed='system/builtin-project-admin'
+        change('grant_targets',**dict(spec,role=seed))
+        def seeded_list(at,status=200):
+            return request(dns,'/api/dns/zones?'+urlencode({'scope':at}),
+                           who=sam_cookie,status=status)
+        assert [row['id'] for row in seeded_list(project)['items']]==[first]
+        seeded_list(home,status=403)
+        seeded_list(other,status=403)
+        change('revoke_all_projects',**dict(rev,role=seed))
+        seeded_list(project,status=403)
         def shared_list(at,status=200,choose=False):
             return request(dns,'/api/dns/zones?'+urlencode({'scope':at,**({'role':shared} if choose else {})}),who=sam_cookie,status=status)
         change('grant_targets',**dict(spec,role=shared))

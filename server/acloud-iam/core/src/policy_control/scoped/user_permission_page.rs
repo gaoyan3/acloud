@@ -196,7 +196,7 @@ impl<'a> View<'a> {
 
     fn grant_json(&self,key:&GrantKey,role:&Entry,group:Option<&Entry>)->Value{
         json!({"grant":key,"source":key.source,"source_name":group.map_or(self.user.name.as_str(),|e|e.name.as_str()),
-            "role":role.id,"role_name":role.name,"managed":default_roles::managed(&role.id),
+            "role":role.id,"role_name":role.name,
             "scope":key.scope,"scope_name":self.graph.scopes[&key.scope].name,"scope_kind":self.graph.scopes[&key.scope].kind,
             "all_projects":key.all_projects})
     }

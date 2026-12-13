@@ -27,7 +27,7 @@ pub(super) fn page(g:&Graph,actor:&str,q:Query)->R<Value>{
     // never just because the account exists.
     let mut via_projects=BTreeMap::<&str,Vec<&Scope>>::new();
     for p in g.members.get(actor).into_iter().flat_map(|m|m.keys()).filter_map(|id|g.scopes.get(id)){
-        if p.kind=="project"&&!g.access(actor,&p.parent){via_projects.entry(&p.parent).or_default().push(p);}
+        if p.kind=="project"&&!g.account_disabled(actor,&p.parent){via_projects.entry(&p.parent).or_default().push(p);}
     }
     let mut items=Vec::with_capacity(q.limit);
     let mut next=None;

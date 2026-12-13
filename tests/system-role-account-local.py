@@ -73,7 +73,7 @@ def verify(bin_dir, output):
             peer=login("rbac-recipient")
             assert any(row["id"]==role and row["scope"]=="system" and row["can_revoke"] for row in grants("admin")["items"])
             assert [r["id"] for r in options(recipient,query="全局管理员")["items"]]==[role]
-            assert all(row["id"]!="system/builtin-account-admin" for row in options(recipient)["items"])
+            assert any(row["id"]=="system/builtin-account-admin" for row in options(recipient)["items"])
             first=options(recipient,query="RBAC option")
             assert len(first["items"])==15 and first["next_cursor"]
             second=options(recipient,query="RBAC option",cursor=first["next_cursor"])
@@ -151,7 +151,7 @@ def verify(bin_dir, output):
                                {"query":query,"limit":15,**({"cursor":cursor} if cursor else {})},
                                cookie,expect)
             assert [r["id"] for r in directory("Test system role")["items"]]==[arbitrary]
-            assert directory("账号管理员")["items"]==[]
+            assert [r["id"] for r in directory("账号管理员")["items"]]==["system/builtin-account-admin"]
             directory(cookie=local,expect=403)
             directory(cookie=None,expect=401)
             directory_first=directory("RBAC option")
@@ -163,7 +163,7 @@ def verify(bin_dir, output):
             assert members(selected=arbitrary)["can_grant"] and members(selected=arbitrary)["can_revoke"]
             members(cookie=local,expect=403)
             members(cookie=local,expect=403,available=True)
-            members(selected="system/builtin-account-admin",expect=400)
+            assert members(selected="system/builtin-account-admin")["items"]==[]
             members(cursor="not a cursor",expect=400)
             assert members(selected=arbitrary)["items"]==[]
             mutation(change)

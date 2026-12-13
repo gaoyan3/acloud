@@ -1,62 +1,29 @@
 //! Workspace and personal roles are stored in MySQL. No user flag grants permissions.
 use super::*;
 
-pub(super) const ACCOUNT_ADMIN: &str = "system/builtin-account-admin";
-pub(super) const ACCOUNT_READER: &str = "system/builtin-account-reader";
-pub(super) const PROJECT_ADMIN: &str = "system/builtin-project-admin";
-pub(super) const PROJECT_READER: &str = "system/builtin-project-reader";
-
-pub(super) const PERSONAL: &str = "system/personal-self-service";
 const SELF: &[&str] = &["iam:GetOwnSession","iam:ListOwnWorkspaces","iam:SimulateOwnAccess","iam:ViewOwnPermissions"];
 
-const ADMIN: &[&str] = &["iam:RemoveMember", "iam:SetMember",
+// Supported action names describe request syntax; they grant nothing.
+const WORKSPACE_ACTIONS: &[&str] = &["iam:RemoveMember", "iam:SetMember",
     "iam:CreatePolicy", "iam:UpdatePolicy", "iam:DeletePolicy", "iam:CreateRole", "iam:UpdateRole", "iam:DeleteRole", "iam:AttachRolePolicy", "iam:AttachPolicy", "iam:DetachPolicy", "iam:CreateGroup", "iam:UpdateGroup", "iam:DeleteGroup",
     "iam:AddGroupMember", "iam:RemoveGroupMember", "iam:GrantRole", "iam:RevokeRole", "iam:RegisterResource", "iam:MoveResource",
     "kubernetes:RegisterCluster","iam:ViewEntitlements","iam:ViewMemberPermissions",
     "iam:ListGrantOptions","iam:ManageWorkspace"];
-const ACCOUNT_ONLY: &[&str] = &["iam:CreateProject", "iam:UpdateProject", "iam:DeleteProject",
+const ACCOUNT_ACTIONS: &[&str] = &["iam:CreateProject", "iam:UpdateProject", "iam:DeleteProject",
     "iam:SetAccountMemberAccess", "iam:RemoveAccountMember", "iam:UpdateAccount", "iam:ViewAccountConsole","iam:DelegateWorkspaceAdmin"];
-pub(super) fn required_grant_level(role:&str)->Option<&'static str>{
-    match role{
-        ACCOUNT_ADMIN|ACCOUNT_READER=>Some("account"),
-        PROJECT_ADMIN|PROJECT_READER=>Some("project"),
-        PERSONAL=>Some("system"),
-        _=>None,
-    }
-}
-pub(super) fn managed(role:&str)->bool {
-    required_grant_level(role).is_some()
-}
 pub(super) fn registry(registry:&mut Value)->Result<(),String>{
     let actions=registry["actions"].as_object_mut().ok_or("missing action registry")?;
     for kind in [IamKind::Account,IamKind::Project,IamKind::User,IamKind::Group,IamKind::Role,IamKind::Policy]{
         let ty=kind.segment();
         actions.insert(kind.action().into(),json!({"resource_types":{(ty):"arn:acloud:iam::*:*"},"required_types":[ty]}));
     }
-    for action in ADMIN.iter().chain(ACCOUNT_ONLY).copied().filter(|a|!a.ends_with('*'))
+    for action in WORKSPACE_ACTIONS.iter().chain(ACCOUNT_ACTIONS).copied()
         .chain(SELF.iter().copied())
         .chain(["iam:GetResource","iam:ListWorkspace","iam:ListUsers","iam:ListRoleGrants","iam:ListGrantAudit","iam:ListRolePolicyAudit","iam:ListPersonalUsers","iam:SimulateUserAccess",
             "iam:CreateAccount","iam:DeleteAccount","iam:CreateUser","iam:UpdateUser"]){
         actions.insert(action.into(),json!({"resource_types":{"iam-target":"arn:acloud:iam::*:*"},"required_types":["iam-target"]}));
     }
     Ok(())
-}
-pub(super) fn is_workspace_admin(role:&str)->bool{
-    matches!(role,ACCOUNT_ADMIN|PROJECT_ADMIN)
-}
-pub(super) fn member_admin_role(scope_kind:&str)->R<&'static str>{
-    match scope_kind{
-        "account"=>Ok(ACCOUNT_ADMIN),
-        "project"=>Ok(PROJECT_ADMIN),
-        _=>Err(bad("成员角色只能绑定到账号或项目")),
-    }
-}
-pub(super) fn check_role_scope(g:&Graph,role:&str,scope:&str)->R<()>{
-    let Some(level)=required_grant_level(role) else{return Ok(());};
-    let s=g.scopes.get(scope).ok_or_else(not_found)?;
-    if s.kind==level{
-        Ok(())
-    }else{Err(bad("内置角色与授权范围不匹配"))}
 }
 pub(super) fn require(g:&Graph,actor:&str,scope:&str,action:&str,arn:Option<String>,active:Option<&ActiveRole>)->R<()>{
     let workspace=g.scopes.get(scope).ok_or_else(not_found)?;
@@ -93,15 +60,31 @@ pub(super) fn binding_checks<'a>(g:&'a Graph,actor:&str,scope:&'a str,role:&Entr
     if all_projects&&!project_wildcard::eligible_role(role,scope){return Err(forbidden());}
     let arn=g.entry_arn(IamKind::Role,role);
     let action=if revoke{"iam:RevokeRole"}else{"iam:GrantRole"};
-    let primary=arn.clone().or_else(||g.scope_arn(workspace))
+    let primary=arn.or_else(||g.scope_arn(workspace))
         .or_else(||(scope=="system").then(||"arn:acloud:iam:::workspace/system".into()));
     let facts=read_batch::RoleBindingContext::new(g,&role.owner,scope,all_projects)?;
-    let mut checks=vec![read_batch::Check::target(scope,action,primary).with_binding(facts)];
-    if !all_projects&&is_workspace_admin(&role.id){
-        let parent=g.scopes.get(&workspace.parent).ok_or_else(not_found)?;
-        if !g.access(actor,&parent.id){return Err(forbidden());}
-        if let Some(active)=active{g.selected_at(actor,active,&parent.id)?;}
-        checks.push(read_batch::Check::target(&workspace.parent,"iam:DelegateWorkspaceAdmin",arn).with_binding(facts));
+    Ok(vec![read_batch::Check::target(scope,action,primary).with_binding(facts)])
+}
+
+/// Account/project membership removal deletes the subject's direct grants in
+/// this exact scope. Authorize those removals through the ordinary revoke
+/// planner, including its selected-role and binding-context checks.
+pub(super) fn member_removal_checks<'a>(g:&'a Graph,actor:&str,subject:&str,scope:&'a str,
+    active:Option<&ActiveRole>)->R<Vec<read_batch::Check<'a>>>{
+    let view=g.scopes.get(scope).ok_or_else(not_found)?;
+    let target=g.user_arn(subject).or_else(||g.scope_arn(view)).ok_or_else(forbidden)?;
+    let key=("user".to_owned(),subject.to_owned());
+    let mut checks=vec![read_batch::Check::target(scope,"iam:RemoveMember",Some(target))];
+    for (role,_) in g.grants.get(&key).into_iter().flatten().filter(|(_,bound)|bound==scope){
+        let role=g.roles.get(role).ok_or_else(not_found)?;
+        checks.extend(binding_checks(g,actor,scope,role,true,false,active)?);
+    }
+    if view.kind=="account"{
+        for (_,role) in g.project_wildcards.get(&key).into_iter().flat_map(|roles|
+            roles.range((scope.to_owned(),String::new())..)).take_while(|(account,_)|account==scope){
+            let role=g.roles.get(role).ok_or_else(not_found)?;
+            checks.extend(binding_checks(g,actor,scope,role,true,true,active)?);
+        }
     }
     Ok(checks)
 }
@@ -202,12 +185,13 @@ pub(super) fn authorize_change(g:&Graph,actor:&str,change:&Change,active:Option<
             check(scope,"iam:SetMember",arn)
         }
         Change::RemoveMember{user:id,scope}=>{
-            check(scope,"iam:RemoveMember",user(id))?;
-            let target=workspace(scope)?;
-            if g.user_id(id).is_some_and(|u|g.direct_admin_binding(u,scope)){
-                check(&target.parent,"iam:DelegateWorkspaceAdmin",user(id))?;
+            if let Some(subject)=g.user_id(id){
+                let checks=member_removal_checks(g,actor,subject,scope,active)?;
+                require_binding(g,actor,&checks,active)
+            }else{
+                check(scope,"iam:RemoveMember",None)?;
+                Err(not_found())
             }
-            Ok(())
         }
         Change::SetAccountAccess{account,user:id,..}=>check(account,"iam:SetAccountMemberAccess",user(id)),
         Change::RemoveAccountAccess{account,user:id}=>check(account,"iam:RemoveAccountMember",user(id)),
@@ -261,7 +245,7 @@ pub(super) fn authorize_change(g:&Graph,actor:&str,change:&Change,active:Option<
             let mut operations=Vec::with_capacity(unique.len());
             for (ids,action) in [(attach,"iam:AttachPolicy"),(detach,"iam:DetachPolicy")]{
                 for id in ids{
-                    let (policy,_)=g.policies.get(id).filter(|(p,_)|(action=="iam:DetachPolicy"||id==&target.id||!managed(id))&&g.can_reference(p,&target.owner))
+                    let (policy,_)=g.policies.get(id).filter(|(p,_)|g.can_reference(p,&target.owner))
                         .ok_or_else(forbidden)?;
                     // Updates can target only explicitly selected, visible policies;
                     // an omitted or invisible attachment never implies removal.
@@ -330,10 +314,8 @@ pub(super) fn authorize_change(g:&Graph,actor:&str,change:&Change,active:Option<
                 if !g.iam_entry_refs_read_checked(actor,scope,active,IamKind::Group,group)?{return Err(forbidden());}
             }
             let roles=roles.iter().map(|id|{
-                if is_workspace_admin(id){return Err(forbidden());}
                 let entry=role(id)?;
                 for scope in &scopes{
-                    check_role_scope(g,id,scope)?;
                     if !g.can_reference(entry,scope){return Err(forbidden());}
                 }
                 Ok((entry,IamKind::Role))

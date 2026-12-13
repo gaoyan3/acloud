@@ -172,9 +172,10 @@ const mockRole={id:'preview-fixture-role',owner:account.id,owner_kind:'account',
         account:'default',project:'',role:'',action:'detail',id:systemPolicy.id,...(systemPolicy.view?{resource_view:systemPolicy.view}:{}),
       }));
       await policySummary.getByRole('heading',{name:'账号管理员',exact:true}).waitFor();
-      await policySummary.getByText('适用授权级别',{exact:true}).waitFor();
+      await policySummary.getByText('授权范围',{exact:true}).waitFor();
+      await policySummary.getByText('由实际授权绑定和策略条件决定，与当前浏览范围无关。',{exact:true}).waitFor();
       await policySummary.getByText('系统级',{exact:true}).waitFor();
-      await policySummary.getByText('账号级',{exact:true}).waitFor();
+      assert.equal(await policySummary.getByText('适用授权级别',{exact:true}).count(),0);
       await policyRules.getByText('授权范围内的所有资源',{exact:true}).waitFor();
       await policyActions.getByRole('button',{name:'编辑',exact:true}).waitFor();
       if(layoutOut)await page.screenshot({path:path.join(layoutOut,'iam-policy-built-in.png'),animations:'disabled'});

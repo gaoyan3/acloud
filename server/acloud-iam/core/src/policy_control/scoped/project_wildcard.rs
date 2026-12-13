@@ -7,7 +7,6 @@ pub(super) fn eligible_role(role:&Entry,account:&str)->bool{
     // The role definition may be shared from system, but the binding
     // still belongs to this account and is only resolved for its projects.
     (role.owner==account||role.owner=="system")&&role.reusable
-        &&!default_roles::managed(&role.id)
 }
 
 pub(super) fn decode(rows:Vec<Grant>,scopes:&BTreeMap<String,Scope>,roles:&BTreeMap<String,Entry>,
@@ -68,7 +67,7 @@ pub(super) fn roles<'a>(g:&'a Graph,user:&'a str,project:&'a Scope)->impl Iterat
 }
 
 pub(super) fn roles_for_account<'a>(g:&'a Graph,user:&'a str,account:&'a str)->impl Iterator<Item=&'a str>+'a{
-    let can_apply=!g.project_wildcards.is_empty()&&g.access(user,account);
+    let can_apply=!g.project_wildcards.is_empty()&&g.tenant_binding_recipient(user,account);
     let user_rows=can_apply.then(||g.project_wildcards.get(&("user".into(),user.to_owned()))).flatten();
     let groups=can_apply.then(||g.user_groups.get(user)).flatten().into_iter().flatten()
         .filter_map(move|group|g.project_wildcards.get(&("group".into(),group.clone())));

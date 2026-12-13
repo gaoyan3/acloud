@@ -17,7 +17,7 @@ pub(super) fn read_scope(g:&Graph, actor:&str, scope:&Scope)->R<bool>{
     let kind=match scope.kind.as_str(){
         "account"=>IamKind::Account,
         "project"=>IamKind::Project,
-        "system"=>return Ok(g.access(actor,&scope.id)),
+        "system"=>return can_list_system(g,actor),
         _=>return Ok(false),
     };
     g.iam_read_checked(actor,&scope.id,None,kind,g.scope_arn(scope).as_deref())
@@ -35,7 +35,7 @@ pub(super) fn has_readable_wildcard_project(g:&Graph,actor:&str,account:&str)->R
 pub(super) fn read_account(g:&Graph,actor:&str,scope:&Scope)->R<(bool,bool)>{
     if read_scope(g,actor,scope)?{return Ok((true,true));}
     if !g.account_visible(actor,&scope.id){return Ok((false,false));}
-    if g.access(actor,&scope.id){return Ok((has_readable_wildcard_project(g,actor,&scope.id)?,false));}
+    if has_readable_wildcard_project(g,actor,&scope.id)?{return Ok((true,false));}
     for project in g.members.get(actor).into_iter().flat_map(|m|m.keys()).filter_map(|id|g.scopes.get(id)){
         if project.kind=="project"&&project.parent==scope.id&&read_scope(g,actor,project)?{
             return Ok((true,false));
@@ -50,8 +50,16 @@ pub(super) fn row(g:&Graph,scope:&Scope,direct:bool)->Value{
         "arn":g.scope_arn(scope),"is_default":scope.is_default_project(),"access":direct})
 }
 
+fn can_list_system(g:&Graph,actor:&str)->R<bool>{
+    match default_roles::require(g,actor,"system","iam:ListWorkspace",None,None){
+        Ok(())=>Ok(true),
+        Err(Fault(StatusCode::FORBIDDEN|StatusCode::NOT_FOUND,_))=>Ok(false),
+        Err(error)=>Err(error),
+    }
+}
+
 fn default_scope<'a>(g:&'a Graph,actor:&str,product:&Product)->R<Option<(&'a Scope,bool)>>{
-    let platform=g.system_principal(actor);
+    let platform=can_list_system(g,actor)?;
     if platform{
         for id in &g.account_catalog_ids{
             let scope=&g.scopes[id];
@@ -89,7 +97,7 @@ fn default_scope<'a>(g:&'a Graph,actor:&str,product:&Product)->R<Option<(&'a Sco
     }
     // Keep the system workspace available to a platform administrator even
     // on a fresh installation without any readable product accounts.
-    if matches!(product,Product::Iam)&&g.access(actor,"system"){
+    if matches!(product,Product::Iam)&&platform{
         return Ok(g.scopes.get("system").map(|s|(s,true)));
     }
     Ok(None)
@@ -112,7 +120,7 @@ pub(super) fn read(g:&Graph,actor:&str,q:Query)->R<Value>{
             _=>None,
         }
     }else{default_scope(g,actor,&q.product)?};
-    if matches!(q.product,Product::Iam)&&allowed&&g.access(actor,"system"){
+    if matches!(q.product,Product::Iam)&&allowed&&can_list_system(g,actor)?{
         out["system_available"]=json!(true);
     }
     let mut account=None;

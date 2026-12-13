@@ -188,8 +188,7 @@ pub(super) fn role_options(g:&Graph,viewer:&str,q:RoleOptionsQuery)->R<Value>{
         set.range::<str,_>((after.as_deref().map_or(Unbounded,Excluded),Unbounded)))
         .filter_map(|id|{
             let role=g.roles.get(id)?;
-            if default_roles::check_role_scope(g,id,"system").is_err()
-                ||g.has_direct_role(subject,id,"system")
+            if g.has_direct_role(subject,id,"system")
                 ||(!search.is_empty()&&!role.name.to_lowercase().contains(&search)&&!id.contains(&search)){
                 return None;
             }
@@ -237,8 +236,7 @@ pub(super) fn role_directory(g:&Graph,viewer:&str,q:Page)->R<Value>{
         roles.range::<str,_>((after.as_deref().map_or(Unbounded,Excluded),Unbounded)))
         .filter_map(|id|{
             let role=g.roles.get(id)?;
-            if default_roles::check_role_scope(g,id,scope).is_err()
-                ||!search.is_empty()&&!role.name.to_lowercase().contains(&search)&&!id.contains(&search){return None;}
+            if !search.is_empty()&&!role.name.to_lowercase().contains(&search)&&!id.contains(&search){return None;}
             Some(Ok((role,read_batch::Check::entry(g,scope,IamKind::Role,role))))
         });
     let readable=read_batch::rows(g,viewer,None,q.limit,candidates);
@@ -291,7 +289,6 @@ pub(super) fn members(g: &Graph, viewer: &str, q: RoleMembersQuery) -> R<Value> 
     require_account_admin(g, viewer)?;
     default_roles::require(g, viewer, scope, "iam:ListWorkspace", None, None)?;
     let role = g.roles.get(&q.role).filter(|r| r.owner == scope).ok_or_else(forbidden)?;
-    default_roles::check_role_scope(g, &role.id, scope)?;
     let arn = g.entry_arn(IamKind::Role, role).ok_or_else(forbidden)?;
     if !g.iam_entry_refs_read_checked(viewer, scope, None, IamKind::Role, role)? { return Err(forbidden()); }
     if !q.available {

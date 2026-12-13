@@ -131,6 +131,34 @@ fn cluster_arn(arn: &str) -> bool {
         .is_some_and(kube_names::cluster_id)
 }
 
+// A system binding makes a scope eligible for evaluation, not visible.
+// A non-member needs either an actual listable resource or a Policy-backed
+// workspace read, even when the product supplied no rows.
+fn require_visible_workspace(
+    graph: &Graph,
+    actor: &str,
+    workspace: &Workspace<'_>,
+    rows: &[[bool; 3]],
+) -> R<()> {
+    let scope = workspace.scope;
+    let member = if scope.kind == "account" {
+        graph.has_account_membership(actor, workspace.account)
+            && !graph.account_disabled(actor, workspace.account)
+    } else {
+        graph.tenant_binding_recipient(actor, &scope.id)
+    };
+    if member || rows.iter().any(|bits| bits[0]) {
+        return Ok(());
+    }
+    let kind = if scope.kind == "account" { super::IamKind::Account } else { super::IamKind::Project };
+    if graph.iam_read_checked(
+        actor, &scope.id, workspace.selected.as_ref(), kind, graph.scope_arn(scope).as_deref(),
+    )? {
+        return Ok(());
+    }
+    Err(forbidden())
+}
+
 fn flags(
     graph: &Graph,
     actor: &str,
@@ -196,6 +224,7 @@ pub(super) fn authorize(graph: &Graph, actor: &str, q: ClusterAuthorize) -> R<Va
     let permissions = flags(
         graph, actor, &workspace, &q.resources, cluster_arn, "cluster", CLUSTER_ACTIONS,
     )?;
+    require_visible_workspace(graph, actor, &workspace, &permissions)?;
     let items: Vec<_> = q.resources.into_iter().zip(permissions).map(|(record, bits)| {
         json!({
             "arn": record.arn, "scope": record.scope, "scope_owner": record.scope_owner,
@@ -211,6 +240,7 @@ pub(super) fn inventory(graph: &Graph, actor: &str, q: InventoryAuthorize) -> R<
         graph, actor, &workspace, &q.resources, |arn| kube_names::cluster_of(arn, q.kind).is_some(),
         q.kind.segment(), q.kind.actions(),
     )?;
+    require_visible_workspace(graph, actor, &workspace, &permissions)?;
     let items: Vec<_> = q.resources.into_iter().zip(permissions).map(|(record, bits)| {
         json!({
             "arn": record.arn, "scope": record.scope, "scope_owner": record.scope_owner,
