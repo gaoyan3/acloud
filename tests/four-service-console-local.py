@@ -997,6 +997,35 @@ def workflows(ports, unavailable, nodes, password, *, role_policy_details=True):
 
     def delegation_revision():
         return expect(request(iam,"/api/session",cookie=admin),{200},"delegation revision")[0]["revision"]
+    # Selected-role reads must match the existing group/role checks for a
+    # scoped grant. Unselected grants cannot supply missing picker visibility.
+    group_selected_wildcard={"kind":"grant_targets","account":capability_scope,
+        "target":{"kind":"all_projects"},"role":target_roles[0],"subject_kind":"group","subject":target_group}
+    group_selected_project=dict(group_selected_wildcard,target={"kind":"projects","ids":[allowed_project]},
+                                role=target_roles[1])
+    for visible_action in ("iam:GetRole","iam:GetGroup"):
+        narrow=capability_role("Exact selected object access "+visible_action,[{
+            "Effect":"Allow","Action":["iam:GrantRole",visible_action],"Resource":"*",
+        }])
+        binding=dict(action_grant,role=narrow)
+        change(binding)
+        at={"account":capability_scope,"role":narrow}
+        before=delegation_revision()
+        for grant in (group_selected_wildcard,group_selected_project):
+            change(grant,{403},actor=operator,active_role=at)
+        fixture.need(delegation_revision()==before,"failed selected visibility checks changed the revision")
+        change(dict(binding,kind="revoke"))
+    # Use a distinct group to exercise successful direct and all-projects writes
+    # without changing the later role/read fixture bindings in this account.
+    checked_group=change({"kind":"group","scope":capability_scope,"code":"delegate-selected-regression",
+                          "name":"Delegate using selected role"})[0]["id"]
+    change(dict(group_selected_wildcard,subject=checked_group),actor=operator,active_role=selected_delegate)
+    change(dict(group_selected_project,subject=checked_group),actor=operator,active_role=selected_delegate)
+    change({"kind":"revoke_all_projects","account":capability_scope,"role":target_roles[0],
+            "subject_kind":"group","subject":checked_group},actor=operator,active_role=selected_delegate)
+    change({"kind":"revoke","scope":allowed_project,"role":target_roles[1],"subject_kind":"group",
+            "subject":checked_group},actor=operator,active_role=selected_delegate)
+
     before_denials=delegation_revision()
     for operation in (direct,bulk,group_bulk):
         change(operation,{403},actor=operator,active_role=selected_delegate)
@@ -1166,7 +1195,7 @@ def workflows(ports, unavailable, nodes, password, *, role_policy_details=True):
             "role_policy_audit_details": ("exact create/detach/attach; no-op omitted; audit failure rolls back"
                                           if role_policy_details else "legacy schema keeps generic audit"),
             "role_policy_audit_page": "permission, scope, cursor and reference boundary verified",
-            "role_binding_policy_context": True, "group_picker_exact_policy": True, "member_relation_policy_read": True, "binding_authorization_parity": True, "real_owner_persistence": True, "same_session_revoke": "passed",
+            "selected_grant_object_policy": True, "role_binding_policy_context": True, "group_picker_exact_policy": True, "member_relation_policy_read": True, "binding_authorization_parity": True, "real_owner_persistence": True, "same_session_revoke": "passed",
             "membership_without_implicit_roles": "account/project joins denied resource reads; explicit grant and revoke verified",
             "default_account_owned_role": "editable, grants to user and group, scoped and revocable",
             "policy_revision_barrier": "passed", "account_and_policy_outages_fail_closed": True,

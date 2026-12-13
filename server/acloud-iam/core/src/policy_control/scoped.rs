@@ -1528,7 +1528,7 @@ fn write(
             ("grant",format!("{scope}:{subject}:{role}"))
         }
         Change::GrantTargets{account,target:GrantTarget::AllProjects,subject_kind,subject,role}=>{
-            let canonical=project_wildcard::add(db,g,actor,&account,&subject_kind,&subject,&role)?;
+            let canonical=project_wildcard::add(db,g,actor,&account,&subject_kind,&subject,&role,active)?;
             ("grant_all_projects",format!("{account}:{subject_kind}:{canonical}:{role}"))
         }
         Change::RevokeAllProjects{account,subject_kind,subject,role}=>{
@@ -1538,10 +1538,13 @@ fn write(
         Change::GrantTargets{account,target,subject_kind,subject,role}=>{
             let scopes=grant_scopes(g,actor,&account,&target)?;
             let entry=g.roles.get(&role).ok_or_else(not_found)?;
-            if !scopes.iter().all(|s|g.iam_entry_read(actor,s,None,IamKind::Role,entry)){return Err(forbidden());}
+            if !scopes.iter().all(|scope|g.can_reference(entry,scope)){return Err(forbidden());}
+            let mut reads=vec![(entry,IamKind::Role)];
             if subject_kind=="group"{
-                let group=g.groups.get(&subject).ok_or_else(forbidden)?;
-                if !scopes.iter().all(|s|g.iam_entry_refs_read(actor,s,None,IamKind::Group,group)){return Err(forbidden());}
+                reads.push((g.groups.get(&subject).ok_or_else(forbidden)?,IamKind::Group));
+            }
+            if !grant_options_page::allowed_options(g,actor,active,&scopes,&reads)?.iter().all(|visible|*visible){
+                return Err(forbidden());
             }
             let canonical=checked_grant(g,actor,&subject_kind,&subject,&role,scopes[0])?;
             for scope in &scopes[1..]{checked_grant(g,actor,&subject_kind,canonical,&role,scope)?;}

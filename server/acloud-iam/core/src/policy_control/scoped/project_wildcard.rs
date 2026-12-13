@@ -7,7 +7,7 @@ pub(super) fn eligible_role(role:&Entry,account:&str)->bool{
     // The role definition may be shared from system, but the binding
     // still belongs to this account and is only resolved for its projects.
     (role.owner==account||role.owner=="system")&&role.reusable
-        &&!default_roles::managed(&role.id)&&role.id!="system/platform-admin"
+        &&!default_roles::managed(&role.id)
 }
 
 pub(super) fn decode(rows:Vec<Grant>,scopes:&BTreeMap<String,Scope>,roles:&BTreeMap<String,Entry>,
@@ -77,15 +77,18 @@ pub(super) fn roles_for_account<'a>(g:&'a Graph,user:&'a str,account:&'a str)->i
             .take_while(move|(a,_)|a==account).map(|(_,role)|role.as_str()))
 }
 
-pub(super) fn add(db:&Db,g:&Graph,actor:&str,account:&str,kind:&str,subject:&str,role:&str)->R<String>{
+pub(super) fn add(db:&Db,g:&Graph,actor:&str,account:&str,kind:&str,subject:&str,role:&str,active:Option<&ActiveRole>)->R<String>{
     allowed(g,actor,account)?;
     if !g.scopes.get(account).is_some_and(|a|a.kind=="account"){return Err(forbidden());}
     let entry=g.roles.get(role).filter(|e|eligible_role(e,account)).ok_or_else(forbidden)?;
-    if !g.iam_entry_read(actor,account,None,IamKind::Role,entry){return Err(forbidden());}
+    if !g.iam_entry_refs_read_checked(actor,account,active,IamKind::Role,entry)?{return Err(forbidden());}
     let subject=match kind{
         "user"=>g.user_id(subject).filter(|id|g.access(id,account)).ok_or_else(forbidden)?,
-        "group"=>g.groups.get(subject).filter(|e|e.owner==account).filter(|e|
-            g.iam_entry_refs_read(actor,account,None,IamKind::Group,e)).map(|e|e.id.as_str()).ok_or_else(forbidden)?,
+        "group"=>{
+            let group=g.groups.get(subject).filter(|e|e.owner==account).ok_or_else(forbidden)?;
+            if !g.iam_entry_refs_read_checked(actor,account,active,IamKind::Group,group)?{return Err(forbidden());}
+            group.id.as_str()
+        },
         _=>return Err(forbidden()),
     };
     if g.project_wildcards.get(&(kind.to_owned(),subject.to_owned())).is_some_and(|rs|rs.contains(&(account.to_owned(),role.to_owned()))){

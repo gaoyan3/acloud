@@ -126,7 +126,8 @@ with database as nodes:
         sys_policy=change('policy',scope='system',name='Shared project access rules',reusable=True,document_json=json.dumps({
             'Version':'2012-10-17','Statement':[{'Effect':'Allow','Action':['dns:ListZones','iam:GetProject','iam:GetRole','iam:CreateProject'],'Resource':'*'}]}))['id']
         shared=change('role',scope='system',name='Shared project role',reusable=True,policies=[sys_policy])['id']
-        private=change('role',scope='system',name='Private system role',reusable=False,policies=[])['id']
+        # Equal display names do not convey reuse. Both roles carry the same policy.
+        private=change('role',scope='system',name='Shared project role',reusable=False,policies=[sys_policy])['id']
         choices=api('grant-options-page',dict(account=home,target={'kind':'all_projects'},limit=100,kind='role',user=sam))['items']
         assert any(r['id']==shared and r['owner_kind']=='system' for r in choices),choices
         assert not {r['id'] for r in choices}.intersection({private,'system/platform-admin','system/builtin-project-admin','system/builtin-account-admin'})
