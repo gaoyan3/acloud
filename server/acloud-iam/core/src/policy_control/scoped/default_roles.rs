@@ -35,8 +35,8 @@ pub(super) fn require(g:&Graph,actor:&str,scope:&str,action:&str,arn:Option<Stri
     let target=Resource{id,owner:scope.into(),name:String::new(),resource_type:"iam-target".into()};
     match evaluate_scoped_resource(g,actor,action,&target,active)?{
         Decision::Allow=>Ok(()),
-        Decision::Indeterminate=>Err(Fault(StatusCode::SERVICE_UNAVAILABLE,"Policy 未能完成权限判定")),
-        _=>Err(forbidden()),
+        Decision::ExplicitDeny|Decision::ImplicitDeny=>Err(forbidden()),
+        _=>Err(Fault(StatusCode::SERVICE_UNAVAILABLE,"Policy 未能完成权限判定")),
     }
 }
 
@@ -48,7 +48,11 @@ pub(super) fn require_self(g:&Graph,actor:&str,action:&str)->R<()>{
     let id=g.user_arn(actor).ok_or_else(forbidden)?;
     let resource=Resource{id,owner:"system".into(),name:String::new(),resource_type:"iam-target".into()};
     let scopes=g.own_session_policies(actor,&resource);
-    if super::evaluate_attachments(g,actor,action,&resource,&scopes)?==Decision::Allow{Ok(())}else{Err(forbidden())}
+    match super::evaluate_attachments(g,actor,action,&resource,&scopes)?{
+        Decision::Allow=>Ok(()),
+        Decision::ExplicitDeny|Decision::ImplicitDeny=>Err(forbidden()),
+        _=>Err(Fault(StatusCode::SERVICE_UNAVAILABLE,"Policy 未能完成权限判定")),
+    }
 }
 
 /// Use the very same scoped action checks for a write and its UI capability.

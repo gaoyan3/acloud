@@ -281,17 +281,11 @@ impl Graph {
         let code=if kind==IamKind::Group{self.group_codes.get(&e.id).map(String::as_str)}else{None};
         self.entry_arn_leaf(kind,e,code)
     }
-    fn iam_entry_refs_read(&self,actor:&str,view:&str,active:Option<&ActiveRole>,kind:IamKind,e:&Entry)->bool{
-        self.iam_entry_refs_read_checked(actor,view,active,kind,e).unwrap_or(false)
-    }
     fn iam_entry_refs_read_checked(&self,actor:&str,view:&str,active:Option<&ActiveRole>,kind:IamKind,e:&Entry)->R<bool>{
         let primary=self.entry_arn(kind,e);
         let legacy=if kind==IamKind::Group&&self.group_codes.contains_key(&e.id){self.entry_arn_leaf(kind,e,None)}else{None};
         self.iam_read_aliases_checked(actor,view,active,kind,
             [primary.as_deref(),legacy.as_deref().filter(|alias|Some(*alias)!=primary.as_deref())])
-    }
-    fn iam_read(&self,actor:&str,view:&str,active:Option<&ActiveRole>,kind:IamKind,arn:Option<&str>)->bool{
-        self.iam_read_checked(actor,view,active,kind,arn).unwrap_or(false)
     }
     fn iam_read_checked(&self,actor:&str,view:&str,active:Option<&ActiveRole>,kind:IamKind,arn:Option<&str>)->R<bool>{
         self.iam_read_aliases_checked(actor,view,active,kind,[arn,None])
@@ -325,7 +319,7 @@ impl Graph {
             for arn in arns.into_iter().flatten(){
                 match check(arn,selection,false)?{
                     Decision::ExplicitDeny=>return Ok(Decision::ExplicitDeny),
-                    Decision::Indeterminate=>outcome=Decision::Indeterminate,
+                    Decision::Indeterminate|Decision::Stale|Decision::Cancelled=>outcome=Decision::Indeterminate,
                     Decision::Allow if outcome==Decision::ImplicitDeny=>outcome=Decision::Allow,
                     _=>{}
                 }
@@ -353,9 +347,6 @@ impl Graph {
             return Err(Fault(StatusCode::SERVICE_UNAVAILABLE,"Policy 未能完成权限判定"));
         }
         Ok(decision==Decision::Allow)
-    }
-    fn iam_entry_read(&self,actor:&str,view:&str,active:Option<&ActiveRole>,kind:IamKind,e:&Entry)->bool{
-        self.can_reference(e,view)&&self.iam_entry_refs_read(actor,view,active,kind,e)
     }
     fn bindings(&self,user:&str)->impl Iterator<Item=(&str,&str)>+'_ {
         let recipient=user.to_owned();
@@ -400,44 +391,59 @@ impl Graph {
             Ok(())
         }else{Err(Fault(StatusCode::FORBIDDEN,"角色在此账号或项目不可用"))}
     }
-    fn catalog(&self, user:&str) -> Value {
-        let readable_projects:BTreeSet<_>=self.scopes.values().filter(|scope|scope.kind=="project"
-            &&self.iam_read(user,&scope.id,None,IamKind::Project,self.scope_arn(scope).as_deref()))
-            .map(|s|s.id.as_str()).collect();
-        let visible:Vec<_>=self.scopes.values().filter(|s|match s.kind.as_str(){
-            "project"=>readable_projects.contains(s.id.as_str()),
-            "account"=>self.iam_read(user,&s.id,None,IamKind::Account,self.scope_arn(s).as_deref())
-                ||readable_projects.iter().any(|p|self.scopes[*p].parent==s.id),
-            "system"=>default_roles::require(self,user,&s.id,"iam:ListWorkspace",None,None).is_ok(),
-            _=>false,
-        })
-            .map(|s|{
-                let arn=self.scope_arn(s);
-                let kind=if s.kind=="project"{IamKind::Project}else{IamKind::Account};
-                let read=s.kind=="system"||self.iam_read(user,&s.id,None,kind,arn.as_deref());
-                json!({"id":s.id,"name":s.name,"parent":s.parent,"kind":s.kind,"slug":s.slug,
-                    "description":if read{s.description.as_str()}else{""},"public_id":s.public_id,"arn":arn,
-                    "is_default":s.is_default_project(),
+    fn catalog(&self, user:&str) -> R<Value> {
+        // Reuse each workspace decision when rendering the response. An
+        // unavailable Policy is not a deny and must not return a partial directory.
+        let mut access=BTreeMap::new();
+        let mut parents=BTreeSet::new();
+        for scope in self.scopes.values(){
+            let read=match scope.kind.as_str(){
+                "project" => self.iam_read_checked(user,&scope.id,None,IamKind::Project,self.scope_arn(scope).as_deref())?,
+                "account" => self.iam_read_checked(user,&scope.id,None,IamKind::Account,self.scope_arn(scope).as_deref())?,
+                "system" => match default_roles::require(self,user,&scope.id,"iam:ListWorkspace",None,None){
+                    Ok(())=>true,
+                    Err(Fault(StatusCode::FORBIDDEN,_))=>false,
+                    Err(error)=>return Err(error),
+                },
+                _ => false,
+            };
+            if read&&scope.kind=="project"{parents.insert(scope.parent.as_str());}
+            access.insert(scope.id.as_str(),read);
+        }
+        let visible:Vec<_>=self.scopes.values().filter_map(|scope|{
+            let read=access[scope.id.as_str()];
+            (read||(scope.kind=="account"&&parents.contains(scope.id.as_str()))).then(||{
+                json!({"id":scope.id,"name":scope.name,"parent":scope.parent,"kind":scope.kind,"slug":scope.slug,
+                    "description":if read{scope.description.as_str()}else{""},"public_id":scope.public_id,"arn":self.scope_arn(scope),
+                    "is_default":scope.is_default_project(),
                     "access":read})
-            }).collect();
+            })
+        }).collect();
         let default_scope=visible.iter().find(|s|s["id"]=="system"&&s["access"]==true)
             .or_else(||visible.iter().find(|s|s["kind"]=="account"))
             .or_else(||visible.iter().find(|s|s["kind"]=="project"))
             .and_then(|s|s["id"].as_str());
         let displayed:BTreeSet<_>=visible.iter().filter_map(|s|s["id"].as_str()).collect();
-        let roles:BTreeMap<_,_>=self.scopes.values().filter(|s|s.kind=="account"&&displayed.contains(s.id.as_str())).filter_map(|a|{
-            let items:Vec<_>=self.account_roles(user,&a.id).into_iter().filter_map(|(role,scopes)|{
+        let mut roles=BTreeMap::new();
+        for account in self.scopes.values().filter(|s|s.kind=="account"&&displayed.contains(s.id.as_str())){
+            let mut items=Vec::new();
+            for (role,scopes) in self.account_roles(user,&account.id){
                 let entry=&self.roles[role];
-                let scopes:Vec<_>=scopes.into_iter().filter(|scope|displayed.contains(scope)
-                    &&self.iam_entry_read(user,scope,None,IamKind::Role,entry)).collect();
-                (!scopes.is_empty()).then(||json!({
-                    "id":role,"name":entry.name,"arn":self.entry_arn(IamKind::Role,entry),"scopes":scopes
-                }))
-            }).collect();
-            (!items.is_empty()).then_some((&a.id,items))
-        }).collect();
-        json!({"authenticated":true,"mode":"scoped-db","user":{"id":user,"arn":self.user_arn(user),"username":self.users[user].username,"display_name":self.users[user].name},
-            "revision":self.revision,"scopes":visible,"default_scope":default_scope,"roles_by_account":roles})
+                let mut readable=Vec::new();
+                for scope in scopes{
+                    if displayed.contains(scope)&&self.can_reference(entry,scope)
+                        &&self.iam_entry_refs_read_checked(user,scope,None,IamKind::Role,entry)?{
+                        readable.push(scope);
+                    }
+                }
+                if !readable.is_empty(){
+                    items.push(json!({"id":role,"name":entry.name,"arn":self.entry_arn(IamKind::Role,entry),"scopes":readable}));
+                }
+            }
+            if !items.is_empty(){roles.insert(&account.id,items);}
+        }
+        Ok(json!({"authenticated":true,"mode":"scoped-db","user":{"id":user,"arn":self.user_arn(user),"username":self.users[user].username,"display_name":self.users[user].name},
+            "revision":self.revision,"scopes":visible,"default_scope":default_scope,"roles_by_account":roles}))
     }
     fn can_reference(&self, e:&Entry, scope:&str)->bool {
         e.owner==scope || (e.reusable && self.contains(&e.owner,scope))
@@ -2031,7 +2037,7 @@ fn bridge_subject(s:&App,bridge:&ConsoleBridge,grant:&str)->R<String> {
 fn session_catalog(view:&Graph,actor:&str)->R<Value>{
     default_roles::require_self(view,actor,"iam:GetOwnSession")?;
     match default_roles::require_self(view,actor,"iam:ListOwnWorkspaces"){
-        Ok(())=>Ok(view.catalog(actor)),
+        Ok(())=>view.catalog(actor),
         Err(Fault(StatusCode::FORBIDDEN,_))=>Ok(json!({
             "authenticated":true,"mode":"scoped-db","revision":view.revision,
             "user":{"id":actor,"arn":view.user_arn(actor),
