@@ -29,7 +29,7 @@ fn visible(g:&Graph, actor:&str, active:Option<&ActiveRole>, scope:&Scope)->R<Op
     };
     let Some(resource)=dns_resource(g,actor,scope,active) else{return Ok(None);};
     match evaluate_scoped_resource(g,actor,"dns:ListZones",&resource,active)?{
-        Decision::Allow=>Ok(Some(g.iam_read_checked(actor,&scope.id,None,kind,g.scope_arn(scope).as_deref())?)),
+        Decision::Allow=>Ok(Some(g.iam_read_checked(actor,&scope.id,active,kind,g.scope_arn(scope).as_deref())?)),
         Decision::ExplicitDeny|Decision::ImplicitDeny=>Ok(None),
         _=>Err(Fault(StatusCode::SERVICE_UNAVAILABLE,"Policy 未能完成 DNS 范围鉴权")),
     }

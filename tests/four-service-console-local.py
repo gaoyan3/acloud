@@ -737,14 +737,34 @@ def workflows(ports, unavailable, nodes, password, *, role_policy_details=True):
         change({"kind": "grant", "subject_kind": "user", "subject": reader_name, "role": role, "scope": project})
     selected_dns = {"role": "system/dns-reader"}
     exact_dns, _ = expect(request(dns, "/api/dns/profile?" + urlencode({
-        "scope": project, "compact": "true", **selected_dns}), cookie=reader), {200}, "DNS-only project profile")
+        "scope": project, **selected_dns}), cookie=reader), {200}, "DNS-only project profile")
     fixture.need(exact_dns["current"] is not None and exact_dns["current"]["id"] == project,
                  "DNS-only reader could list zones but could not select the project")
     fixture.need(exact_dns["current"]["name"] == project.rsplit("/", 1)[1]
                  and exact_dns["current"]["public_id"] is None,
                  "product scope discovery exposed IAM project metadata")
+    fixture.need(set(exact_dns)=={"authenticated","revision","current","user"},
+                 "DNS profile must not return full scope or role catalogs")
+    expect(request(dns, "/api/dns/profile?compact=true", cookie=reader), {400}, "obsolete DNS profile mode rejected")
+    metadata_rule, _ = change({"kind":"policy","scope":project,"name":"DNS project metadata fixture",
+        "document_json":json.dumps({"Version":"2012-10-17","Statement":[
+            {"Effect":"Allow","Action":"iam:GetProject","Resource":"*"}]})})
+    metadata_role, _ = change({"kind":"role","scope":project,"name":"DNS project metadata fixture",
+                               "policies":[metadata_rule["id"]]})
+    metadata_binding={"scope":project,"subject_kind":"user","subject":reader_name,"role":metadata_role["id"]}
+    change(dict(metadata_binding,kind="grant"))
+    for selection in ({}, selected_dns):
+        has_selected_dns_role = bool(selection)
+        profile_path = "/api/dns/profile?" + urlencode({"scope":project, **selection})
+        profile, _ = expect(request(dns, profile_path, cookie=reader), {200}, "DNS metadata respects selected role")
+        choices, _ = expect(request(dns,"/api/dns/scopes?" + urlencode({"kind":"projects","scope":project,**selection}),
+                                    cookie=reader), {200}, "DNS picker metadata respects selected role")
+        choices_project = next(row for row in choices["items"] if row["id"]==project)
+        fixture.need(bool(profile["current"]["public_id"]) is not has_selected_dns_role and
+                     choices_project==profile["current"], "chosen DNS role borrowed project metadata")
+    change(dict(metadata_binding,kind="revoke"))
     account_entry, _ = expect(request(dns, "/api/dns/profile?" + urlencode({
-        "scope": scope, "compact": "true", **selected_dns}), cookie=reader), {200}, "DNS account entry")
+        "scope": scope, **selected_dns}), cookie=reader), {200}, "DNS account entry")
     fixture.need(account_entry["current"] == exact_dns["current"], "account entry lost the authorized DNS project")
     dns_scopes, _ = expect(request(dns, "/api/dns/scopes?" + urlencode({
         "scope": scope, **selected_dns}), cookie=reader), {200}, "DNS-only scope options")
@@ -762,7 +782,7 @@ def workflows(ports, unavailable, nodes, password, *, role_policy_details=True):
         "kind": "accounts", "scope": project, **selected_dns}), cookie=reader), {400},
         "account picker must not reuse role selection from the old account")
     no_peer, _ = expect(request(dns, "/api/dns/profile?" + urlencode({
-        "scope": peer, "compact": "true", **selected_dns}), cookie=reader), {200}, "explicit peer DNS profile")
+        "scope": peer, **selected_dns}), cookie=reader), {200}, "explicit peer DNS profile")
     fixture.need(no_peer["current"] is None, "explicit peer was auto-routed or exposed")
     expect(request(dns, "/api/dns/zones?" + urlencode({"scope": scope, **selected_dns}), cookie=reader),
            {403}, "project DNS role cannot read the account zone list")
@@ -789,6 +809,10 @@ def workflows(ports, unavailable, nodes, password, *, role_policy_details=True):
     change(dict(link_policy,kind="grant"))
     narrowed=zone_path+"&"+urlencode(selected_dns)
     expect(request(dns,narrowed,cookie=reader),{403},"explicit deny applies across role selection")
+
+    denied_profile, _ = expect(request(dns, "/api/dns/profile?" + urlencode({"scope":project, **selected_dns}),
+                                       cookie=reader), {200}, "DNS workspace profile under explicit deny")
+    fixture.need(denied_profile["current"] is None, "denied project remained visible in DNS profile")
 
     # Policy links change what a granted role can do; they are not grants
     # or revocations of the role itself. Verify both audit surfaces.

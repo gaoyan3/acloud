@@ -63,7 +63,15 @@ const roles='/api/scoped/workspace-roles-page';
     assert.equal(targetBindings.selected_role,null);
 
     const params=new URLSearchParams({account:'default',project:'dns-role-choice',role:''});
+    const profileResponse=person.waitForResponse(r=>new URL(r.url()).pathname==='/api/dns/profile');
     await person.goto(origin+'/dns/?'+params);
+    const profile=await profileResponse;
+    assert.equal(profile.status(),200,await profile.text());
+    assert.equal(new URL(profile.url()).searchParams.has('compact'),false);
+    const workspace=await profile.json();
+    assert.deepEqual(Object.keys(workspace).sort(),['authenticated','current','revision','user']);
+    assert.equal(workspace.current.id,scope);
+    assert.equal(workspace.current.public_id,null);
     const chooser=person.getByTestId('role-choice');
     async function select(label,id){
       await chooser.click();

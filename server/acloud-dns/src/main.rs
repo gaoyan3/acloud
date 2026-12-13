@@ -56,12 +56,10 @@ async fn iam_check(app:&App,headers:&HeaderMap,mut check:Value)->R<Value>{
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ProfileQuery { scope:Option<String>, role:Option<String>, #[serde(default)] compact:bool }
+struct ProfileQuery { scope:Option<String>, role:Option<String> }
 
 async fn profile(State(app):State<Arc<App>>,Query(q):Query<ProfileQuery>,headers:HeaderMap)->R<Response>{
-    let mut request=json!({"scope":q.scope,"role":q.role});
-    if q.compact {request["directory"]=json!({"mode":"profile"});}
-    let value=iam_check(&app,&headers,request).await?;
+    let value=iam_check(&app,&headers,json!({"scope":q.scope,"role":q.role,"directory":{"mode":"profile"}})).await?;
     Ok(reply(StatusCode::OK,value))
 }
 

@@ -18,7 +18,7 @@ test('uses one authorized server default and never redirects an explicit deep li
 test('labels a project without needing the account collection, and separates search from the compact profile',()=>{
   assert.equal(dnsScopeLabel(preferred),'test / 默认项目 · 项目级');
   assert.equal(dnsDirectoryPath('profile',{scope:preferred.id,role:'system/dns-reader'}),
-    '/api/dns/profile?scope=a%2Ftest%2Fdefault&role=system%2Fdns-reader&compact=true');
+    '/api/dns/profile?scope=a%2Ftest%2Fdefault&role=system%2Fdns-reader');
   assert.equal(dnsDirectoryPath('options',{q:'目标 项目',cursor:'last'}),
     '/api/dns/scopes?limit=12&q=%E7%9B%AE%E6%A0%87+%E9%A1%B9%E7%9B%AE&cursor=last');
 });

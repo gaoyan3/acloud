@@ -38,6 +38,6 @@
 DNS 的账号／项目选择器只在打开时请求 `GET /api/dns/scopes`。可按名称、英文名或 ID
 搜索，`limit` 默认 12、范围 1–100，`cursor` 取上一页的 `next_cursor`；不会发送
 隐藏范围、隐藏数量或全量选项。选中角色时范围固定在当前账号，并重新通过 IAM 目录和 DNS
-`ListZones` 权限检查。界面以 `GET /api/dns/profile?compact=true` 读取当前或默认范围，
+`ListZones` 权限检查。界面以 `GET /api/dns/profile` 读取当前或默认范围，
 不下载账号清单。旧客户端仍可调用不带 `compact` 的兼容接口。部署时请一起更新 IAM API、
 DNS Server 和 DNS Web。

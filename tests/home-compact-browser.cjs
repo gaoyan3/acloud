@@ -80,7 +80,7 @@ const host=service=>{
 
     const inspections=[
       ['kubernetes','/api/session',body=>Array.isArray(body.scopes)&&body.authenticated],
-      ['dns','/api/dns/profile',body=>body.scopes.some(item=>item.id===accountId)],
+      ['dns','/api/dns/profile?'+new URLSearchParams({scope:accountId}),body=>body.current?.id===accountId&&!('scopes' in body)],
       ['account','/api/account/profile',body=>body.scopes.some(item=>item.id===accountId)],
     ];
     for(const [service,api,check] of inspections){

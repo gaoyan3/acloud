@@ -1940,30 +1940,6 @@ fn dns_check(g:&Graph,actor:&str,q:DnsCheck)->R<Value>{
                 Ok(json!({"revision":g.revision,"owner":view.public_id}))
             }
         },
-        (scope,None)=>{
-            if q.target.is_some()||q.targets.is_some(){return Err(bad("DNS 资源缺少操作"));}
-            // A selected role is always pinned to the account in the supplied view.
-            let active=q.role.map(|role|->R<_>{
-                let account=scope.as_ref().and_then(|s|g.account_of(s)).ok_or_else(forbidden)?;
-                Ok(ActiveRole{account:account.to_owned(),role})
-            }).transpose()?;
-            let mut profile=g.catalog(actor);
-            let mut keep=Vec::new();
-            for mut item in profile["scopes"].as_array_mut().ok_or_else(not_found)?.drain(..){
-                let Some(scope)=item["id"].as_str().and_then(|id|g.scopes.get(id)) else{continue;};
-                if active.as_ref().is_some_and(|r|g.account_of(&scope.id)!=Some(r.account.as_str())){continue;}
-                let Some(resource)=dns_resource(g,actor,scope,active.as_ref()) else{continue;};
-                let requests:Vec<_>=DNS_ACTIONS.iter().map(|action|(*action,&resource)).collect();
-                let decisions=evaluate_scoped_many(g,actor,&requests,active.as_ref())?;
-                if decisions.first()!=Some(&Decision::Allow){continue;}
-                let capabilities:Vec<_>=DNS_ACTIONS.into_iter().zip(decisions)
-                    .filter_map(|(action,d)|(d==Decision::Allow).then_some(action)).collect();
-                item["dns_actions"]=json!(capabilities);
-                keep.push(item);
-            }
-            profile["scopes"]=json!(keep);
-            Ok(profile)
-        },
         _=>Err(bad("DNS 请求缺少权限范围")),
     }
 }

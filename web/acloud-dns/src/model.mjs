@@ -38,10 +38,7 @@ export function dnsDirectoryPath(mode,{scope,role,q,cursor,limit=12,kind}={}){
   const params=new URLSearchParams();
   if(scope)params.set('scope',scope);
   if(role)params.set('role',role);
-  if(mode==='profile'){
-    params.set('compact','true');
-    return '/api/dns/profile?'+params;
-  }
+  if(mode==='profile')return params.size>0?'/api/dns/profile?'+params:'/api/dns/profile';
   params.set('limit',String(limit));
   if(kind)params.set('kind',kind);
   if(q)params.set('q',q);

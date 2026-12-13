@@ -58,9 +58,9 @@ const uri=(tail='',workspace=scope)=>'/api/dns/zones'+tail+'?'+new URLSearchPara
     await admin.goto(home);
     await admin.getByTestId('home-dns').waitFor();
     await admin.goto(dns.href+'?'+new URLSearchParams({scope}));
-    const available=await req(admin,'/api/dns/profile');
+    const available=await req(admin,'/api/dns/profile?'+new URLSearchParams({scope}));
     assert.equal(available.status,200,JSON.stringify(available));
-    assert.ok(available.data.scopes.some(s=>s.id===scope),JSON.stringify(available));
+    assert.equal(available.data.current?.id,scope,JSON.stringify(available));
     await admin.getByTestId('dns-zone-add').click();
     await admin.getByTestId('dns-zone-name').fill('Demo.Internal.');
     await admin.getByTestId('dns-zone-description').fill('内网演示，仅写数据库');
@@ -400,13 +400,12 @@ const uri=(tail='',workspace=scope)=>'/api/dns/zones'+tail+'?'+new URLSearchPara
 
       const get=(page,endpoint,params={})=>req(page,'/api/dns/'+endpoint+'?'+new URLSearchParams(params));
       await admin.goto(dns.href+'?'+new URLSearchParams({scope}));
-      const legacy=await get(admin,'profile'), compact=await get(admin,'profile',{compact:true});
-      assert.equal(legacy.status,200);assert.equal(compact.status,200);
+      const compact=await get(admin,'profile');
+      assert.equal(compact.status,200);
       assert(!('scopes' in compact.data)&&!('roles_by_account' in compact.data));
-      const previousDefault=legacy.data.scopes.find(s=>s.kind==='project'&&s.is_default)
-        ??legacy.data.scopes.find(s=>s.kind==='account')??legacy.data.scopes[0];
-      assert.equal(compact.data.current.id,previousDefault.id);
-      const deepCompact=await get(admin,'profile',{compact:true,scope:deep});
+      assert.equal(compact.data.current?.is_default,true);
+      assert.equal((await get(admin,'profile',{compact:true})).status,400);
+      const deepCompact=await get(admin,'profile',{scope:deep});
       assert.equal(deepCompact.data.current.id,deep);
       const first=await get(admin,'scopes',{q:'范围验收',limit:12});
       assert.equal(first.status,200);assert.equal(first.data.items.length,12);assert.ok(first.data.next_cursor);
@@ -428,7 +427,7 @@ const uri=(tail='',workspace=scope)=>'/api/dns/zones'+tail+'?'+new URLSearchPara
       await roleReader.goto(dns.href+'?'+new URLSearchParams({scope:deep,role:'system/dns-reader'}));
       assert.deepEqual((await get(roleReader,'scopes')).data.items.map(s=>s.id),[deep]);
       assert.deepEqual((await get(roleReader,'scopes',{scope:deep,role:'system/dns-reader'})).data.items.map(s=>s.id),[deep]);
-      assert.equal((await get(roleReader,'profile',{scope:'a/foreign/default',compact:true})).data.current,null);
+      assert.equal((await get(roleReader,'profile',{scope:'a/foreign/default'})).data.current,null);
       assert.equal((await get(roleReader,'scopes',{q:'foreign'})).data.items.length,0);
       await roleReader.close();
 
@@ -439,7 +438,7 @@ const uri=(tail='',workspace=scope)=>'/api/dns/zones'+tail+'?'+new URLSearchPara
       });
       await admin.goto(dns.href+'?'+new URLSearchParams({scope}));
       await admin.getByTestId('dns-zone-add').waitFor();
-      assert(directoryRequests.some(u=>u.pathname==='/api/dns/profile'&&u.searchParams.get('compact')==='true'));
+      assert(directoryRequests.some(u=>u.pathname==='/api/dns/profile'&&!u.searchParams.has('compact')));
       assert(!directoryRequests.some(u=>u.pathname==='/api/dns/scopes'));
       const picker=admin.getByTestId('project-switch');
       await picker.click();
@@ -462,15 +461,13 @@ const uri=(tail='',workspace=scope)=>'/api/dns/zones'+tail+'?'+new URLSearchPara
       await admin.getByRole('option',{name:/picker-17/}).click();
       await admin.waitForURL(url=>urlScope(url)===deep);
       await admin.getByTestId('dns-zone-add').waitFor();
-      assert(!directoryRequests.some(u=>u.pathname==='/api/dns/profile'&&u.searchParams.get('compact')!=='true'));
+      assert(!directoryRequests.some(u=>u.pathname==='/api/dns/profile'&&u.searchParams.has('compact')));
       console.log('DNS scope picker: exact/default selection, scope and role isolation, deep search, server cursor next/previous, and no full-profile or background options request.');
-      console.log('DNS profile JSON bytes with '+legacy.data.scopes.length+' visible scopes: '+Buffer.byteLength(JSON.stringify(legacy.data))
-        +' legacy → '+Buffer.byteLength(JSON.stringify(compact.data))+' compact.');
       await admin.goto(iam.href);revision=(await req(admin,'/api/session')).data.revision;
     }
     await write({kind:'grant',scope,subject_kind:'user',subject:'dns-view-only',role:'system/builtin-project-admin'});
-    const delegated=(await req(viewer,'/api/dns/profile')).data;
-    assert.deepEqual(delegated.scopes.map(s=>s.id),[scope]);
+    const delegated=(await req(viewer,'/api/dns/scopes')).data;
+    assert.deepEqual(delegated.items.map(s=>s.id),[scope]);
     assert.equal((await req(viewer,uri())).status,200);
     assert.equal((await req(viewer,uri('','a/infra'))).status,403);
     assert.equal((await req(viewer,uri('',other))).status,403);
