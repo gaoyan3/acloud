@@ -13,7 +13,7 @@
    - `ACR_PASSWORD`：ACR 容器镜像仓库访问密码，不是阿里云控制台登录密码。不要写到仓库、聊天或 workflow 日志。
 3. 默认发布 `linux/amd64`。如果 K3s 节点是 ARM64，在同一个页面的 **Variables** 中设置 `ACLOUD_IMAGE_PLATFORMS=linux/arm64`。混合架构可设 `linux/amd64,linux/arm64`，前提是 ACR 支持写入多架构镜像索引。PR 构建始终在原生 AMD64 runner 上运行。
 
-旧独立 `acloud-iam-server` 镜像不再发布。K3s Deployment 和 Service 仍叫 `acloud-iam-server`，运行的是 `acloud-iam-api` 镜像与 `scoped-console` 参数。
+旧独立 IAM 程序已移除，不再构建或发布旧镜像。K3s Deployment 和 Service 仍叫 `acloud-iam-server`，运行的是 `acloud-iam-api` 镜像与 `scoped-console` 参数。
 
 ## 触发与标签
 

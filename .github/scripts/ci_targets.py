@@ -9,7 +9,6 @@ SERVICES = {
     "acloud-dns-web": ("web/acloud-dns", "web", "/dns/"),
     "acloud-iam-api": ("server/acloud-iam/api", "rust", ""),
     "acloud-iam-policy": ("server/acloud-iam/policy", "rust", ""),
-    "acloud-iam-server": ("server/acloud-iam/server", "rust", ""),
     "acloud-home-web": ("web/acloud-home", "web", "/"),
     "acloud-iam-web": ("web/acloud-iam", "web", "/iam/"),
     "acloud-kubernetes-web": ("web/acloud-kubernetes", "web", "/kubernetes/"),
@@ -18,9 +17,6 @@ SERVICES = {
 RUST = set(name for name, (_, kind, _) in SERVICES.items() if kind == "rust")
 WEB = set(SERVICES) - RUST
 CORE = {"acloud-iam-api", "acloud-iam-policy", "acloud-dns-server"}
-# The standalone server remains test-only until the last historical
-# harness has moved. Never build or publish it as a release image.
-RELEASE = set(SERVICES) - {"acloud-iam-server"}
 
 
 def changed(base, head, pull_request=False):
@@ -34,7 +30,7 @@ def changed(base, head, pull_request=False):
 
 def plan(paths, force=False):
     if force:
-        return set(SERVICES), set(RELEASE), True
+        return set(SERVICES), set(SERVICES), True
     tests, images, full = set(), set(), False
     for path in paths:
         if path.startswith(("docs/", "deploy/", "benchmarks/console-policy/")) or path == ".gitignore" or path.casefold().endswith(".md"):
@@ -46,9 +42,6 @@ def plan(paths, force=False):
             full = True
             continue
         if path in {"Cargo.toml", "Cargo.lock", "rust-toolchain", "rust-toolchain.toml"} or path.startswith(".cargo/"):
-            affected = RUST
-        elif path == "server/acloud-iam/core/src/http_access.rs":
-            # The standalone IAM server also includes this shared module.
             affected = RUST
         elif path.startswith("server/acloud-iam/core/"):
             affected = CORE
@@ -69,7 +62,7 @@ def plan(paths, force=False):
             full |= own is None
         tests.update(affected)
         if not any(path.startswith(prefix+"/test/") for prefix, _, _ in SERVICES.values()):
-            images.update(affected & RELEASE)
+            images.update(affected)
     return (set(SERVICES) if full else tests), images, full
 
 

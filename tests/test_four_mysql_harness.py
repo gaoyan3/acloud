@@ -268,7 +268,7 @@ class FreshBootstrapTest(unittest.TestCase):
             bootstrap.subprocess, "check_output", return_value=hash_value + "\n"
         ) as hash_cmd:
             bundle = Path(tmp) / "out"
-            bootstrap.build(BOOTSTRAP_ROOT, bundle, Path("/unused/acloud-iam-server"))
+            bootstrap.build(BOOTSTRAP_ROOT, bundle, Path("/unused/acloud-iam-api"))
             sql = (bundle / "acloud-init.sql").read_text()
             manifest = (bundle / "acloud-mysql.ready.yaml").read_text()
             password = (bundle / "admin-login.txt").read_text().split("password=", 1)[1].strip()
@@ -296,5 +296,5 @@ class FreshBootstrapTest(unittest.TestCase):
                 self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
             snapshot = {p.name: p.read_bytes() for p in bundle.iterdir()}
             with self.assertRaises(FileExistsError):
-                bootstrap.build(BOOTSTRAP_ROOT, bundle, Path("/unused/acloud-iam-server"))
+                bootstrap.build(BOOTSTRAP_ROOT, bundle, Path("/unused/acloud-iam-api"))
             self.assertEqual(snapshot, {p.name: p.read_bytes() for p in bundle.iterdir()})

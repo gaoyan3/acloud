@@ -35,8 +35,6 @@ test: web
 	node --test web/acloud-home/test/*.test.mjs web/acloud-iam/test/*.test.mjs web/acloud-dns/test/*.test.mjs
 	python3 tests/smoke.py "$(CARGO_TARGET_DIR)/debug"
 	python3 tests/policy-request-logs.py "$(CARGO_TARGET_DIR)/debug/acloud-iam-policy"
-	python3 tests/account-switch-e2e.py "$(CARGO_TARGET_DIR)/debug/acloud-iam-server"
-	python3 tests/account-switch-e2e.py "$(CARGO_TARGET_DIR)/debug/acloud-iam-server" --password
 test-four-databases:
 	cargo build --locked --workspace
 	python3 tests/four-service-console-local.py --bin-dir "$(CARGO_TARGET_DIR)/debug" --out "$$(mktemp -d)"

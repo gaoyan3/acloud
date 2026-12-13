@@ -3,7 +3,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
-from ci_targets import CORE, RELEASE, RUST, SERVICES, WEB, browser_smoke, changed, plan
+from ci_targets import CORE, RUST, SERVICES, WEB, browser_smoke, changed, plan
 
 
 class Targets(unittest.TestCase):
@@ -11,20 +11,20 @@ class Targets(unittest.TestCase):
         self.assertEqual(plan(paths)[1], set(expected))
 
     def test_shared_http_access_log_rebuilds_all_rust_services(self):
-        self.assert_images(["server/acloud-iam/core/src/http_access.rs"], RUST & RELEASE)
+        self.assert_images(["server/acloud-iam/core/src/http_access.rs"], RUST)
 
     def test_independent_web_and_backends(self):
         for name, (directory, _, _) in SERVICES.items():
-            self.assert_images([directory+"/src/main"], {name} & RELEASE)
+            self.assert_images([directory+"/src/main"], {name})
         self.assert_images(["web/acloud-home/src/main.jsx", "server/acloud-iam/policy/src/main.rs"],
                            ["acloud-home-web", "acloud-iam-policy"])
 
     def test_shared_dependencies(self):
         self.assert_images(["server/acloud-iam/core/src/lib.rs"], CORE)
-        self.assert_images(["Cargo.lock"], RUST & RELEASE)
+        self.assert_images(["Cargo.lock"], RUST)
         self.assert_images(["web/packages/console-shell/index.jsx"], WEB)
         self.assert_images(["web/packages/static-server.mjs"], ["acloud-iam-web", "acloud-kubernetes-web", "acloud-account-web", "acloud-dns-web"])
-        self.assert_images([".dockerignore"], RELEASE)
+        self.assert_images([".dockerignore"], SERVICES)
         self.assertEqual(plan([".github/workflows/ci.yml"]), (set(SERVICES), set(), True))
 
     def test_operator_bootstrap_and_runtime_schema(self):
@@ -37,14 +37,13 @@ class Targets(unittest.TestCase):
         self.assertEqual(plan(["README.md", "docs/foo", "deploy/k3s/web/app.yaml"]), (set(), set(), False))
         self.assertEqual(plan(["tests/smoke.py"]), (set(SERVICES), set(), True))
         self.assertEqual(plan(["web/acloud-home/test/serve.test.mjs"]), ({"acloud-home-web"}, set(), False))
-        self.assertEqual(plan([], force=True), (set(SERVICES), set(RELEASE), True))
+        self.assertEqual(plan([], force=True), (set(SERVICES), set(SERVICES), True))
 
-    def test_standalone_server_is_excluded_from_all_release_plans(self):
-        path = "server/acloud-iam/server/src/main.rs"
-        self.assertEqual(plan([path]), ({"acloud-iam-server"}, set(), False))
+    def test_retired_server_is_not_a_build_or_release_target(self):
+        self.assertNotIn("acloud-iam-server", SERVICES)
         for paths, force in ((["Cargo.lock"], False), ([], True)):
-            _, images, _ = plan(paths, force)
-            self.assertNotIn("acloud-iam-server", images)
+            tests, images, _ = plan(paths, force)
+            self.assertNotIn("acloud-iam-server", tests | images)
             self.assertIn("acloud-iam-api", images)
 
     def test_browser_scope_does_not_change_image_selection(self):
