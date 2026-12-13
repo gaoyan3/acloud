@@ -31,12 +31,14 @@ spec.loader.exec_module(fixture)
 ROOT = fixture.ROOT
 
 
-def request(port, path, *, method="GET", payload=None, cookie=None, intent=None):
+def request(port, path, *, method="GET", payload=None, cookie=None, intent=None, session_view=None):
     headers = {"Origin": f"http://127.0.0.1:{port}"}
     if cookie:
         headers["Cookie"] = cookie
     if intent:
         headers["X-ACloud-Intent"] = intent
+    if session_view:
+        headers["X-ACloud-Session-View"] = session_view
     data = None
     if payload is not None:
         headers["Content-Type"] = "application/json"
@@ -332,6 +334,10 @@ def workflows(ports, unavailable, nodes, password, *, role_policy_details=True):
             wait_policy_revision(ports["policy"], revision)
         return result
 
+    def grant_fixture_session(subject):
+        change({"kind": "grant", "scope": "system", "role": "system/personal-self-service",
+                "subject_kind": "user", "subject": subject})
+
     # The default account administrator is an ordinary account-owned role,
     # not the protected system template or a grant inferred from "admin".
     default = "a/default"
@@ -367,6 +373,7 @@ def workflows(ports, unavailable, nodes, password, *, role_policy_details=True):
         person, _ = change({"kind": "user", "username": username, "name": username, "password": password},
                            account_api=True)
         change({"kind": "add_member", "scope": default, "username": username}, active_role=selected)
+        grant_fixture_session(person["id"])
         identities.append((person["id"], login(username, password)))
     group, _ = change({"kind": "group", "scope": default, "name": "Fixture account admin group", "code": "fixture-owned-admin"}, active_role=selected)
     change({"kind": "group_member", "group": group["id"], "user": identities[1][0]}, active_role=selected)
@@ -404,16 +411,6 @@ def workflows(ports, unavailable, nodes, password, *, role_policy_details=True):
     joined, _ = change({"kind": "user", "username": member_name, "password": password}, account_api=True)
     member_id = joined["id"]
     change({"kind": "add_member", "scope": scope, "username": member_name})
-    member = login(member_name, password)
-    fixture.need(account_role_ids(member_id) == [], "account membership minted a role")
-    fixture.need(any(x["id"] == member_id for x in member_page(admin, scope, {200})["items"]),
-                 "administrator cannot see the membership before any role was granted")
-    for target in (scope, project, peer):
-        member_page(member, target, {403})
-        for port, path in ((dns, "/api/dns/zones?"), (kube, "/api/kubernetes/clusters?")):
-            status, data, _ = request(port, path + urlencode({"scope": target}), cookie=member)
-            fixture.need(status == 403 or (status == 200 and data["items"] == []),
-                         "membership alone exposed product resources")
     # Ordinary Policy bindings, not the built-in role identity, decide which
     # own-session actions the person may perform. Keep this separate from workspace grants.
     own_arn = "arn:acloud:iam:::user/" + member_id
@@ -429,11 +426,28 @@ def workflows(ports, unavailable, nodes, password, *, role_policy_details=True):
     other = own_policy("Allow", "Fixture own session unrelated identity",
                        "arn:acloud:iam:::user/" + identities[0][0])
     blocked = own_policy("Deny", "Fixture deny own session", own_arn)
-    seed = {"scope":"system","role":"system/personal-self-service","subject_kind":"user","subject":member_id}
+    def login_without_grant():
+        for compact in (False, True):
+            response = request(iam, "/api/login", method="POST",
+                session_view="home-v1" if compact else None,
+                payload={"username": member_name, "password": password})
+            _, headers = expect(response, {403}, "valid credentials without own-session Allow")
+            fixture.need(not headers.get("set-cookie"), "denied login issued a session cookie")
+
+    login_without_grant()
     change(dict(other,kind="grant"))
-    change(dict(seed,kind="revoke"))
-    expect(request(iam,"/api/session",cookie=member),{403},"another user's own-session ARN did not match")
+    login_without_grant()
     change(dict(exact,kind="grant"))
+    member = login(member_name, password)
+    fixture.need(account_role_ids(member_id) == [], "account membership minted a role")
+    fixture.need(any(x["id"] == member_id for x in member_page(admin, scope, {200})["items"]),
+                 "administrator cannot see the membership before any role was granted")
+    for target in (scope, project, peer):
+        member_page(member, target, {403})
+        for port, path in ((dns, "/api/dns/zones?"), (kube, "/api/kubernetes/clusters?")):
+            status, data, _ = request(port, path + urlencode({"scope": target}), cookie=member)
+            fixture.need(status == 403 or (status == 200 and data["items"] == []),
+                         "membership alone exposed product resources")
     own_session, _ = expect(request(iam,"/api/session",cookie=member),{200},"custom role allowed own session")
     fixture.need(own_session["user"]["id"]==member_id and not own_session["scopes"] and not own_session["roles_by_account"],
                  "own session permission alone exposed workspace selection")
@@ -444,7 +458,8 @@ def workflows(ports, unavailable, nodes, password, *, role_policy_details=True):
     expect(request(iam,"/api/session",cookie=member),{200},"revoking Deny restores the same session")
     for binding in (other, exact):
         change(dict(binding,kind="revoke"))
-    change(dict(seed,kind="grant"))
+    expect(request(iam,"/api/session",cookie=member),{403},"revoked own-session Allow")
+    grant_fixture_session(member_id)
 
     read_grant = {"subject_kind": "user", "subject": member_id, "scope": scope,
                   "role": "system/builtin-account-reader"}
@@ -538,6 +553,7 @@ def workflows(ports, unavailable, nodes, password, *, role_policy_details=True):
     change({"kind": "user", "username": reader_name, "name": "Isolation Reader", "password": reader_password},
            account_api=True)
     change({"kind": "add_member", "scope": project, "username": reader_name})
+    grant_fixture_session(reader_name)
     reader = login(reader_name, reader_password)
     member_page(reader, project, {403})
     expect(request(account, "/api/account/profile", cookie=reader), {403},
@@ -857,6 +873,7 @@ def workflows(ports, unavailable, nodes, password, *, role_policy_details=True):
     for name in ("capability-operator","capability-subject"):
         change({"kind":"user","username":name,"password":password}, account_api=True)
         change({"kind":"add_member","scope":capability_scope,"username":name})
+    grant_fixture_session("capability-operator")
     operator = login("capability-operator",password)
     def capability_role(name, statements):
         policy = change({"kind":"policy","scope":capability_scope,"name":name,
@@ -903,6 +920,7 @@ def workflows(ports, unavailable, nodes, password, *, role_policy_details=True):
     owner_scope = "a/policy-owner-fixture"
     change({"kind":"account","code":"policy-owner-fixture","name":"Policy owner fixture",
             "owner_user":"capability-subject"})
+    grant_fixture_session("capability-subject")
     scoped_owner = login("capability-subject",password)
     fixture.need(not nodes["iam"].root("SELECT role_id FROM `acloud-iam`.scoped_grant "
                  "WHERE scope_id='a/policy-owner-fixture';"),

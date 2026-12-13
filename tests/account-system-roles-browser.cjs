@@ -22,6 +22,9 @@ const password=process.env.ACLOUD_CONSOLE_BROWSER_PASSWORD;
     const first=(await addRole(firstName)).id, second=(await addRole(secondName)).id;
     const alice=(await change({kind:'user',username:'system-role-fixture-alice',password},'/account/changes')).id;
     const bob=(await change({kind:'user',username:'system-role-fixture-bob',password},'/account/changes')).id;
+    for(const subject of [alice,bob]){
+      await change({kind:'grant',role:'system/personal-self-service',scope:'system',subject_kind:'user',subject});
+    }
     const grantSecond={kind:'grant',role:second,scope:'system',subject_kind:'user',subject:alice};
     await change(grantSecond,'/account/changes');
     const list=async role=>{
@@ -167,10 +170,25 @@ const password=process.env.ACLOUD_CONSOLE_BROWSER_PASSWORD;
     assert.deepEqual(await list(second),[],'navigating to roles must not write a grant');
     await createdDetails.getByRole('button',{name:'授予系统角色'}).click();
     const picker=page.getByRole('dialog',{name:'授予系统角色'});
-    await picker.getByRole('textbox',{name:'搜索系统角色'}).fill(secondName);
-    await picker.getByRole('row').filter({hasText:secondName}).locator('label.arco-radio').click();
-    await write(picker,'授予',{...grantSecond,subject:personId});
-    assert.deepEqual(await list(second),[personId],'only a confirmed grant should add the new person');
+    const newcomerPage=await browser.newPage();
+    const denied=await post('/login',{username:newcomer,password},newcomerPage);
+    assert.equal(denied.status(),403);
+    assert.equal(denied.headers()['set-cookie'],undefined);
+    // Grant a user-defined policy for this exact principal through the Account UI.
+    const sessionName='验收 · 登录本人会话';
+    const policy=(await change({kind:'policy',scope:'system',name:sessionName,document_json:JSON.stringify({
+      Version:'2012-10-17',Statement:[{Effect:'Allow',Action:'iam:GetOwnSession',
+        Resource:'arn:acloud:iam:::user/'+personId}]
+    })})).id;
+    const sessionRole=(await change({kind:'role',scope:'system',name:sessionName,policies:[policy]})).id;
+    await picker.getByRole('textbox',{name:'搜索系统角色'}).fill(sessionName);
+    await picker.getByRole('row').filter({hasText:sessionName}).locator('label.arco-radio').click();
+    const binding={...grantSecond,role:sessionRole,subject:personId};
+    await write(picker,'授予',binding);
+    assert.deepEqual(await list(sessionRole),[personId],'only a confirmed grant should add the new person');
+    await login(newcomerPage,newcomer);
+    await change({...binding,kind:'revoke'},'/account/changes');
+    assert.equal((await newcomerPage.request.get(origin+'/api/session')).status(),403);
     console.log('Custom system role lifecycle and explicit-only authority after Account console creation verified.');
   }finally{await browser.close();}
 })().catch(error=>{console.error(error);process.exitCode=1;});

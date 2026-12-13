@@ -29,6 +29,7 @@ const editRole='system/builtin-account-admin',readRole='system/builtin-account-r
       change:{kind:'user',username,name:'Group edit account owner',password}},'account-admin');
     assert.equal(person.status(),201,await person.text());
     const user=(await person.json()).id;
+    await change(platform,{kind:'grant',scope:'system',role:'system/personal-self-service',subject_kind:'user',subject:user});
     await change(platform,{kind:'account',code:'group-edit-lab',name:'Group edit lab',owner_user:user});
     await change(platform,{kind:'grant',scope:account,role:editRole,subject_kind:'user',subject:user});
     await change(platform,{kind:'grant',scope:account,role:readRole,subject_kind:'user',subject:user});

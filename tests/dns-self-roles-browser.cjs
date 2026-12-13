@@ -31,6 +31,7 @@ const roles='/api/scoped/workspace-roles-page';
     await change({kind:'project',account,code:'dns-role-choice',name:'Internal DNS Role Project'});
     await change({kind:'project',account,code:'dns-role-sibling',name:'Sibling DNS Role Project'});
     await change({kind:'user',username,password},true);
+    await change({kind:'grant',scope:'system',role:'system/personal-self-service',subject_kind:'user',subject:username});
     await change({kind:'add_member',scope,username});
     await change({kind:'grant',scope,subject_kind:'user',subject:username,role:reader});
     const group=await change({kind:'group',scope,name:'授权记录维护组',code:'dns-choice-editors'});

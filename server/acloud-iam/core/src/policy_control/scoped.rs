@@ -1264,7 +1264,6 @@ fn write(
             db.exec(&format!("INSERT INTO scoped_user (id,name) VALUES ({},{})",bin(&id),bin(label)))?;
             db.exec(&format!("INSERT INTO scoped_user_login VALUES ({},{})",bin(&id),bin(&username)))?;
             save_person_details(db,&id,&details)?;
-            add_grant(db,"user",&id,default_roles::PERSONAL,"system")?;
             if let Some(scope)=scope {
                 db.exec(&format!("INSERT INTO scoped_member VALUES ({},{},FALSE)",bin(&id),bin(&scope)))?;
                 ("user_with_membership",format!("{scope}:{id}"))

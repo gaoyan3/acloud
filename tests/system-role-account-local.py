@@ -47,7 +47,10 @@ def verify(bin_dir, output):
                 return result
 
             def add(name):
-                return mutation({"kind":"user","username":name,"name":name,"password":password})["id"]
+                user = mutation({"kind":"user","username":name,"name":name,"password":password})["id"]
+                mutation({"kind":"grant","scope":"system","role":"system/personal-self-service",
+                          "subject_kind":"user","subject":user})
+                return user
 
             def grants(subject, cookie=admin, expect=200):
                 return request(account,"/api/account/user-relations-page",{
