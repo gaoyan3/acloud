@@ -172,15 +172,15 @@ pub(super) fn page(g:&Graph,actor:&str,q:Query)->R<Value>{
     if !matches!(q.limit,15|30|50)||q.query.len()>256{return Err(bad("分页或搜索参数无效"));}
     let scope=g.scopes.get(&q.account).filter(|s|s.kind=="account").ok_or_else(forbidden)?;
     if !account_paging::can_view(g,actor,scope)?{return Err(forbidden());}
-    // The Users tab separately checks ListUsers for the exact account and
-    // each child that could contribute a row. It is not a workspace listing.
-    if !matches!(q.tab,Tab::Users)&&!list_gate(g,actor,&scope.id)?{return Err(forbidden());}
     let account=workspace_context::row(g,scope,true);
     if matches!(q.tab,Tab::Projects){
+        default_roles::require(g,actor,&scope.id,"iam:ListProjects",None,None)?;
         let mut result=project_page::account_page(AccountProjectView{g,actor,scope},q.query,q.limit,q.cursor)?;
         result["account"]=account;
         return Ok(result);
     }
+    // Users has its own ListUsers checks on the account and contributing projects.
+    if !matches!(q.tab,Tab::Users)&&!list_gate(g,actor,&scope.id)?{return Err(forbidden());}
     let search=q.query.trim().to_lowercase();
     let context=crate::scoped_policy::fingerprint(&serde_json::to_vec(
         &json!(["account_details",actor,q.account,q.tab,search]))

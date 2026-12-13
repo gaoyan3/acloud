@@ -116,8 +116,13 @@ const tabs={users:'用户',projects:'项目',groups:'用户组',roles:'角色',p
           .filter(e=>e.event==='policy_decision'&&e.username==='details-owner');
         const checks=events.filter(e=>e.action==='iam:GetAccount'&&e.resource===result.account.arn);
         assert.equal(checks.length,traceMode==='before'?2:1,JSON.stringify(events));
-        for(const action of ['iam:ViewAccountConsole','iam:ListWorkspace','iam:ListOwnWorkspaces','iam:GetProject']){
-          assert(events.some(e=>e.action===action),action);
+        const actions=events.map(e=>e.action);
+        assert(actions.includes('iam:ViewAccountConsole')&&actions.includes('iam:GetProject'));
+        if(traceMode==='before'){
+          assert(actions.includes('iam:ListWorkspace')&&actions.includes('iam:ListOwnWorkspaces'));
+        }else{
+          assert.equal(actions.filter(a=>a==='iam:ListProjects').length,1);
+          assert(!actions.includes('iam:ListWorkspace')&&!actions.includes('iam:ListOwnWorkspaces'));
         }
         assert(events.some(e=>e.action==='iam:GetProject'&&e.resource===hiddenArn&&e.decision==='explicit_deny')||
           options.cursor,'hidden project is still evaluated');
@@ -337,10 +342,10 @@ const tabs={users:'用户',projects:'项目',groups:'用户组',roles:'角色',p
       const accountArn=(await api(owner,post,{...q,tab:'users'})).account.arn;
       await actor.goto(host('iam')+'/users');
       const projectArn=(await api(actor,'/scoped/projects-page',{account,query:'visible',limit:15})).items[0].arn;
-      const denyForOwner=async(name,action,resource)=>{
-        const id=await policy(account,name,[{Effect:'Deny',Action:action,Resource:resource}]);
-        const role=await create({kind:'role',scope:account,name,policies:[id]});
-        const binding={scope:account,subject_kind:'user',subject:'details-owner',role};
+      const denyForOwner=async(name,action,resource,scope=account)=>{
+        const id=await policy(scope,name,[{Effect:'Deny',Action:action,Resource:resource}]);
+        const role=await create({kind:'role',scope,name,policies:[id]});
+        const binding={scope,subject_kind:'user',subject:'details-owner',role};
         await create({kind:'grant',...binding});
         return binding;
       };
@@ -359,6 +364,22 @@ const tabs={users:'用户',projects:'项目',groups:'用户组',roles:'角色',p
       assert.equal(childDenied.items.filter(x=>x.username==='details-overlap').length,1);
       await create({kind:'revoke',...childDeny});
       assert((await api(owner,post,{...q,tab:'users'})).items.some(x=>x.username==='details-project-only'));
+      await denyForOwner('拒绝个人工作区切换器','iam:ListOwnWorkspaces','*','system');
+      await owner.goto(host('iam')+'/users');
+      await api(owner,'/scoped/projects-page',{account,limit:15},403);
+      await owner.goto(host('account')+'/accounts/detail/projects?account=detail-fixture');
+      const projectsPanel=owner.getByRole('region',{name:'项目列表',exact:true});
+      await projectsPanel.getByRole('row').filter({hasText:'共享项目'}).waitFor();
+      assert.equal(await projectsPanel.getByText('隐藏项目',{exact:true}).count(),0);
+      const allowedProjects=await api(owner,post,{...q,tab:'projects'});
+      assert(allowedProjects.items.some(row=>row.id===project));
+      assert(!allowedProjects.items.some(row=>row.id===hidden));
+      const projectListDeny=await denyForOwner('拒绝账号项目列表','iam:ListProjects',accountArn);
+      await api(owner,post,{...q,tab:'projects'},403);
+      await api(owner,post,{...q,tab:'users'});
+      await create({kind:'revoke',...projectListDeny});
+      await api(owner,post,{...q,tab:'projects'});
+      console.log('Account Projects tab: exact ListProjects and GetProject are independent of both workspace list permissions.');
       await denyForOwner('拒绝列出该账号成员','iam:ListUsers',accountArn);
       await api(owner,post,{...q,tab:'users'},403);
       console.log('Account Users tab: menu denial does not block exact reads; project ListUsers Deny removes only its rows, and account ListUsers Deny blocks the entire tab.');

@@ -83,3 +83,8 @@ bash demo/test-four-databases.sh
 ```
 
 此命令在容器内编译后端，启动单台临时 MySQL 并执行四库验收。只通过容器回环连接，不映射数据库端口，不加载真实数据库凭据；失败返回非零，退出后清理本次测试容器和数据。它不是部署或清库指令。
+
+
+### 账号详情的项目列表权限
+
+账号详情的「项目」页需要在该账号作用域允许 `iam:ListProjects`，并对返回的项目允许 `iam:GetProject`。账号控制台入口和账号元数据仍分别检查 `iam:ViewAccountConsole`、`iam:GetAccount`。现有自定义策略如需使用该功能，应在对应账号范围明确允许 `iam:ListProjects`；`iam:ListOwnWorkspaces` 仅控制个人工作区选择器。

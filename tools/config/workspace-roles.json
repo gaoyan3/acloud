@@ -36,7 +36,8 @@
             "iam:GetResource",
             "iam:ListWorkspace",
             "iam:ListRoleGrants",
-            "iam:ListUsers"
+            "iam:ListUsers",
+            "iam:ListProjects"
           ],
           "Resource": "*",
           "Condition": {

@@ -586,7 +586,7 @@ DEALLOCATE PREPARE acloud_seed_stmt;
 
 SET @acloud_stmt = IF(@acloud_seed_account, 'INSERT INTO scoped_policy (id,owner,name,reusable,doc) VALUES
   (''system/builtin-account-admin'',''system'',''账号管理员'',1,''{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"*","Resource":"*","Condition":{"Null":{"acloud:workspaceaccount":"false"}}}]}''),
-  (''system/builtin-account-reader'',''system'',''账号只读'',1,''{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["iam:GetAccount","iam:GetProject","iam:GetUser","iam:GetGroup","iam:GetRole","iam:GetPolicy","iam:GetResource","iam:ListWorkspace","iam:ListRoleGrants","iam:ListUsers"],"Resource":"*","Condition":{"Null":{"acloud:workspaceaccount":"false"}}}]}'')', 'DO 0');
+  (''system/builtin-account-reader'',''system'',''账号只读'',1,''{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["iam:GetAccount","iam:GetProject","iam:GetUser","iam:GetGroup","iam:GetRole","iam:GetPolicy","iam:GetResource","iam:ListWorkspace","iam:ListRoleGrants","iam:ListUsers","iam:ListProjects"],"Resource":"*","Condition":{"Null":{"acloud:workspaceaccount":"false"}}}]}'')', 'DO 0');
 
 PREPARE acloud_seed_stmt FROM @acloud_stmt;
 

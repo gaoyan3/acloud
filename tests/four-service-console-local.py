@@ -334,7 +334,8 @@ def workflows(ports, unavailable, nodes, password, *, role_policy_details=True):
                      ("/system-role-options-page", {"user":"admin","page":{"limit":15}}),
                      ("/system-role-directory-page", {"limit":15}),
                      ("/system-role-members-page", {"role":"system/builtin-project-reader","limit":15}),
-                     ("/details-page", {"account":"a/default","tab":"users","limit":15}))
+                     ("/details-page", {"account":"a/default","tab":"users","limit":15}),
+                     ("/details-page", {"account":"a/default","tab":"projects","limit":15}))
     for path, body in account_reads:
         expect(account_read(path, body, None), {401}, "anonymous account directory")
     people, _ = expect(account_read(*account_reads[0]), {200}, "Account people page")

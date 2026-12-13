@@ -24,7 +24,9 @@ pub(super) fn page(g:&Graph,actor:&str,q:Query)->R<Value>{
 
 fn page_with_parent(g:&Graph,actor:&str,q:Query,readable_parent:Option<&Scope>)->R<Value>{
     if !(1..=100).contains(&q.limit)||q.query.len()>256{return Err(bad("分页或搜索参数无效"));}
-    default_roles::require_self(g,actor,"iam:ListOwnWorkspaces")?;
+    // Account Details already proved ListProjects on this parent. The
+    // standalone workspace switcher still needs its own-session permission.
+    if readable_parent.is_none(){default_roles::require_self(g,actor,"iam:ListOwnWorkspaces")?;}
     let active=q.active_role.as_ref();
     let all=active.is_some_and(|role|project_wildcard::roles_for_account(g,actor,&role.account).any(|id|id==role.role));
     let active_scopes=if let Some(role)=active{
