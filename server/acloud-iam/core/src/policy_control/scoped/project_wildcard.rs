@@ -83,7 +83,7 @@ pub(super) fn add(db:&Db,g:&Graph,actor:&str,account:&str,kind:&str,subject:&str
     let entry=g.roles.get(role).filter(|e|eligible_role(e,account)).ok_or_else(forbidden)?;
     if !g.iam_entry_refs_read_checked(actor,account,active,IamKind::Role,entry)?{return Err(forbidden());}
     let subject=match kind{
-        "user"=>g.user_id(subject).filter(|id|g.access(id,account)).ok_or_else(forbidden)?,
+        "user"=>g.user_id(subject).filter(|id|g.tenant_binding_recipient(id,account)).ok_or_else(forbidden)?,
         "group"=>{
             let group=g.groups.get(subject).filter(|e|e.owner==account).ok_or_else(forbidden)?;
             if !g.iam_entry_refs_read_checked(actor,account,active,IamKind::Group,group)?{return Err(forbidden());}

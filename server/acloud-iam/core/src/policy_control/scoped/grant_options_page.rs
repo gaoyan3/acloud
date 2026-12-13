@@ -88,7 +88,8 @@ pub(super) fn page(g:&Graph,actor:&str,q:Query)->R<Value>{
         if let Some(user)=q.user.as_deref(){
             let canonical=g.user_id(user).ok_or_else(forbidden)?;
             default_roles::require(g,actor,&q.account,"iam:ListRoleGrants",None,active)?;
-            if !g.iam_read_checked(actor,&q.account,active,IamKind::User,g.user_arn(canonical).as_deref())?{
+            if !g.tenant_binding_recipient(canonical,&q.account)
+                ||!g.iam_read_checked(actor,&q.account,active,IamKind::User,g.user_arn(canonical).as_deref())?{
                 return Err(forbidden());
             }
             g.project_wildcards.get(&("user".into(),canonical.to_owned())).into_iter().flatten()
@@ -126,7 +127,7 @@ pub(super) fn page(g:&Graph,actor:&str,q:Query)->R<Value>{
         let scope=scopes[0];
         if active.is_some(){return Err(forbidden());}
         let arn=g.user_arn(user).ok_or_else(forbidden)?;
-        if !g.access(user,scope)||!g.iam_read_checked(actor,scope,None,IamKind::User,Some(arn.as_str()))?{
+        if (scope!="system"&&!g.tenant_binding_recipient(user,scope))||!g.iam_read_checked(actor,scope,None,IamKind::User,Some(arn.as_str()))?{
             return Err(forbidden());
         }
         let may_see=match default_roles::require(g,actor,scope,"iam:ManageWorkspace",None,None){

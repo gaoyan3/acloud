@@ -229,10 +229,18 @@ impl Graph {
         // UI capability and delegation guards use the same PDP as mutations.
         default_roles::require(self,user,scope,"iam:ManageWorkspace",None,None).is_ok()
     }
+    fn workspace_member(&self,user:&str,scope:&str)->bool{
+        self.members.get(user).is_some_and(|members|self.ancestry(scope).iter().any(|id|members.contains_key(*id)))
+    }
+    // Tenant bindings require membership independently of the recipient's
+    // system permissions. Policy still authorizes the actor for each change.
+    fn tenant_binding_recipient(&self,user:&str,scope:&str)->bool{
+        self.workspace_member(user,scope)&&!self.account_disabled(user,scope)
+    }
     fn access(&self, user:&str, scope:&str)->bool {
         if !self.users.contains_key(user)||!self.scopes.contains_key(scope)||self.account_disabled(user,scope){return false;}
         self.system_principal(user)
-            || self.members.get(user).is_some_and(|members| self.ancestry(scope).iter().any(|s|members.contains_key(*s)))
+            || self.workspace_member(user,scope)
     }
     // Relation reads are authorized against the viewer separately. Suspending
     // an account revokes its use, but does not delete the subject's membership
@@ -711,7 +719,7 @@ fn checked_grant<'a>(g:&'a Graph,actor:&str,subject_kind:&str,subject:&str,role:
     let e=g.roles.get(role).ok_or_else(not_found)?;
     if !g.can_reference(e,scope){return Err(forbidden());}
     let subject=match subject_kind{
-        "user"=>g.user_id(subject).filter(|id|scope=="system"||g.access(id,scope)).ok_or_else(forbidden)?,
+        "user"=>g.user_id(subject).filter(|id|scope=="system"||g.tenant_binding_recipient(id,scope)).ok_or_else(forbidden)?,
         "group"=>g.groups.get(subject).filter(|e|g.access(actor,&e.owner)&&g.contains(&e.owner,scope))
             .map(|e|e.id.as_str()).ok_or_else(forbidden)?,
         _=>return Err(forbidden()),
@@ -1278,7 +1286,7 @@ fn write(
             if !matches!(g.scopes[&scope].kind.as_str(),"account"|"project"){return Err(bad("请选择要加入的账号或项目"));}
             let user=g.login_ids.get(username.trim()).ok_or_else(||bad("请选择已有的个人用户名"))?;
             if g.account_disabled(user,&scope){return Err(Fault(StatusCode::CONFLICT,"用户在该账号下已禁用，请先恢复访问"));}
-            if g.access(user,&scope){return Err(Fault(StatusCode::CONFLICT,"该用户已能访问此范围"));}
+            if g.workspace_member(user,&scope){return Err(Fault(StatusCode::CONFLICT,"该用户已是此范围的成员"));}
             let (q_scope,q_user)=(bin(&scope),bin(user));
             db.exec(&format!("INSERT INTO scoped_member VALUES ({q_user},{q_scope},FALSE)"))?;
             // Membership enables scoped grants but is not itself a grant.
@@ -1500,7 +1508,7 @@ fn write(
             let unique=users.iter().collect::<BTreeSet<_>>();
             if unique.len()!=users.len(){return Err(bad("用户重复"));}
             // Validate the entire request before writing any binding.
-            if users.iter().any(|id|!g.users.contains_key(id)||!g.access(id,&e.owner)){return Err(forbidden());}
+            if users.iter().any(|id|!g.users.contains_key(id)||!g.tenant_binding_recipient(id,&e.owner)){return Err(forbidden());}
             if g.members_by_group.get(&group).is_some_and(|existing|users.iter().any(|id|existing.contains(id))){
                 return Err(Fault(StatusCode::CONFLICT,"部分用户已在此组，请刷新后重试"));
             }
@@ -1514,7 +1522,7 @@ fn write(
         }
         Change::GroupMember{group,user}=>{
             let e=g.groups.get(&group).ok_or_else(not_found)?;allowed(g,actor,&e.owner)?;
-            let user=g.user_id(&user).filter(|id|g.access(id,&e.owner)).ok_or_else(forbidden)?;
+            let user=g.user_id(&user).filter(|id|g.tenant_binding_recipient(id,&e.owner)).ok_or_else(forbidden)?;
             db.exec(&format!("INSERT IGNORE INTO scoped_group_member VALUES ({},{})",bin(&group),bin(user)))?;
             if g.members_by_group.get(&group).is_none_or(|ids|!ids.contains(user))&&has_group_member_added(db)?{
                 db.exec(&format!("INSERT INTO scoped_group_member_added (group_id,user_id) VALUES ({},{})",bin(&group),bin(user)))?;

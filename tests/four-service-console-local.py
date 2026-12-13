@@ -452,6 +452,30 @@ def workflows(ports, unavailable, nodes, password, *, role_policy_details=True):
     fixture.need(own_session["user"]["id"]==member_id and not own_session["scopes"] and not own_session["roles_by_account"],
                  "own session permission alone exposed workspace selection")
     member_page(member,scope,{403})
+
+    # A custom system role allows login but is not membership in another tenant.
+    binding_role, _ = change({"kind":"role","scope":default,"name":"Membership boundary fixture","reusable":True})
+    binding_group, _ = change({"kind":"group","scope":default,"name":"Membership boundary fixture",
+                              "code":"membership-boundary-fixture"})
+    account_binding = {"kind":"grant","scope":default,"subject_kind":"user","subject":member_id,
+                       "role":binding_role["id"]}
+    project_binding = {"kind":"grant_targets","account":default,"subject_kind":"user","subject":member_id,
+                       "role":binding_role["id"],"target":{"kind":"all_projects"}}
+    group_join = {"kind":"group_member","group":binding_group["id"],"user":member_id}
+    group_batch = {"kind":"group_members","group":binding_group["id"],"users":[member_id]}
+    for target in ({"kind":"account"},{"kind":"all_projects"}):
+        expect(request(iam,"/api/scoped/grant-options-page",method="POST",cookie=admin,payload={
+            "account":default,"target":target,"kind":"role","limit":30,"user":member_id,
+        }),{403},"binding picker requires actual tenant membership")
+    for operation in (account_binding,project_binding,group_join,group_batch):
+        change(operation,{403})
+    change({"kind":"add_member","scope":default,"username":member_name})
+    change(account_binding)
+    change(project_binding)
+    change(group_batch)
+    change({"kind":"remove_account_access","account":default,"user":member_id})
+    member_page(member,default,{403})
+
     change(dict(blocked,kind="grant"))
     expect(request(iam,"/api/session",cookie=member),{403},"explicit own session Deny overrides Allow")
     change(dict(blocked,kind="revoke"))
