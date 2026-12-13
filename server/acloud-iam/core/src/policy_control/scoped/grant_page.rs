@@ -182,7 +182,6 @@ pub(super) fn page(g:&Graph,actor:&str,q:Query)->R<Value>{
         });
         let start=if after.as_ref().is_some_and(|key|(target,all)<(key.0.as_str(),key.1)){end}else{first.max(start).min(end)};
         rows[start..end].iter().filter_map(move |(kind,subject,role)|{
-            if role==default_roles::PERSONAL{return None;}
             if !manager&&(kind!="user"||subject!=actor){return None;}
             let r=g.roles.get(role)?;
             let subject_name=if kind=="user"{g.users.get(subject).map(|u|u.username.as_str())}

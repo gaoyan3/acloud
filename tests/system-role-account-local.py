@@ -107,6 +107,18 @@ def verify(bin_dir, output):
             assert next(row for row in grants("admin")["items"] if row["id"]==role)["can_revoke"]
             assert not next(row for row in grants("admin",cookie=peer)["items"] if row["id"]==self_role)["can_revoke"]
             assert next(row for row in grants("admin")["items"] if row["id"]==self_role)["can_revoke"]
+            # Both IAM binding views use read visibility and exact RevokeRole,
+            # including for the seeded login role: labels cannot hide it.
+            def iam_binding_hints(cookie):
+                page=request(iam,"/api/scoped/grants-page",{"scope":"system","user":recipient,"limit":30},cookie)
+                catalog=console.expect(console.request(iam,"/api/scoped/catalog/system",cookie=cookie),
+                                       {200},"IAM grant catalogue")[0]
+                return [{r["role"]:r["can_revoke"] for r in source if r["subject"]==recipient}
+                        for source in (page["items"],catalog["grants"])]
+            for allowed in iam_binding_hints(admin):
+                assert allowed[self_role] and allowed[role],allowed
+            for denied in iam_binding_hints(peer):
+                assert not denied[self_role] and not denied[role],denied
             mutation(dict(change,kind="revoke",role=self_role),cookie=peer,expect=403)
             mutation(dict(change,kind="revoke"),cookie=peer,expect=403)
             mutation(dict(change,kind="revoke",role=restricted))

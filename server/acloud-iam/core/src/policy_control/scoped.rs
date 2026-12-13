@@ -2440,14 +2440,13 @@ async fn core(s:&Arc<App>,req:Request)->R<Response>{
                 let subject_name=if kind=="user"{g.users.get(subject).map(|u|u.username.as_str())}
                     else{g.groups.get(subject).map(|group|group.name.as_str())}.unwrap_or(subject);
                 json!({"kind":kind,"subject":subject,"subject_name":subject_name,"role":role,
-                    "role_name":g.roles.get(role).map(|r|r.name.as_str()).unwrap_or(role),"scope":target,
-                    "can_revoke":role!=default_roles::PERSONAL&&active.is_none()&&g.manages(&actor,target)})
+                    "role_name":g.roles.get(role).map(|r|r.name.as_str()).unwrap_or(role),"scope":target})
             };
             let mut grants=Vec::new();
+            let mut grant_keys=Vec::new();
             let mut may_list=BTreeMap::new();
             for ((kind,subject),rows) in &g.grants{
                 for (role,target) in rows{
-                    if role==default_roles::PERSONAL{continue;}
                     let direct=target==scope&&visible&&(manager||(kind=="user"&&subject==&actor));
                     let child=active.is_none()&&all_projects&&g.scopes.get(target).is_some_and(|s|s.parent==scope)
                         &&g.manages(&actor,target);
@@ -2456,9 +2455,14 @@ async fn core(s:&Arc<App>,req:Request)->R<Response>{
                     let role_read=g.roles.get(role).is_some_and(|r|g.iam_entry_read(&actor,target,viewerscope,IamKind::Role,r));
                     let subject_read=if kind=="user"{g.iam_read(&actor,target,viewerscope,IamKind::User,g.user_arn(subject).as_deref())}
                         else{g.groups.get(subject).is_some_and(|e|g.iam_entry_refs_read(&actor,target,viewerscope,IamKind::Group,e))};
-                    if role_read&&subject_read{grants.push(grant_json(kind,subject,role,target));}
+                    if role_read&&subject_read{
+                        grants.push(grant_json(kind,subject,role,target));
+                        grant_keys.push((target.as_str(),role.as_str(),false));
+                    }
                 }
             }
+            let allowed=default_roles::revoke_permissions(g,&actor,viewerscope,grant_keys.iter().copied())?;
+            for (row,key) in grants.iter_mut().zip(grant_keys){row["can_revoke"]=json!(allowed[&key]);}
             let may_list_resources=local_access&&default_roles::require(g,&actor,scope,"iam:GetResource",None,viewerscope).is_ok();
             let resources:Vec<_>=g.resources.values().filter(|r|may_list_resources&&r.owner==scope)
                 .map(|r|json!({"id":r.id,"owner":r.owner,"ownership":g.ownership(&r.owner),"name":r.name,"resource_type":r.resource_type})).collect();
