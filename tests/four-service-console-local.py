@@ -1009,18 +1009,24 @@ def workflows(ports, unavailable, nodes, password, *, role_policy_details=True):
     change({"kind":"delete_role","role":seeded_role})
     change({"kind":"delete_policy","policy":seeded_policy})
     template = "system/builtin-project-admin"
-    change({"kind":"edit_role","role":template,"name":"Project administrator","description":"Provisioning role"})
-    change({"kind":"role_policy_delta","role":template,"attach":[],"detach":[template]},{409})
-    extra = change({"kind":"policy","scope":"system","name":"Additional template policy",
-        "document_json":json.dumps({"Version":"2012-10-17","Statement":[{
-            "Effect":"Allow","Action":"iam:ListUsers","Resource":"*"}]})})[0]["id"]
-    # Allow an owner-scope Policy administrator to replace attachment data;
-    # never let the bootstrap role become empty during a replace.
-    change({"kind":"role_policy_delta","role":template,"attach":[extra],"detach":[template]})
-    change({"kind":"role_policy_delta","role":template,"attach":[template],"detach":[extra]})
+    detach_template = {"kind":"role_policy_delta","role":template,"attach":[],"detach":[template]}
+    change(detach_template,{403},active_role=selected)
     change({"kind":"delete_role","role":template},{409})
+    change(detach_template)
+    # Zero policies are valid even for a seeded role. No starter role is a
+    # dependency of the runtime; the actor must still be allowed to delete it.
+    change({"kind":"delete_role","role":template},{403},active_role=selected)
+    change({"kind":"delete_role","role":template})
+    change({"kind":"delete_policy","policy":template})
+    with unavailable("iam"):
+        pass
+    admin = login("admin",password)
+    member_page(admin,default,{200})
+    fixture.need(nodes["iam"].root("SELECT COUNT(*) FROM `acloud-iam`.scoped_role "
+                 "WHERE id='system/builtin-project-admin';")==[("0",)],
+                 "restart reinstated a deleted starter role")
     return {"five_processes_started": True, "account_login": "passed", "scoped_reader": "passed",
-            "unrelated_invalid_policy_edit_rolled_back": True, "same_session_document_deny_allow": True, "exact_action_capabilities": True, "seeded_role_policy_lifecycle": True,
+            "unrelated_invalid_policy_edit_rolled_back": True, "same_session_document_deny_allow": True, "exact_action_capabilities": True, "seeded_role_policy_lifecycle": True, "missing_starter_role_restart": True,
             "role_policy_link_audit": "commit and revision verified; preview, denial and stale write leave grant history unchanged",
             "role_policy_audit_details": ("exact create/detach/attach; no-op omitted; audit failure rolls back"
                                           if role_policy_details else "legacy schema keeps generic audit"),

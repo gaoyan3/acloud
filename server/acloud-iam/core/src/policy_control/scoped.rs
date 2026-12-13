@@ -1032,19 +1032,13 @@ fn allowed(g:&Graph, actor:&str, scope:&str)->R<()> {
     if !g.scopes.contains_key(scope){return Err(not_found());}
     if !g.access(actor,scope){return Err(forbidden());} Ok(())
 }
-fn preserve_provisioning_links(role:&str,links:usize)->R<()>{
-    if links==0&&default_roles::PROVISIONING_ROLES.contains(&role){
-        return Err(Fault(StatusCode::CONFLICT,"初始化角色至少需要关联一条策略，可在同一次操作中替换"));
-    }
-    Ok(())
-}
 fn validate_role_policy_delta(g:&Graph,role:&str,attach:&[String],detach:&[String])->R<()>{
     let links=g.role_policies.get(role);
     if attach.iter().any(|p|links.is_some_and(|ids|ids.contains(p)))||
         detach.iter().any(|p|links.is_none_or(|ids|!ids.contains(p))){
         return Err(conflict());
     }
-    preserve_provisioning_links(role,links.map_or(0,BTreeSet::len)-detach.len()+attach.len())
+    Ok(())
 }
 fn preview_role_policy_delta(g:&Graph,actor:&str,q:Mutation)->R<Value>{
     let Change::RolePolicyDelta{role,attach,detach}=&q.change else{
@@ -1409,9 +1403,6 @@ fn write(
         Change::DeleteRole{role}=>{
             let entry=g.roles.get(&role).ok_or_else(not_found)?;
             allowed(g,actor,&entry.owner)?;
-            if default_roles::PROVISIONING_ROLES.contains(&role.as_str()){
-                return Err(Fault(StatusCode::CONFLICT,"角色仍被账号或个人身份初始化流程引用"));
-            }
             // The complete, revision-fenced graph includes bindings the actor cannot list.
             if g.entitlements_index.subjects_of(&role).is_some()||project_wildcard::uses_role(g,&role){
                 return Err(Fault(StatusCode::CONFLICT,"角色仍绑定用户或用户组，请先撤销授权"));
@@ -1430,7 +1421,6 @@ fn write(
             let empty=BTreeSet::new();
             let previous=g.role_policies.get(&role).unwrap_or(&empty);
             if links.difference(previous).any(|id|id!=&role&&default_roles::managed(id)){return Err(forbidden());}
-            preserve_provisioning_links(&role,links.len())?;
             for id in previous.difference(&links){
                 db.exec(&format!("DELETE FROM scoped_role_policy WHERE role_id={} AND policy_id={}",bin(&role),bin(id)))?;
             }
@@ -2918,11 +2908,6 @@ fn serve_at(addr:SocketAddr,registry:&str,origin:String,host:String,dev_console:
     eprintln!("{}",json!({"event":"role_policy_audit_status","service":"acloud-iam-server",
         "status":if role_policy_audit{"enabled"}else{"legacy_schema"}}));
     if view.users.is_empty(){return Err("initialize the ACloud administrator with tools/sql/acloud-iam/admin.sql first".into());}
-    for &role in default_roles::PROVISIONING_ROLES{
-        if view.role_policies.get(role).is_none_or(|policies|policies.is_empty()){
-            return Err(format!("missing provisioning role policy: {role}; use IAM init.sql and Account iam-roles.sql"));
-        }
-    }
     drop(db);
     let (published,_)=tokio::sync::watch::channel(view.revision);
     let s=Arc::new(App{db:config,registry,live:ArcSwap::from_pointee(view),publisher:Mutex::new(()),origin,host,dev_console,sync_token,bridge,identity,lifecycle,dns_iam_token,kube_iam_token,remote,published,role_policy_audit,group_role_batch,

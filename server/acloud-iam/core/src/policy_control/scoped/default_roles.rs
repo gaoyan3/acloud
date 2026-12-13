@@ -27,10 +27,6 @@ pub(super) fn required_grant_level(role:&str)->Option<&'static str>{
 pub(super) fn managed(role:&str)->bool {
     required_grant_level(role).is_some()
 }
-/// These roles are referenced by the account and identity provisioning
-/// workflows. This is a referential invariant, not an actor permission.
-pub(super) const PROVISIONING_ROLES: &[&str] = &[PERSONAL, ACCOUNT_ADMIN, PROJECT_ADMIN];
-
 pub(super) fn registry(registry:&mut Value)->Result<(),String>{
     let actions=registry["actions"].as_object_mut().ok_or("missing action registry")?;
     for kind in [IamKind::Account,IamKind::Project,IamKind::User,IamKind::Group,IamKind::Role,IamKind::Policy]{
