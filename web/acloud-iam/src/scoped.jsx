@@ -10,7 +10,6 @@ import '@arco-design/web-react/es/Select/style/css.js';
 import '@arco-design/web-react/es/Table/style/css.js';
 import '@arco-design/web-react/es/Tag/style/css.js';
 import {Alert,Button,Card,Checkbox,ConfigProvider,Form,Input,Message,Tag} from '@arco-design/web-react';
-import {EscapeSelect as Select} from '@acloud/console-shell';
 import zhCN from '@arco-design/web-react/es/locale/zh-CN';
 import React,{useEffect,useRef,useState} from 'react';
 import {ConsoleHeader,consoleHomeHref,deployedConsoleLinks} from '@acloud/console-shell';
@@ -29,7 +28,7 @@ import {GroupDirectory} from './GroupDirectory.jsx';
 import {GroupMemberDrawer} from './GroupMemberDrawer.jsx';
 import {GroupPermissionPicker} from './GroupPermissionPicker.jsx';
 import {Entitlements} from './Entitlements.jsx';
-import {GrantScopeForm,RemoteOptions,RoleSubjectGrantDialog} from './GrantScopeForm.jsx';
+import {GrantScopeForm,RemoteOptions,RoleSubjectGrantDialog,SystemGrantForm} from './GrantScopeForm.jsx';
 import {GrantPage} from './GrantPage.jsx';
 import {GrantAuditPage} from './GrantAuditPage.jsx';
 import {ProjectDetails} from './ProjectDetails.jsx';
@@ -83,12 +82,6 @@ function FieldInput({label,name,type='text',placeholder,optional=false}) {
     {type==='password'?<Input.Password name={name} autoComplete="new-password"/>:<Input name={name} placeholder={placeholder}/>}
   </Form.Item>;
 }
-function FieldSelect({label,name,items,multiple=false,optional=false}) {
-  return <Form.Item label={label} field={name} rules={optional?[]:rule('请至少选择一项')}>
-    <Select aria-label={label} data-testid={'field-select-'+name} mode={multiple?'multiple':undefined}
-      options={items.map(r=>({value:r.id,label:r.name+' · '+r.id}))} placeholder="请选择"/>
-  </Form.Item>;
-}
 const ownedKinds=new Set(['policy','role','group']);
 function ownerText(scope,byId){
   if(!scope)return '';
@@ -111,10 +104,9 @@ function OwnershipCell({entry,byId,groupDirectory=false}){
     <span>{text}</span>
   </span>;
 }
-function FormBox({kind,scope,account,data,scopes,submit,close,activeRole,recover}) {
+function FormBox({kind,scope,account,scopes,submit,close,activeRole,recover}) {
   const [error,setError]=useState('');
   const [busy,setBusy]=useState(false);
-  const [groupMode,setGroupMode]=useState(false);
   const [arcoForm]=Form.useForm();
   const [ownerRow,setOwnerRow]=useState(()=>scopes.find(s=>s.id===scope)??{id:scope,name:scope});
   const owner=ownerRow?.id;
@@ -132,8 +124,7 @@ function FormBox({kind,scope,account,data,scopes,submit,close,activeRole,recover
   }
 
   const names=['group','policy','role'].includes(kind);
-  const initialValues={...(kind==='policy'?{document_json:policyExample}:
-    kind==='grant'?{subject_kind:'user'}: {})};
+  const initialValues=kind==='policy'?{document_json:policyExample}:{};
   async function save(fields){
     if(busy)return;
     if(owned&&(!owner||!ownerChoices)){setError('请选择归属范围');return;}
@@ -194,13 +185,7 @@ function FormBox({kind,scope,account,data,scopes,submit,close,activeRole,recover
             pick={setPolicies} busy={busy} label="关联策略（可选）" testId="field-select-policies"/>
         </Form.Item>}
         {(kind==='policy'||kind==='role')&&<Form.Item field="reusable" triggerPropName="checked"><Checkbox>允许下级作用域引用</Checkbox></Form.Item>}
-        {kind==='grant'&&<>
-          <Form.Item label="授权主体类型" field="subject_kind">
-            <Select aria-label="授权主体类型" options={[{value:'user',label:'用户'},{value:'group',label:'用户组'}]} onChange={v=>setGroupMode(v==='group')}/>
-          </Form.Item>
-          {groupMode?<FieldSelect key="group" label="用户组" name="subject" items={[...data.groups,...(data.inherited_grant_groups??[])]}/>:<FieldInput key="user" label="现有用户名" name="subject"/>}
-          <FieldSelect label="角色" name="role" items={data.roles}/>
-        </>}
+
       </div>
       {error&&<Alert type="error" content={error}/>}
       <div className="scope-actions"><Button htmlType="submit" type="primary" loading={busy}>保存</Button><Button htmlType="button" onClick={()=>close()}>取消</Button></div>
@@ -271,7 +256,6 @@ export function ScopedConsole({session,logout}) {
   const [loc,setLoc]=useState(readWorkspace);
   const [entryError,setEntryError]=useState(null);
   const [entryRetry,setEntryRetry]=useState(0);
-  const [data,setData]=useState(null);
   const [error,setError]=useState('');
   const [refresh,setRefresh]=useState(0);
   const locKey=entryKey(loc);
@@ -290,8 +274,6 @@ export function ScopedConsole({session,logout}) {
   const pickedRole=entryReady&&role?identity.selected_role??{id:role,name:'当前角色不可用'}:null;
   const activeRole=role?{account:identity.role_account??'',role}:null;
   const contextKey=JSON.stringify([scope,account?.id,role]);
-  const catalogKey=JSON.stringify([contextKey,editingAction(loc.operation)?loc.operation:null]);
-  const catalog=data?.key===catalogKey&&data?.refresh===refresh?data.value:null;
   const currentTab=sections.some(([k])=>k===loc.tab)?loc.tab:'members';
   const projectPage=currentTab==='projects';
   const projectDetail=loc.projectDetail;
@@ -307,7 +289,6 @@ export function ScopedConsole({session,logout}) {
   const groupDirectory=currentTab==='groups'&&!operation;
   const editing=editingAction(operation);
   const entitlementPage=currentTab==='entitlements';
-  const needsLegacyGrantForm=grantPage&&operation?.kind==='grant'&&selected?.kind==='system';
   const groupDetail=currentTab==='groups'&&operation?.kind==='members';
   const editingGroupScope=currentTab==='groups'&&operation?.view?operation.view:scope;
   const validGroupScope=editingGroupScope===scope||Boolean(account&&(
@@ -404,21 +385,6 @@ export function ScopedConsole({session,logout}) {
       .catch(e=>{if(!ctrl.signal.aborted)setEntryError({key:locKey,retry:entryRetry,message:errorText(e)});});
     return()=>ctrl.abort();
   },[locKey,entryRetry,entryReady]);
-  useEffect(()=>{
-    if(!needsLegacyGrantForm||scope!=='system'||identity.scope_unavailable||
-      (role&&(!identity.role_account||identity.role_unavailable)))return;
-    const ctrl=new AbortController();
-    const params=new URLSearchParams();
-    if(role){
-      params.set('role_account',identity.role_account);
-      params.set('role',role);
-    }
-    params.set('memberships','omit');
-    api('/scoped/catalog/'+scope+'?'+params,{signal:ctrl.signal})
-      .then(value=>{if(!ctrl.signal.aborted)setData({key:catalogKey,refresh,value});})
-      .catch(e=>{if(!ctrl.signal.aborted){setData(d=>d?.key===catalogKey?null:d);setError(errorText(e));}});
-    return()=>ctrl.abort();
-  },[catalogKey,refresh,needsLegacyGrantForm,scope,identity.scope_unavailable,identity.role_account,identity.role_unavailable,role]);
   async function refreshProjects(){
     const request=readWorkspace();
     const profile=await loadEntry(request);
@@ -429,7 +395,7 @@ export function ScopedConsole({session,logout}) {
     const response=await api('/scoped/changes',{method:'POST',body:JSON.stringify({expected_revision:revision,change,...(activeRole?{active_role:activeRole}:{})})});
     setIdentity(profile=>({...profile,revision:response.revision}));
   }
-  async function submit(change,revision=catalog?.revision??identity.revision,announce=true,successMessage){
+  async function submit(change,revision=identity.revision,announce=true,successMessage){
     const startingContext=locKey;
     const response=await api('/scoped/changes',{method:'POST',body:JSON.stringify({expected_revision:revision,change,...(activeRole?{active_role:activeRole}:{})})});
     setIdentity(profile=>profile.entryKey===startingContext&&profile.revision<response.revision
@@ -545,7 +511,6 @@ export function ScopedConsole({session,logout}) {
         <OperationPage key={JSON.stringify([contextKey,operation])} title={operationTitles[operation.kind]}
           scopeKind={selected?.kind} scopeName={ownerText(selected,byScope)} backHref={listHref} backLabel={'返回'+title+'列表'} follow={follow}>
           {!validGroupScope?<Alert type="warning" content="请选择当前账号下的用户组。"/>:
-            needsLegacyGrantForm&&!catalog?(error?<Alert type="error" content={error}/>:<p role="status">正在加载选项…</p>):
             operation.kind==='edit_group'?
               <GroupProfileEditor scope={editingGroupScope} id={operation.id} activeRole={activeRole}
                 save={submitForm} close={finishAction}/>:
@@ -557,8 +522,10 @@ export function ScopedConsole({session,logout}) {
                 onChange={submit}/>:
             operation.kind==='grant'&&account?
               <GrantScopeForm account={account} scope={scope} scopes={scopes} activeRole={activeRole} submit={submitForm} close={finishAction}/>:
-            !account&&!needsLegacyGrantForm&&['add_member','grant'].includes(operation.kind)?<Alert type="warning" content="请先选择账号或项目。"/>:
-              <FormBox kind={operation.kind} scope={scope} account={account} data={catalog??{}} scopes={scopes}
+            operation.kind==='grant'&&selected?.kind==='system'?
+              <SystemGrantForm activeRole={activeRole} submit={submitForm} close={finishAction}/>:
+            !account&&['add_member','grant'].includes(operation.kind)?<Alert type="warning" content="请先选择账号或项目。"/>:
+              <FormBox kind={operation.kind} scope={scope} account={account} scopes={scopes}
                 activeRole={activeRole} submit={submitForm} close={finishAction} recover={refreshProjects}/>}
         </OperationPage>:permissionUser?
         <PermissionSummary key={JSON.stringify([contextKey,permissionUser])} user={permissionUser}

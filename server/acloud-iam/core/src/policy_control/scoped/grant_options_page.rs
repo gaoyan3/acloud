@@ -203,3 +203,73 @@ pub(super) fn page(g:&Graph,actor:&str,q:Query)->R<Value>{
     }
     Ok(json!({"revision":g.revision,"items":items,"next_cursor":next_cursor}))
 }
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct SystemQuery {
+    active_role: Option<ActiveRole>,
+    #[serde(default)]
+    query: String,
+    cursor: Option<String>,
+    limit: usize,
+}
+
+/// IAM system grants target personal users only. This picker does not need
+/// access to the Account Console, or to any user/group directory.
+pub(super) fn system_page(g:&Graph,actor:&str,q:SystemQuery)->R<Value>{
+    const SCOPE:&str="system";
+    if !(1..=100).contains(&q.limit)||q.query.len()>256{return Err(bad("分页或搜索参数无效"));}
+    let active=q.active_role.as_ref();
+    require_targets(g,actor,&[SCOPE],active)?;
+    let query=q.query.trim().to_lowercase();
+    let context=crate::scoped_policy::fingerprint(&serde_json::to_vec(&json!([
+        "iam_system_grant_options",actor,&query,active.map(|a|[&a.account,&a.role]),
+    ])).map_err(|_|bad("分页位置无效"))?);
+    let after=q.cursor.as_deref().map(|raw|->R<String>{
+        if raw.len()>4096{return Err(bad("分页位置无效"));}
+        let data=URL_SAFE_NO_PAD.decode(raw).map_err(|_|bad("分页位置无效"))?;
+        let (key,id):(String,String)=serde_json::from_slice(&data).map_err(|_|bad("分页位置无效"))?;
+        if key!=context{return Err(bad("分页位置无效"));}
+        Ok(id)
+    }).transpose()?;
+    let mut roles=g.catalog_index.roles_in(SCOPE).into_iter().flat_map(|ids|
+        ids.range::<str,_>((Excluded(after.as_deref().unwrap_or("")),Unbounded)))
+        .filter_map(|id|g.roles.get(id))
+        .filter(|role|g.can_reference(role,SCOPE)&&
+            (query.is_empty()||role.name.to_lowercase().contains(&query)||role.id.to_lowercase().contains(&query)));
+    let mut items=Vec::with_capacity(q.limit);
+    let mut last=None;
+    let next_cursor='pages:loop{
+        let chunk:Vec<_>=roles.by_ref().take((q.limit-items.len()+1).clamp(16,64)).collect();
+        if chunk.is_empty(){break None;}
+        let mut checks=Vec::with_capacity(2*chunk.len());
+        let mut ends=Vec::with_capacity(chunk.len());
+        for role in &chunk{
+            checks.push(read_batch::Check::entry(g,SCOPE,IamKind::Role,role));
+            checks.extend(default_roles::binding_checks(g,actor,SCOPE,role,false,false,active)?);
+            ends.push(checks.len());
+        }
+        let refs=checks.iter().collect::<Vec<_>>();
+        let decisions=read_batch::visibility(g,actor,active,&refs)?;
+        if decisions.len()!=refs.len(){
+            return Err(Fault(StatusCode::SERVICE_UNAVAILABLE,"Policy 判定不完整"));
+        }
+        let mut start=0;
+        let results=ends.into_iter().map(|end|{
+            let result=default_roles::check_outcome(&decisions[start..end]);
+            start=end;
+            result
+        }).collect::<R<Vec<_>>>()?;
+        for (role,allowed) in chunk.into_iter().zip(results){
+            if !allowed{continue;}
+            if items.len()==q.limit{
+                let cursor=URL_SAFE_NO_PAD.encode(serde_json::to_vec(&(&context,last))
+                    .map_err(|_|bad("分页位置无效"))?);
+                break 'pages Some(cursor);
+            }
+            items.push(json!({"id":role.id,"name":role.name,"owner_kind":"system"}));
+            last=Some(role.id.as_str());
+        }
+    };
+    Ok(json!({"revision":g.revision,"items":items,"next_cursor":next_cursor}))
+}

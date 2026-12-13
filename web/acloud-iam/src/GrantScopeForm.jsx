@@ -210,3 +210,43 @@ export function GrantScopeForm({account,scope,scopes,activeRole,submit,close,sub
     </Form>;
   return subjectUser||fixedRole?fields:<Card className="scope-form" data-testid="form-grant">{fields}</Card>;
 }
+
+export function SystemGrantForm({activeRole,submit,close}){
+  const [selected,pick]=useState(null),[attempt,reload]=useState(0);
+  const [error,setError]=useState(''),[busy,setBusy]=useState(false),[uncertain,setUncertain]=useState(false);
+  const pending=useRef(false);
+  const locked=busy||uncertain;
+  async function save({username}){
+    const subject=username?.trim();
+    if(pending.current||locked||!selected||!subject)return;
+    pending.current=true;setBusy(true);setError('');
+    try{
+      await submit({kind:'grant',scope:'system',subject_kind:'user',subject,role:selected.id},selected.revision);
+      close('已授予系统角色');
+    }catch(e){
+      if(e.uncertain)setUncertain(true);
+      if(e.status===409&&!e.uncertain){pick(null);reload(n=>n+1);}
+      setError(e.status===409&&!e.uncertain?'数据或授权关系已更新，请重新选择角色。':errorText(e));
+    }finally{pending.current=false;setBusy(false);}
+  }
+  return <Card className="scope-form" data-testid="form-grant">
+    <Form layout="vertical" onSubmit={save}>
+      <div className="scope-fields">
+        <Form.Item label="生效范围"><strong>系统</strong></Form.Item>
+        <Form.Item label="现有用户名" field="username" rules={[{required:true,message:'请填写用户名'}]}>
+          <Input name="username" placeholder="输入完整登录名" disabled={locked}/>
+        </Form.Item>
+        <Form.Item label="角色" required className="scope-wide">
+          <RemoteOptions key={attempt} endpoint="/scoped/system-grant-options-page" params={{active_role:activeRole}}
+            label="角色" testId="field-select-role" placeholder="搜索并选择角色" selected={selected} pick={pick}
+            disabled={locked} emptyText={()=>'没有可授予的角色'}/>
+        </Form.Item>
+      </div>
+      {error&&<Alert type="error" content={error}/>}
+      <div className="scope-actions">
+        <Button htmlType="submit" type="primary" loading={busy} disabled={locked||!selected}>保存</Button>
+        <Button htmlType="button" disabled={busy} onClick={()=>close()}>取消</Button>
+      </div>
+    </Form>
+  </Card>;
+}
