@@ -173,8 +173,10 @@ pub(super) struct RoleOptionsQuery { user:String, page:Page }
 /// and each comes from the same pinned IAM Policy revision.
 pub(super) fn role_options(g:&Graph,viewer:&str,q:RoleOptionsQuery)->R<Value>{
     if !matches!(q.page.limit,15|30|50)||q.page.query.len()>256{return Err(bad("分页或搜索参数无效"));}
+    // Match the Account mutation's product gate. The menu permission
+    // ListWorkspace is unrelated to reading and granting a specific role.
+    require_account_admin(g,viewer)?;
     let (subject,_)=account_paging::visible_person(g,viewer,&q.user)?;
-    default_roles::require(g,viewer,"system","iam:ListWorkspace",None,None)?;
     let search=q.page.query.trim().to_lowercase();
     let ctx=crate::scoped_policy::fingerprint(&serde_json::to_vec(&json!([
         "account_system_role_options",viewer,subject,&search,
@@ -199,9 +201,8 @@ pub(super) fn role_options(g:&Graph,viewer:&str,q:RoleOptionsQuery)->R<Value>{
     let readable=read_batch::rows(g,viewer,None,q.page.limit,candidates);
     let eligible=readable.map(|r|{
         let entry=r?;
-        let facts=read_batch::RoleBindingContext::new(g,&entry.owner,"system",false)?;
-        let check=read_batch::Check::target("system","iam:GrantRole",g.entry_arn(IamKind::Role,entry));
-        Ok((entry,check.with_binding(facts)))
+        let check=default_roles::binding_check(g,viewer,"system",entry,false,false,None)?;
+        Ok((entry,check))
     });
     let mut items=Vec::with_capacity(q.page.limit);
     let mut last=None;

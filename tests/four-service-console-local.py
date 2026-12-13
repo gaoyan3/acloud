@@ -330,7 +330,8 @@ def workflows(ports, unavailable, nodes, password, *, role_policy_details=True):
             expect(request(service, prefix+path, method=method, cookie=admin, intent="account-admin", payload=body),
                    {404}, "retired unpaged personal directory")
 
-    account_reads = (("/users-page", {"limit":15}), ("/user-accounts-page", {"user":"admin","page":{"limit":15}}))
+    account_reads = (("/users-page", {"limit":15}), ("/user-accounts-page", {"user":"admin","page":{"limit":15}}),
+                     ("/system-role-options-page", {"user":"admin","page":{"limit":15}}))
     for path, body in account_reads:
         expect(account_read(path, body, None), {401}, "anonymous account directory")
     people, _ = expect(account_read(*account_reads[0]), {200}, "Account people page")
@@ -1029,7 +1030,7 @@ def workflows(ports, unavailable, nodes, password, *, role_policy_details=True):
                "unavailable Policy must not look like an account permission denial")
         for path, body in account_reads:
             data, _ = expect(account_read(path, body), {503}, "unavailable Policy cannot return a partial account directory")
-            fixture.need("users" not in data and "accounts" not in data, "outage returned directory rows")
+            fixture.need(not {"users","accounts","items"}.intersection(data), "outage returned directory rows")
         for port, path, intent, body in (
             (dns, zone_path, "dns-mutation", {"name": "policy-offline.test"}),
             (kube, cluster_path, "cluster-mutation", {"name": "Offline Policy"}),

@@ -56,8 +56,8 @@ pub(super) fn require_self(g:&Graph,actor:&str,action:&str)->R<()>{
 }
 
 /// Use the very same scoped action checks for a write and its UI capability.
-pub(super) fn binding_checks<'a>(g:&'a Graph,actor:&str,scope:&'a str,role:&Entry,
-    revoke:bool,all_projects:bool,active:Option<&ActiveRole>)->R<Vec<read_batch::Check<'a>>>{
+pub(super) fn binding_check<'a>(g:&'a Graph,actor:&str,scope:&'a str,role:&Entry,
+    revoke:bool,all_projects:bool,active:Option<&ActiveRole>)->R<read_batch::Check<'a>>{
     let workspace=g.scopes.get(scope).ok_or_else(not_found)?;
     if !g.access(actor,scope){return Err(forbidden());}
     if let Some(active)=active{g.selected_at(actor,active,scope)?;}
@@ -67,7 +67,12 @@ pub(super) fn binding_checks<'a>(g:&'a Graph,actor:&str,scope:&'a str,role:&Entr
     let primary=arn.or_else(||g.scope_arn(workspace))
         .or_else(||(scope=="system").then(||"arn:acloud:iam:::workspace/system".into()));
     let facts=read_batch::RoleBindingContext::new(g,&role.owner,scope,all_projects)?;
-    Ok(vec![read_batch::Check::target(scope,action,primary).with_binding(facts)])
+    Ok(read_batch::Check::target(scope,action,primary).with_binding(facts))
+}
+
+pub(super) fn binding_checks<'a>(g:&'a Graph,actor:&str,scope:&'a str,role:&Entry,
+    revoke:bool,all_projects:bool,active:Option<&ActiveRole>)->R<Vec<read_batch::Check<'a>>>{
+    Ok(vec![binding_check(g,actor,scope,role,revoke,all_projects,active)?])
 }
 
 /// Account/project membership removal deletes the subject's direct grants in

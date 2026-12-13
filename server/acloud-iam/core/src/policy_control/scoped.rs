@@ -781,7 +781,10 @@ fn account_console_witness(results:impl IntoIterator<Item=R<()>>)->R<()>{
     Err(incomplete.unwrap_or_else(forbidden))
 }
 fn require_account_admin(g:&Graph,actor:&str)->R<()>{
-    let eligible=g.scopes.values().filter(|s|matches!(s.kind.as_str(),"system"|"account"));
+    // A system admission Allow is already sufficient. Check it first so
+    // system-only delegations do not visit every account before admission.
+    let eligible=g.scopes.get("system").into_iter().chain(
+        g.account_catalog_ids.iter().filter_map(|id|g.scopes.get(id)));
     account_console_witness(eligible.map(|s|default_roles::require(g,actor,&s.id,"iam:ViewAccountConsole",None,None)))
 }
 fn account_profile_bit(decisions:&[Decision],index:usize)->R<bool>{

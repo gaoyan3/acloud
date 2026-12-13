@@ -237,6 +237,73 @@ const password=process.env.ACLOUD_CONSOLE_BROWSER_PASSWORD;
     await login(newcomerPage,newcomer);
     await change({...binding,kind:'revoke'},'/account/changes');
     assert.equal((await newcomerPage.request.get(origin+'/api/session')).status(),403);
+    // A delegated operator may use the personal grant picker without the
+    // broad system workspace menu, but only for visible and grantable roles.
+    const pickerPrefix='验收 · 精确授权 ';
+    const selectableName=pickerPrefix+'可授权', deniedName=pickerPrefix+'拒绝', hiddenName=pickerPrefix+'不展示';
+    const selectable=(await addRole(selectableName)).id;
+    const unavailableRole=(await addRole(deniedName)).id;
+    const unreadableRole=(await addRole(hiddenName)).id;
+    const roleArn=async id=>{
+      const pageData=await post('/account/system-role-directory-page',{query:id,limit:15});
+      assert.equal(pageData.status(),200,await pageData.text());
+      const found=(await pageData.json()).items.find(row=>row.id===id);
+      assert.ok(found,id);
+      return found.arn;
+    };
+    const goodArn=await roleArn(selectable), badArn=await roleArn(unavailableRole), hiddenArn=await roleArn(unreadableRole);
+    const delegateName='system-role-exact-delegate';
+    const delegateId=(await change({kind:'user',username:delegateName,password},'/account/changes')).id;
+    await change({kind:'grant',role:'system/personal-self-service',scope:'system',subject_kind:'user',subject:delegateId});
+    const exactName='Exact system role delegation';
+    const statements=[
+      {Effect:'Allow',Action:['iam:ViewAccountConsole','iam:ListPersonalUsers'],Resource:'arn:acloud:iam:::workspace/system'},
+      {Effect:'Allow',Action:['iam:GetUser','iam:ViewMemberPermissions'],Resource:aliceArn},
+      {Effect:'Allow',Action:'iam:GetRole',Resource:[goodArn,badArn]},
+      {Effect:'Allow',Action:'iam:GrantRole',Resource:[goodArn,badArn,hiddenArn],Condition:{StringEquals:{
+        'acloud:roleownerkind':'system','acloud:bindingtargetkind':'system','acloud:bindingmode':'direct',
+      }}},
+      {Effect:'Deny',Action:'iam:ListWorkspace',Resource:'*'},
+      {Effect:'Deny',Action:'iam:GrantRole',Resource:badArn},
+    ];
+    const exactPolicy=(await change({kind:'policy',scope:'system',name:exactName,document_json:document(statements)})).id;
+    const exactRole=(await change({kind:'role',scope:'system',name:exactName,policies:[exactPolicy]})).id;
+    await change({kind:'grant',role:exactRole,scope:'system',subject_kind:'user',subject:delegateId});
+    const delegate=await browser.newPage();
+    await login(delegate,delegateName);
+    const optionsPath='/account/system-role-options-page';
+    const optionRequest=(user=alice)=>post(optionsPath,{user,page:{query:pickerPrefix.trim(),limit:15}},delegate);
+    assert.equal((await optionRequest(bob)).status(),403,'target must be visible');
+    await delegate.goto(origin+'/account/users/detail/roles?'+new URLSearchParams({user:alice}));
+    await delegate.getByTestId('personal-user-details').getByRole('button',{name:'授予系统角色'}).click();
+    const exactPicker=delegate.getByRole('dialog',{name:'授予系统角色'});
+    const fetched=delegate.waitForResponse(r=>new URL(r.url()).pathname==='/api'+optionsPath
+      &&r.request().postDataJSON()?.page.query===pickerPrefix.trim());
+    await exactPicker.getByRole('textbox',{name:'搜索系统角色'}).fill(pickerPrefix.trim());
+    const offered=await fetched;
+    assert.equal(offered.status(),200,await offered.text());
+    assert.deepEqual((await offered.json()).items.map(row=>row.id),[selectable]);
+    assert.equal(await exactPicker.getByText(deniedName,{exact:true}).count(),0);
+    assert.equal(await exactPicker.getByText(hiddenName,{exact:true}).count(),0);
+    await exactPicker.getByRole('row').filter({hasText:selectableName}).locator('label.arco-radio').click();
+    const wrote=delegate.waitForResponse(r=>new URL(r.url()).pathname==='/api/account/changes');
+    await exactPicker.getByRole('button',{name:'授予',exact:true}).click();
+    const committed=await wrote;
+    assert.equal(committed.status(),201,await committed.text());
+    assert.deepEqual(await list(selectable),[alice]);
+    const noRepeat=await optionRequest();
+    assert.equal(noRepeat.status(),200);
+    assert.deepEqual((await noRepeat.json()).items,[]);
+    const revBefore=(await (await page.request.get(origin+'/api/session')).json()).revision;
+    assert.equal((await post('/account/changes',{expected_revision:revBefore,change:{...grantSecond,role:unavailableRole}},delegate)).status(),403);
+    assert.equal((await (await page.request.get(origin+'/api/session')).json()).revision,revBefore);
+    assert.deepEqual(await list(unavailableRole),[]);
+    await change({kind:'edit_policy',policy:exactPolicy,name:exactName,description:'',
+      document_json:document([...statements,{Effect:'Deny',Action:'iam:ViewAccountConsole',Resource:'*'}])});
+    assert.equal((await optionRequest()).status(),403,'picker must honor the same Account product gate as the write');
+    await delegate.close();
+    console.log('Exact system-role picker: no menu permission required; visible target, conditional grant, explicit Deny, duplicate exclusion and product admission verified.');
+
     // The existing directory reader cannot see owner choices without the create action.
     const ownerOptions=(query,who=reader)=>post('/account/owner-options-page',{query,limit:15},who);
     assert.equal((await ownerOptions('system-role-fixture-')).status(),403);
