@@ -49,6 +49,12 @@ try{
   assert.equal(guestHome.get('role'),'');
   const adminKube=await api(admin,context,{product:'kubernetes'});
   assert.equal(adminKube.body.selected.id,'a/compact-00000');
+  // Start without any inherited launcher query: a navigation-only account
+  // must not become the page's default, and the actual URL pins the project.
+  await guest.goto(site('kubernetes')+'/');
+  await guest.getByRole('heading',{name:'全部集群',exact:true}).waitFor();
+  await guest.waitForURL(url=>urlScope(url)===project);
+  assert.equal((await api(guest,context,{product:'kubernetes'})).body.selected.id,project);
   const deep=site('iam')+'/projects?'+new URLSearchParams({scope:project,role:reader});
   const guestFirst=guest.waitForResponse(r=>r.url().endsWith(context)&&r.status()===200);
   await guest.goto(deep);

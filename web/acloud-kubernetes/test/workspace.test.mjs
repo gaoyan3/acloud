@@ -11,13 +11,25 @@ const scopes = [
 ];
 const roles = { 'a/one': [{ id: 'developer', name: '开发', scopes: ['a/one/p1'] }] };
 
-test('account and project selectors use the returned catalog, not access flags', () => {
+test('parent remains a selector choice but the implicit scope is the readable project', () => {
   const state=resolveWorkspace(scopes,{scope:null,role:null},roles);
-  assert.equal(state.selected.id,'a/one');
+  assert.equal(state.selected.id,'a/one/p1');
   assert.equal(state.account.id,'a/one');
   assert.deepEqual(state.accounts.map(row=>row.id),['a/one']);
   assert.deepEqual(state.projects.map(row=>row.id),['a/one/p1','a/one/p2']);
-  assert.deepEqual(state.requested,{scope:'a/one',role:null});
+  assert.deepEqual(state.requested,{scope:'a/one/p1',role:null});
+  assert.equal(resolveWorkspace(scopes,{scope:null,role:null},roles,'a/one').selected.id,'a/one/p1');
+});
+
+test('authorized account is preferred to navigation-only accounts and no access leaves no default',()=>{
+  const usable=[...scopes,{id:'a/two',kind:'account',access:true}];
+  assert.equal(resolveWorkspace(usable,{scope:null,role:null},roles,'system').selected.id,'a/two');
+  assert.equal(resolveWorkspace(usable,{scope:null,role:null},roles,'a/one/p1').selected.id,'a/one/p1');
+  const empty=resolveWorkspace(scopes.filter(s=>s.id!=='a/one/p1'),{scope:null,role:null},roles);
+  assert.equal(empty.selected,null);
+  assert.deepEqual(empty.requested,{scope:null,role:null});
+  assert.deepEqual(resolveWorkspace(usable,{scope:'a/one',role:'unavailable'},roles,'a/two').requested,
+    {scope:'a/one',role:'unavailable'});
 });
 
 test('an explicit missing scope or revoked role is preserved for the server decision', () => {

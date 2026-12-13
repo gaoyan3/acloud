@@ -16,13 +16,16 @@ export function workspaceHref(href,context) {
   return url.pathname + url.search;
 }
 
-export function resolveWorkspace(scopes, request, rolesByAccount) {
+export function resolveWorkspace(scopes, request, rolesByAccount, defaultScope) {
   const byId = new Map(scopes.map(scope => [scope.id, scope]));
-  // The session catalog already establishes the visible choices. An explicit
-  // scope/role stays on requests even if it is not represented by a choice.
+  // A navigation-only parent is still a choice, not an implicit destination.
+  // Explicit scope/role stays on requests for the backend's decision.
   const accounts = scopes.filter(scope => scope.kind === 'account');
+  const hinted = byId.get(defaultScope);
   const selected = request.scope === null
-    ? accounts[0] ?? scopes.find(scope => scope.kind === 'project')
+    ? (hinted?.access === true && ['account','project'].includes(hinted.kind) ? hinted :
+      accounts.find(scope => scope.access === true) ??
+      scopes.find(scope => scope.kind === 'project' && scope.access === true))
     : byId.get(request.scope);
   const selectedScope = ['account','project'].includes(selected?.kind)?selected:null;
   const account = selectedScope?.kind === 'account' ? selectedScope : byId.get(selectedScope?.parent);

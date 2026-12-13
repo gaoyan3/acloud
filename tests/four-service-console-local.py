@@ -520,8 +520,13 @@ def workflows(ports, unavailable, nodes, password, *, role_policy_details=True):
         return binding
     list_allow = own_workspace_rule("Allow")
     session, _ = expect(request(iam, "/api/session", cookie=member), {200}, "own workspace visibility")
-    fixture.need(bool(session["default_scope"]) and any(row["id"] == project for row in session["scopes"]),
-                 "fixture must expose a project before list denial")
+    fixture.need(session["default_scope"] in (project,peer,scope+"/default")
+                 and any(row["id"] == project for row in session["scopes"]),
+                 "default scope must be a readable project, not its navigation-only parent")
+    default_entry, _ = expect(request(iam,"/api/scoped/workspace-context",method="POST",cookie=member,
+                                      payload={"product":"kubernetes"}),{200},"default project selection")
+    fixture.need(default_entry["selected"]["id"] == session["default_scope"],
+                 "IAM session and Kubernetes entry disagree about the project landing")
     parent = next(row for row in session["scopes"] if row["id"] == scope)
     fixture.need(parent["access"] is False and parent["name"] == "isolation-fixture"
                  and parent["public_id"] is None and parent["arn"] is None,

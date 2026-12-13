@@ -122,11 +122,15 @@ def verify(backend,password,log,*,navigation=False):
         display_name="Project view account"
         for code,expected in [("get-only",False),("direct",False),("inherited-project",False),("account-meta",True)]:
             cookie=login(code)
-            scopes=call("/api/session",None,cookie=cookie)[0]["scopes"]
+            session=call("/api/session",None,cookie=cookie)[0]
+            scopes=session["scopes"]
+            assert session["default_scope"]==(ACCOUNT if expected else project),(code,session["default_scope"])
             acct=call(accounts,{"query":"project-view","limit":1},cookie=cookie)[0]["items"][0]
             mixed=call(choices,{"within":project,"include_ancestors":True,"limit":4},cookie=cookie)[0]["items"]
             rows=[next(row for row in source if row["id"]==ACCOUNT) for source in [scopes,mixed]]
             for product in ("iam","kubernetes"):
+                implicit=call(context,{"product":product},cookie=cookie)[0]
+                assert implicit["selected"]["id"]==session["default_scope"],(code,product,implicit)
                 entry=call(context,{"product":product,"scope":project},cookie=cookie)[0]
                 assert entry["selected"]["id"]==project and entry["selected"]["access"]
                 rows.append(entry["account"])

@@ -271,7 +271,7 @@ export function App() {
     selected:data?.selected,account:data?.account,accounts:[],projects:scopes.filter(s=>s.kind==='project'),
     roles:data?.selected_role?[data.selected_role]:[],
     requested:{scope:workspace.scope??data?.selected?.id??null,role:workspace.role},
-  }:resolveWorkspace(scopes,workspace,data?.roles_by_account);
+  }:resolveWorkspace(scopes,workspace,data?.roles_by_account,data?.default_scope);
   const requested=state.requested;
   const registrationScopes=state.selected
     ? scopes.filter(s=>s.id===state.selected.id||state.selected.kind==='account'&&s.kind==='project'&&s.parent===state.selected.id)

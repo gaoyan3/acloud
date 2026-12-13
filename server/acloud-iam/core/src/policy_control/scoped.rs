@@ -415,9 +415,10 @@ impl Graph {
             (read||(scope.kind=="account"&&parents.contains(scope.id.as_str())))
                 .then(||workspace_context::row(self,scope,read))
         }).collect();
+        // Parents shown only for navigation must not become implicit targets.
         let default_scope=visible.iter().find(|s|s["id"]=="system"&&s["access"]==true)
-            .or_else(||visible.iter().find(|s|s["kind"]=="account"))
-            .or_else(||visible.iter().find(|s|s["kind"]=="project"))
+            .or_else(||visible.iter().find(|s|s["kind"]=="account"&&s["access"]==true))
+            .or_else(||visible.iter().find(|s|s["kind"]=="project"&&s["access"]==true))
             .and_then(|s|s["id"].as_str());
         let displayed:BTreeSet<_>=visible.iter().filter_map(|s|s["id"].as_str()).collect();
         let mut roles=BTreeMap::new();
