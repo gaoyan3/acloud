@@ -45,7 +45,7 @@ def prepare():
         if not shutil.which("cargo"):
             sys.exit("缺少 Argon2 和 cargo。可在临时 Python 虚拟环境安装 argon2-cffi 后再运行。")
         phc = subprocess.check_output(
-            ["cargo", "run", "--quiet", "--locked", "-p", "acloud-iam-server", "--", "hash-password"],
+            ["cargo", "run", "--quiet", "--locked", "-p", "acloud-iam-api", "--", "hash-password"],
             input=password + "\n", text=True, timeout=300,
         ).strip()
     else:

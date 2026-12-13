@@ -9,7 +9,7 @@
 在仓库根目录生成一套本机专用文件，不输入密码或 Token：
 
 ```sh
-cargo build --locked -p acloud-iam-server
+cargo build --locked -p acloud-iam-api
 python3 tools/build_fresh_bootstrap.py
 ```
 

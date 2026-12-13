@@ -168,7 +168,7 @@ def main():
     root = Path(__file__).resolve().parents[1]
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, default=root / "acloud-bootstrap.local")
-    parser.add_argument("--hasher", type=Path, default=root / "target/debug/acloud-iam-server")
+    parser.add_argument("--hasher", type=Path, default=root / "target/debug/acloud-iam-api")
     parser.add_argument("--refresh-sql-source", action="store_true",
                         help="refresh the tracked SQL source without adding any credentials")
     args = parser.parse_args()

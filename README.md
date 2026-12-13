@@ -15,7 +15,7 @@
 |---|---|---|
 | [acloud-iam-policy](server/acloud-iam/policy) | Rust | `acloud-iam-policy sync DB 127.0.0.1:7800`：同步事件、在本地持久化、热切换并鉴权；同步与求值分进程 |
 | [acloud-iam-api](server/acloud-iam/api) | Rust | `acloud-iam-api 127.0.0.1:7700 [SEED]`：MySQL 控制面、策略发布和节点状态 |
-| [acloud-iam-server](server/acloud-iam/server) | Rust | 开发清单运行 `acloud-iam-api scoped-console`，负责新版登录、会话及 MySQL 管理数据 |
+| `acloud-iam-server`（K3s 服务名） | Rust | 使用 [acloud-iam-api](server/acloud-iam/api) 镜像运行 `scoped-console`，负责登录、会话及 IAM 管理数据 |
 | [acloud-home-web](web/acloud-home) | React | 登录和首页；同源路由转发 |
 | [acloud-iam-web](web/acloud-iam) | React | IAM 页面 |
 | [acloud-kubernetes-web](web/acloud-kubernetes) | React | Kubernetes 页面 |

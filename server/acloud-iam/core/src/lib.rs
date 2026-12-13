@@ -3,6 +3,8 @@ mod cow_map;
 mod identity;
 #[cfg(feature = "control")]
 mod policy_control;
+#[cfg(feature = "control")]
+mod password_hash;
 #[cfg(feature="control")]
 pub mod mysql_storage {
     pub use super::policy_control::{bin,number,utf8,Config,Db};
@@ -156,6 +158,8 @@ fn token(name: &str) -> Option<String> {
 }
 pub fn run_cli(args: Vec<String>) -> Result<(), String> {
     match args.as_slice(){
+        #[cfg(feature="control")]
+        [cmd] if cmd=="hash-password"=>password_hash::stdin_hash(),
         [cmd, kind, format, file] if cmd=="iam-format" => {
             let kind=iam_syntax::Kind::parse(kind)?;
             let bytes=std::fs::read(file).map_err(|e|e.to_string())?;

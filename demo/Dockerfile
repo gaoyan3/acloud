@@ -2,7 +2,7 @@ FROM rust:1.85.1-bookworm AS rust-build
 RUN apt-get update && apt-get install -y --no-install-recommends gcc libc6-dev libmariadb-dev libsqlite3-dev pkg-config && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
 COPY . .
-RUN cargo build --locked --release --workspace
+RUN cargo build --locked --release -p acloud-iam-api -p acloud-iam-policy -p acloud-dns-server
 FROM node:24-bookworm-slim AS web-build
 COPY web/ /web/
 RUN cd /web/acloud-home && npm ci && npm run build
@@ -14,7 +14,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends curl libmariadb
 WORKDIR /opt/acloud
 COPY --from=rust-build /src/target/release/acloud-iam-api /usr/local/bin/acloud-iam-api
 COPY --from=rust-build /src/target/release/acloud-iam-policy /usr/local/bin/acloud-iam-policy
-COPY --from=rust-build /src/target/release/acloud-iam-server /usr/local/bin/acloud-iam-server
 COPY --from=rust-build /src/target/release/acloud-dns-server /usr/local/bin/acloud-dns-server
 COPY --from=web-build /web/acloud-home/dist /opt/acloud/web/dist
 COPY --from=web-build /web/acloud-home/serve.mjs /opt/acloud/web/serve.mjs

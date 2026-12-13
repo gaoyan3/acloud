@@ -6,7 +6,7 @@ use crate::policy_control::{
     utf8, Db,
 };
 use argon2::{
-    password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString},
+    password_hash::{PasswordHash, PasswordVerifier},
     Argon2,
 };
 use axum::{
@@ -266,11 +266,7 @@ pub(super) async fn create(State(app): State<Arc<App>>, req: Request) -> Respons
         if let Some(result) = check_replay(&db, &input, &profile)? {
             return Ok(result);
         }
-        let mut random = [0u8; 16];
-        getrandom::getrandom(&mut random).map_err(|e| e.to_string())?;
-        let salt = SaltString::encode_b64(&random).map_err(|e| e.to_string())?;
-        let hash = Argon2::default().hash_password(input.password.as_bytes(), &salt)
-            .map_err(|e| e.to_string())?.to_string();
+        let hash = crate::password_hash::encode(&input.password)?;
         // Unique keys serialize concurrent writes. Do not take a locking read
         // on the username table; its runtime grants intentionally forbid UPDATE.
         let attempt = db.committed(|| {
