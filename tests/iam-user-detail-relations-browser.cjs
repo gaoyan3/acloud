@@ -423,6 +423,34 @@ const scope='a/default';
     await page.unroute(changeEndpoint);
     console.log('Lost grant reply: user dialog blocks resubmission and reloads exact role list, with one real grant and one audit record.');
 
+    const selectedUrl=new URL(originUrl);
+    const selected='a/default/account-admin';
+    selectedUrl.searchParams.set('role',selected);
+    await page.goto(selectedUrl.href);
+    await panel().getByRole('button',{name:'授予角色',exact:true}).waitFor();
+    await press(panel(),'授予角色');
+    await grant.getByTestId('grant-target-mode').click();
+    const options=page.waitForResponse(r=>new URL(r.url()).pathname==='/api/scoped/grant-options-page'
+      &&r.request().postDataJSON()?.kind==='role');
+    await page.getByRole('option',{name:'账号：default',exact:true}).click();
+    await grant.getByTestId('grant-subject-role').click();
+    const response=await options;
+    assert.equal(response.status(),200,await response.text());
+    const request=response.request().postDataJSON();
+    assert.equal(request.user,user);
+    assert.deepEqual(request.active_role,{account:scope,role:selected});
+    const search=grant.getByTestId('grant-subject-role').locator('input');
+    const searched=page.waitForResponse(r=>new URL(r.url()).pathname==='/api/scoped/grant-options-page'
+      &&r.request().postDataJSON()?.query===grantName);
+    await search.fill(grantName);
+    const searchResponse=await searched;
+    assert.equal(searchResponse.status(),200,await searchResponse.text());
+    assert.deepEqual((await searchResponse.json()).items,[]);
+    await page.keyboard.press('Escape');
+    await press(grant,'取消');
+    await grant.waitFor({state:'hidden'});
+    console.log('Selected role and exact user sent from the grant dialog; existing grant omitted.');
+
     await page.goto(at('groups'));
     await page.getByRole('link',{name:'relation-smoke',exact:true}).waitFor();
     console.log('Role revoke, Cancel, true project scope, inherited authorization, group add/duplicate/remove, stale revision, backend selected-role denial and intact group verified.');

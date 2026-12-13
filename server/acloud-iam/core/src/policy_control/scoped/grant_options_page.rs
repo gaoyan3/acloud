@@ -125,18 +125,19 @@ pub(super) fn page(g:&Graph,actor:&str,q:Query)->R<Value>{
             return Err(bad("指定用户时仅支持单一范围的角色选项"));
         }
         let scope=scopes[0];
-        if active.is_some(){return Err(forbidden());}
-        let arn=g.user_arn(user).ok_or_else(forbidden)?;
-        if (scope!="system"&&!g.tenant_binding_recipient(user,scope))||!g.iam_read_checked(actor,scope,None,IamKind::User,Some(arn.as_str()))?{
+        let canonical=g.user_id(user).ok_or_else(forbidden)?;
+        let arn=g.user_arn(canonical).ok_or_else(forbidden)?;
+        if (scope!="system"&&!g.tenant_binding_recipient(canonical,scope))
+            ||!g.iam_read_checked(actor,scope,active,IamKind::User,Some(arn.as_str()))?{
             return Err(forbidden());
         }
-        let may_see=match default_roles::require(g,actor,scope,"iam:ManageWorkspace",None,None){
-            Ok(())=>true,Err(Fault(StatusCode::FORBIDDEN|StatusCode::NOT_FOUND,_))=>user==actor,Err(e)=>return Err(e),
-        }&&match default_roles::require(g,actor,scope,"iam:ListRoleGrants",None,None){
+        // Duplicate filtering reads role bindings, not workspace administration.
+        // Without that read capability, don't consult existing grants at all.
+        let may_see=match default_roles::require(g,actor,scope,"iam:ListRoleGrants",None,active){
             Ok(())=>true,Err(Fault(StatusCode::FORBIDDEN|StatusCode::NOT_FOUND,_))=>false,Err(e)=>return Err(e),
         };
         if may_see{
-            g.grants.get(&("user".to_owned(),user.to_owned())).into_iter().flatten()
+            g.grants.get(&("user".to_owned(),canonical.to_owned())).into_iter().flatten()
                 .filter(|(_,s)|s==scope).map(|(r,_)|r.as_str()).collect::<BTreeSet<_>>()
         }else{BTreeSet::new()}
     }else{BTreeSet::new()};

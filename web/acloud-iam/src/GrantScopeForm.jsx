@@ -124,10 +124,8 @@ export function GrantScopeForm({account,scope,scopes,activeRole,submit,close,sub
   const subject=subjectUser?.id??(kind==='group'?group?.id:fixedRole?pickedUser?.id:username.trim());
   const userCandidateScope=target?.kind==='account'?account.id:target?.ids?.[0];
   const params=target?{account:account.id,target,active_role:activeRole??null,for_group:kind==='group'}:null;
-  // Exact-subject options hide existing bindings in the unselected-role,
-  // single-target case. With an active role the ordinary target picker checks
-  // that role instead; the write handles duplicate and stale grants.
-  const exactUser=subjectUser&&!activeRole&&target&&(target.kind!=='projects'||target.ids.length===1)
+  // Single-target options can hide existing bindings using the current role.
+  const exactUser=subjectUser&&target&&(target.kind!=='projects'||target.ids.length===1)
     ?{user:subjectUser.id}:{};
   function clearChoices(){setRole(null);setGroup(null);setPickedUser(null);setError('');}
   async function save(){

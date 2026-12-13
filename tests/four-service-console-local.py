@@ -1069,6 +1069,31 @@ def workflows(ports, unavailable, nodes, password, *, role_policy_details=True):
     with unavailable("policy"):
         picker(account_target,{503})
     fixture.need(picker(account_target)==set(target_roles),"picker did not recover after Policy restart")
+    user_picker_role=capability_role("Exact user grant-options observer", [{
+        "Effect":"Allow","Action":["iam:GetUser","iam:GetRole","iam:ListGrantOptions","iam:ListRoleGrants"],
+        "Resource":"*",
+    }])
+    user_picker_binding=dict(action_grant,role=user_picker_role)
+    change(user_picker_binding)
+    subject="capability-subject"
+    wanted={"kind":"grant","scope":capability_scope,"role":target_roles[0],"subject_kind":"user","subject":subject}
+    def user_options(username, selection, status=200):
+        result,_=expect(request(iam,"/api/scoped/grant-options-page",method="POST",cookie=operator,payload={
+            "account":capability_scope,"target":account_target,"kind":"role","limit":20,
+            "user":username,"active_role":selection,"query":"Delegation target role",
+        }),{status},"single-user picker Policy")
+        return {row["id"] for row in result.get("items", [])}
+    selected_user_picker={"account":capability_scope,"role":user_picker_role}
+    fixture.need(user_options(subject,selected_user_picker)==set(target_roles),"selected role alone cannot list target options")
+    change(wanted)
+    fixture.need(user_options(subject,selected_user_picker)=={target_roles[1]},"existing binding reappeared without ManageWorkspace")
+    user_options(subject,picker_selection,403)  # Group-only role cannot borrow GetUser from other roles.
+    change({"kind":"user","username":"picker-unrelated-user","password":password}, account_api=True)
+    user_options("picker-unrelated-user",selected_user_picker,403)  # No target membership.
+    change(dict(wanted,role=target_roles[1]),{403},actor=operator,active_role=selected_user_picker)
+    change(dict(wanted,kind="revoke"))
+    fixture.need(user_options(subject,selected_user_picker)==set(target_roles),"revoked binding still hidden")
+    change(dict(user_picker_binding,kind="revoke"))
     change(dict(picker_binding,kind="revoke"))
 
     def delegation_revision():
