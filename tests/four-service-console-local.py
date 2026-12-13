@@ -963,6 +963,51 @@ def workflows(ports, unavailable, nodes, password, *, role_policy_details=True):
     change(group_bulk,actor=operator,active_role=selected_delegate)
     for scope in grant_projects:
         change(dict(direct,kind="revoke",scope=scope),actor=operator,active_role=selected_delegate)
+    # A custom auditor can inspect configured grants without any workspace
+    # management permission, including when selecting the account role. In
+    # all-roles mode a project-level Deny still hides that project's relations.
+    auditor_role = capability_role("Read configured user relations", [{
+        "Effect":"Allow","Action":["iam:GetAccount","iam:GetProject","iam:GetUser","iam:GetGroup",
+                                  "iam:GetRole","iam:GetPolicy","iam:ViewMemberPermissions"],"Resource":"*",
+    }])
+    auditor_grant = dict(action_grant, role=auditor_role)
+    change(auditor_grant)
+    audit_groups = []
+    for boundary in grant_projects:
+        audit_group = change({"kind":"group","scope":boundary,"code":"relation-audit-fixture",
+                              "name":"Relation audit fixture"})[0]["id"]
+        audit_groups.append(audit_group)
+        change({"kind":"group_member","group":audit_group,"user":"capability-subject"})
+    change(dict(direct,scope=allowed_project))
+    change(direct)
+    inspector = {"account":capability_scope,"role":auditor_role}
+    account_view = {"user":"capability-subject","scope":capability_scope,"all_projects":True,
+                    "active_role":inspector}
+    def relation_rows(collection, *, scope=capability_scope, all_projects=True, statuses=frozenset({200})):
+        return inspect(dict(account_view,collection=collection,scope=scope,all_projects=all_projects),
+                       who=operator,statuses=statuses).get("items",[])
+    fixture.need({r["scope"] for r in relation_rows("roles")}==set(grant_projects),
+                 "read-only auditor could not inspect both project role bindings")
+    fixture.need({r["id"] for r in relation_rows("groups")}==set(audit_groups),
+                 "read-only auditor could not inspect both project groups")
+    change(dict(direct,kind="revoke"),{403},actor=operator,active_role=inspector)
+    hidden_policy = change({"kind":"policy","scope":denied_project,"name":"Deny relation inspection",
+        "document_json":json.dumps({"Version":"2012-10-17","Statement":[
+            {"Effect":"Deny","Action":"iam:ViewMemberPermissions","Resource":"*"}]})})[0]["id"]
+    hidden_role = change({"kind":"role","scope":denied_project,"name":"Deny relation inspection",
+                          "policies":[hidden_policy]})[0]["id"]
+    hidden_binding = dict(auditor_grant,scope=denied_project,role=hidden_role)
+    change(hidden_binding)
+    # In all-roles mode that deny contributes alongside the account grant.
+    account_view.pop("active_role")
+    fixture.need({r["scope"] for r in relation_rows("roles")}=={allowed_project},
+                 "explicit Deny did not hide the project's role binding")
+    fixture.need({r["id"] for r in relation_rows("groups")}=={audit_groups[0]},
+                 "explicit Deny did not hide the project's group")
+    relation_rows("roles",scope=denied_project,all_projects=False,statuses={403})
+    change(dict(hidden_binding,kind="revoke"))
+    change(dict(auditor_grant,kind="revoke"))
+    relation_rows("roles",statuses={403})
     owner_scope = "a/policy-owner-fixture"
     change({"kind":"account","code":"policy-owner-fixture","name":"Policy owner fixture",
             "owner_user":"capability-subject"})
@@ -1031,7 +1076,7 @@ def workflows(ports, unavailable, nodes, password, *, role_policy_details=True):
             "role_policy_audit_details": ("exact create/detach/attach; no-op omitted; audit failure rolls back"
                                           if role_policy_details else "legacy schema keeps generic audit"),
             "role_policy_audit_page": "permission, scope, cursor and reference boundary verified",
-            "binding_authorization_parity": True, "real_owner_persistence": True, "same_session_revoke": "passed",
+            "member_relation_policy_read": True, "binding_authorization_parity": True, "real_owner_persistence": True, "same_session_revoke": "passed",
             "membership_without_implicit_roles": "account/project joins denied resource reads; explicit grant and revoke verified",
             "default_account_owned_role": "editable, grants to user and group, scoped and revocable",
             "policy_revision_barrier": "passed", "account_and_policy_outages_fail_closed": True,

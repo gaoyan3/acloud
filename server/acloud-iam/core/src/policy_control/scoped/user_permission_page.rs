@@ -91,7 +91,6 @@ impl<'a> View<'a> {
         if actor==viewer{
             default_roles::require_self(graph,viewer,"iam:ViewOwnPermissions")?;
         }else{
-            default_roles::require(graph,viewer,scope,"iam:ManageWorkspace",None,active)?;
             default_roles::require(graph,viewer,scope,"iam:ViewMemberPermissions",arn.clone(),active)?;
             if !graph.iam_read_checked(viewer,scope,active,IamKind::User,arn.as_deref())?{
                 return Err(forbidden());
@@ -121,13 +120,12 @@ impl<'a> View<'a> {
                     let project=&graph.scopes[target];
                     let metadata=read_batch::Check::one(target,IamKind::Project,graph.scope_arn(project));
                     std::iter::once(metadata).chain((actor!=viewer).then(||[
-                        read_batch::Check::workspace(graph,project,"iam:ManageWorkspace"),
                         read_batch::Check::target(target,"iam:ViewMemberPermissions",arn.clone()),
                         read_batch::Check::one(target,IamKind::User,arn.clone()),
                     ]).into_iter().flatten())
                 }).collect();
                 let verdicts=read_batch::visibility(graph,viewer,active,&checks.iter().collect::<Vec<_>>())?;
-                let count=if actor==viewer{1}else{4};
+                let count=if actor==viewer{1}else{3};
                 if verdicts.len()!=batch.len()*count{
                     return Err(Fault(StatusCode::SERVICE_UNAVAILABLE,"Policy 判定不完整"));
                 }
