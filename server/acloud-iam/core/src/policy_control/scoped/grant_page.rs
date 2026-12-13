@@ -102,12 +102,12 @@ pub(super) fn page(g:&Graph,actor:&str,q:Query)->R<Value>{
     let targets=std::iter::from_fn(|| loop{
         if let Some(pair)=pending.next(){return Some(Ok(pair));}
         // The current scope retains the self-service path: ListRoleGrants
-        // alone can show the caller's own direct bindings, but not revoke.
+        // alone can show the caller's own direct bindings. Revocation is separate.
         if ordered.peek()==Some(&scope){
             ordered.next();
             return Some((|| {
-                let manager=gate(g,actor,scope,"iam:ManageWorkspace",active)?;
-                Ok(gate(g,actor,scope,"iam:ListRoleGrants",active)?.then_some((scope,manager)))
+                let read_others=gate(g,actor,scope,"iam:ListScopeRoleGrants",active)?;
+                Ok(gate(g,actor,scope,"iam:ListRoleGrants",active)?.then_some((scope,read_others)))
             })());
         }
         let batch:Vec<_>=std::iter::from_fn(||{
@@ -118,7 +118,7 @@ pub(super) fn page(g:&Graph,actor:&str,q:Query)->R<Value>{
         // nor a single successful gate grants visibility into their bindings.
         let checks=batch.iter().flat_map(|target|{
             let child=&g.scopes[*target];
-            [read_batch::Check::workspace(g,child,"iam:ManageWorkspace"),
+            [read_batch::Check::workspace(g,child,"iam:ListScopeRoleGrants"),
                 read_batch::Check::workspace(g,child,"iam:ListRoleGrants")]
                 .into_iter().chain(exact.map(|_|read_batch::Check::one(target,IamKind::Project,g.scope_arn(child))))
         }).collect::<Vec<_>>();
@@ -143,24 +143,24 @@ pub(super) fn page(g:&Graph,actor:&str,q:Query)->R<Value>{
     let mut next_cursor=None;
     let (list_check,name)=if exact.is_some(){
         let target=scope;
-        let manager=gate(g,actor,scope,"iam:ManageWorkspace",active)?;
+        let read_others=gate(g,actor,scope,"iam:ListScopeRoleGrants",active)?;
         if !gate(g,actor,scope,"iam:ListRoleGrants",active)?{return Err(forbidden());}
         if let Some(user)=q.user.as_deref(){
             // Never reveal whether another subject has any direct bindings
-            // outside the ordinary manager/self and resource-read guards.
+            // outside the scope-level read permission or the self path.
             let arn=g.user_arn(user).ok_or_else(forbidden)?;
-            if (!manager&&user!=actor)||!g.iam_read_checked(actor,target,active,IamKind::User,Some(arn.as_str()))?{
+            if (!read_others&&user!=actor)||!g.iam_read_checked(actor,target,active,IamKind::User,Some(arn.as_str()))?{
                 return Err(forbidden());
             }
-            (Some((target,manager)),g.users.get(user).map(|u|u.name.as_str()))
+            (Some((target,read_others)),g.users.get(user).map(|u|u.name.as_str()))
         }else if let Some(group)=q.group.as_deref(){
             let entry=g.groups.get(group).filter(|e|g.access(actor,&e.owner)&&g.contains(&e.owner,target)
                 &&(!q.all_projects||e.owner==scope))
                 .ok_or_else(forbidden)?;
-            if !manager||!g.iam_entry_refs_read_checked(actor,target,active,IamKind::Group,entry)?{
+            if !read_others||!g.iam_entry_refs_read_checked(actor,target,active,IamKind::Group,entry)?{
                 return Err(forbidden());
             }
-            (Some((target,manager)),Some(entry.name.as_str()))
+            (Some((target,read_others)),Some(entry.name.as_str()))
         }else{
             return Err(forbidden());
         }
@@ -168,7 +168,7 @@ pub(super) fn page(g:&Graph,actor:&str,q:Query)->R<Value>{
     let after=&after;
     let query=&query;
     let mut candidates=list_check.into_iter().map(|pair|Ok(Some(pair))).chain(targets)
-        .flat_map(|result|read_batch::expand(result,|pair|pair.into_iter().flat_map(|(target,manager)|{
+        .flat_map(|result|read_batch::expand(result,|pair|pair.into_iter().flat_map(|(target,read_others)|{
         [(false,g.grant_order.get(target)),(true,g.wildcard_order.get(target))].into_iter().flat_map(move |(all,entries)|{
         let rows=entries.map(Vec::as_slice).unwrap_or_default();
         let first=exact.map_or(0,|subject_key|{
@@ -182,13 +182,13 @@ pub(super) fn page(g:&Graph,actor:&str,q:Query)->R<Value>{
         });
         let start=if after.as_ref().is_some_and(|key|(target,all)<(key.0.as_str(),key.1)){end}else{first.max(start).min(end)};
         rows[start..end].iter().filter_map(move |(kind,subject,role)|{
-            if !manager&&(kind!="user"||subject!=actor){return None;}
+            if !read_others&&(kind!="user"||subject!=actor){return None;}
             let r=g.roles.get(role)?;
             let subject_name=if kind=="user"{g.users.get(subject).map(|u|u.username.as_str())}
                 else{g.groups.get(subject).map(|e|e.name.as_str())}.unwrap_or(subject);
             if !query.is_empty()&&![subject_name,r.name.as_str(),g.scopes[target].name.as_str(),if all{"全部项目 *"}else{""}]
                 .iter().any(|name|name.to_lowercase().contains(query)){return None;}
-            g.can_reference(r,target).then_some(Ok((target,manager,kind,subject,role,r,subject_name,all)))
+            g.can_reference(r,target).then_some(Ok((target,read_others,kind,subject,role,r,subject_name,all)))
         })
         })
     })));

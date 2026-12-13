@@ -947,7 +947,7 @@ def workflows(ports, unavailable, nodes, password, *, role_policy_details=True):
             "document_json":json.dumps({"Version":"2012-10-17","Statement":statements})})[0]["id"]
         return change({"kind":"role","scope":capability_scope,"name":name,"policies":[policy]})[0]["id"]
     read_actions = ["iam:GetAccount","iam:GetUser","iam:GetRole","iam:ListWorkspace",
-                    "iam:ListRoleGrants","iam:ListUsers","iam:ManageWorkspace"]
+                    "iam:ListRoleGrants","iam:ListScopeRoleGrants","iam:ListUsers","iam:ManageWorkspace"]
     action_role = capability_role("Exact capability actions", [
         {"Effect":"Allow","Action":read_actions+["iam:SetAccountMemberAccess"],"Resource":"*"},
         {"Effect":"Deny","Action":["iam:RevokeRole","iam:RemoveAccountMember"],"Resource":"*"},
@@ -976,7 +976,7 @@ def workflows(ports, unavailable, nodes, password, *, role_policy_details=True):
     observer_name="Exact role subject reader"
     observer_policy={"Effect":"Allow","Action":"iam:ListRoleSubjects","Resource":relation_arn}
     observer=capability_role(observer_name,[
-        {"Effect":"Allow","Action":[a for a in read_actions if a!="iam:ManageWorkspace"]+["iam:GetGroup"],"Resource":"*"},
+        {"Effect":"Allow","Action":[a for a in read_actions if a not in ["iam:ManageWorkspace","iam:ListScopeRoleGrants"]]+["iam:GetGroup"],"Resource":"*"},
         observer_policy])
     observer_binding=dict(action_grant,role=observer)
     change(observer_binding)
@@ -993,6 +993,40 @@ def workflows(ports, unavailable, nodes, password, *, role_policy_details=True):
     relation_rows(relation_role,"users",403,active=selected_observer)
     change(dict(deny_observer_binding,kind="revoke"))
     relation_rows(relation_role,"users",active=selected_observer)
+    other_subject = nodes["iam"].root("SELECT user_id FROM `acloud-iam`.scoped_user_login "
+                                    "WHERE username='capability-subject';")[0][0]
+    operator_id = nodes["iam"].root("SELECT user_id FROM `acloud-iam`.scoped_user_login "
+                                 "WHERE username='capability-operator';")[0][0]
+    def grants_for(active, status=200, **filters):
+        return expect(request(iam,"/api/scoped/grants-page",method="POST",cookie=operator,payload={
+            "scope":capability_scope,"active_role":{"account":capability_scope,"role":active},
+            "limit":30,**filters}),{status},"exact grant list")[0].get("items",[])
+    own_rows=grants_for(observer)
+    fixture.need(own_rows and all(r["subject"]==operator_id and not r["can_revoke"] for r in own_rows),
+                 "personal grant-list permission exposed other grants or writes")
+    grants_for(observer,403,user=other_subject)
+    grants_for(observer,403,group=relation_group)
+    scope_auditor=capability_role("Scope bindings reader without workspace management",[
+        {"Effect":"Allow","Action":[a for a in read_actions if a!="iam:ManageWorkspace"]+["iam:GetGroup"],"Resource":"*"}])
+    scope_auditor_binding=dict(action_grant,role=scope_auditor)
+    change(scope_auditor_binding)
+    fixture.need(any(r["role"]==relation_role and not r["can_revoke"] for r in grants_for(scope_auditor,user=other_subject)),
+                 "scope grant read incorrectly required workspace management")
+    fixture.need(any(r["role"]==relation_role and not r["can_revoke"] for r in grants_for(scope_auditor,group=relation_group)),
+                 "group grant read incorrectly required workspace management")
+    fixture.need(any(r["role"]==relation_role and r["subject"]==other_subject for r in grants_for(scope_auditor)),
+                 "workspace grant listing failed to include allowed subjects")
+    grants_for(observer,403,user=other_subject)
+    deny_scope_auditor=capability_role("Scope bindings explicit deny",[
+        {"Effect":"Deny","Action":"iam:ListScopeRoleGrants","Resource":"*"}])
+    deny_scope_binding=dict(action_grant,role=deny_scope_auditor)
+    change(deny_scope_binding)
+    grants_for(scope_auditor,403,user=other_subject)
+    fixture.need(bool(grants_for(scope_auditor,user=operator_id)),"scope enumeration deny blocked own list")
+    change(dict(deny_scope_binding,kind="revoke"))
+    fixture.need(bool(grants_for(scope_auditor,user=other_subject)),"same session did not recover scoped reads")
+    change(dict(scope_auditor_binding,kind="revoke"))
+    grants_for(observer,403,user=other_subject)
     change(dict(observer_binding,kind="revoke"))
     change(action_grant)
     relation_rows(relation_role,"users",403)

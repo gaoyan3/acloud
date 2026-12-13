@@ -47,13 +47,13 @@ def seed(cur):
         cur.execute("INSERT INTO scoped_role_policy VALUES (%s,%s)",(id,id))
     role(ADMIN_ROLE,"范围管理",[
         statement("Allow",["iam:GetAccount","iam:GetProject","iam:GetRole","iam:GetUser","iam:GetGroup","iam:ListWorkspace","iam:ListRoleGrants"]),
-        statement("Allow","iam:ManageWorkspace",[project_arn(i) for i in range(36)]),
+        statement("Allow","iam:ListScopeRoleGrants",[project_arn(i) for i in range(36)]),
         statement("Deny","iam:ListRoleGrants",project_arn(0)),
-        statement("Deny","iam:ManageWorkspace",project_arn(1)),
+        statement("Deny","iam:ListScopeRoleGrants",project_arn(1)),
         statement("Deny","iam:GetRole",project_arn(2)+"/role/local-role"),
         statement("Deny","iam:GetUser","arn:acloud:iam:::user/gaoyan") |
             {"Condition":{"StringEquals":{"acloud:workspaceproject":PROJECTS[3][1]}}},
-        statement("Deny","iam:ManageWorkspace",account_arn),
+        statement("Deny","iam:ListScopeRoleGrants",account_arn),
     ])
     role(LIST_ROLE,"仅查看绑定",[statement("Allow",["iam:GetRole","iam:GetGroup","iam:ListRoleGrants"])])
     cur.execute("INSERT INTO scoped_grant VALUES ('user',%s,%s,%s),('user',%s,%s,%s),('user',%s,%s,%s)",
@@ -115,10 +115,10 @@ def verify(backend, password, log, wait):
         group = call(ROUTE,{"scope":PROJECTS[4][0],"group":GROUP,"limit":15,
             "active_role":{"account":ACCOUNT,"role":role}},cookie,status)[0]
         if group:
-            assert len(group["items"]) == 1 and group["items"][0]["can_revoke"]
+            assert len(group["items"]) == 1 and not group["items"][0]["can_revoke"]
     single_cookie=login(TOO_FEW)
-    # Membership/list without ManageWorkspace does not open the account's child grants.
-    assert call(ROUTE,defaults,single_cookie)[0]["items"] == []
+    # Project membership cannot authorize reading the parent account.
+    call(ROUTE,defaults,single_cookie,403)
     time.sleep(.15)
     offset=log.stat().st_size
     records=[]
@@ -151,4 +151,4 @@ def verify(backend, password, log, wait):
     with concurrent.futures.ThreadPoolExecutor(max_workers=16) as pool:
         burst=list(pool.map(one,range(160)))
     print(f"Grant pages at 16 concurrent: {len(burst)}/160 correct, {perf(burst)}",flush=True)
-    print("Grant child ManageWorkspace AND ListRoleGrants, object Deny, role narrowing, exact self, cross-account, cursor and search: passed",flush=True)
+    print("Grant child ListScopeRoleGrants AND ListRoleGrants, object Deny, role narrowing, exact self, cross-account, cursor and search: passed",flush=True)

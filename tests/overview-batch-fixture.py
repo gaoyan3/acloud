@@ -25,11 +25,13 @@ def seed(cur):
     # No workspace management Allow: even an explicit denial of management
     # is independent of the read. Preserve two independent project read denies.
     doc["Statement"]=[s for s in doc["Statement"] if not (
-        s["Effect"]=="Allow" and s["Action"]=="iam:ManageWorkspace")]
+        s["Effect"]=="Allow" and s["Action"]=="iam:ListScopeRoleGrants")]
     for stmt in doc["Statement"]:
         if stmt["Effect"]=="Deny" and (stmt["Action"]=="iam:ListRoleGrants"
-                or stmt["Action"]=="iam:ManageWorkspace" and ":project/" in stmt["Resource"]):
+                or stmt["Action"]=="iam:ListScopeRoleGrants" and ":project/" in stmt["Resource"]):
             stmt["Action"]="iam:ViewEntitlements"
+    doc["Statement"].append({"Effect":"Deny","Action":"iam:ManageWorkspace",
+        "Resource":f"arn:acloud:iam::{fixture['NUMBER']}:account/{fixture['NUMBER']}"})
     cur.execute("UPDATE scoped_policy SET doc=%s WHERE id=%s",(json.dumps(doc),ADMIN_ROLE))
     for i in range(4):
         policy=ACCOUNT+f"/shared-policy-{i}"
