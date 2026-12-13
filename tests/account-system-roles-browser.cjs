@@ -99,9 +99,10 @@ const password=process.env.ACLOUD_CONSOLE_BROWSER_PASSWORD;
     const aliceArn='arn:acloud:iam:::user/'+alice;
     const readerPolicyName='Role directory read only';
     const readerStatements=[{
-      Effect:'Allow',Action:['iam:ViewAccountConsole','iam:ListWorkspace','iam:GetRole','iam:ListRoleGrants',
+      Effect:'Allow',Action:['iam:ViewAccountConsole','iam:GetRole','iam:ListRoleGrants',
         'iam:ListPersonalUsers','iam:GetUser','iam:GetProject','iam:GetGroup'],Resource:'*',
     },{Effect:'Allow',Action:'iam:ViewMemberPermissions',Resource:aliceArn},
+    {Effect:'Deny',Action:'iam:ListWorkspace',Resource:'*'},
     {Effect:'Deny',Action:'iam:ListRoleGrants',Resource:firstEntry.arn}];
     const document=Statement=>JSON.stringify({Version:'2012-10-17',Statement});
     const readOnlyPolicy=(await change({kind:'policy',scope:'system',name:readerPolicyName,
@@ -126,6 +127,8 @@ const password=process.env.ACLOUD_CONSOLE_BROWSER_PASSWORD;
     assert.equal(await readerMembers.getByRole('button',{name:'添加角色成员'}).count(),0);
     assert.equal(await readerMembers.getByRole('button',{name:'更换 system-role-fixture-alice'}).count(),0);
     assert.equal(await readerMembers.getByRole('button',{name:'移除 system-role-fixture-alice'}).count(),0);
+    const candidatesForReader=await post('/account/system-role-members-page',{role:second,available:true,limit:15},reader);
+    assert.equal(candidatesForReader.status(),403,'read-only role cannot open a grant candidate list');
     await readerMembers.getByRole('link',{name:'system-role-fixture-alice',exact:true}).click();
     const readerRoles=reader.getByTestId('personal-user-details');
     await readerRoles.getByRole('row').filter({hasText:secondName}).waitFor();
@@ -144,6 +147,14 @@ const password=process.env.ACLOUD_CONSOLE_BROWSER_PASSWORD;
     assert.deepEqual(await personGroups(alice),[],'explicit Deny must hide the relation in the same session');
     await editReader(readerStatements);
     assert.deepEqual(await personGroups(alice),[group]);
+    const readableSecond=await post('/account/system-role-directory-page',{query:secondName,limit:15});
+    const secondArn=(await readableSecond.json()).items.find(row=>row.id===second).arn;
+    await editReader([...readerStatements,{Effect:'Deny',Action:'iam:GetRole',Resource:secondArn}]);
+    const hiddenSecond=await post('/account/system-role-directory-page',{query:secondName,limit:15},reader);
+    assert.equal(hiddenSecond.status(),200);
+    assert.deepEqual((await hiddenSecond.json()).items,[],'a grant-list Allow cannot override an explicit role read Deny');
+    assert.equal((await post('/account/system-role-members-page',{role:second,limit:15},reader)).status(),403);
+    await editReader(readerStatements);
     await readerRoles.getByRole('tab',{name:'角色',exact:true}).click();
 
 
@@ -274,6 +285,17 @@ const password=process.env.ACLOUD_CONSOLE_BROWSER_PASSWORD;
     const optionsPath='/account/system-role-options-page';
     const optionRequest=(user=alice)=>post(optionsPath,{user,page:{query:pickerPrefix.trim(),limit:15}},delegate);
     assert.equal((await optionRequest(bob)).status(),403,'target must be visible');
+    const candidatesForDelegate=(role=selectable)=>post('/account/system-role-members-page',
+      {role,available:true,limit:15},delegate);
+    const eligible=await candidatesForDelegate();
+    assert.equal(eligible.status(),200,await eligible.text());
+    const eligibleBody=await eligible.json();
+    assert.deepEqual(eligibleBody.items.map(row=>row.id),[alice],'candidate results must not expose unreadable users');
+    assert.equal(eligibleBody.next_cursor,null);
+    assert.equal((await candidatesForDelegate(unavailableRole)).status(),403);
+    assert.equal((await candidatesForDelegate(unreadableRole)).status(),403);
+    assert.equal((await post('/account/system-role-members-page',{role:selectable,limit:15},delegate)).status(),403,
+      'GrantRole does not imply ListRoleGrants');
     await delegate.goto(origin+'/account/users/detail/roles?'+new URLSearchParams({user:alice}));
     await delegate.getByTestId('personal-user-details').getByRole('button',{name:'授予系统角色'}).click();
     const exactPicker=delegate.getByRole('dialog',{name:'授予系统角色'});
@@ -294,6 +316,9 @@ const password=process.env.ACLOUD_CONSOLE_BROWSER_PASSWORD;
     const noRepeat=await optionRequest();
     assert.equal(noRepeat.status(),200);
     assert.deepEqual((await noRepeat.json()).items,[]);
+    const remaining=await candidatesForDelegate();
+    assert.equal(remaining.status(),200);
+    assert.deepEqual((await remaining.json()).items,[],'an existing role member is not an available candidate');
     const revBefore=(await (await page.request.get(origin+'/api/session')).json()).revision;
     assert.equal((await post('/account/changes',{expected_revision:revBefore,change:{...grantSecond,role:unavailableRole}},delegate)).status(),403);
     assert.equal((await (await page.request.get(origin+'/api/session')).json()).revision,revBefore);
@@ -302,6 +327,7 @@ const password=process.env.ACLOUD_CONSOLE_BROWSER_PASSWORD;
       document_json:document([...statements,{Effect:'Deny',Action:'iam:ViewAccountConsole',Resource:'*'}])});
     assert.equal((await optionRequest()).status(),403,'picker must honor the same Account product gate as the write');
     await delegate.close();
+    console.log('System role lists work without menu permission; independent role/read-grants denies and authorized candidate filtering verified.');
     console.log('Exact system-role picker: no menu permission required; visible target, conditional grant, explicit Deny, duplicate exclusion and product admission verified.');
 
     // The existing directory reader cannot see owner choices without the create action.

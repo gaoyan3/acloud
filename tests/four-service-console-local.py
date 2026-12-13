@@ -331,7 +331,9 @@ def workflows(ports, unavailable, nodes, password, *, role_policy_details=True):
                    {404}, "retired unpaged personal directory")
 
     account_reads = (("/users-page", {"limit":15}), ("/user-accounts-page", {"user":"admin","page":{"limit":15}}),
-                     ("/system-role-options-page", {"user":"admin","page":{"limit":15}}))
+                     ("/system-role-options-page", {"user":"admin","page":{"limit":15}}),
+                     ("/system-role-directory-page", {"limit":15}),
+                     ("/system-role-members-page", {"role":"system/builtin-project-reader","limit":15}))
     for path, body in account_reads:
         expect(account_read(path, body, None), {401}, "anonymous account directory")
     people, _ = expect(account_read(*account_reads[0]), {200}, "Account people page")

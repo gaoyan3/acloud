@@ -223,7 +223,6 @@ pub(super) fn role_directory(g:&Graph,viewer:&str,q:Page)->R<Value>{
     if !matches!(q.limit,15|30|50)||q.query.len()>256{return Err(bad("分页或搜索参数无效"));}
     let scope="system";
     require_account_admin(g,viewer)?;
-    default_roles::require(g,viewer,scope,"iam:ListWorkspace",None,None)?;
     let search=q.query.trim().to_lowercase();
     let context=crate::scoped_policy::fingerprint(
         &json!(["account_system_role_directory",viewer,&search]).to_string().into_bytes());
@@ -290,7 +289,6 @@ pub(super) fn members(g: &Graph, viewer: &str, q: RoleMembersQuery) -> R<Value> 
         return Err(bad("分页或搜索参数无效"));
     }
     require_account_admin(g, viewer)?;
-    default_roles::require(g, viewer, scope, "iam:ListWorkspace", None, None)?;
     let role = g.roles.get(&q.role).filter(|r| r.owner == scope).ok_or_else(forbidden)?;
     let arn = g.entry_arn(IamKind::Role, role).ok_or_else(forbidden)?;
     if !g.iam_entry_refs_read_checked(viewer, scope, None, IamKind::Role, role)? { return Err(forbidden()); }
@@ -331,8 +329,17 @@ pub(super) fn members(g: &Graph, viewer: &str, q: RoleMembersQuery) -> R<Value> 
             (kind == "user" && matching(u)).then_some((id, u))
         }))
     };
-    let mut items: Vec<_> = candidates.take(q.limit + 1)
-        .map(|(id, u)| json!({"id": id, "name": u.name, "username": u.username})).collect();
+    // ListRoleGrants authorizes the existing binding collection. Available
+    // subjects are different: never offer identities this operator cannot read.
+    let visible:Box<dyn Iterator<Item=R<(&String,&User)>>> = if q.available {
+        Box::new(read_batch::rows(g,viewer,None,q.limit,candidates.map(|(id,u)|
+            Ok(((id,u),read_batch::Check::one(scope,IamKind::User,g.user_arn(id)))))))
+    }else{Box::new(candidates.map(Ok))};
+    let mut items=Vec::with_capacity(q.limit+1);
+    for row in visible.take(q.limit+1){
+        let (id,u)=row?;
+        items.push(json!({"id":id,"name":u.name,"username":u.username}));
+    }
     let next_cursor = if items.len() > q.limit {
         items.pop();
         Some(URL_SAFE_NO_PAD.encode(serde_json::to_vec(&(&key, g.revision, &items[q.limit - 1]["id"]))
