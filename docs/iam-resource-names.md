@@ -15,7 +15,7 @@ arn:acloud:iam::1234567890123456:project/123456789012345678/policy/p_94f261aff12
 - **持久化**：账号和项目用现有数字编号；用户取全局键；用户组取固定英文组名，旧组仍接受原 ID；角色和策略沿用当前作用域键的末段。平台校验实际父子关系，改显示名不会改 ARN。新建策略由后端分配 `p_` ID，API 保留旧客户端显式 ID 的调用方式。
 - **空段**：地域固定为空。账号为空时只能是系统级对象或全局用户。项目级对象同时带所属账号 ID 与项目 ID。新账号 ID 为 12 位数字，新项目 ID 为 16 位数字，首位不能是 0；既有的 16 位账号与 18 位项目 ID、ARN 保持不变。
 - **精确名与模式分开**：对象 ARN 不接受通配或编码别名。策略 `Resource` 可写通配模式；它不能扩大成员资格或授予范围。业务资源继续使用已有 ARN，不自动重写旧策略。
-- **开放只读**：注册 `iam:GetAccount`、`iam:GetProject`、`iam:GetUser`、`iam:GetGroup`、`iam:GetRole`、`iam:GetPolicy`。列表过滤，精确查询走 `POST /api/scoped/identity/read`，输入 `scope`、`arn` 和可选当前角色。不应通过权限明细读取没有 `iam:GetPolicy` 权限的策略正文。
+- **开放只读**：注册 `iam:GetAccount`、`iam:GetProject`、`iam:GetUser`、`iam:GetGroup`、`iam:GetRole`、`iam:GetPolicy`。列表过滤，精确查询走 `POST /api/scoped/identity/read`，输入 `scope`、`arn` 和可选当前角色。不应通过权限明细读取没有 `iam:GetPolicy` 权限的策略正文。 系统目录按目标用户的 `iam:GetUser` 判定，不要求 `iam:ManageWorkspace`；从账号或项目查询用户仍要求该用户属于当前工作区。
 - **管理和导航不混淆**：现有管理员保留管理权限；其读取可被适用的显式 Deny 阻止。下拉菜单仍展示可进入的工作区和已授予本人的角色名称，便于切换。工作区详情、用户目录及策略文档不等同于导航标签。
 - **目标和范围**：资源 ARN 中的归属是对象实际归属，不能被请求改写；可复用的上级角色/策略可以在下级授权时被引用。授权范围看绑定所在工作区。新加的 IAM 只读查询可以使用服务端提供的条件键 `acloud:resourcearn`、`acloud:workspaceaccount` 和 `acloud:workspaceproject`，不将 AWS 兼容模拟账号当成真实 ACloud 账号。
 - **角色委派条件**：`iam:GrantRole`、`iam:RevokeRole` 和委派链上的 `iam:DelegateWorkspaceAdmin` 可用 `acloud:roleownerkind`（角色归属）、`acloud:bindingtargetkind`（绑定目标）和 `acloud:bindingmode`（`direct` 或 `all_projects`）。归属和目标的值为 `system`、`account` 或 `project`；全项目绑定的目标是所属账号，模式为 `all_projects`。这些值由 IAM 从已校验的角色和工作区生成，不读请求自带的条件值。此版本不改变已有范围校验。

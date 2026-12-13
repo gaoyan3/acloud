@@ -1779,16 +1779,17 @@ fn identity_read(g:&Graph,actor:&str,q:IdentityRead)->R<Value>{
     if matches!(action,IamKind::Project|IamKind::Account){
         let entry=if action==IamKind::Project{project}else{account};
         let entry=entry.filter(|e|e.id==view).ok_or_else(denied)?;
-        if !g.iam_read(actor,view,active,action,Some(&q.arn)){return Err(denied());}
+        if !g.iam_read_checked(actor,view,active,action,Some(&q.arn))?{return Err(denied());}
         return Ok(json!({"arn":q.arn,"id":entry.id,"public_id":entry.public_id,"name":entry.name,"description":entry.description,"ownership":g.ownership(&entry.id)}));
     }
     if action==IamKind::User{
-        let user=g.users.get(parsed.id).filter(|_|view=="system"&&g.manages(actor,view)
-            ||{
+        // The system directory contains global users. Tenant lookups additionally
+        // require the target to be a member of the requested workspace.
+        let user=g.users.get(parsed.id).filter(|_|view=="system"||{
                 let (direct,inherited)=g.scoped_membership(parsed.id,view);
                 direct||inherited
             }).ok_or_else(denied)?;
-        if !g.iam_read(actor,view,active,action,Some(&q.arn)){return Err(denied());}
+        if !g.iam_read_checked(actor,view,active,action,Some(&q.arn))?{return Err(denied());}
         return Ok(json!({"arn":q.arn,"id":parsed.id,"name":user.name,"username":user.username}));
     }
     let owner=project.or(account).map_or("system",|s|s.id.as_str());
@@ -1799,9 +1800,22 @@ fn identity_read(g:&Graph,actor:&str,q:IdentityRead)->R<Value>{
         IamKind::Policy=>(g.policies.get(&key).map(|(p,_)|p),g.policies.get(&key).map(|(_,d)|d)),
         _=>return Err(denied()),
     };
-    let entry=entry.filter(|e|e.owner==owner&&g.iam_entry_read(actor,view,active,action,e)).ok_or_else(denied)?;
-    let links=if action==IamKind::Role{g.role_policies.get(&entry.id).map(|ids|ids.iter().filter(|id|
-        g.policies.get(*id).is_some_and(|(p,_)|g.iam_entry_read(actor,view,active,IamKind::Policy,p))).collect::<Vec<_>>())}else{None};
+    let entry=entry.filter(|e|e.owner==owner&&g.can_reference(e,view)).ok_or_else(denied)?;
+    if !g.iam_entry_refs_read_checked(actor,view,active,action,entry)?{return Err(denied());}
+    let links=if action==IamKind::Role{
+        g.role_policies.get(&entry.id).map(|ids|->R<Vec<&String>>{
+            let mut visible=Vec::new();
+            for id in ids{
+                if let Some((policy,_))=g.policies.get(id){
+                    if g.can_reference(policy,view)
+                        &&g.iam_entry_refs_read_checked(actor,view,active,IamKind::Policy,policy)?{
+                        visible.push(id);
+                    }
+                }
+            }
+            Ok(visible)
+        }).transpose()?
+    }else{None};
     Ok(json!({"arn":q.arn,"id":entry.id,"name":entry.name,"ownership":g.ownership(&entry.owner),
         "policies":links,"document":document}))
 }
@@ -2523,7 +2537,10 @@ async fn core(s:&Arc<App>,req:Request)->R<Response>{
     }
     if method==Method::POST&&path=="/api/scoped/identity/read"{
         let q=body(req).await?;
-        return identity_read(&s.live.load(),&actor,q).map(|value|Json(value).into_response());
+        let g=s.live.load_full();
+        let value=blocking_with_policy_entry(move||identity_read(&g,&actor,q)).await
+            .map_err(|_|Fault(StatusCode::SERVICE_UNAVAILABLE,"资源查询暂不可用"))??;
+        return Ok(Json(value).into_response());
     }
     if method==Method::POST&&path=="/api/scoped/workspace-accounts-page"{
         let q=body(req).await?;

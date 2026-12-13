@@ -439,6 +439,35 @@ def workflows(ports, unavailable, nodes, password, *, role_policy_details=True):
     change(dict(exact,kind="grant"))
     member = login(member_name, password)
     fixture.need(account_role_ids(member_id) == [], "account membership minted a role")
+    # A system-directory reader gets the exact user action, not ManageWorkspace.
+    # The same exact Allow must not substitute for target membership in a tenant.
+    foreign_user = identities[0][0]
+    foreign_arn = "arn:acloud:iam:::user/" + foreign_user
+    read_allow = {"Effect":"Allow","Action":"iam:GetUser","Resource":[own_arn, foreign_arn]}
+    read_deny = {"Effect":"Deny","Action":"iam:GetUser","Resource":foreign_arn}
+    read_name = "Exact global directory user read"
+    def read_document(*statements):
+        return json.dumps({"Version":"2012-10-17","Statement":statements})
+    exact_read_policy = change({"kind":"policy","scope":"system","name":read_name,
+        "document_json":read_document(read_allow)})[0]["id"]
+    exact_read_role = change({"kind":"role","scope":"system","name":read_name,"policies":[exact_read_policy]})[0]["id"]
+    read_binding = {"kind":"grant","scope":"system","role":exact_read_role,"subject_kind":"user","subject":member_id}
+    def read_person(workspace, arn, status):
+        return expect(request(iam,"/api/scoped/identity/read",method="POST",cookie=member,
+            payload={"scope":workspace,"arn":arn}),{status},"exact ARN directory read")[0]
+    change(read_binding)
+    fixture.need(read_person("system",foreign_arn,200)["id"]==foreign_user,"exact system GetUser needs no workspace management")
+    read_person("system","arn:acloud:iam:::user/"+identities[1][0],403)
+    fixture.need(read_person(scope,own_arn,200)["id"]==member_id,"tenant member read must still work")
+    read_person(scope,foreign_arn,403)
+    with unavailable("policy"):
+        read_person("system",foreign_arn,503)
+    read_person("system",foreign_arn,200)
+    change({"kind":"edit_policy","policy":exact_read_policy,"name":read_name,"description":"Local fixture",
+        "document_json":read_document(read_allow,read_deny)})
+    read_person("system",foreign_arn,403)
+    change(dict(read_binding,kind="revoke"))
+    read_person("system",foreign_arn,403)
     fixture.need(any(x["id"] == member_id for x in member_page(admin, scope, {200})["items"]),
                  "administrator cannot see the membership before any role was granted")
     for target in (scope, project, peer):
