@@ -127,14 +127,21 @@ fn users(g:&Graph,actor:&str,q:&Query,search:&str,after:Option<&Key>,items:&mut 
             let missing:BTreeSet<_>=edges.iter().map(|(_,p)|p.as_str())
                 .filter(|p|!projects.contains_key(*p)).collect();
             if !missing.is_empty(){
-                let child=missing.iter().filter_map(|&id|{
-                    let p=g.scopes.get(id).filter(|s|s.kind=="project"&&s.parent==account)?;
-                    Some((id,Some(p)))
-                });
-                let eligible=read_batch::project_owners(g,actor,None,63,child).collect::<R<Vec<_>>>()?;
-                let gates=eligible.into_iter().map(|id|Ok((id,read_batch::Check::workspace(g,&g.scopes[id],"iam:ListUsers"))));
-                let allowed=read_batch::rows(g,actor,None,63,gates).collect::<R<BTreeSet<_>>>()?;
-                for &id in &missing{projects.insert(id,allowed.contains(id));}
+                let children=missing.iter().filter_map(|&id|{
+                    g.scopes.get(id).filter(|s|s.kind=="project"&&s.parent==account&&g.access(actor,id))
+                }).collect::<Vec<_>>();
+                let checks=children.iter().flat_map(|project|[
+                    read_batch::Check::one(&project.id,IamKind::Project,g.scope_arn(project)),
+                    read_batch::Check::workspace(g,project,"iam:ListUsers"),
+                ]).collect::<Vec<_>>();
+                let decisions=read_batch::visibility(g,actor,None,&checks.iter().collect::<Vec<_>>())?;
+                if decisions.len()!=checks.len(){return Err(Fault(StatusCode::SERVICE_UNAVAILABLE,"Policy 判定不完整"));}
+                // Both decisions are bound to this child. A denied project
+                // cannot contribute users through its parent account.
+                for id in missing{projects.insert(id,false);}
+                for (project,pair) in children.into_iter().zip(decisions.chunks_exact(2)){
+                    projects.insert(&project.id,default_roles::check_outcome(pair)?);
+                }
             }
             let readable=edges.into_iter().filter(|(id,p)|projects.get(p.as_str())==Some(&true)&&!project.contains(id))
                 .map(|(id,p)|Ok((id,read_batch::Check::one(p,IamKind::User,g.user_arn(id)))));
@@ -164,7 +171,10 @@ impl<'a> AccountProjectView<'a>{
 pub(super) fn page(g:&Graph,actor:&str,q:Query)->R<Value>{
     if !matches!(q.limit,15|30|50)||q.query.len()>256{return Err(bad("分页或搜索参数无效"));}
     let scope=g.scopes.get(&q.account).filter(|s|s.kind=="account").ok_or_else(forbidden)?;
-    if !account_paging::can_view(g,actor,scope)?||!list_gate(g,actor,&scope.id)?{return Err(forbidden());}
+    if !account_paging::can_view(g,actor,scope)?{return Err(forbidden());}
+    // The Users tab separately checks ListUsers for the exact account and
+    // each child that could contribute a row. It is not a workspace listing.
+    if !matches!(q.tab,Tab::Users)&&!list_gate(g,actor,&scope.id)?{return Err(forbidden());}
     let account=workspace_context::row(g,scope,true);
     if matches!(q.tab,Tab::Projects){
         let mut result=project_page::account_page(AccountProjectView{g,actor,scope},q.query,q.limit,q.cursor)?;

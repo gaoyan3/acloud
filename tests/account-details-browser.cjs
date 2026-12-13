@@ -47,6 +47,11 @@ const tabs={users:'用户',projects:'项目',groups:'用户组',roles:'角色',p
     }
     await create({kind:'account',code:'detail-fixture',name:'研发账号',owner_user:'details-owner'});
     await create({kind:'account',code:'detail-other',name:'外部账号',owner_user:'details-viewer-other'});
+    // Fixtures use the same explicit session and tenant bindings as live users.
+    for(const [subject,scope] of [['details-owner',account],['details-viewer-other',other]]){
+      await create({kind:'grant',scope:'system',subject_kind:'user',subject,role:'system/personal-self-service'});
+      await create({kind:'grant',scope,subject_kind:'user',subject,role:'system/builtin-account-admin'});
+    }
     for(const [parent,code,name] of [[account,'visible','共享项目'],[account,'hidden','隐藏项目'],[other,'foreign','外部项目']]){
       await create({kind:'project',account:parent,code,name});
     }
@@ -242,7 +247,8 @@ const tabs={users:'用户',projects:'项目',groups:'用户组',roles:'角色',p
     await alert.waitFor();
     assert.equal(await outside.getByRole('heading',{name:'研发账号',exact:true}).count(),0);
     const subject='details-project-only';
-    const direct=await create({kind:'role',scope:project,name:'直接授予样本'});
+    const subjectProjectRead=await policy(project,'成员的项目读取',[{Effect:'Allow',Action:'iam:GetProject',Resource:'*'}]);
+    const direct=await create({kind:'role',scope:project,name:'直接授予样本',policies:[subjectProjectRead]});
     const inherited=await create({kind:'role',scope:project,name:'用户组继承样本'});
     const group=await create({kind:'group',scope:project,code:'visible-members',name:'可见项目成员组'});
     const hiddenGroup=await create({kind:'group',scope:hidden,code:'hidden-members',name:'受限项目成员组'});
@@ -259,6 +265,7 @@ const tabs={users:'用户',projects:'项目',groups:'用户组',roles:'角色',p
     }
     const delegateUser='details-person-observer';
     await create({kind:'user',username:delegateUser,password});
+    await create({kind:'grant',scope:'system',subject_kind:'user',subject:delegateUser,role:'system/personal-self-service'});
     const observerPolicy=await policy('system','目录范围观察员',[
       {Effect:'Allow',Action:['iam:ListPersonalUsers','iam:GetUser','iam:ViewAccountConsole','iam:GetAccount','iam:GetProject',
         'iam:ViewMemberPermissions','iam:GetGroup','iam:GetRole'],Resource:'*'},
@@ -325,6 +332,36 @@ const tabs={users:'用户',projects:'项目',groups:'用户组',roles:'角色',p
       await create({kind:'grant',scope:account,subject_kind:'user',subject:'details-owner',role:denyParentRole});
       await api(owner,post,{...q,tab:'projects'},403);
       console.log('Parent-read boundary verified: exact denial blocks Account Projects; standalone selected-role picker does not reuse the account label grant.');
+    }
+    if(!traceMode){
+      const accountArn=(await api(owner,post,{...q,tab:'users'})).account.arn;
+      await actor.goto(host('iam')+'/users');
+      const projectArn=(await api(actor,'/scoped/projects-page',{account,query:'visible',limit:15})).items[0].arn;
+      const denyForOwner=async(name,action,resource)=>{
+        const id=await policy(account,name,[{Effect:'Deny',Action:action,Resource:resource}]);
+        const role=await create({kind:'role',scope:account,name,policies:[id]});
+        const binding={scope:account,subject_kind:'user',subject:'details-owner',role};
+        await create({kind:'grant',...binding});
+        return binding;
+      };
+      await denyForOwner('拒绝工作区目录但保留成员读取','iam:ListWorkspace','*');
+      const allowed=await api(owner,post,{...q,tab:'users'});
+      assert.equal(allowed.items.filter(x=>x.username==='details-overlap').length,1);
+      assert(allowed.items.some(x=>x.username==='details-project-only'&&x.scope_kind==='project'));
+      assert(!allowed.items.some(x=>x.username==='details-hidden-only'));
+      await api(owner,post,{...q,tab:'roles'},403);
+      await owner.goto(host('account')+'/accounts/detail/users?account=detail-fixture');
+      const usersPanel=owner.getByRole('region',{name:'用户列表',exact:true});
+      await usersPanel.getByRole('row').filter({hasText:'details-project-only'}).waitFor();
+      const childDeny=await denyForOwner('拒绝列出该项目成员','iam:ListUsers',projectArn);
+      const childDenied=await api(owner,post,{...q,tab:'users'});
+      assert(!childDenied.items.some(x=>x.username==='details-project-only'));
+      assert.equal(childDenied.items.filter(x=>x.username==='details-overlap').length,1);
+      await create({kind:'revoke',...childDeny});
+      assert((await api(owner,post,{...q,tab:'users'})).items.some(x=>x.username==='details-project-only'));
+      await denyForOwner('拒绝列出该账号成员','iam:ListUsers',accountArn);
+      await api(owner,post,{...q,tab:'users'},403);
+      console.log('Account Users tab: menu denial does not block exact reads; project ListUsers Deny removes only its rows, and account ListUsers Deny blocks the entire tab.');
     }
     assert.deepEqual(errors,[]);
     console.log('Account detail: five tabs, exact requested account and authorized projects, one row per user, server cursor/search, refresh, and cross-account/hidden project denial verified.');
