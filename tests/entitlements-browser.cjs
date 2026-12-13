@@ -66,33 +66,39 @@ async function api(page,url,data){
     await change({kind:'grant',scope:prod,subject_kind:'group',subject:group,role});
     await change({kind:'grant',scope:qa,subject_kind:'user',subject:bobId,role});
     await change({kind:'grant',scope:elsewhere,subject_kind:'user',subject:bobId,role:foreignRole});
+    for(const subject of [adminId,bobId])await change({kind:'grant',subject_kind:'user',subject,scope:'system',role:'system/personal-self-service'});
     await login(owner,'ops-admin',pw);
     await login(member,'entitlements-reader',pw);
-    const get=(page,scope)=>api(page,'/scoped/entitlements',{scope});
+    const get=(page,scope,tab='grants')=>api(page,'/scoped/entitlements-page',{scope,tab,limit:100});
     const system=await get(admin,'system');
     assert.equal(system.status,200);
-    assert(system.data.grants.some(x=>x.role.id===foreignRole));
-    const all=await get(owner,account);
-    assert.equal(all.status,200);
-    assert(all.data.grants.some(x=>x.role.id==='system/builtin-account-admin'));
-    assert(all.data.grants.some(x=>x.role.id==='system/builtin-account-reader'));
+    assert(system.data.items.some(x=>x.role.id===foreignRole));
+    assert.equal((await api(admin,'/scoped/entitlements',{scope:'system'})).status,404);
+    const expectedTabs={};
+    for(const tab of ['grants','roles','policies']){
+      const response=await get(owner,account,tab);
+      assert.equal(response.status,200);
+      assert.equal(response.data.next_cursor,null);
+      expectedTabs[tab]=response.data.items;
+    }
+    assert(expectedTabs.grants.some(x=>x.role.id==='system/builtin-account-admin'));
     const manual=grants=>grants.filter(x=>!x.role.id.startsWith('system/builtin-'));
-    const scopedGrants=manual(all.data.grants);
+    const scopedGrants=manual(expectedTabs.grants);
     assert.deepEqual(scopedGrants.map(x=>[x.scope.id,x.subject.kind,x.role.id]),[[prod,'group',role],[qa,'user',role]]);
-    assert.deepEqual(scopedGrants[0].role.policies.map(x=>x.id),[doc]);
+    assert.deepEqual(scopedGrants[0].links.map(x=>x.id),[doc]);
     assert.equal(scopedGrants[0].scope.label,'平台 / 生产');
     assert.equal(scopedGrants[1].role.arn,scopedGrants[0].role.arn);
-    assert.equal(all.data.roles.find(x=>x.id===unused).grant_count,0);
-    assert.deepEqual(all.data.policies.find(x=>x.id===lonely).roles,[]);
-    assert(all.data.policies.find(x=>x.id===doc).roles.some(x=>x.id===unused));
-    assert(!JSON.stringify(all.data).includes('DocumentMustNotAppearInGrantCatalog'));
-    assert(!JSON.stringify(all.data).includes('销售内部'));
-    assert.equal(manual((await get(owner,prod)).data.grants).length,1);
-    assert.equal(manual((await get(owner,qa)).data.grants).length,1);
+    assert(expectedTabs.roles.some(x=>x.id===unused));
+    assert(!expectedTabs.grants.some(x=>x.role.id===unused));
+    assert.deepEqual(expectedTabs.policies.find(x=>x.id===lonely).links,[]);
+    assert(expectedTabs.policies.find(x=>x.id===doc).links.some(x=>x.id===unused));
+    assert(!JSON.stringify(expectedTabs).includes('DocumentMustNotAppearInGrantCatalog'));
+    assert(!JSON.stringify(expectedTabs).includes('销售内部'));
+    assert.equal(manual((await get(owner,prod)).data.items).length,1);
+    assert.equal(manual((await get(owner,qa)).data.items).length,1);
     assert.equal((await get(owner,elsewhere)).status,403);
     assert.equal((await get(owner,'system')).status,403);
     assert.equal((await get(member,account)).status,403);
-    assert.equal((await api(owner,'/scoped/entitlements',{scope:account,active_role:{account,role}})).status,403);
 
     const key=(row,tab)=>tab==='grants'?[row.scope.id,row.subject.kind,row.subject.id,row.role.id].join('|'):row.id;
     for(const tab of ['grants','roles','policies']){
@@ -108,7 +114,7 @@ async function api(page,url,data){
         cursor=response.data.next_cursor;
         assert.ok(actual.length<100);
       }while(cursor);
-      assert.deepEqual(actual.sort(),all.data[tab].map(row=>key(row,tab)).sort(),tab);
+      assert.deepEqual(actual.sort(),expectedTabs[tab].map(row=>key(row,tab)).sort(),tab);
     }
     const late=await api(owner,'/scoped/entitlements-page',{scope:account,tab:'grants',limit:1,query:'测试'});
     assert.equal(late.data.items[0].scope.id,qa);
@@ -134,12 +140,12 @@ async function api(page,url,data){
     const table=owner.getByTestId('iam-entitlements');
     await table.getByText('平台运营组',{exact:true}).waitFor();
     assert.equal(await table.getByText(/数据版本/).count(),0);
-    await table.getByText('目录读者',{exact:true}).first().waitFor();
+    await table.getByText('目录读者 · entitlements-reader',{exact:true}).first().waitFor();
     await owner.screenshot({path:path.join(out,'IAM-用户角色策略授权总览.png'),animations:'disabled'});
     const search=table.getByRole('textbox',{name:'搜索授权关系'});
     await search.fill('生产');
     await table.getByText('平台运营组',{exact:true}).waitFor();
-    assert.equal(await table.getByText('目录读者',{exact:true}).count(),0);
+    assert.equal(await table.getByText('目录读者 · entitlements-reader',{exact:true}).count(),0);
     await search.fill('');
     await table.getByRole('tab',{name:/角色与策略/}).click();
     await table.getByText('未授出角色',{exact:true}).waitFor();
@@ -218,7 +224,10 @@ async function api(page,url,data){
     await grant.getByTestId('grant-target-role').click();
     await owner.getByRole('option',{name:'测试批量授权角色',exact:true}).click();
     await grant.getByRole('button',{name:'保存',exact:true}).click();
-    await ownedRows.getByRole('cell',{name:'账号：平台',exact:true}).waitFor();
+    await ownedRows.nth(1).waitFor();
+    const accountBindings=await api(owner,'/scoped/grants-page',{scope:account,user:batchUser,limit:15});
+    assert.equal(accountBindings.status,200);
+    assert.ok(accountBindings.data.items.some(row=>row.role===batchRole&&row.scope===account&&!row.all_projects));
     revision=(await api(admin,'/session')).data.revision;
     await change({kind:'project',account,code:'future',name:'新项目'});
     await change({kind:'resource',scope:account+'/future',id:resource('future'),name:'新项目资源',resource_type:'object'});

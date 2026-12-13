@@ -137,7 +137,7 @@ const builtin=type=>'system/builtin-'+type;
     const checks=[];
     for(const [url,body] of [
       ['/scoped/catalog/'+project,undefined],
-      ['/scoped/entitlements',{scope:project}],
+      ['/scoped/entitlements-page',{scope:project,tab:'grants',limit:15}],
       ['/scoped/grant-options-page',{account:scope,target:{kind:'projects',ids:[project]},kind:'role',limit:20}],
       ['/scoped/user-permissions-page',{scope:project,user:'project-reader',collection:'roles'}]
     ]){

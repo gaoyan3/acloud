@@ -2639,10 +2639,6 @@ async fn core(s:&Arc<App>,req:Request)->R<Response>{
             .map_err(|_|Fault(StatusCode::SERVICE_UNAVAILABLE,"授权关系暂不可用"))??;
         return Ok(Json(value).into_response());
     }
-    if method==Method::POST&&path=="/api/scoped/entitlements"{
-        let q=body(req).await?;
-        return entitlements::view(&s.live.load(),&actor,q).map(|value|Json(value).into_response());
-    }
     if method==Method::POST&&path=="/api/scoped/user-permissions-page"{
         let q=body(req).await?;
         let g=s.live.load_full();
@@ -2785,7 +2781,6 @@ fn scoped_log_route(path: &str) -> Route {
         "/api/scoped/identity/read",
         "/api/scoped/group-members-page",
         "/api/scoped/grant-options-page",
-        "/api/scoped/entitlements",
         "/api/scoped/entitlements-page",
         "/api/scoped/user-permissions-page",
         "/api/scoped/workspace-members-page",

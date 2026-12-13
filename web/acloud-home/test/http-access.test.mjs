@@ -8,6 +8,8 @@ test('request logging uses a fixed label without identity, queries or secrets',(
   assert.equal(requestRoute('/api/dns/zones/private.domain/record/123'),'/api/dns/zones/:resource');
   assert.equal(requestRoute('/api/scoped/console/authorize?private=1'),'/api/scoped/console/authorize');
   assert.equal(requestRoute('/api/path-with-private-value'),'/api/:other');
+  assert.equal(requestRoute('/api/scoped/entitlements-page?query=PRIVATE'),'/api/scoped/entitlements-page');
+  assert.equal(requestRoute('/api/scoped/entitlements'),'/api/:other');
   assert.equal(requestRoute('/missing/private'), '/:other');
 });
 test('logs completion or client abort once and skips normal probes/assets',()=>{
