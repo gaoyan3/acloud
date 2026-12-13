@@ -947,6 +947,54 @@ def workflows(ports, unavailable, nodes, password, *, role_policy_details=True):
           "role":direct["role"],"subject_kind":direct["subject_kind"],"subject":direct["subject"]}
     group_bulk={"kind":"group_role_grants","account":capability_scope,"target":targets,
                 "roles":target_roles,"group":target_group}
+    # The group picker is a read operation, not workspace administration.
+    # Its grants remain protected by scope-specific Policy and GrantRole.
+    picker_role = capability_role("Group grant-options observer", [{
+        "Effect":"Allow","Action":["iam:GetGroup","iam:GetRole","iam:ListGrantOptions","iam:ListRoleGrants"],
+        "Resource":"*",
+    }])
+    picker_binding = dict(action_grant,role=picker_role)
+    change(picker_binding)
+    picker_selection={"account":capability_scope,"role":picker_role}
+    picker_query={"account":capability_scope,"group":target_group,"kind":"role",
+                  "for_group":True,"limit":20,"active_role":picker_selection,"query":"Delegation target role"}
+    wildcard_target={"kind":"all_projects"}
+    account_target={"kind":"account"}
+    def picker(target, statuses=frozenset({200}), **extra):
+        result,_=expect(request(iam,"/api/scoped/grant-options-page",method="POST",cookie=operator,
+            payload=dict(picker_query,target=target,**extra)),statuses,"group grant-options Policy")
+        return {row["id"] for row in result.get("items", [])}
+    for selected_target in (account_target,targets,wildcard_target):
+        fixture.need(picker(selected_target)==set(target_roles),"custom role cannot list matching group options")
+    picker(account_target,{403},group="a/default/not-this-account")
+    change(dict(group_bulk,target=account_target),{403},actor=operator,active_role=picker_selection)
+    temporary_wildcard={"kind":"grant_targets","account":capability_scope,"target":wildcard_target,
+                        "role":target_roles[0],"subject_kind":"group","subject":target_group}
+    change(temporary_wildcard)
+    fixture.need(picker(wildcard_target)=={target_roles[1]},"existing group wildcard was offered again")
+    change({"kind":"revoke_all_projects","account":capability_scope,"role":target_roles[0],
+            "subject_kind":"group","subject":target_group})
+    temporary_group=dict(temporary_wildcard,target={"kind":"projects","ids":[allowed_project]})
+    change(temporary_group)
+    fixture.need(picker(targets)=={target_roles[1]},"existing group grant in one target was offered again")
+    change({"kind":"revoke","scope":allowed_project,"role":target_roles[0],
+            "subject_kind":"group","subject":target_group})
+    picker_deny_policy=change({"kind":"policy","scope":denied_project,"name":"Deny listing group grants",
+        "document_json":json.dumps({"Version":"2012-10-17","Statement":[{
+            "Effect":"Deny","Action":"iam:ListRoleGrants","Resource":"*"}]})})[0]["id"]
+    picker_deny_role=change({"kind":"role","scope":denied_project,"name":"Deny listing group grants",
+                            "policies":[picker_deny_policy]})[0]["id"]
+    picker_deny=dict(action_grant,scope=denied_project,role=picker_deny_role)
+    change(picker_deny)
+    picker(targets,{403})
+    fixture.need(picker({"kind":"projects","ids":[allowed_project]})==set(target_roles),
+                 "project-level deny affected a sibling")
+    change(dict(picker_deny,kind="revoke"))
+    with unavailable("policy"):
+        picker(account_target,{503})
+    fixture.need(picker(account_target)==set(target_roles),"picker did not recover after Policy restart")
+    change(dict(picker_binding,kind="revoke"))
+
     def delegation_revision():
         return expect(request(iam,"/api/session",cookie=admin),{200},"delegation revision")[0]["revision"]
     before_denials=delegation_revision()
@@ -1077,7 +1125,7 @@ def workflows(ports, unavailable, nodes, password, *, role_policy_details=True):
             "role_policy_audit_details": ("exact create/detach/attach; no-op omitted; audit failure rolls back"
                                           if role_policy_details else "legacy schema keeps generic audit"),
             "role_policy_audit_page": "permission, scope, cursor and reference boundary verified",
-            "member_relation_policy_read": True, "binding_authorization_parity": True, "real_owner_persistence": True, "same_session_revoke": "passed",
+            "group_picker_exact_policy": True, "member_relation_policy_read": True, "binding_authorization_parity": True, "real_owner_persistence": True, "same_session_revoke": "passed",
             "membership_without_implicit_roles": "account/project joins denied resource reads; explicit grant and revoke verified",
             "default_account_owned_role": "editable, grants to user and group, scoped and revocable",
             "policy_revision_barrier": "passed", "account_and_policy_outages_fail_closed": True,

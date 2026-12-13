@@ -81,6 +81,8 @@ pub(super) fn page(g:&Graph,actor:&str,q:Query)->R<Value>{
     require_targets(g,actor,&scopes,active)?;
     // This optional filter is for one exact, already selected editable user.
     // Guard subject details before using existing edges to filter choices.
+    // For groups, ListRoleGrants and GetGroup protect these edges. The picker
+    // is read-only; the write independently checks GrantRole in each target.
     if q.user.is_some()&&q.group.is_some(){return Err(bad("只能指定一种授权主体"));}
     let linked=if all{
         if let Some(user)=q.user.as_deref(){
@@ -96,7 +98,6 @@ pub(super) fn page(g:&Graph,actor:&str,q:Query)->R<Value>{
                 return Err(bad("指定用户组时仅支持角色选项"));
             }
             let entry=g.groups.get(group).filter(|entry|entry.owner==q.account).ok_or_else(forbidden)?;
-            default_roles::require(g,actor,&q.account,"iam:ManageWorkspace",None,active)?;
             default_roles::require(g,actor,&q.account,"iam:ListRoleGrants",None,active)?;
             if !g.iam_entry_refs_read_checked(actor,&q.account,active,IamKind::Group,entry)?{return Err(forbidden());}
             g.project_wildcards.get(&("group".into(),group.to_owned())).into_iter().flatten()
@@ -110,7 +111,6 @@ pub(super) fn page(g:&Graph,actor:&str,q:Query)->R<Value>{
             &&scopes.iter().all(|scope|g.contains(&e.owner,scope))).ok_or_else(forbidden)?;
         if scopes.len()>1&&entry.owner!=q.account{return Err(forbidden());}
         for scope in &scopes{
-            default_roles::require(g,actor,scope,"iam:ManageWorkspace",None,active)?;
             default_roles::require(g,actor,scope,"iam:ListRoleGrants",None,active)?;
             if !g.iam_entry_refs_read_checked(actor,scope,active,IamKind::Group,entry)?{return Err(forbidden());}
         }
