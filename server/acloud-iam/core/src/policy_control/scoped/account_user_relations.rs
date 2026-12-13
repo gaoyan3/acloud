@@ -196,7 +196,12 @@ pub(super) fn role_options(g:&Graph,viewer:&str,q:RoleOptionsQuery)->R<Value>{
             Some(Ok((role,read_batch::Check::entry(g,"system",IamKind::Role,role))))
         });
     let readable=read_batch::rows(g,viewer,None,q.page.limit,candidates);
-    let eligible=readable.map(|r|r.map(|e|(e,read_batch::Check::system_role_grant(g,e))));
+    let eligible=readable.map(|r|{
+        let entry=r?;
+        let facts=read_batch::RoleBindingContext::new(g,&entry.owner,"system",false)?;
+        let check=read_batch::Check::target("system","iam:GrantRole",g.entry_arn(IamKind::Role,entry));
+        Ok((entry,check.with_binding(facts)))
+    });
     let mut items=Vec::with_capacity(q.page.limit);
     let mut last=None;
     let mut more=false;

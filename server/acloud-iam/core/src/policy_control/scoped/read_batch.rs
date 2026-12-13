@@ -2,31 +2,60 @@
 //! HTTP round trip. A List permission never substitutes for an object Allow.
 use super::*;
 
+#[derive(Clone, Copy)]
+pub(super) struct RoleBindingContext<'a> {
+    role_owner_kind: &'a str,
+    target_kind: &'a str,
+    mode: &'static str,
+}
+
+impl<'a> RoleBindingContext<'a> {
+    pub(super) fn new(g: &'a Graph, owner: &str, target: &str, all_projects: bool) -> R<Self> {
+        Ok(Self {
+            role_owner_kind: &g.scopes.get(owner).ok_or_else(not_found)?.kind,
+            target_kind: &g.scopes.get(target).ok_or_else(not_found)?.kind,
+            mode: if all_projects { "all_projects" } else { "direct" },
+        })
+    }
+}
+
 pub(super) struct Check<'a> {
     view: &'a str,
     subject: Option<&'a str>,
     action: &'static str,
     resource_type: &'static str,
     arns: [Option<String>; 2],
+    binding: Option<RoleBindingContext<'a>>,
 }
 
 impl<'a> Check<'a> {
     pub(super) fn one(view: &'a str, kind: IamKind, arn: Option<String>) -> Self {
-        Self { view, subject: None, action: kind.action(), resource_type: kind.segment(), arns: [arn, None] }
+        Self { view, subject: None, binding: None, action: kind.action(), resource_type: kind.segment(), arns: [arn, None] }
     }
 
-    pub(super) fn system_role_grant(g: &Graph, role: &Entry) -> Self {
-        Self { view: "system", subject: None, action: "iam:GrantRole", resource_type: "iam-target",
-               arns: [g.entry_arn(IamKind::Role, role), None] }
+    pub(super) fn with_binding(mut self, facts: RoleBindingContext<'a>) -> Self {
+        self.binding = Some(facts);
+        self
+    }
+
+    fn input(&self, g: &Graph, actor: &str, resource: &Resource, scopes: &[&str]) -> Value {
+        let mut input = attachment_input(g, actor, self.action, resource, scopes);
+        if let Some(facts) = self.binding {
+            let attributes = &mut input["checks"][0]["attributes"];
+            attributes["acloud:roleownerkind"] = json!(facts.role_owner_kind);
+            attributes["acloud:bindingtargetkind"] = json!(facts.target_kind);
+            attributes["acloud:bindingmode"] = json!(facts.mode);
+        }
+        input
     }
 
     pub(super) fn workspace(g: &Graph, view: &'a Scope, action: &'static str) -> Self {
         let arn = g.scope_arn(view).or_else(|| (view.id == "system").then(|| "arn:acloud:iam:::workspace/system".into()));
-        Self { view: &view.id, subject: None, action, resource_type: "iam-target", arns: [arn, None] }
+        Self { view: &view.id, subject: None, binding: None, action, resource_type: "iam-target", arns: [arn, None] }
     }
 
     pub(super) fn target(view: &'a str, action: &'static str, arn: Option<String>) -> Self {
-        Self { view, subject: None, action, resource_type: "iam-target", arns: [arn, None] }
+        Self { view, subject: None, binding: None, action, resource_type: "iam-target", arns: [arn, None] }
     }
 
     // Used only for server-derived status of rows the viewer can already
@@ -41,7 +70,7 @@ impl<'a> Check<'a> {
         let legacy = if kind == IamKind::Group && g.group_codes.contains_key(&e.id) {
             g.entry_arn_leaf(kind, e, None).filter(|v| Some(v) != primary.as_ref())
         } else { None };
-        Self { view, subject: None, action: kind.action(), resource_type: kind.segment(), arns: [primary, legacy] }
+        Self { view, subject: None, binding: None, action: kind.action(), resource_type: kind.segment(), arns: [primary, legacy] }
     }
 }
 
@@ -105,7 +134,7 @@ fn pass(
         if all.is_empty() { continue; }
         for arn in check.arns.iter().flatten() {
             let resource = Resource { id: arn.clone(), owner: check.view.into(), name: String::new(), resource_type: check.resource_type.into() };
-            initial.push(attachment_input(g, subject, check.action, &resource, all));
+            initial.push(check.input(g, subject, &resource, all));
             positions.push((index, resource));
         }
     }
@@ -130,7 +159,7 @@ fn pass(
         if result[index] != Decision::Allow || checks[index].arns[1].is_none() { continue; }
         if let Some(scopes) = scopes.get(&(checks[index].subject.unwrap_or(actor),checks[index].view)).and_then(|(_, p)| p.as_deref()) {
             if !scopes.is_empty() {
-                positive_inputs.push(attachment_input(g, checks[index].subject.unwrap_or(actor), checks[index].action, &resource, scopes));
+                positive_inputs.push(checks[index].input(g, checks[index].subject.unwrap_or(actor), &resource, scopes));
                 positive_positions.push(index);
             }
         }

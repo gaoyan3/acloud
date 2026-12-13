@@ -1012,6 +1012,47 @@ def workflows(ports, unavailable, nodes, password, *, role_policy_details=True):
     change(group_bulk,actor=operator,active_role=selected_delegate)
     for scope in grant_projects:
         change(dict(direct,kind="revoke",scope=scope),actor=operator,active_role=selected_delegate)
+    # A custom delegator can distinguish the role's owner, the grant target
+    # and the binding mode. Write and read-side revoke capabilities share facts.
+    bound_policy = [
+        {"Effect":"Allow","Action":read_actions+["iam:GetProject","iam:GetGroup"],"Resource":"*"},
+        {"Effect":"Allow","Action":["iam:GrantRole","iam:RevokeRole"],"Resource":"*",
+         "Condition":{"StringEquals":{"acloud:roleownerkind":"account","acloud:bindingtargetkind":"project",
+                                      "acloud:bindingmode":"direct"}}},
+        {"Effect":"Deny","Action":["iam:GrantRole","iam:RevokeRole"],"Resource":"*",
+         "Condition":{"StringEquals":{"acloud:bindingmode":"all_projects"}}},
+    ]
+    conditional_role=capability_role("Custom conditional delegation",bound_policy)
+    conditional_binding=dict(action_grant,role=conditional_role)
+    change(conditional_binding)
+    conditional_selection={"account":capability_scope,"role":conditional_role}
+    contextual_project=dict(direct,scope=allowed_project,role=target_roles[0])
+    contextual_account=dict(contextual_project,scope=capability_scope)
+    contextual_wild={"kind":"grant_targets","account":capability_scope,"target":{"kind":"all_projects"},
+                     "role":target_roles[0],"subject_kind":"user","subject":"capability-subject"}
+    contextual_wild_revoke={"kind":"revoke_all_projects","account":capability_scope,"role":target_roles[0],
+                            "subject_kind":"user","subject":"capability-subject"}
+    local_role=change({"kind":"role","scope":allowed_project,"name":"Project-owned allocation"})[0]["id"]
+    change(dict(contextual_project,role=local_role),{403},actor=operator,active_role=conditional_selection)
+    change(contextual_account,{403},actor=operator,active_role=conditional_selection)
+    change(contextual_wild,{403},actor=operator)
+    change(contextual_project,actor=operator,active_role=conditional_selection)
+    change(contextual_wild)
+    conditional_subject=nodes["iam"].root("SELECT user_id FROM `acloud-iam`.scoped_user_login "
+                                           "WHERE username='capability-subject';")[0][0]
+    def contextual_hint(scope, all_projects):
+        result,_=expect(request(iam,"/api/scoped/grants-page",method="POST",cookie=operator,payload={
+              "scope":scope,"user":conditional_subject,"limit":30,"active_role":conditional_selection}),
+              {200},"same Policy revoke hint")
+        return next(row["can_revoke"] for row in result["items"]
+                    if row["role"]==target_roles[0] and row["kind"]=="user" and row["all_projects"]==all_projects)
+    fixture.need(contextual_hint(allowed_project,False),"direct project revoke hint should match custom condition")
+    fixture.need(not contextual_hint(capability_scope,True),"wildcard revoke hint diverged from Policy denial")
+    change(contextual_wild_revoke,{403},actor=operator,active_role=conditional_selection)
+    change(dict(contextual_project,kind="revoke"),actor=operator,active_role=conditional_selection)
+    change(contextual_wild_revoke)
+    change(dict(conditional_binding,kind="revoke"))
+
     # A custom auditor can inspect configured grants without any workspace
     # management permission, including when selecting the account role. In
     # all-roles mode a project-level Deny still hides that project's relations.
@@ -1125,7 +1166,7 @@ def workflows(ports, unavailable, nodes, password, *, role_policy_details=True):
             "role_policy_audit_details": ("exact create/detach/attach; no-op omitted; audit failure rolls back"
                                           if role_policy_details else "legacy schema keeps generic audit"),
             "role_policy_audit_page": "permission, scope, cursor and reference boundary verified",
-            "group_picker_exact_policy": True, "member_relation_policy_read": True, "binding_authorization_parity": True, "real_owner_persistence": True, "same_session_revoke": "passed",
+            "role_binding_policy_context": True, "group_picker_exact_policy": True, "member_relation_policy_read": True, "binding_authorization_parity": True, "real_owner_persistence": True, "same_session_revoke": "passed",
             "membership_without_implicit_roles": "account/project joins denied resource reads; explicit grant and revoke verified",
             "default_account_owned_role": "editable, grants to user and group, scoped and revocable",
             "policy_revision_barrier": "passed", "account_and_policy_outages_fail_closed": True,

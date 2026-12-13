@@ -18,6 +18,7 @@ arn:acloud:iam::1234567890123456:project/123456789012345678/policy/p_94f261aff12
 - **开放只读**：注册 `iam:GetAccount`、`iam:GetProject`、`iam:GetUser`、`iam:GetGroup`、`iam:GetRole`、`iam:GetPolicy`。列表过滤，精确查询走 `POST /api/scoped/identity/read`，输入 `scope`、`arn` 和可选当前角色。不应通过权限明细读取没有 `iam:GetPolicy` 权限的策略正文。
 - **管理和导航不混淆**：现有管理员保留管理权限；其读取可被适用的显式 Deny 阻止。下拉菜单仍展示可进入的工作区和已授予本人的角色名称，便于切换。工作区详情、用户目录及策略文档不等同于导航标签。
 - **目标和范围**：资源 ARN 中的归属是对象实际归属，不能被请求改写；可复用的上级角色/策略可以在下级授权时被引用。授权范围看绑定所在工作区。新加的 IAM 只读查询可以使用服务端提供的条件键 `acloud:resourcearn`、`acloud:workspaceaccount` 和 `acloud:workspaceproject`，不将 AWS 兼容模拟账号当成真实 ACloud 账号。
+- **角色委派条件**：`iam:GrantRole`、`iam:RevokeRole` 和委派链上的 `iam:DelegateWorkspaceAdmin` 可用 `acloud:roleownerkind`（角色归属）、`acloud:bindingtargetkind`（绑定目标）和 `acloud:bindingmode`（`direct` 或 `all_projects`）。归属和目标的值为 `system`、`account` 或 `project`；全项目绑定的目标是所属账号，模式为 `all_projects`。这些值由 IAM 从已校验的角色和工作区生成，不读请求自带的条件值。此版本不改变已有范围校验。
 - **不委派写权限**：有只读权限仍不能创建或修改用户、绑定角色、修改策略。部署范围是 ACloud 控制台的 scoped API，不改旧业务鉴权入口。
 
 示例：在项目 `obsi` 绑定一份只读角色，让用户看到本项目角色；把数字替换成实际资源名中的数字。

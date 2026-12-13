@@ -95,12 +95,13 @@ pub(super) fn binding_checks<'a>(g:&'a Graph,actor:&str,scope:&'a str,role:&Entr
     let action=if revoke{"iam:RevokeRole"}else{"iam:GrantRole"};
     let primary=arn.clone().or_else(||g.scope_arn(workspace))
         .or_else(||(scope=="system").then(||"arn:acloud:iam:::workspace/system".into()));
-    let mut checks=vec![read_batch::Check::target(scope,action,primary)];
+    let facts=read_batch::RoleBindingContext::new(g,&role.owner,scope,all_projects)?;
+    let mut checks=vec![read_batch::Check::target(scope,action,primary).with_binding(facts)];
     if !all_projects&&is_workspace_admin(&role.id){
         let parent=g.scopes.get(&workspace.parent).ok_or_else(not_found)?;
         if !g.access(actor,&parent.id){return Err(forbidden());}
         if let Some(active)=active{g.selected_at(actor,active,&parent.id)?;}
-        checks.push(read_batch::Check::target(&workspace.parent,"iam:DelegateWorkspaceAdmin",arn));
+        checks.push(read_batch::Check::target(&workspace.parent,"iam:DelegateWorkspaceAdmin",arn).with_binding(facts));
     }
     Ok(checks)
 }
