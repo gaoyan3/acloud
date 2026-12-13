@@ -130,9 +130,7 @@ const active_role=null;
     }
     const legacyRoute='/scoped/grant-options';
     const aggregate=await request(legacyRoute,{account,target});
-    assert.equal(aggregate.status,200);
-    assert(!aggregate.data.roles.some(item=>item.id===roles[18]));
-    assert(!aggregate.data.groups.some(item=>item.id===groups[18]));
+    assert.equal(aggregate.status,404);
     const selectedPolicy=await write({kind:'policy',scope:account,name:'单项目选择角色策略',reusable:true,
       document_json:JSON.stringify({Version:'2012-10-17',Statement:[
         {Effect:'Allow',Action:['iam:ListGrantOptions','iam:GetRole'],Resource:'*'},
@@ -150,7 +148,6 @@ const active_role=null;
       assert.equal((await request(opts,{...params,kind,target:reversed})).status,403);
       assert.equal((await request(opts,{...params,kind,target:{kind:'projects',ids:[p1]}})).status,200);
     }
-    assert.equal((await request(legacyRoute,{account,target})).status,403);
     console.log('Grant picker scope guard: cursor stable under target reordering, per-option Deny remains 200, collection Deny rejects the whole selection.');
     console.log('Grant picker: 19 projects/groups/roles, retain selected project across server searches, role continuation, exact target intersection, stale 409 then 201 with two grants, no aggregate request.');
   }finally{await browser.close();}

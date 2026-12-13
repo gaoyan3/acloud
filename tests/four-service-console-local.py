@@ -517,7 +517,8 @@ def workflows(ports, unavailable, nodes, password, *, role_policy_details=True):
     policies = inspect({"user": member_id, "scope": scope, "collection": "policies", "grant": grant_key})
     fixture.need(any(row["id"] == "system/builtin-account-reader" for row in policies["items"]),
                  "retained role policy missing")
-    inspect({"user": member_id, "scope": scope}, route="/api/scoped/permissions")
+    for retired in ("/api/scoped/permissions", "/api/scoped/grant-options"):
+        expect(request(iam, retired, method="POST", cookie=admin, payload={}), {404}, "retired IAM aggregate API")
     inspect(view, who=member, statuses={403})
     inspect(dict(view, scope=default), statuses={403})
     inspect(view, who=identities[0][1], statuses={403})

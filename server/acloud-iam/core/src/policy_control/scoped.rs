@@ -682,10 +682,6 @@ fn group_grant_scopes<'a>(g:&Graph,actor:&str,account:&'a str,target:&'a GrantTa
     grant_scopes(g,actor,account,target)
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct GrantOptions { account:String, target:GrantTarget, #[serde(default)] active_role:Option<ActiveRole> }
-
 fn grant_scopes<'a>(g:&Graph,actor:&str,account:&'a str,target:&'a GrantTarget)->R<Vec<&'a str>>{
     if !g.scopes.get(account).is_some_and(|s|s.kind=="account"){return Err(forbidden());}
     match target {
@@ -706,28 +702,6 @@ fn grant_scopes<'a>(g:&Graph,actor:&str,account:&'a str,target:&'a GrantTarget)-
     }
 }
 
-fn grant_options(g:&Graph,actor:&str,q:GrantOptions)->R<Value>{
-    let scopes=grant_scopes(g,actor,&q.account,&q.target)?;
-    let active=q.active_role.as_ref();
-    let all=matches!(q.target,GrantTarget::AllProjects);
-    grant_options_page::require_targets(g,actor,&scopes,active)?;
-    let collect=|mut candidates:Box<dyn Iterator<Item=(&Entry,IamKind)>+'_>|->R<Vec<Value>>{
-        let mut out=Vec::new();
-        loop{
-            let chunk:Vec<_>=candidates.by_ref().take(64).collect();
-            if chunk.is_empty(){return Ok(out);}
-            let allowed=grant_options_page::allowed_options(g,actor,active,&scopes,&chunk)?;
-            out.extend(chunk.into_iter().zip(allowed).filter_map(|((e,_),ok)|
-                ok.then(||json!({"id":e.id,"name":e.name}))));
-        }
-    };
-    let roles=collect(Box::new(g.roles.values().filter(|e|(!all||project_wildcard::eligible_role(e,&q.account))&&scopes.iter().all(|s|
-        default_roles::check_role_scope(g,&e.id,s).is_ok()&&g.can_reference(e,s)))
-        .map(|e|(e,IamKind::Role))))?;
-    let groups=collect(Box::new(g.groups.values().filter(|e|(!all||e.owner==q.account)&&g.access(actor,&e.owner)&&scopes.iter().all(|s|
-        g.contains(&e.owner,s))).map(|e|(e,IamKind::Group))))?;
-    Ok(json!({"revision":g.revision,"roles":roles,"groups":groups}))
-}
 fn checked_grant<'a>(g:&'a Graph,actor:&str,subject_kind:&str,subject:&str,role:&str,scope:&str)->R<&'a str>{
     allowed(g,actor,scope)?;
     default_roles::check_role_scope(g,role,scope)?;
@@ -1832,53 +1806,6 @@ fn identity_read(g:&Graph,actor:&str,q:IdentityRead)->R<Value>{
     Ok(json!({"arn":q.arn,"id":entry.id,"name":entry.name,"ownership":g.ownership(&entry.owner),
         "policies":links,"document":document}))
 }
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PermissionView{user:String,scope:String,#[serde(default)] active_role:Option<ActiveRole>}
-
-fn permission_view(g:&Graph, viewer:&str, q:PermissionView)->R<Value> {
-    let scope=q.scope.as_str();
-    if !g.scopes.contains_key(scope)||!g.access(viewer,scope){return Err(forbidden());}
-    let actor=g.user_id(&q.user).ok_or_else(forbidden)?;
-    if let Some(selected)=&q.active_role {
-        if actor!=viewer{return Err(forbidden());}
-        g.selected_at(viewer,selected,scope)?;
-    }else if actor!=viewer&&!g.manages(viewer,scope){return Err(forbidden());}
-    if actor==viewer{default_roles::require_self(g,viewer,"iam:ViewOwnPermissions")?;}
-    else{default_roles::require(g,viewer,scope,"iam:ViewMemberPermissions",g.user_arn(actor),None)?;}
-    if !g.member_scope_for_inspection(viewer,actor,scope)||(actor!=viewer&&!g.iam_read(viewer,scope,None,IamKind::User,g.user_arn(actor).as_deref())){
-        return Err(forbidden());
-    }
-    let user=g.users.get(actor).ok_or_else(not_found)?;
-    let ancestors=g.ancestry(scope);
-    let memberships:Vec<_>=g.members.get(actor).into_iter().flatten().filter(|(scope,_)|ancestors.contains(&scope.as_str()))
-        .map(|(scope,_)|json!({"scope":scope,"name":g.scopes[scope].name,"admin":g.direct_admin_binding(actor,scope)})).collect();
-    let groups:Vec<_>=g.user_groups.get(actor).into_iter().flatten().filter_map(|id|g.groups.get(id))
-        .filter(|group|ancestors.contains(&group.owner.as_str())&&g.member_scope_for_inspection(viewer,actor,&group.owner)
-            &&g.iam_entry_refs_read(viewer,scope,q.active_role.as_ref(),IamKind::Group,group)).collect();
-    let subjects=std::iter::once(("user",actor)).chain(groups.iter().map(|e|("group",e.id.as_str())));
-    let mut grants=Vec::new();
-    for (kind,id) in subjects {
-        let group=g.groups.get(id);
-        for (role,bound_scope) in g.grants.get(&(kind.into(),id.into())).into_iter().flatten() {
-            if !ancestors.contains(&bound_scope.as_str())||!g.member_scope_for_inspection(viewer,actor,bound_scope)||
-                q.active_role.as_ref().is_some_and(|sel|sel.role!=*role){continue;}
-            let Some(role)=g.roles.get(role).filter(|role|g.iam_entry_read(viewer,scope,q.active_role.as_ref(),IamKind::Role,role))
-                else{continue;};
-            let policies:Vec<_>=g.role_policies.get(&role.id).into_iter().flatten()
-                .filter_map(|id|g.policies.get(id))
-                .filter(|(p,_)|g.iam_entry_read(viewer,scope,q.active_role.as_ref(),IamKind::Policy,p))
-                .map(|(p,body)|json!({"id":p.id,"arn":g.entry_arn(IamKind::Policy,p),"name":p.name,"ownership":g.ownership(&p.owner),"document":body})).collect();
-            grants.push(json!({"source":kind,"source_name":group.map_or(user.name.as_str(),|e|e.name.as_str()),
-               "role":role.id,"role_name":role.name,"managed":default_roles::managed(&role.id),"scope":bound_scope,"scope_name":g.scopes[bound_scope].name,"policies":policies}));
-        }
-    }
-    Ok(json!({"revision":g.revision,"user":{"id":actor,"name":user.name,"suspended":g.account_disabled(actor,scope)},"scope":scope,
-        "memberships":memberships,"groups":groups,"grants":grants,
-        "platform_admin":q.active_role.is_none()&&g.manages(actor,"system"),
-        "scope_admin":q.active_role.is_none()&&g.manages(actor,scope)}))
-}
-
 fn attachment_input(g:&Graph,actor:&str,action:&str,resource:&Resource,scopes:&[&str])->Value{
     let account=scoped_eval_account(&resource.id);
         let mut attributes=json!({"acloud:resourcearn":resource.id});
@@ -2684,10 +2611,6 @@ async fn core(s:&Arc<App>,req:Request)->R<Response>{
             .map_err(|_|Fault(StatusCode::SERVICE_UNAVAILABLE,"用户列表暂不可用"))??;
         return Ok(Json(response).into_response());
     }
-    if method==Method::POST&&path=="/api/scoped/grant-options"{
-        let q=body(req).await?;
-        return grant_options(&s.live.load(),&actor,q).map(|value|Json(value).into_response());
-    }
     if method==Method::POST&&path=="/api/scoped/entitlements-page"{
         let q=body(req).await?;
         let g=s.live.load_full();
@@ -2705,10 +2628,6 @@ async fn core(s:&Arc<App>,req:Request)->R<Response>{
         let value=blocking_with_policy_entry(move||user_permission_page::page(&g,&actor,q)).await
             .map_err(|_|Fault(StatusCode::SERVICE_UNAVAILABLE,"用户权限暂不可用"))??;
         return Ok(Json(value).into_response());
-    }
-    if method==Method::POST&&path=="/api/scoped/permissions"{
-        let q=body(req).await?;
-        return permission_view(&s.live.load(),&actor,q).map(|value|Json(value).into_response());
     }
     if method==Method::POST&&path=="/api/scoped/check"{
         let check:Check=body(req).await?;
@@ -2844,11 +2763,9 @@ fn scoped_log_route(path: &str) -> Route {
         "/api/scoped/catalog-relations-page",
         "/api/scoped/identity/read",
         "/api/scoped/group-members-page",
-        "/api/scoped/grant-options",
         "/api/scoped/grant-options-page",
         "/api/scoped/entitlements",
         "/api/scoped/entitlements-page",
-        "/api/scoped/permissions",
         "/api/scoped/user-permissions-page",
         "/api/scoped/workspace-members-page",
         "/api/scoped/grants-page",

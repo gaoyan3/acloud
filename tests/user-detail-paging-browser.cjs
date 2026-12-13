@@ -28,7 +28,7 @@ const detailHref=(params={})=>iam.origin+'/users/permissions?'+new URLSearchPara
       await p.getByTestId('home-iam').waitFor();
     }
     await login(page,'detail-auditor');
-    const legacy=await request(page,'/api/scoped/permissions',{scope,user});
+    await request(page,'/api/scoped/permissions',{scope,user},404);
     const call=(data,status=200)=>request(page,endpoint,{scope,user,limit:5,...data},status);
     async function all(q){
       let cursor=null,returned=[],first=null;
@@ -47,10 +47,12 @@ const detailHref=(params={})=>iam.origin+'/users/permissions?'+new URLSearchPara
     const primary=roles.returned.find(r=>r.role===scope+'/r-00'&&r.source==='user');
     assert.ok(primary);
     const policies=await all({collection:'policies',grant:primary.grant});
-    const grantTuple=r=>JSON.stringify([r.source,r.source_name,r.role,r.scope]);
-    assert.deepEqual(roles.returned.map(grantTuple).sort(),legacy.grants.map(grantTuple).sort());
-    assert.deepEqual(groups.returned.map(x=>x.id),legacy.groups.map(x=>x.id));
-    assert.deepEqual(policies.returned.map(x=>x.id),legacy.grants.find(g=>grantTuple(g)===grantTuple(primary)).policies.map(p=>p.id));
+    const fixtureIds=prefix=>Array.from({length:25},(_,i)=>i).filter(i=>i!==1)
+      .map(i=>scope+'/'+prefix+String(i).padStart(2,'0'));
+    assert.deepEqual(roles.returned.filter(r=>r.source==='user').map(r=>r.role).sort(),fixtureIds('r-'));
+    assert.deepEqual(roles.returned.filter(r=>r.source==='group').map(r=>[r.grant.source_id,r.role]),[[scope+'/g-24',scope+'/r-00']]);
+    assert.deepEqual(groups.returned.map(x=>x.id).sort(),fixtureIds('g-'));
+    assert.deepEqual(policies.returned.map(x=>x.id).sort(),fixtureIds('p-'));
     assert.equal(roles.returned.length,25);
     assert.equal(groups.returned.length,24);
     assert.equal(policies.returned.length,24);
@@ -65,10 +67,12 @@ const detailHref=(params={})=>iam.origin+'/users/permissions?'+new URLSearchPara
     await call({collection:'policy',grant:{...primary.grant,role:scope+'/observer'},policy:scope+'/p-24'},403);
     await call({collection:'policy',grant:{...primary.grant,source:'group',source_id:scope+'/g-01'},policy:scope+'/p-24'},403);
     await call({collection:'roles',scope:'a/unrelated/default'},403);
-    await call({collection:'roles',active_role:{account,role:scope+'/observer'}},403);
+    const selected=await call({collection:'roles',active_role:{account,role:scope+'/observer'}});
+    assert.deepEqual(selected.items,roles.first.items);
+    await call({collection:'roles',active_role:{account,role:scope+'/r-00'}},403);
     await call({collection:'roles',query:'unrelated-search',cursor:roles.first.next_cursor},400);
     await call({collection:'roles',limit:101},400);
-    console.log(`Complete paged visible sets match the legacy response; legacy ${Buffer.byteLength(JSON.stringify(legacy))} bytes vs roles first five ${Buffer.byteLength(JSON.stringify(roles.first))} bytes.`);
+    console.log("Paged role, group and policy rows match the visible fixture IDs; the retired endpoint returns 404.");
 
     const requests=[];
     page.on('request',r=>requests.push({url:new URL(r.url()).pathname,body:r.postData()}));
@@ -76,7 +80,8 @@ const detailHref=(params={})=>iam.origin+'/users/permissions?'+new URLSearchPara
     const section=page.getByTestId('permission-summary');
     await section.getByRole('heading',{name:'测试用户',exact:true}).waitFor();
     const rolePanel=section.getByRole('tabpanel');
-    await rolePanel.getByRole('link',{name:'角色 00',exact:true}).waitFor();
+    const directRole=rolePanel.getByRole('row').filter({hasText:/用户授权/}).getByRole('link',{name:'角色 00',exact:true});
+    await directRole.waitFor();
     const rolePager=rolePanel.getByRole('navigation',{name:'关联角色分页'});
     await rolePager.getByText('30 条 / 页',{exact:true}).waitFor();
     await rolePager.getByText('30 条 / 页',{exact:true}).click();
@@ -85,7 +90,7 @@ const detailHref=(params={})=>iam.origin+'/users/permissions?'+new URLSearchPara
     await rolePager.getByRole('button',{name:'下一页',exact:true}).click();
     await rolePager.getByText('第 2 页 · 本页 10 条',{exact:true}).waitFor();
     await rolePanel.getByRole('button',{name:'上一页',exact:true}).click();
-    await rolePanel.getByRole('link',{name:'角色 00',exact:true}).click();
+    await directRole.click();
     await page.waitForURL(u=>u.pathname==='/roles/actions');
     assert.equal(await page.getByRole('dialog').count(),0);
     const roleDetail=page.getByTestId('role-policy-details');

@@ -138,8 +138,8 @@ const builtin=type=>'system/builtin-'+type;
     for(const [url,body] of [
       ['/scoped/catalog/'+project,undefined],
       ['/scoped/entitlements',{scope:project}],
-      ['/scoped/grant-options',{account:scope,target:{kind:'projects',ids:[project]}}],
-      ['/scoped/permissions',{scope:project,user:'project-reader'}]
+      ['/scoped/grant-options-page',{account:scope,target:{kind:'projects',ids:[project]},kind:'role',limit:20}],
+      ['/scoped/user-permissions-page',{scope:project,user:'project-reader',collection:'roles'}]
     ]){
       const response=await api(owner,url,body);
       assert.equal(response.status,403,JSON.stringify({url,response}));

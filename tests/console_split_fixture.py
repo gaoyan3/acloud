@@ -50,6 +50,10 @@ def setup(cur, username, password, *, bootstrap=False):
     statements(cur, SQL/"acloud-iam/admin.sql", edit)
     if not bootstrap:
         # Historical browser scenarios expect no preexisting account/project.
+        cur.execute("DELETE FROM scoped_grant WHERE scope_id='a/default'")
+        cur.execute("DELETE rp FROM scoped_role_policy rp JOIN scoped_role r ON r.id=rp.role_id WHERE r.owner='a/default'")
+        cur.execute("DELETE FROM scoped_role WHERE owner='a/default'")
+        cur.execute("DELETE FROM scoped_policy WHERE owner='a/default'")
         cur.execute("DELETE FROM scoped_member WHERE scope_id='a/default'")
         cur.execute("DELETE FROM scoped_scope WHERE id='a/default/default'")
         cur.execute("DELETE FROM scoped_scope WHERE id='a/default'")

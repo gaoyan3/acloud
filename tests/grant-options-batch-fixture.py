@@ -96,28 +96,26 @@ def verify(backend,password,log,wait,fault):
     args = {"account":ACCOUNT,"target":{"kind":"projects","ids":[p for p,_ in PROJECTS]}}
     page = args|{"kind":"role","query":"PickerFixture","limit":15}
     first = call(page_route,page,cookie)[0]
-    assert first["items"] == [{"id":ROLE,"name":"PickerFixture"}]
-    legacy = call(legacy_route,args,cookie)[0]
-    assert {"id":ROLE,"name":"PickerFixture"} in legacy["roles"]
-    assert {"id":ACCOUNT+"/fixture-group","name":"PickerFixture group"} in legacy["groups"]
+    owner = {"owner_kind":"account", "owner_name":"跨项目授权"}
+    assert first["items"] == [{"id":ROLE,"name":"PickerFixture",**owner}]
+    call(legacy_route,args,cookie,404)
+    groups = call(page_route,page|{"kind":"group"},cookie)[0]
+    assert groups["items"] == [{"id":ACCOUNT+"/fixture-group","name":"PickerFixture group",**owner}]
     assert call(page_route,page|{"active_role":{"account":ACCOUNT,"role":LIST_ROLE}},cookie)[0]["items"] == []
     call(page_route,page|{"active_role":{"account":ACCOUNT,"role":ACCOUNT+"/unbound"}},cookie,403)
-    print("Grant options identical payload SHA256:",
-          hashlib.sha256(json.dumps([first,legacy],sort_keys=True,separators=(",",":")).encode()).hexdigest(),flush=True)
+    print("Grant options page payload SHA256:",
+          hashlib.sha256(json.dumps([first,groups],sort_keys=True,separators=(",",":")).encode()).hexdigest(),flush=True)
     if fault:
         _, fail, row_failed, gate_confirmed = fault
-        for route,payload,expected in ((page_route,page,first),(legacy_route,args,legacy)):
-            row_failed.clear(); gate_confirmed.clear()
-            fail.set()
-            try:
-                status = 200 if route == legacy_route and os.getenv("ACLOUD_TEST_GRANT_OPTIONS_BASELINE")=="1" else 503
-                response,_ = call(route,payload,cookie,status)
-                assert row_failed.is_set() and gate_confirmed.is_set()
-                if status == 200: assert response["roles"] == [] and response["groups"] == expected["groups"]
-            finally:
-                fail.clear()
-            assert call(route,payload,cookie)[0] == expected
-            print(f"{route}: collection reached Policy, required role read failed; HTTP {status}, recovered",flush=True)
+        row_failed.clear(); gate_confirmed.clear()
+        fail.set()
+        try:
+            call(page_route,page,cookie,503)
+            assert row_failed.is_set() and gate_confirmed.is_set()
+        finally:
+            fail.clear()
+        assert call(page_route,page,cookie)[0] == first
+        print(f"{page_route}: collection reached Policy, required role read failed; HTTP 503, recovered",flush=True)
         return
 
     baseline = os.getenv("ACLOUD_TEST_GRANT_OPTIONS_BASELINE")=="1"
@@ -149,4 +147,3 @@ def verify(backend,password,log,wait,fault):
         print(f"{route}: 36 projects, Policy RPCs {count} (collection {gates}), 25/25 serial, 160/160 concurrent; "
               f"serial P50 {statistics.median(serial):.2f} ms, concurrent P95 {p95(burst):.2f} ms",flush=True)
     measure(page_route,page,first,37 if baseline else 2,38 if baseline else 3)
-    measure(legacy_route,args,legacy,80 if baseline else 2,900 if baseline else 25)

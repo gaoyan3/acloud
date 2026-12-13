@@ -245,7 +245,7 @@ with tempfile.TemporaryDirectory(prefix="acloud-products-") as d,contextlib.Exit
                 prefix="arn:acloud:iam::772345678901:project/7723456789012345/"
                 observer=scope+"/observer"
                 visibility={"Version":"2012-10-17","Statement":[
-                    {"Effect":"Allow","Action":["iam:GetAccount","iam:GetProject","iam:ListWorkspace","iam:ManageWorkspace","iam:ViewMemberPermissions","iam:GetUser","iam:GetGroup","iam:GetRole","iam:GetPolicy"],"Resource":"*"},
+                    {"Effect":"Allow","Action":["iam:GetAccount","iam:GetProject","iam:ListWorkspace","iam:ViewMemberPermissions","iam:GetUser","iam:GetGroup","iam:GetRole","iam:GetPolicy"],"Resource":"*"},
                     *[{"Effect":"Deny","Action":"iam:Get"+kind.title(),"Resource":prefix+kind+"/"+i} for kind,i in
                     [("group","g-01"),("role","r-01"),("policy","p-01")]]]}
                 cur.execute("INSERT INTO scoped_policy VALUES (%s,%s,'观察者权限',FALSE,%s)",(observer,scope,json.dumps(visibility)))
