@@ -69,20 +69,16 @@ fn grant_scopes<'a>(
 type EffectiveRole<'a>=(&'a str,&'a str); // (grant scope, role id)
 type PolicyPreview<'a>=BTreeMap<EffectiveRole<'a>,Vec<NamedEntry<'a>>>;
 
-/// Both collection actions are required in the same scope, independent
-/// from any object-specific visibility decision.
+/// Overview reads use their own collection action. Each referenced object
+/// still needs its exact read permission in the effective workspace.
 fn workspace_coverage(g:&Graph,actor:&str,ids:&[&str])->R<Vec<bool>>{
-    let checks=ids.iter().flat_map(|id|{
-        let scope=&g.scopes[*id];
-        [read_batch::Check::workspace(g,scope,"iam:ManageWorkspace"),
-         read_batch::Check::workspace(g,scope,"iam:ViewEntitlements")]
-    }).collect::<Vec<_>>();
+    let checks=ids.iter().map(|id|
+        read_batch::Check::workspace(g,&g.scopes[*id],"iam:ViewEntitlements")).collect::<Vec<_>>();
     let results=read_batch::visibility(g,actor,None,&checks.iter().collect::<Vec<_>>())?;
-    if results.len()!=ids.len()*2{return Err(Fault(StatusCode::SERVICE_UNAVAILABLE,"Policy 判定不完整"));}
-    results.chunks_exact(2).map(|pair|match (pair[0],pair[1]){
-        (Decision::Allow,Decision::Allow)=>Ok(true),
-        (Decision::ExplicitDeny|Decision::ImplicitDeny,_)|
-        (Decision::Allow,Decision::ExplicitDeny|Decision::ImplicitDeny)=>Ok(false),
+    if results.len()!=ids.len(){return Err(Fault(StatusCode::SERVICE_UNAVAILABLE,"Policy 判定不完整"));}
+    results.into_iter().map(|verdict|match verdict{
+        Decision::Allow=>Ok(true),
+        Decision::ExplicitDeny|Decision::ImplicitDeny=>Ok(false),
         _=>Err(Fault(StatusCode::SERVICE_UNAVAILABLE,"Policy 未能完成权限判定")),
     }).collect()
 }
@@ -210,7 +206,6 @@ impl<'a> Viewer<'a> {
     fn covered(&mut self,id:&'a str)->R<bool>{
         if let Some(v)=self.covered.get(id){return Ok(*v);}
         let allow=self.g.contains(self.base,id)
-            &&allow_gate(self.g,self.actor,id,"iam:ManageWorkspace")?
             &&allow_gate(self.g,self.actor,id,"iam:ViewEntitlements")?;
         self.covered.insert(id,allow);
         Ok(allow)

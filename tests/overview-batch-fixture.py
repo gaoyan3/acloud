@@ -22,14 +22,14 @@ def seed(cur):
     cur.execute("SELECT doc FROM scoped_policy WHERE id=%s",(ADMIN_ROLE,))
     doc=json.loads(cur.fetchone()[0])
     doc["Statement"][0]["Action"]+=["iam:ViewEntitlements","iam:GetPolicy"]
+    # No workspace management Allow: even an explicit denial of management
+    # is independent of the read. Preserve two independent project read denies.
+    doc["Statement"]=[s for s in doc["Statement"] if not (
+        s["Effect"]=="Allow" and s["Action"]=="iam:ManageWorkspace")]
     for stmt in doc["Statement"]:
-        if stmt["Effect"]=="Deny" and stmt["Action"]=="iam:ListRoleGrants":
+        if stmt["Effect"]=="Deny" and (stmt["Action"]=="iam:ListRoleGrants"
+                or stmt["Action"]=="iam:ManageWorkspace" and ":project/" in stmt["Resource"]):
             stmt["Action"]="iam:ViewEntitlements"
-    doc["Statement"]=[s for s in doc["Statement"] if not(
-        s["Effect"]=="Deny" and s["Action"]=="iam:ManageWorkspace" and ":account/" in s["Resource"]
-    )]
-    doc["Statement"].append({"Effect":"Allow","Action":"iam:ManageWorkspace",
-        "Resource":f"arn:acloud:iam::{fixture['NUMBER']}:account/{fixture['NUMBER']}"})
     cur.execute("UPDATE scoped_policy SET doc=%s WHERE id=%s",(json.dumps(doc),ADMIN_ROLE))
     for i in range(4):
         policy=ACCOUNT+f"/shared-policy-{i}"
@@ -84,6 +84,8 @@ def verify(backend,password,log,wait):
     assert rows(page(filter_scope=PROJECTS[-1][0]))==sorted(expected)[-2:]
     call(ROUTE,q|{"cursor":first["next_cursor"],"filter_scope":PROJECTS[-1][0]},cookie,400)
     call(ROUTE,q|{"scope":"a/foreign"},cookie,403)
+    reader=call("/api/login",{"username":TOO_FEW,"password":password})[1].split(";",1)[0]
+    call(ROUTE,q|{"scope":PROJECTS[-1][0]},reader,403)
     time.sleep(.15)
     offset=log.stat().st_size
 
@@ -115,5 +117,5 @@ def verify(backend,password,log,wait):
     with concurrent.futures.ThreadPoolExecutor(max_workers=16) as pool:
         burst=list(pool.map(one,range(160)))
     print(f"Overview grants at 16 concurrent: {len(burst)}/160 correct, {perf(burst)}",flush=True)
-    print("Overview ManageWorkspace AND ViewEntitlements, per-object explicit deny, bounded preview, deep search and typed cursor: passed",flush=True)
+    print("Overview ViewEntitlements without ManageWorkspace, per-object explicit deny, bounded preview, deep search and typed cursor: passed",flush=True)
     return lambda status:call(ROUTE,q,cookie,status)
