@@ -88,3 +88,5 @@ bash demo/test-four-databases.sh
 ### 账号详情的项目列表权限
 
 账号详情的「项目」页需要在该账号作用域允许 `iam:ListProjects`，并对返回的项目允许 `iam:GetProject`。账号控制台入口和账号元数据仍分别检查 `iam:ViewAccountConsole`、`iam:GetAccount`。现有自定义策略如需使用该功能，应在对应账号范围明确允许 `iam:ListProjects`；`iam:ListOwnWorkspaces` 仅控制个人工作区选择器。
+
+账号详情的「用户组」「角色」「策略」分别检查 `iam:ListGroups`、`iam:ListRoles`、`iam:ListPolicies`。账号和贡献记录的子项目分别检查对应列表权限，子项目仍需要 `iam:GetProject`，每条记录仍受对应的 `iam:GetGroup`、`iam:GetRole`、`iam:GetPolicy` 控制。自定义策略若逐项枚举操作，需显式加入所需列表动作。

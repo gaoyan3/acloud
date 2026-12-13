@@ -354,7 +354,6 @@ const tabs={users:'用户',projects:'项目',groups:'用户组',roles:'角色',p
       assert.equal(allowed.items.filter(x=>x.username==='details-overlap').length,1);
       assert(allowed.items.some(x=>x.username==='details-project-only'&&x.scope_kind==='project'));
       assert(!allowed.items.some(x=>x.username==='details-hidden-only'));
-      await api(owner,post,{...q,tab:'roles'},403);
       await owner.goto(host('account')+'/accounts/detail/users?account=detail-fixture');
       const usersPanel=owner.getByRole('region',{name:'用户列表',exact:true});
       await usersPanel.getByRole('row').filter({hasText:'details-project-only'}).waitFor();
@@ -374,6 +373,33 @@ const tabs={users:'用户',projects:'项目',groups:'用户组',roles:'角色',p
       const allowedProjects=await api(owner,post,{...q,tab:'projects'});
       assert(allowedProjects.items.some(row=>row.id===project));
       assert(!allowedProjects.items.some(row=>row.id===hidden));
+      for(const [tab,list,get,label] of [
+        ['groups','iam:ListGroups','iam:GetGroup','用户组'],
+        ['roles','iam:ListRoles','iam:GetRole','角色'],
+        ['policies','iam:ListPolicies','iam:GetPolicy','策略'],
+      ]){
+        await owner.getByRole('tab',{name:label,exact:true}).click();
+        const panel=owner.getByRole('region',{name:label+'列表',exact:true});
+        await panel.getByRole('row').filter({hasText:'共享项目'}).first().waitFor();
+        const read=()=>api(owner,post,{...q,tab});
+        const initial=await read();
+        const fromProject=initial.items.find(row=>row.scope===project);
+        assert(fromProject&&initial.items.some(row=>row.scope===account));
+        const singleDeny=await denyForOwner('拒绝读取单条'+label,get,fromProject.arn);
+        assert(!(await read()).items.some(row=>row.id===fromProject.id));
+        await create({kind:'revoke',...singleDeny});
+        const childDeny=await denyForOwner('拒绝列出项目'+label,list,projectArn);
+        const filtered=await read();
+        assert(filtered.items.length>0&&filtered.items.every(row=>row.scope===account));
+        await create({kind:'revoke',...childDeny});
+        const listDeny=await denyForOwner('拒绝列出账号'+label,list,accountArn);
+        await api(owner,post,{...q,tab},403);
+        await api(owner,post,{...q,tab:'users'});
+        await create({kind:'revoke',...listDeny});
+        assert((await read()).items.some(row=>row.id===fromProject.id));
+      }
+      console.log('Account Groups, Roles and Policies: browser tabs under workspace Deny, exact account and child list Deny, individual object Deny and same-session recovery verified.');
+      await owner.getByRole('tab',{name:'项目',exact:true}).click();
       const projectListDeny=await denyForOwner('拒绝账号项目列表','iam:ListProjects',accountArn);
       await api(owner,post,{...q,tab:'projects'},403);
       await api(owner,post,{...q,tab:'users'});

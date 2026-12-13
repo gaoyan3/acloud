@@ -37,7 +37,10 @@
             "iam:ListWorkspace",
             "iam:ListRoleGrants",
             "iam:ListUsers",
-            "iam:ListProjects"
+            "iam:ListProjects",
+            "iam:ListGroups",
+            "iam:ListRoles",
+            "iam:ListPolicies"
           ],
           "Resource": "*",
           "Condition": {

@@ -31,15 +31,18 @@ fn cursor(raw:Option<&str>,context:&str)->R<Option<Key>>{
     }).transpose()
 }
 
-fn list_gate(g:&Graph,actor:&str,view:&str)->R<bool>{
-    match default_roles::require(g,actor,view,"iam:ListWorkspace",None,None){
-        Ok(())=>Ok(true),
-        Err(Fault(StatusCode::FORBIDDEN|StatusCode::NOT_FOUND,_))=>Ok(false),
-        Err(e)=>Err(e),
+impl Tab {
+    fn collection_action(self)->Option<&'static str>{
+        match self{
+            Self::Groups=>Some("iam:ListGroups"),
+            Self::Roles=>Some("iam:ListRoles"),
+            Self::Policies=>Some("iam:ListPolicies"),
+            Self::Users|Self::Projects=>None,
+        }
     }
 }
 
-fn objects(g:&Graph,actor:&str,q:&Query,search:&str,after:Option<&Key>,items:&mut Vec<Value>)->R<Option<Key>>{
+fn objects(g:&Graph,actor:&str,q:&Query,action:&'static str,search:&str,after:Option<&Key>,items:&mut Vec<Value>)->R<Option<Key>>{
     let mut last=None;
     let account=q.account.as_str();
     let ids_for=|owner|match q.tab{
@@ -54,7 +57,7 @@ fn objects(g:&Graph,actor:&str,q:&Query,search:&str,after:Option<&Key>,items:&mu
             let child=if owner==account{None}else{Some(g.scopes.get(owner).filter(|s|s.kind=="project"&&s.parent==account)?)};
             Some((owner,child))
         });
-    let scopes=read_batch::project_owners(g,actor,None,q.limit,scopes);
+    let scopes=read_batch::project_owners_with_list(g,actor,None,q.limit,action,scopes);
     let candidates=scopes.flat_map(|owner|read_batch::expand(owner,move|owner|{
         let from=after.filter(|k|k.0==owner).map(|k|k.1.as_str()).unwrap_or("");
         ids_for(owner).into_iter().flat_map(move|ids|ids.range::<str,_>((Excluded(from),Unbounded)))
@@ -179,16 +182,18 @@ pub(super) fn page(g:&Graph,actor:&str,q:Query)->R<Value>{
         result["account"]=account;
         return Ok(result);
     }
-    // Users has its own ListUsers checks on the account and contributing projects.
-    if !matches!(q.tab,Tab::Users)&&!list_gate(g,actor,&scope.id)?{return Err(forbidden());}
+    let action=q.tab.collection_action();
+    if let Some(action)=action{
+        default_roles::require(g,actor,&scope.id,action,None,None)?;
+    }
     let search=q.query.trim().to_lowercase();
     let context=crate::scoped_policy::fingerprint(&serde_json::to_vec(
         &json!(["account_details",actor,q.account,q.tab,search]))
         .map_err(|_|bad("分页参数无效"))?);
     let after=cursor(q.cursor.as_deref(),&context)?;
     let mut items=Vec::with_capacity(q.limit);
-    let next=if matches!(q.tab,Tab::Users){users(g,actor,&q,&search,after.as_ref(),&mut items)?}
-        else{objects(g,actor,&q,&search,after.as_ref(),&mut items)?};
+    let next=if let Some(action)=action{objects(g,actor,&q,action,&search,after.as_ref(),&mut items)?}
+        else{users(g,actor,&q,&search,after.as_ref(),&mut items)?};
     let next_cursor=next.map(|key|serde_json::to_vec(&(&context,key)).map(|bytes|URL_SAFE_NO_PAD.encode(bytes))
         .map_err(|_|bad("分页位置无效"))).transpose()?;
     Ok(json!({"account":account,"revision":g.revision,"items":items,"next_cursor":next_cursor}))

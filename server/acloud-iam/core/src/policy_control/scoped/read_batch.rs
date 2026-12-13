@@ -403,6 +403,13 @@ pub(super) fn project_owners<'a>(
     g: &'a Graph, actor: &'a str, read_role: Option<&'a ActiveRole>, page_size: usize,
     owners: impl Iterator<Item = (&'a str, Option<&'a Scope>)> + 'a,
 ) -> impl Iterator<Item = R<&'a str>> + 'a {
+    project_owners_with_list(g,actor,read_role,page_size,"iam:ListWorkspace",owners)
+}
+
+pub(super) fn project_owners_with_list<'a>(
+    g: &'a Graph, actor: &'a str, read_role: Option<&'a ActiveRole>, page_size: usize,
+    action: &'static str, owners: impl Iterator<Item = (&'a str, Option<&'a Scope>)> + 'a,
+) -> impl Iterator<Item = R<&'a str>> + 'a {
     let batch_size = page_size.saturating_add(1).clamp(16, 64);
     let mut pending = Vec::new().into_iter();
     let mut owners = owners.peekable();
@@ -418,7 +425,7 @@ pub(super) fn project_owners<'a>(
                 [Check::one(id, IamKind::Project, g.scope_arn(p)),
                     // The gate is evaluated with existing workspace roles,
                     // independent of role narrowing on project metadata.
-                    Check::workspace(g, p, "iam:ListWorkspace").for_subject(actor)]
+                    Check::workspace(g, p, action).for_subject(actor)]
             })).flatten().collect();
             let inputs: Vec<_> = checks.iter().collect();
             let mut verdicts = visibility(g, actor, read_role, &inputs)?.into_iter();
