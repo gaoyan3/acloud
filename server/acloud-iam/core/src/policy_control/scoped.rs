@@ -938,6 +938,11 @@ fn account_user_access(g:&Graph,viewer:&str,q:AccountUserAccess)->R<Value>{
         let auth_arn=g.scope_arn(account);
         if !g.iam_read(viewer,id,None,IamKind::Account,auth_arn.as_deref())
             ||!g.iam_read(viewer,id,None,IamKind::User,subject_arn.as_deref()){continue;}
+        match default_roles::require(g,viewer,id,"iam:ViewMemberPermissions",subject_arn.clone(),None){
+            Ok(())=>(),
+            Err(Fault(StatusCode::FORBIDDEN|StatusCode::NOT_FOUND,_))=>continue,
+            Err(error)=>return Err(error),
+        }
         let status=if g.account_disabled(subject,id){"suspended"}
         else if g.iam_read(subject,id,None,IamKind::Account,auth_arn.as_deref()){"account"}
         // Same project-only fallback as the user's session account switcher.

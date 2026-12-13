@@ -201,7 +201,9 @@ pub(super) fn user_access(g:&Graph,viewer:&str,request:UserAccessPage)->R<Value>
             Ok(((id,scope),read_batch::Check::one(id,IamKind::Account,g.scope_arn(scope)))));
         let visible=read_batch::rows(g,viewer,None,63,accounts).collect::<R<Vec<_>>>()?;
         let people=visible.into_iter().map(|(id,scope)|Ok(((id,scope),read_batch::Check::one(id,IamKind::User,subject_arn.clone()))));
-        let visible=read_batch::rows(g,viewer,None,63,people).collect::<R<Vec<_>>>()?;
+        let permissions=read_batch::rows(g,viewer,None,63,people).map(|row|row.map(|(id,scope)|
+            ((id,scope),read_batch::Check::target(id,"iam:ViewMemberPermissions",subject_arn.clone()))));
+        let visible=read_batch::rows(g,viewer,None,63,permissions).collect::<R<Vec<_>>>()?;
         let direct=visible.iter().filter(|(id,_)|!g.account_disabled(subject,id)).map(|&(id,scope)|
             Ok((id,read_batch::Check::one(id,IamKind::Account,g.scope_arn(scope)).for_subject(subject))));
         let direct=read_batch::rows(g,viewer,None,63,direct).collect::<R<BTreeSet<_>>>()?;
