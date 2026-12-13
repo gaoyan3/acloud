@@ -9,7 +9,7 @@ const tabs = new Map(Object.entries(paths).map(([tab, path]) => [path, tab]));
 
 const actions = {
   members:{add_member:false},
-  groups:{members:true,edit_group:true,group:false,group_member:false},
+  groups:{members:true,edit_group:true,group:false},
   roles:{detail:true,role:false,manage_policies:true,edit_role:true},
   policies:{detail:true,policy:false,edit_policy:true},grants:{grant:false},
 };

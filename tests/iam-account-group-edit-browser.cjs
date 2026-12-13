@@ -119,6 +119,25 @@ const editRole='system/builtin-account-admin',readRole='system/builtin-account-r
     await change(platform,{kind:'revoke',...deny});
     const restored=await readOnlyContext(readRole);
     assert((await restored.json()).items.some(row=>row.id===accountGroup));
+    // Old unscoped member-entry URLs no longer mount the free-text form.
+    const oldMemberForm=new URL(list('default',editRole));
+    oldMemberForm.pathname+='/actions';
+    oldMemberForm.searchParams.set('action','group_member');
+    await page.goto(oldMemberForm.href);
+    const directoryPanel=page.getByRole('region',{name:'用户组列表'});
+    const groupRow=directoryPanel.getByRole('row').filter({hasText:'project-sample'});
+    await groupRow.waitFor();
+    assert.equal(await page.getByTestId('form-group_member').count(),0);
+    const picker=page.waitForResponse(r=>new URL(r.url()).pathname==='/api/scoped/workspace-members-page');
+    await groupRow.getByRole('button',{name:'添加用户 Project group from account'}).click();
+    const candidates=await picker;
+    assert.equal(candidates.status(),200,await candidates.text());
+    assert.deepEqual(candidates.request().postDataJSON(),{
+      scope:project,for_group:projectGroup,active_role:{account,role:editRole},query:'',limit:30,cursor:null,
+    });
+    await page.getByRole('dialog',{name:'添加用户'}).waitFor();
+    await page.keyboard.press('Escape');
+    await page.getByRole('dialog',{name:'添加用户'}).waitFor({state:'hidden'});
     assert.deepEqual(catalogRequests,[]);
     console.log('Account-admin group editing: inherited account group and native account/project rows, exact ownership, workspace preserved, foreign/mismatched targets and read-only mutation denied.');
   }finally{await browser.close();}

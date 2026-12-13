@@ -185,3 +185,10 @@ test('retired simulator bookmarks go to Users without changing authorization con
   const invalid=new URL('https://iam.acloud.example.test/iam/checks?account=a&account=b');
   assert.ok(readWorkspace(new URL(workspaceEntryHref(invalid),invalid)).error);
 });
+
+test('obsolete free-text group member form is not routed',()=>{
+  const url=new URL('https://iam.acloud.example.test/groups/actions?account=engineering&project=monitoring&role=reader&action=group_member');
+  assert.deepEqual(readWorkspace(url),{tab:'groups',scope:'a/engineering/monitoring',role:'reader'});
+  assert.equal(operationHref('a/engineering/monitoring','groups','group_member',null,'reader',url),
+    '/groups?account=engineering&project=monitoring&role=reader');
+});

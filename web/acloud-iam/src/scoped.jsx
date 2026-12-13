@@ -147,7 +147,6 @@ function FormBox({kind,scope,account,data,scopes,submit,close,activeRole,recover
     }
     switch(kind){
       case 'add_member':p.username=fields.username.trim();p.scope=scope;break;
-      case 'group_member':break;
       case 'group':p.code=fields.code.trim();p.scope=owner;break;
       default:p.scope=owned?owner:scope;
     }
@@ -186,7 +185,6 @@ function FormBox({kind,scope,account,data,scopes,submit,close,activeRole,recover
           <FieldInput label="已有用户的登录名" name="username" placeholder="输入完整登录名"/>
           <p className="scope-wide scope-ownership-hint">添加后立即加入当前账号或项目，无需对方确认。不会自动授予任何角色；如需访问资源，请另行授权。</p>
         </>}
-        {kind==='group_member'&&<><FieldSelect label="用户组" name="group" items={data.groups}/><FieldInput label="现有用户名" name="user"/></>}
         {kind==='policy'&&<Form.Item className="scope-wide" label="IAM 策略 JSON" field="document_json" rules={rule()}>
           {/* Fixed rows do not append an Arco measurement textarea to document.body. */}
           <Input.TextArea name="document_json" rows={8}/>
@@ -308,9 +306,8 @@ export function ScopedConsole({session,logout}) {
   const currentUserHint=userHint?.scope===scope&&userHint?.role===role?userHint:null;
   const groupDirectory=currentTab==='groups'&&!operation;
   const editing=editingAction(operation);
-  const needsLegacyGroupOptions=currentTab==='groups'&&operation?.kind==='group_member';
   const entitlementPage=currentTab==='entitlements';
-  const needsLegacyGrantForm=grantPage&&operation?.kind==='grant'&&!account;
+  const needsLegacyGrantForm=grantPage&&operation?.kind==='grant'&&selected?.kind==='system';
   const groupDetail=currentTab==='groups'&&operation?.kind==='members';
   const editingGroupScope=currentTab==='groups'&&operation?.view?operation.view:scope;
   const validGroupScope=editingGroupScope===scope||Boolean(account&&(
@@ -408,15 +405,20 @@ export function ScopedConsole({session,logout}) {
     return()=>ctrl.abort();
   },[locKey,entryRetry,entryReady]);
   useEffect(()=>{
+    if(!needsLegacyGrantForm||scope!=='system'||identity.scope_unavailable||
+      (role&&(!identity.role_account||identity.role_unavailable)))return;
     const ctrl=new AbortController();
-    const params=new URLSearchParams(activeRole?{role_account:activeRole.account,role:activeRole.role}:{});
-    if(selected?.kind==='account')params.set('projects','all');
+    const params=new URLSearchParams();
+    if(role){
+      params.set('role_account',identity.role_account);
+      params.set('role',role);
+    }
     params.set('memberships','omit');
-    if(entryReady&&selected&&scope&&validGroupScope&&!projectPage&&!permissionUser&&!memberPage&&!groupDetail&&!entitlementPage&&!auditPage&&(currentTab!=='groups'||needsLegacyGroupOptions)&&(!grantPage||needsLegacyGrantForm)&&!isPolicyCatalogue)api('/scoped/catalog/'+scope+(params.size?'?'+params:''),{signal:ctrl.signal})
+    api('/scoped/catalog/'+scope+'?'+params,{signal:ctrl.signal})
       .then(value=>{if(!ctrl.signal.aborted)setData({key:catalogKey,refresh,value});})
       .catch(e=>{if(!ctrl.signal.aborted){setData(d=>d?.key===catalogKey?null:d);setError(errorText(e));}});
     return()=>ctrl.abort();
-  },[catalogKey,entryReady,refresh,projectPage,Boolean(permissionUser),memberPage,groupDetail,entitlementPage,auditPage,currentTab,needsLegacyGroupOptions,grantPage,needsLegacyGrantForm,isPolicyCatalogue,scope,validGroupScope]);
+  },[catalogKey,refresh,needsLegacyGrantForm,scope,identity.scope_unavailable,identity.role_account,identity.role_unavailable,role]);
   async function refreshProjects(){
     const request=readWorkspace();
     const profile=await loadEntry(request);
@@ -476,9 +478,8 @@ export function ScopedConsole({session,logout}) {
   const action=(kind,text,type='primary')=><Button type={type} icon={<Glyph name="plus" size={16}/>} data-testid={'open-'+kind}
     onClick={()=>openAction(kind)}>{text}</Button>;
   const hint=pageDescriptions[currentTab];
-  const operationTitles={add_member:'添加用户',group:'新建用户组',group_member:'添加组员',edit_group:'编辑用户组',
+  const operationTitles={add_member:'添加用户',group:'新建用户组',edit_group:'编辑用户组',
     policy:'新建策略',role:'新建角色',grant:'新增授权',manage_policies:'管理关联策略',edit_policy:'编辑策略',edit_role:'编辑角色'};
-  const needsOptions=needsLegacyGroupOptions||needsLegacyGrantForm;
   const projectEditorProps={account,save:changeProject,follow,backHref:listHref,
     onSaved:message=>{if(entryKey(readWorkspace())===locKey&&readWorkspace().projectTarget===loc.projectTarget){
       navigate(listHref,{replace:true});Message.success(message);
@@ -544,7 +545,7 @@ export function ScopedConsole({session,logout}) {
         <OperationPage key={JSON.stringify([contextKey,operation])} title={operationTitles[operation.kind]}
           scopeKind={selected?.kind} scopeName={ownerText(selected,byScope)} backHref={listHref} backLabel={'返回'+title+'列表'} follow={follow}>
           {!validGroupScope?<Alert type="warning" content="请选择当前账号下的用户组。"/>:
-            needsOptions&&!catalog?(error?<Alert type="error" content={error}/>:<p role="status">正在加载选项…</p>):
+            needsLegacyGrantForm&&!catalog?(error?<Alert type="error" content={error}/>:<p role="status">正在加载选项…</p>):
             operation.kind==='edit_group'?
               <GroupProfileEditor scope={editingGroupScope} id={operation.id} activeRole={activeRole}
                 save={submitForm} close={finishAction}/>:
@@ -556,7 +557,7 @@ export function ScopedConsole({session,logout}) {
                 onChange={submit}/>:
             operation.kind==='grant'&&account?
               <GrantScopeForm account={account} scope={scope} scopes={scopes} activeRole={activeRole} submit={submitForm} close={finishAction}/>:
-            operation.kind==='add_member'&&!account?<Alert type="warning" content="请先选择账号或项目。"/>:
+            !account&&!needsLegacyGrantForm&&['add_member','grant'].includes(operation.kind)?<Alert type="warning" content="请先选择账号或项目。"/>:
               <FormBox kind={operation.kind} scope={scope} account={account} data={catalog??{}} scopes={scopes}
                 activeRole={activeRole} submit={submitForm} close={finishAction} recover={refreshProjects}/>}
         </OperationPage>:permissionUser?
@@ -646,18 +647,7 @@ export function ScopedConsole({session,logout}) {
             onRoleAction={openQuickRole} onEdit={entry=>openAction('manage_policies',entry.id,entry.view)}
             onMetadata={entry=>openAction('edit_'+catalogueKind,entry.id,entry.view)} onDelete={deletePolicy} refresh={refresh}/>
         </>)
-        :!catalog? <div className="scope-empty" role="status">{error||(!scope?'请选择账号或项目':'正在加载…')}</div>:<>
-        <div className="scope-page">
-          <div>
-            <div className="scope-context-meta"><span className="scope-level">{label[catalog.scope.kind]}</span>
-              <span>{role?'仅使用所选角色':'使用全部角色'}</span></div>
-            <h1>{title}</h1><p>{hint}</p>
-          </div>
-          <div className="scope-page-tools">
-          </div>
-        </div>
-        {error&&<p className="scope-error" role="alert">{error}</p>}
-      </>}
+        :<div className="scope-empty" role="status">{error||'请选择账号或项目'}</div>}
       </div>
     </main>
     {entryReady&&quickGroup?.context===deletionContext()&&(quickGroup.type==='member'?
