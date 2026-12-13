@@ -138,6 +138,44 @@ const editRole='system/builtin-account-admin',readRole='system/builtin-account-r
     await page.getByRole('dialog',{name:'添加用户'}).waitFor();
     await page.keyboard.press('Escape');
     await page.getByRole('dialog',{name:'添加用户'}).waitFor({state:'hidden'});
+    const exactEditor=await roleFor('Exact group editor without menu access',[
+      {Effect:'Allow',Action:['iam:GetAccount','iam:GetProject','iam:GetRole'],Resource:'*'},
+      {Effect:'Allow',Action:'iam:GetGroup',Resource:parentArn},
+      {Effect:'Allow',Action:'iam:UpdateGroup',Resource:'*',
+        Condition:{StringEquals:{'acloud:workspaceaccount':parentArn.split(':')[4]}}},
+      {Effect:'Deny',Action:'iam:ListWorkspace',Resource:'*'},
+    ]);
+    await change(platform,{kind:'grant',scope:account,role:exactEditor,subject_kind:'user',subject:user});
+    const editUrl=new URL(list('',exactEditor));
+    editUrl.pathname+='/actions';
+    editUrl.searchParams.set('action','edit_group');
+    editUrl.searchParams.set('id',accountGroup);
+    const loading=page.waitForResponse(r=>new URL(r.url()).pathname==='/api/scoped/group-item');
+    await page.goto(editUrl.href);
+    const exactItem=await loading;
+    assert.equal(exactItem.status(),200,await exactItem.text());
+    const exactData=await exactItem.json();
+    assert.equal(exactData.group.id,accountGroup);
+    assert.equal('items' in exactData,false);
+    assert.equal((await read(project,projectGroup,exactEditor)).status(),403,'selected editor cannot borrow GetGroup');
+    await form.getByLabel('显示名称').fill('Edited without menu access');
+    const exactSave=page.waitForResponse(r=>new URL(r.url()).pathname==='/api/scoped/changes');
+    await form.getByRole('button',{name:'保存',exact:true}).click();
+    const exactResult=await exactSave;
+    assert.equal(exactResult.status(),201,await exactResult.text());
+    assert.equal((await (await read(account,accountGroup,exactEditor)).json()).group.name,'Edited without menu access');
+    const stopWriteRole=await roleFor('Group update deny',[{Effect:'Deny',Action:'iam:UpdateGroup',Resource:parentArn}]);
+    const stopWrite={scope:account,role:stopWriteRole,subject_kind:'user',subject:user};
+    await change(platform,{kind:'grant',...stopWrite});
+    const writeDeniedRevision=await rev(page);
+    assert.equal((await read(account,accountGroup,exactEditor)).status(),200,'write deny must not also deny reads');
+    await change(page,{kind:'edit_group',group:accountGroup,name:'Must not change',description:''},403,exactEditor);
+    assert.equal(await rev(page),writeDeniedRevision);
+    assert.equal((await (await read(account,accountGroup,exactEditor)).json()).group.name,'Edited without menu access');
+    await change(platform,{kind:'revoke',...stopWrite});
+    await change(platform,{kind:'grant',...deny});
+    assert.equal((await read(account,accountGroup,exactEditor)).status(),403,'explicit GetGroup Deny overrides the selected editor');
+    console.log('Exact group editor loads and saves without ListWorkspace; different group and explicit GetGroup Deny still blocked.');
     assert.deepEqual(catalogRequests,[]);
     console.log('Account-admin group editing: inherited account group and native account/project rows, exact ownership, workspace preserved, foreign/mismatched targets and read-only mutation denied.');
   }finally{await browser.close();}

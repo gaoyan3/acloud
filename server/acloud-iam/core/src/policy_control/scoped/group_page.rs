@@ -32,7 +32,8 @@ pub(super) fn item(g:&Graph,actor:&str,q:ItemQuery)->R<Value>{
     let group=g.groups.get(&q.group).filter(|group|group.owner==scope.id).ok_or_else(forbidden)?;
     let active=q.active_role.as_ref();
     if let Some(role)=active{g.selected_at(actor,role,&scope.id)?;}
-    read_batch::require_directory_workspace(g,actor,scope)?;
+    // An exact group read does not require listing its workspace. The
+    // group lookup above pins ownership and the read helper checks access.
     if !g.iam_entry_refs_read_checked(actor,&scope.id,active,IamKind::Group,group)?{
         return Err(forbidden());
     }

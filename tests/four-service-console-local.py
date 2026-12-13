@@ -1023,7 +1023,18 @@ def workflows(ports, unavailable, nodes, password, *, role_policy_details=True):
     preserved_session = login(reader_name, reader_password)
     for path, body in account_reads:
         expect(account_read(path, body), {200}, "account directory before Policy outage")
+    def read_group_profile(status, cookie=admin):
+        result, _ = expect(request(iam, "/api/scoped/group-item", method="POST",
+                                   cookie=cookie, payload={"scope":default,"group":group["id"]}),
+                           {status}, "exact group metadata fail-closed boundary")
+        if status == 200:
+            fixture.need(result["group"]["id"] == group["id"], "wrong group profile returned")
+        else:
+            fixture.need("group" not in result, "group metadata returned without authorization")
+    read_group_profile(401, cookie=None)
+    read_group_profile(200)
     with unavailable("policy"):
+        read_group_profile(503)
         _, headers = expect(request(iam, "/api/login", method="POST", cookie=preserved_session,
                                     payload={"username": reader_name, "password": reader_password}),
                             {503}, "Policy outage prevents session replacement")
@@ -1046,6 +1057,7 @@ def workflows(ports, unavailable, nodes, password, *, role_policy_details=True):
                         "failed login must preserve the previous cookie")
     fixture.need(session["authenticated"] and session["user"]["username"] == reader_name,
                  "Policy recovery did not restore the existing authorized session")
+    read_group_profile(200)
     for path, body in account_reads:
         expect(account_read(path, body), {200}, "account directory recovered without relogin")
     for suffix in ("dns-occupied", "kube-occupied", "dependency-down"):
