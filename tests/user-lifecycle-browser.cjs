@@ -32,7 +32,7 @@ const missing='arn:jaco:docs:::bucket/workflow/unregistered';
     };
     const api=(p,url,body)=>p.evaluate(async({url,body})=>{
       const r=await fetch('/api'+url,body===undefined?{}:{
-        method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body),
+        method:'POST',headers:{'Content-Type':'application/json',...(url.startsWith('/account/')?{'X-ACloud-Intent':'account-admin'}:{})},body:JSON.stringify(body),
       });
       return {status:r.status,data:await r.json()};
     },{url,body});
@@ -113,7 +113,7 @@ const missing='arn:jaco:docs:::bucket/workflow/unregistered';
     await field(person,'password',pw);
     await saved(person);
     await admin.getByRole('row').filter({hasText:'monitor-reader'}).waitFor();
-    const info=await api(admin,'/account/users');
+    const info=await api(admin,'/account/users-page',{query:'monitor-reader',limit:15});
     const personRecord=info.data.users.find(u=>u.username==='monitor-reader');
     assert.deepEqual(personRecord.details,{description:'平台测试用户',email:'monitor-reader@example.com',phone:'+86 13800000000'});
     assert.equal('password' in personRecord,false);
@@ -122,7 +122,7 @@ const missing='arn:jaco:docs:::bucket/workflow/unregistered';
     await field(person,'description','已更新的用户描述');
     await saved(person);
     await admin.getByText('已保存个人资料',{exact:true}).waitFor();
-    assert.equal((await api(admin,'/account/users')).data.users.find(u=>u.username==='monitor-reader').details.description,'已更新的用户描述');
+    assert.equal((await api(admin,'/account/users-page',{query:'monitor-reader',limit:15})).data.users.find(u=>u.username==='monitor-reader').details.description,'已更新的用户描述');
     const profile=(await api(admin,'/account/profile')).data;
     assert.equal((await accountPerson(admin,{expected_revision:profile.revision,
       change:{kind:'user',username:'monitor-reader',password:pw}})).status,409);

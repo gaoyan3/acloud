@@ -659,13 +659,18 @@ with tempfile.TemporaryDirectory(prefix="acloud-products-") as d,contextlib.Exit
             with urllib.request.urlopen(login,timeout=5) as res:
                 cookie=res.headers["Set-Cookie"].split(";",1)[0]
             def call_status(url,cookie=None):
-                req=urllib.request.Request(url,headers={"Cookie":cookie} if cookie else {})
+                headers={"Cookie":cookie} if cookie else {}
+                body=None
+                if url.endswith("/api/account/users-page"):
+                    headers.update({"Content-Type":"application/json","X-ACloud-Intent":"account-admin"})
+                    body=b'{"limit":15}'
+                req=urllib.request.Request(url,data=body,headers=headers)
                 try:
                     with urllib.request.urlopen(req,timeout=8) as res: return res.status
                 except urllib.error.HTTPError as e:
                     return e.code
             cases=[
-                ("Account",account_env["PORTAL_ACCOUNT_BACKEND_URL"]+"/api/account/users",{503}),
+                ("Account",account_env["PORTAL_ACCOUNT_BACKEND_URL"]+"/api/account/users-page",{503}),
                 ("DNS",dns_env["PORTAL_DNS_BACKEND_URL"]+"/api/dns/zones?scope=a%2Fops%2Fdev",{503}),
                 ("Kubernetes",kube_env["PORTAL_KUBE_BACKEND_URL"]+"/api/kubernetes/clusters?scope=a%2Fops%2Fdev",{503}),
             ]

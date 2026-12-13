@@ -24,8 +24,6 @@ async fn forward(State(s):State<Arc<App>>,req:Request)->Response{
     let (parts,body)=req.into_parts();
     if parts.uri.query().is_some(){return error(StatusCode::BAD_REQUEST,"账号管理接口不接受查询参数");}
     let target=match parts.uri.path(){
-        "/api/account/users"=>"api/scoped/account-admin/users",
-        "/api/account/user-accounts"=>"api/scoped/account-admin/user-accounts",
         "/api/account/users-page"=>"api/scoped/account-admin/users-page",
         "/api/account/summary"=>"api/scoped/account-admin/summary",
         "/api/account/details-page"=>"api/scoped/account-admin/details-page",
@@ -80,8 +78,6 @@ fn account_log_route(path: &str) -> Route {
         "/api/account/system-role-members-page",
         "/api/account/system-role-directory-page",
         "/api/account/profile",
-        "/api/account/users",
-        "/api/account/user-accounts",
         "/api/account/users-page",
         "/api/account/changes",
         "/internal/account/verify-password",
@@ -121,8 +117,6 @@ pub(crate) fn serve(addr:&str,iam:&str)->Result<(),String>{
         .route("/api/account/system-role-members-page",post(forward))
         .route("/api/account/system-role-directory-page",post(forward))
         .route("/api/account/profile",get(forward))
-        .route("/api/account/users",get(forward))
-        .route("/api/account/user-accounts",post(forward))
         .route("/api/account/users-page",post(forward))
         .route("/api/account/changes",post(forward))
         .layer(axum::middleware::from_fn_with_state(AccessLog::new("acloud-account-server", account_log_route), access))

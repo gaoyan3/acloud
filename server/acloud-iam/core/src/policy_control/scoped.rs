@@ -862,13 +862,6 @@ fn account_person_row(g:&Graph,id:&str,u:&User)->Value{
     json!({"id":id,"username":u.username,"name":u.name,
            "details":g.personal_details.get(id)})
 }
-fn account_users(g:&Graph,actor:&str)->R<Value>{
-    allowed(g,actor,"system")?;
-    default_roles::require(g,actor,"system","iam:ListPersonalUsers",None,None)?;
-    let users:Vec<_>=g.users.iter().filter(|(id,_)|g.iam_read(actor,"system",None,IamKind::User,g.user_arn(id).as_deref()))
-        .map(|(id,u)|account_person_row(g,id,u)).collect();
-    Ok(json!({"revision":g.revision,"users":users}))
-}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct AccountUsersPage {
@@ -911,48 +904,6 @@ fn account_users_page(g:&Graph,actor:&str,q:AccountUsersPage)->R<Value>{
         last_visible=Some(login);
     }
     Ok(json!({"revision":g.revision,"users":users,"next_after":next}))
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct AccountUserAccess { user:String }
-fn account_user_access(g:&Graph,viewer:&str,q:AccountUserAccess)->R<Value>{
-    default_roles::require(g,viewer,"system","iam:ListPersonalUsers",None,None)?;
-    let subject=g.user_id(&q.user).ok_or_else(forbidden)?;
-    let subject_arn=g.user_arn(subject);
-    if !g.iam_read(viewer,"system",None,IamKind::User,subject_arn.as_deref()){return Err(forbidden());}
-
-    // The list is on demand, not repeated for every person in the directory.
-    // Collect stored relationship targets but do not use membership as an Allow.
-    let mut member_scopes=BTreeMap::<&str,Vec<&Scope>>::new();
-    for scope in g.members.get(subject).into_iter().flat_map(|m|m.keys()).filter_map(|id|g.scopes.get(id)){
-        if let Some(account)=g.account_of(&scope.id){member_scopes.entry(account).or_default().push(scope);}
-    }
-    let suspended=g.disabled_accounts.get(subject);
-    let platform=g.system_principal(subject);
-    let mut candidates:BTreeSet<&str>=member_scopes.keys().copied().collect();
-    candidates.extend(suspended.into_iter().flatten().map(String::as_str));
-    if platform{candidates.extend(g.scopes.values().filter(|s|s.kind=="account").map(|s|s.id.as_str()));}
-    let mut accounts=Vec::new();
-    for id in candidates{
-        let Some(account)=g.scopes.get(id).filter(|s|s.kind=="account") else{continue;};
-        let auth_arn=g.scope_arn(account);
-        if !g.iam_read(viewer,id,None,IamKind::Account,auth_arn.as_deref())
-            ||!g.iam_read(viewer,id,None,IamKind::User,subject_arn.as_deref()){continue;}
-        match default_roles::require(g,viewer,id,"iam:ViewMemberPermissions",subject_arn.clone(),None){
-            Ok(())=>(),
-            Err(Fault(StatusCode::FORBIDDEN|StatusCode::NOT_FOUND,_))=>continue,
-            Err(error)=>return Err(error),
-        }
-        let status=if g.account_disabled(subject,id){"suspended"}
-        else if g.iam_read(subject,id,None,IamKind::Account,auth_arn.as_deref()){"account"}
-        // Same project-only fallback as the user's session account switcher.
-        else if member_scopes.get(id).is_some_and(|scopes|scopes.iter().any(|p|
-            p.kind=="project"&&g.iam_read(subject,&p.id,None,IamKind::Project,g.scope_arn(p).as_deref()))){"projects"}
-        // A stored relationship does not prove that Policy currently allows access.
-        else if member_scopes.contains_key(id){"restricted"}else{continue;};
-        accounts.push(json!({"id":id,"name":account.name,"public_id":account.public_id,"status":status}));
-    }
-    Ok(json!({"revision":g.revision,"accounts":accounts}))
 }
 fn account_admin_change(g:&Graph,actor:&str,change:&Change)->R<()>{
     require_account_admin(g,actor)?;
@@ -2323,13 +2274,6 @@ async fn core(s:&Arc<App>,req:Request)->R<Response>{
         let q:AccountUsersPage=body(req).await?;
         return account_paging::read(s.live.load_full(),actor,move|g,actor|account_users_page(g,actor,q)).await;
     }
-    if s.dev_console&&method==Method::POST&&path=="/api/scoped/account-admin/user-accounts"{
-        let q:AccountUserAccess=body(req).await?;
-        return account_user_access(&s.live.load(),&actor,q).map(|v|Json(v).into_response());
-    }
-    if s.dev_console&&method==Method::GET&&path=="/api/scoped/account-admin/users"{
-        return account_users(&s.live.load(),&actor).map(|v|Json(v).into_response());
-    }
     if s.dev_console&&method==Method::GET&&path=="/api/scoped/account-admin/profile"{
         return account_paging::read(s.live.load_full(),actor,account_admin_profile).await;
     }
@@ -2581,8 +2525,6 @@ fn scoped_log_route(path: &str) -> Route {
         "/api/scoped/dns/authorize",
         "/api/scoped/kubernetes/inventory-authorize",
         "/api/scoped/kubernetes/authorize",
-        "/api/scoped/account-admin/users",
-        "/api/scoped/account-admin/user-accounts",
         "/api/scoped/account-admin/users-page",
         "/api/scoped/account-admin/summary",
         "/api/scoped/account-admin/accounts-page",

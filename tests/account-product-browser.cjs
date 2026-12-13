@@ -244,8 +244,8 @@ const one='a/engineering',two='a/delivery';
     const visible=(await api(owner,'/account/profile')).data;
     assert.deepEqual(visible.scopes.map(s=>s.id),[one]);
     assert.equal(visible.owner_candidates,undefined);
-    assert.equal((await api(owner,'/account/users')).status,403);
-    assert.equal((await api(owner,'/account/user-accounts',{user:'portal-member'})).status,403);
+    assert.equal((await api(owner,'/account/users-page',{limit:15})).status,403);
+    assert.equal((await api(owner,'/account/user-accounts-page',{user:'portal-member',page:{limit:15}})).status,403);
 
     await owner.getByRole('button',{name:'新建账号',exact:true}).waitFor();
     assert.equal((await api(owner,'/account/changes',{expected_revision:visible.revision,
@@ -291,8 +291,8 @@ const one='a/engineering',two='a/delivery';
     };
     assert.deepEqual(await requested('portal-member'),[[two,'account'],[one,'account']]);
     assert.deepEqual(await requested('portal-project-admin'),[[one,'projects']]);
-    assert.equal((await api(admin,'/account/user-accounts',{user:'unknown-user'})).status,403);
-    assert.equal((await api(admin,'/account/user-accounts',{user:'portal-member'},false)).status,403);
+    assert.equal((await api(admin,'/account/user-accounts-page',{user:'unknown-user',page:{limit:15}})).status,403);
+    assert.equal((await api(admin,'/account/user-accounts-page',{user:'portal-member',page:{limit:15}},false)).status,403);
     await admin.getByRole('link',{name:'查看账号访问 portal-member',exact:true}).click();
     const accessDialog=admin.getByRole('region',{name:'关联账号列表'});
     await accessDialog.getByRole('row').filter({hasText:'研发平台'}).getByText('账号级',{exact:true}).waitFor();

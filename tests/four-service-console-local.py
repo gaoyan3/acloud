@@ -321,8 +321,19 @@ def workflows(ports, unavailable, nodes, password, *, role_policy_details=True):
     fixture.need("platform_admin" not in profile["user"] and "owner_candidates" not in profile
                  and all("can_manage" not in scope for scope in profile["scopes"]),
                  "Account profile cannot classify people or grant operations with broad admin flags")
-    people, _ = expect(request(account, "/api/account/users-page", method="POST", cookie=admin,
-                               intent="account-admin", payload={"limit": 15}), {200}, "Account people page")
+    def account_read(path, payload, cookie=admin):
+        return request(account, "/api/account"+path, method="POST", cookie=cookie,
+                       intent="account-admin", payload=payload)
+
+    for service, prefix in ((account, "/api/account"), (iam, "/api/scoped/account-admin")):
+        for path, method, body in (("/users","GET",None),("/user-accounts","POST",{"user":"admin"})):
+            expect(request(service, prefix+path, method=method, cookie=admin, intent="account-admin", payload=body),
+                   {404}, "retired unpaged personal directory")
+
+    account_reads = (("/users-page", {"limit":15}), ("/user-accounts-page", {"user":"admin","page":{"limit":15}}))
+    for path, body in account_reads:
+        expect(account_read(path, body, None), {401}, "anonymous account directory")
+    people, _ = expect(account_read(*account_reads[0]), {200}, "Account people page")
     fixture.need(any(user["username"]=="admin" for user in people["users"])
                  and all("platform_admin" not in user for user in people["users"]),
                  "a person listing must not infer an administrator badge from unrelated management privileges")
@@ -949,6 +960,8 @@ def workflows(ports, unavailable, nodes, password, *, role_policy_details=True):
                             {502, 503, 504}, "Account outage credentials must not fall back")
         fixture.need("set-cookie" not in headers, "local credential fallback during Account outage")
     preserved_session = login(reader_name, reader_password)
+    for path, body in account_reads:
+        expect(account_read(path, body), {200}, "account directory before Policy outage")
     with unavailable("policy"):
         _, headers = expect(request(iam, "/api/login", method="POST", cookie=preserved_session,
                                     payload={"username": reader_name, "password": reader_password}),
@@ -956,6 +969,9 @@ def workflows(ports, unavailable, nodes, password, *, role_policy_details=True):
         fixture.need("set-cookie" not in headers, "failed login emitted a new session cookie")
         expect(request(account, "/api/account/profile", cookie=admin), {503},
                "unavailable Policy must not look like an account permission denial")
+        for path, body in account_reads:
+            data, _ = expect(account_read(path, body), {503}, "unavailable Policy cannot return a partial account directory")
+            fixture.need("users" not in data and "accounts" not in data, "outage returned directory rows")
         for port, path, intent, body in (
             (dns, zone_path, "dns-mutation", {"name": "policy-offline.test"}),
             (kube, cluster_path, "cluster-mutation", {"name": "Offline Policy"}),
@@ -969,6 +985,8 @@ def workflows(ports, unavailable, nodes, password, *, role_policy_details=True):
                         "failed login must preserve the previous cookie")
     fixture.need(session["authenticated"] and session["user"]["username"] == reader_name,
                  "Policy recovery did not restore the existing authorized session")
+    for path, body in account_reads:
+        expect(account_read(path, body), {200}, "account directory recovered without relogin")
     for suffix in ("dns-occupied", "kube-occupied", "dependency-down"):
         change({"kind": "project", "account": scope, "code": suffix, "name": suffix})
     dns_busy, kube_busy, dependency_down = (scope + "/" + name for name in
@@ -1092,28 +1110,25 @@ def workflows(ports, unavailable, nodes, password, *, role_policy_details=True):
     personal_binding=dict(action_grant,scope="system",role=personal_role)
     change(personal_binding)
     def person_accounts():
-        results=[]
-        for endpoint, extra in (("user-accounts-page",{"page":{"limit":15}}),("user-accounts",{})):
-            data, _ = expect(request(account,"/api/account/"+endpoint,method="POST",cookie=operator,
-                intent="account-admin",payload={"user":other_subject,**extra}),{200},"personal account relation policy")
-            results.append([r["id"] for r in data["accounts"]])
-        return results
-    fixture.need(person_accounts()==[[],[]],"directory visibility conferred account-membership inspection")
+        data, _ = expect(account_read("/user-accounts-page", {"user":other_subject,"page":{"limit":15}}, operator),
+                         {200}, "personal account relation policy")
+        return [r["id"] for r in data["accounts"]]
+    fixture.need(person_accounts()==[],"directory visibility conferred account-membership inspection")
     exact_person_arn="arn:acloud:iam:::user/"+other_subject
     person_allow=capability_role("Exact target account membership read",[
         {"Effect":"Allow","Action":"iam:ViewMemberPermissions","Resource":exact_person_arn}])
     person_grant=dict(action_grant,role=person_allow)
     change(person_grant)
-    fixture.need(person_accounts()==[[capability_scope],[capability_scope]],"exact membership read did not work")
+    fixture.need(person_accounts()==[capability_scope],"exact membership read did not work")
     person_deny=capability_role("Exact target account membership denied",[
         {"Effect":"Deny","Action":"iam:ViewMemberPermissions","Resource":exact_person_arn}])
     person_denial=dict(action_grant,role=person_deny)
     change(person_denial)
-    fixture.need(person_accounts()==[[],[]],"explicit membership deny was bypassed")
+    fixture.need(person_accounts()==[],"explicit membership deny was bypassed")
     change(dict(person_denial,kind="revoke"))
-    fixture.need(person_accounts()==[[capability_scope],[capability_scope]],"removing deny did not restore membership read")
+    fixture.need(person_accounts()==[capability_scope],"removing deny did not restore membership read")
     change(dict(person_grant,kind="revoke"))
-    fixture.need(person_accounts()==[[],[]],"revoked membership read remained effective in the same session")
+    fixture.need(person_accounts()==[],"revoked membership read remained effective in the same session")
     change(dict(personal_binding,kind="revoke"))
     def grants_for(active, status=200, **filters):
         return expect(request(iam,"/api/scoped/grants-page",method="POST",cookie=operator,payload={
