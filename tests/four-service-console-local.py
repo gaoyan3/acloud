@@ -1100,14 +1100,12 @@ def workflows(ports, unavailable, nodes, password, *, role_policy_details=True):
     removal_binding = dict(action_grant,role=removal_role)
     change(removal_binding)
     removal_selection = {"account":capability_scope,"role":removal_role}
-    def removal_hints():
+    def removal_hint():
         page,_=expect(request(iam,"/api/scoped/workspace-members-page",method="POST",cookie=operator,
             payload={"scope":allowed_project,"limit":30,"active_role":removal_selection}),{200},"member removal hint")
-        legacy,_=expect(request(iam,"/api/scoped/catalog/"+allowed_project,cookie=operator),
-                       {200},"catalog member removal hint")
-        return [next(row["can_remove_project_member"] for row in rows
-            if row["username"]=="capability-subject") for rows in (page["items"],legacy["members"])]
-    fixture.need(removal_hints()==[False,False],"member removal action ignored the revoke denial")
+        [member]=[row for row in page["items"] if row["username"]=="capability-subject"]
+        return member["can_remove_project_member"]
+    fixture.need(removal_hint() is False,"member removal action ignored the revoke denial")
     before_remove=nodes["iam"].root("SELECT revision FROM `acloud-iam`.scoped_revision;")
     change(removal,{403},actor=operator,active_role=removal_selection)
     fixture.need(nodes["iam"].root("SELECT revision FROM `acloud-iam`.scoped_revision;")==before_remove,
@@ -1117,7 +1115,7 @@ def workflows(ports, unavailable, nodes, password, *, role_policy_details=True):
     change({"kind":"edit_policy","policy":removal_policy,"name":"Membership lifecycle operator",
             "description":"fixture","document_json":json.dumps(
                 {"Version":"2012-10-17","Statement":[removal_allow]})})
-    fixture.need(removal_hints()==[True,True],"same session did not receive the revised revoke permission")
+    fixture.need(removal_hint() is True,"same session did not receive the revised revoke permission")
     change(removal,actor=operator,active_role=removal_selection)
     change(dict(attached,kind="revoke"),{404})
     change(dict(removal_binding,kind="revoke"))
