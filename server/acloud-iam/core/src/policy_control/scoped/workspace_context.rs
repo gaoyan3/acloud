@@ -63,49 +63,66 @@ fn can_list_system(g:&Graph,actor:&str)->R<bool>{
     }
 }
 
-fn default_scope<'a>(g:&'a Graph,actor:&str,product:&Product)->R<Option<(&'a Scope,bool)>>{
-    let platform=can_list_system(g,actor)?;
-    if platform{
-        for id in &g.account_catalog_ids{
-            let scope=&g.scopes[id];
-            if read_scope(g,actor,scope)?{return Ok(Some((scope,true)));}
-        }
-        for project in g.scopes.values().filter(|s|s.kind=="project"){
-            if read_scope(g,actor,project)?{return Ok(Some((project,true)));}
-        }
+// Conservative discovery hint only: an Allow with a nonliteral selector
+// might match either action. No resource, condition or permission is decided
+// here. The exact account/project must still pass the authoritative Policy.
+pub(super) fn metadata_candidates(statements:&Value)->(bool,bool){
+    let might_allow=|s:&Value,action:&str|{
+        if s["Effect"]=="Deny"{return false;}
+        if s.get("NotAction").is_some(){return true;}
+        let selector=&s["Action"];
+        let maybe=|term:&Value|term.as_str().is_none_or(|literal|
+            literal.contains(['*','?','$'])||literal.eq_ignore_ascii_case(action));
+        selector.as_array().map_or_else(||maybe(selector),|terms|terms.iter().any(maybe))
+    };
+    let any=|action|statements.as_array().map_or_else(||might_allow(statements,action),
+        |items|items.iter().any(|s|might_allow(s,action)));
+    (any(IamKind::Account.action()),any(IamKind::Project.action()))
+}
+
+fn first_scope<'a>(g:&'a Graph,actor:&str,kind:IamKind,mut candidates:impl Iterator<Item=&'a Scope>)
+    ->R<Option<&'a Scope>>{
+    // Keep the common first match one decision, batch the remainder.
+    if let Some(candidate)=candidates.next(){
+        if read_scope(g,actor,candidate)?{return Ok(Some(candidate));}
+    }
+    read_batch::rows(g,actor,None,63,candidates.map(move|s|
+        Ok((s,read_batch::Check::one(&s.id,kind,g.scope_arn(s)))))).next().transpose()
+}
+
+fn default_scope<'a>(g:&'a Graph,actor:&'a str,system_available:bool)->R<Option<(&'a Scope,bool)>>{
+    let system=Resource{id:"arn:acloud:iam:::workspace/system".into(),owner:"system".into(),
+        name:String::new(),resource_type:"iam-target".into()};
+    // Membership still determines the small local domain. Only a potential
+    // system-level Allow for the exact action can require a wider search.
+    let (wide_accounts,wide_projects)=g.resolve(actor,&system,None).into_iter()
+        .filter_map(|id|g.workspace_metadata_policies.get(id))
+        .fold((false,false),|(a,p),&(next_a,next_p)|(a||next_a,p||next_p));
+    let mut accounts=BTreeSet::new();
+    let mut projects=BTreeMap::<&str,Vec<&Scope>>::new();
+    for member in g.members.get(actor).into_iter().flat_map(|m|m.keys()).filter_map(|id|g.scopes.get(id)){
+        if member.kind=="account"{accounts.insert(member.id.as_str());}
+        else if member.kind=="project"{projects.entry(&member.parent).or_default().push(member);}
+    }
+    let account_ids:Box<dyn Iterator<Item=&str>>=if wide_accounts{
+        Box::new(g.account_catalog_ids.iter().map(String::as_str))
+    }else{Box::new(accounts.iter().copied())};
+    if let Some(account)=first_scope(g,actor,IamKind::Account,account_ids.map(|id|&g.scopes[id]))?{
+        return Ok(Some((account,true)));
+    }
+    let project_scopes:Box<dyn Iterator<Item=&Scope>>=if wide_projects{
+        Box::new(g.scopes.values().filter(|s|s.kind=="project"))
     }else{
-        let mut accounts=BTreeSet::new();
-        let mut projects=BTreeMap::<&str,Vec<&Scope>>::new();
-        for m in g.members.get(actor).into_iter().flat_map(|m|m.keys()).filter_map(|id|g.scopes.get(id)){
-            if m.kind=="account"{accounts.insert(m.id.as_str());}
-            else if m.kind=="project"{projects.entry(&m.parent).or_default().push(m);}
-        }
-        for id in &accounts{
-            let scope=&g.scopes[*id];
-            if read_scope(g,actor,scope)?{return Ok(Some((scope,true)));}
-        }
-        // Project-only members visit only their own membership rows. For a
-        // denied account membership, inspect that account's descendants.
         let eligible:BTreeSet<_>=accounts.iter().copied().chain(projects.keys().copied()).collect();
-        for account in eligible{
+        Box::new(eligible.into_iter().flat_map(|account|->Box<dyn Iterator<Item=&Scope>>{
             if accounts.contains(account){
-                let prefix=format!("{account}/");
-                for (_,project) in g.scopes.range(prefix.clone()..).take_while(|(id,_)|id.starts_with(&prefix)){
-                    if project.kind=="project"&&read_scope(g,actor,project)?{return Ok(Some((project,true)));}
-                }
-            }else if let Some(member_projects)=projects.get(account){
-                for project in member_projects{
-                    if read_scope(g,actor,project)?{return Ok(Some((project,true)));}
-                }
-            }
-        }
-    }
-    // Keep the system workspace available to a platform administrator even
-    // on a fresh installation without any readable product accounts.
-    if matches!(product,Product::Iam)&&platform{
-        return Ok(g.scopes.get("system").map(|s|(s,true)));
-    }
-    Ok(None)
+                Box::new(g.catalog_index.projects_in(account).into_iter().flatten().map(|id|&g.scopes[id]))
+            }else{Box::new(projects.get(account).into_iter().flatten().copied())}
+        }))
+    };
+    if let Some(project)=first_scope(g,actor,IamKind::Project,project_scopes)?{return Ok(Some((project,true)));}
+    // This permission controls the IAM system workspace alone, not any account.
+    Ok(system_available.then(||g.scopes.get("system").map(|s|(s,true))).flatten())
 }
 
 pub(super) fn read(g:&Graph,actor:&str,q:Query)->R<Value>{
@@ -116,16 +133,17 @@ pub(super) fn read(g:&Graph,actor:&str,q:Query)->R<Value>{
     let allowed=match default_roles::require_self(g,actor,"iam:ListOwnWorkspaces"){
         Ok(())=>true,Err(Fault(StatusCode::FORBIDDEN,_))=>false,Err(e)=>return Err(e),
     };
+    let system_available=matches!(q.product,Product::Iam)&&allowed&&can_list_system(g,actor)?;
     let selected=if !allowed{None}
     else if let Some(id)=q.scope.as_deref(){
         match g.scopes.get(id){
             Some(s) if s.kind=="account"=>{let (visible,direct)=read_account(g,actor,s)?;visible.then_some((s,direct))}
-            Some(s) if s.kind=="project"||matches!(q.product,Product::Iam)&&s.kind=="system"=>
-                read_scope(g,actor,s)?.then_some((s,true)),
+            Some(s) if s.kind=="system"=>system_available.then_some((s,true)),
+            Some(s) if s.kind=="project"=>read_scope(g,actor,s)?.then_some((s,true)),
             _=>None,
         }
-    }else{default_scope(g,actor,&q.product)?};
-    if matches!(q.product,Product::Iam)&&allowed&&can_list_system(g,actor)?{
+    }else{default_scope(g,actor,system_available)?};
+    if system_available{
         out["system_available"]=json!(true);
     }
     let mut account=None;

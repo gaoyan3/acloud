@@ -61,6 +61,32 @@ def seed(cur):
             stmt["Condition"]={"StringEquals":{"acloud:workspaceproject":[PROJECTS[i][1] for i in projects]}}
         return stmt
 
+    def system_user(code, statements):
+        person="proof-"+code
+        role_id="system/"+person
+        add_identity_fixture(cur,person,person)
+        cur.execute("INSERT INTO scoped_user_login VALUES (%s,%s)", (person,person))
+        cur.execute("INSERT INTO scoped_role VALUES (%s,'system',%s,FALSE)",(role_id,code))
+        cur.execute("INSERT INTO scoped_policy VALUES (%s,'system',%s,FALSE,%s)",(role_id,code,
+                    json.dumps({"Version":"2012-10-17","Statement":statements})))
+        cur.execute("INSERT INTO scoped_role_policy VALUES (%s,%s)",(role_id,role_id))
+        grant(person,role_id,"system")
+        grant(person,"system/personal-self-service","system")
+
+    account_arn=f"arn:acloud:iam::{NUMBER}:account/{NUMBER}"
+    last_project_arn=f"arn:acloud:iam::{NUMBER}:project/{PROJECTS[-1][1]}"
+    system_deny=rule("iam:ListWorkspace","Deny")
+    system_user("system-exact-account",[rule("IAM:GetAccount",resource=account_arn),system_deny])
+    system_user("system-wildcard",[rule("iam:GetAccoun?",resource=account_arn),system_deny])
+    system_user("system-project-only",[
+        {"Effect":"Allow","NotAction":"iam:ListWorkspace","Resource":last_project_arn},
+        rule("iam:GetAccount","Deny"),system_deny,
+    ])
+    system_user("system-explicit-deny",[
+        rule("iam:GetAccoun?",resource=account_arn),rule("iam:GetAccount","Deny",resource=account_arn),system_deny,
+    ])
+    system_user("system-session-only",[rule("iam:GetOwnSession",resource="arn:acloud:iam:::user/*")])
+
     scopes=[id for id,_ in PROJECTS]
     user("get-only",role("get-only",[rule("iam:GetProject",projects=(0,)),rule("iam:ListWorkspace","Deny")]),scopes)
     user("list-only",role("list-only",[rule("iam:ListWorkspace",projects=(0,)),rule("iam:GetProject","Deny")]),scopes)
@@ -155,8 +181,40 @@ def verify(backend,password,log,*,navigation=False):
         print("Parent navigation: full session, IAM/Kubernetes entry, and both workspace pickers agree; "
               "project-only and explicit account Deny get slug only, exact GetAccount restores fields and search.",flush=True)
 
+        offset=log.stat().st_size
+        for code,want in [("system-exact-account",ACCOUNT),("system-wildcard",ACCOUNT),("system-project-only",PROJECTS[-1][0]),
+                          ("system-explicit-deny",None),("system-session-only",None)]:
+            cookie=login(code)
+            session=call("/api/session",None,cookie=cookie)[0]
+            assert session["default_scope"]==want,(code,session["default_scope"])
+            for product in ("iam","kubernetes"):
+                entry=call(context,{"product":product},cookie=cookie)[0]
+                assert (entry["selected"] or {}).get("id")==want,(code,product,entry)
+                assert not entry.get("system_available"),(code,product)
+                if want:
+                    explicit=call(context,{"product":product,"scope":want},cookie=cookie)[0]
+                    assert explicit["selected"]==entry["selected"],(code,product)
+                denied=call(context,{"product":product,"scope":"a/default"},cookie=cookie)[0]
+                assert denied["scope_unavailable"] and denied["selected"] is None,(code,product)
+        self_cookie=login("system-session-only")
+        assert call(context,{"product":"kubernetes"},cookie=self_cookie)[0]["selected"] is None
+        time.sleep(.15)
+        with log.open() as stream:
+            stream.seek(offset)
+            events=[json.loads(line) for line in stream if line.startswith("{") and line.rstrip().endswith("}")]
+        self_events=[e for e in events if e.get("username")=="proof-system-session-only"]
+        assert any(e.get("action")=="iam:GetOwnSession" for e in self_events)
+        # The full catalogue used for login still iterates its candidate list.
+        # Verify that compact entry itself needs no account/project decisions by
+        # inspecting the last request, which evaluated only its own-workspace grant.
+        last_id=max(e["policy_request_id"] for e in self_events if "policy_request_id" in e)
+        assert {e.get("action") for e in self_events if e.get("policy_request_id")==last_id}=={"iam:ListOwnWorkspaces"}
+        print("Exact system delegations: no ListWorkspace dependency, NotAction discovery, explicit Deny, "
+              "and ungranted tenant unavailable.",flush=True)
+        account_cookie=login("system-exact-account")
         cookie=login("get-only")
         def navigation_outage(expected):
+            call(context,{"product":"kubernetes"},expected,account_cookie)
             call(accounts,{"query":"project-view","limit":1},expected,cookie)
             call(context,{"product":"iam","scope":project},expected,cookie)
             call(choices,{"within":project,"include_ancestors":True,"limit":4},expected,cookie)

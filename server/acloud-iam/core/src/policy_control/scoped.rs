@@ -113,6 +113,7 @@ struct Graph {
     group_codes: BTreeMap<String,String>,
     group_created: BTreeMap<String,String>,
     not_resource_allows: BTreeSet<String>,
+    workspace_metadata_policies: BTreeMap<String,(bool,bool)>,
     resource_uniform_policies: BTreeSet<String>,
     groups_by_code: BTreeMap<String,String>,
     disabled_accounts: BTreeMap<String,BTreeSet<String>>,
@@ -558,6 +559,7 @@ fn load(db:&Db, head:&Value, remote:&Remote)->Result<Graph,String>{
     let mut policies=BTreeMap::new();
     let mut not_resource_allows=BTreeSet::new();
     let mut resource_uniform_policies=BTreeSet::new();
+    let mut workspace_metadata_policies=BTreeMap::new();
     each(db,"SELECT id,owner,name,reusable,doc FROM scoped_policy",|r|{
         let [id,owner,name,reusable,doc]:[String;5]=r.try_into().map_err(|_|"policy row shape")?;
         let body=serde_json::from_str::<Value>(&doc).map_err(|e|e.to_string())?;
@@ -566,6 +568,8 @@ fn load(db:&Db, head:&Value, remote:&Remote)->Result<Graph,String>{
         if statements.as_array().map_or_else(||complement(statements),|items|items.iter().any(complement)){
             not_resource_allows.insert(id.clone());
         }
+        let metadata=workspace_context::metadata_candidates(statements);
+        if metadata!=(false,false){workspace_metadata_policies.insert(id.clone(),metadata);}
         if read_batch::uniform_document(statements){resource_uniform_policies.insert(id.clone());}
         policies.insert(id.clone(),(Entry{id,owner,name,reusable:reusable=="1"},doc));Ok(())
     })?;
@@ -652,7 +656,7 @@ fn load(db:&Db, head:&Value, remote:&Remote)->Result<Graph,String>{
     let catalog_index=catalog_page::Index::build(&scopes,&roles,&policies,&groups);
     let account_catalog_ids=scopes.values().filter(|scope|scope.kind=="account").map(|scope|scope.id.clone()).collect();
     let workspace_member_index=workspace_members::Index::new(&scopes,&members,&disabled_accounts);
-    Ok(Graph{catalog_index,revision,descriptions,scopes,users,login_ids,account_owners,account_catalog_ids,group_codes,group_created,groups_by_code,not_resource_allows,resource_uniform_policies,disabled_accounts,personal_details,members,policies,roles,role_policies,resources,groups,user_groups,members_by_group,group_member_added,grants,project_wildcards,wildcard_order,grant_order,entitlements_index,workspace_member_index,evaluator})
+    Ok(Graph{catalog_index,revision,descriptions,scopes,users,login_ids,account_owners,account_catalog_ids,group_codes,group_created,groups_by_code,not_resource_allows,workspace_metadata_policies,resource_uniform_policies,disabled_accounts,personal_details,members,policies,roles,role_policies,resources,groups,user_groups,members_by_group,group_member_added,grants,project_wildcards,wildcard_order,grant_order,entitlements_index,workspace_member_index,evaluator})
 }
 
 pub(super) fn slug(s:&str)->bool {!s.is_empty()&&s.len()<=48&&s.bytes().all(|b|b.is_ascii_lowercase()||b.is_ascii_digit()||b==b'-'||b==b'_')}
@@ -2706,7 +2710,7 @@ impl Wire {
         let engine=PolicySnapshot::load(Cursor::new(raw))?;
         Ok(Graph{catalog_index:catalog_page::Index::default(),revision:self.revision,scopes:self.scopes,
             users,
-            login_ids:BTreeMap::new(),descriptions:BTreeMap::new(),account_owners:BTreeMap::new(),account_catalog_ids:BTreeSet::new(),group_codes:BTreeMap::new(),group_created:BTreeMap::new(),groups_by_code:BTreeMap::new(),not_resource_allows:BTreeSet::new(),resource_uniform_policies:BTreeSet::new(),disabled_accounts:BTreeMap::new(),personal_details:BTreeMap::new(),
+            login_ids:BTreeMap::new(),descriptions:BTreeMap::new(),account_owners:BTreeMap::new(),account_catalog_ids:BTreeSet::new(),group_codes:BTreeMap::new(),group_created:BTreeMap::new(),groups_by_code:BTreeMap::new(),not_resource_allows:BTreeSet::new(),workspace_metadata_policies:BTreeMap::new(),resource_uniform_policies:BTreeSet::new(),disabled_accounts:BTreeMap::new(),personal_details:BTreeMap::new(),
             members:self.members,policies:self.policies,roles:self.roles,role_policies:self.role_policies,
             resources:self.resources,groups:self.groups,user_groups:self.user_groups,members_by_group:BTreeMap::new(),group_member_added:BTreeMap::new(),grants,project_wildcards,wildcard_order:BTreeMap::new(),grant_order:BTreeMap::new(),entitlements_index:entitlements::page::Index::default(),workspace_member_index:workspace_members::Index::default(),evaluator:Evaluator::Review(engine)})
     }

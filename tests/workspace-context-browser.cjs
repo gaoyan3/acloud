@@ -35,6 +35,17 @@ try{
   admin.setDefaultTimeout(30000);
   await login(admin,'gaoyan');
   await login(guest,'entry-fixture-reader');
+  const exact=await browser.newPage();
+  await login(exact,'entry-fixture-exact');
+  await exact.waitForURL(url=>urlScope(url)===account);
+  await exact.goto(site('iam')+'/');
+  await exact.waitForURL(url=>urlScope(url)===account);
+  const exactEntry=await api(exact,context,{product:'iam'});
+  assert.equal(exactEntry.body.selected.id,account);
+  assert.equal(exactEntry.body.system_available,undefined);
+  const foreign=await api(exact,context,{product:'iam',scope:'a/compact-00000'});
+  assert.equal(foreign.body.scope_unavailable,true);
+  await exact.close();
   const routes=[];
   for(const p of [admin,guest])p.on('request',r=>{routes.push(new URL(r.url()).pathname);});
   await admin.getByTestId('home-iam').click();

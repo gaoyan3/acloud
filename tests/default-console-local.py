@@ -124,6 +124,18 @@ with tempfile.TemporaryDirectory(prefix="acloud-products-") as d,contextlib.Exit
                 cur.execute("INSERT INTO scoped_member VALUES ('entry-fixture-reader',%s,FALSE)",(project,))
                 cur.executemany("INSERT INTO scoped_grant VALUES ('user','entry-fixture-reader',%s,%s)",
                     [('system/personal-self-service','system'),('system/builtin-project-reader',project)])
+                add_identity_fixture(cur,"entry-fixture-exact","指定账号测试用户")
+                exact="system/entry-fixture-exact"
+                account_number=f"{900000000000+compact_scale-1}"
+                policy=json.dumps({"Version":"2012-10-17","Statement":[
+                    {"Effect":"Allow","Action":"iam:GetAccount","Resource":f"arn:acloud:iam::{account_number}:account/{account_number}"},
+                    {"Effect":"Deny","Action":"iam:ListWorkspace","Resource":"*"},
+                ]})
+                cur.execute("INSERT INTO scoped_role VALUES (%s,'system','Exact account read',FALSE)",(exact,))
+                cur.execute("INSERT INTO scoped_policy VALUES (%s,'system','Exact account read',FALSE,%s)",(exact,policy))
+                cur.execute("INSERT INTO scoped_role_policy VALUES (%s,%s)",(exact,exact))
+                cur.executemany("INSERT INTO scoped_grant VALUES ('user','entry-fixture-exact',%s,'system')",
+                    [('system/personal-self-service',),(exact,)])
             print(f"Compact fixture: {compact_scale} accounts and {compact_scale} projects")
         project_batch=os.environ.get("ACLOUD_TEST_PROJECT_BATCH")=="1"
         if project_batch:

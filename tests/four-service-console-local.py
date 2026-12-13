@@ -539,6 +539,23 @@ def workflows(ports, unavailable, nodes, password, *, role_policy_details=True):
                                       payload={"query":"Isolation fixture","limit":1}),{200},"search visible account fields")
     fixture.need(private_match["items"] == [] and private_match["next_cursor"] is None,
                  "navigation search matched a hidden account display name")
+    exact_account = "arn:acloud:iam::100000000000:account/100000000000"
+    system_document=read_document(
+        {"Effect":"Allow","Action":"iam:GetAccount","Resource":exact_account},
+        {"Effect":"Deny","Action":"iam:ListWorkspace","Resource":"*"},
+    )
+    extra_policy=change({"kind":"policy","scope":"system","name":"Fixture scoped system entry",
+                         "document_json":system_document})[0]["id"]
+    extra_role=change({"kind":"role","scope":"system","name":"Fixture scoped system entry",
+                       "policies":[extra_policy]})[0]["id"]
+    extra_binding={"scope":"system","subject_kind":"user","subject":member_id,"role":extra_role}
+    change(dict(extra_binding,kind="grant"))
+    for product in ("iam","kubernetes"):
+        system_entry, _ = expect(request(iam,"/api/scoped/workspace-context",method="POST",cookie=member,
+                               payload={"product":product}),{200},"exact system workspace entry")
+        fixture.need(system_entry["selected"]["id"] == default and not system_entry.get("system_available"),
+                     "system ListWorkspace denial masked an exact account Allow")
+    change(dict(extra_binding,kind="revoke"))
     list_deny = own_workspace_rule("Deny")
     session, _ = expect(request(iam, "/api/session", cookie=member), {200}, "own identity with denied workspace discovery")
     fixture.need(session["user"]["id"] == member_id and session["scopes"] == []
