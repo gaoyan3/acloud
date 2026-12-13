@@ -146,8 +146,16 @@ pub(super) fn revoke_permissions<'a>(g:&'a Graph,actor:&str,active:Option<&Activ
 }
 
 fn require_binding(g:&Graph,actor:&str,checks:&[read_batch::Check<'_>],active:Option<&ActiveRole>)->R<()>{
-    let refs=checks.iter().collect::<Vec<_>>();
-    if check_outcome(&read_batch::visibility(g,actor,active,&refs)?)?{Ok(())}else{Err(forbidden())}
+    if checks.is_empty(){return Err(forbidden());}
+    for chunk in checks.chunks(128){
+        let refs=chunk.iter().collect::<Vec<_>>();
+        let decisions=read_batch::visibility(g,actor,active,&refs)?;
+        if decisions.len()!=refs.len(){
+            return Err(Fault(StatusCode::SERVICE_UNAVAILABLE,"Policy 判定不完整"));
+        }
+        if !check_outcome(&decisions)?{return Err(forbidden());}
+    }
+    Ok(())
 }
 
 fn authorize_policy_links(g:&Graph,actor:&str,scope:&str,before:&BTreeSet<String>,requested:&[String],active:Option<&ActiveRole>)->R<()>{
@@ -298,9 +306,9 @@ pub(super) fn authorize_change(g:&Graph,actor:&str,change:&Change,active:Option<
         Change::ReplaceSystemRoleMember{role:id,..}=>{
             let entry=role(id)?;
             if entry.owner!="system"{return Err(forbidden());}
-            let arn=g.entry_arn(IamKind::Role,entry).ok_or_else(forbidden)?;
-            check("system","iam:RevokeRole",Some(arn.clone()))?;
-            check("system","iam:GrantRole",Some(arn))
+            let mut checks=binding_checks(g,actor,"system",entry,true,false,active)?;
+            checks.extend(binding_checks(g,actor,"system",entry,false,false,active)?);
+            require_binding(g,actor,&checks,active)
         }
         Change::GrantTargets{account,target:GrantTarget::AllProjects,role:id,..}
         |Change::RevokeAllProjects{account,role:id,..}=>{
@@ -308,12 +316,13 @@ pub(super) fn authorize_change(g:&Graph,actor:&str,change:&Change,active:Option<
             require_binding(g,actor,&binding_checks(g,actor,account,role(id)?,revoke,true,active)?,active)
         }
         Change::GrantTargets{account,target,role:id,..}=>{
-            let arn=g.entry_arn(IamKind::Role,role(id)?);
-            for scope in grant_scopes(g,actor,account,target)?{
-                check(scope,"iam:GrantRole",arn.clone())?;
-                if is_workspace_admin(id){check(&workspace(scope)?.parent,"iam:DelegateWorkspaceAdmin",arn.clone())?;}
+            let entry=role(id)?;
+            let scopes=grant_scopes(g,actor,account,target)?;
+            let mut checks=Vec::with_capacity(scopes.len());
+            for scope in scopes{
+                checks.extend(binding_checks(g,actor,scope,entry,false,false,active)?);
             }
-            Ok(())
+            require_binding(g,actor,&checks,active)
         }
         Change::GroupRoleGrants{account,target,group:id,roles}=>{
             let scopes=group_grant_scopes(g,actor,account,target,roles)?;
@@ -335,19 +344,13 @@ pub(super) fn authorize_change(g:&Graph,actor:&str,change:&Change,active:Option<
             if !grant_options_page::allowed_options(g,actor,active,&scopes,&roles)?.into_iter().all(|v|v){
                 return Err(forbidden());
             }
-            let mut resources=Vec::with_capacity(roles.len()*scopes.len());
+            let mut checks=Vec::with_capacity(roles.len()*scopes.len());
             for (entry,_) in roles{
-                let arn=g.entry_arn(IamKind::Role,entry).ok_or_else(forbidden)?;
                 for scope in &scopes{
-                    resources.push(Resource{id:arn.clone(),owner:(*scope).to_owned(),name:String::new(),resource_type:"iam-target".into()});
+                    checks.extend(binding_checks(g,actor,scope,entry,false,false,active)?);
                 }
             }
-            let requests:Vec<_>=resources.iter().map(|r|("iam:GrantRole",r)).collect();
-            let decisions=evaluate_scoped_many(g,actor,&requests,active)?;
-            if decisions.len()!=requests.len()||decisions.contains(&Decision::Indeterminate){
-                return Err(Fault(StatusCode::SERVICE_UNAVAILABLE,"Policy 未能完成权限判定"));
-            }
-            if decisions.into_iter().all(|d|d==Decision::Allow){Ok(())}else{Err(forbidden())}
+            require_binding(g,actor,&checks,active)
         }
         Change::Resource{scope,..}=>check(scope,"iam:RegisterResource",None),
         Change::MoveResource{id,scope}=>{

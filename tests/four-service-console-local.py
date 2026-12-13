@@ -917,6 +917,52 @@ def workflows(ports, unavailable, nodes, password, *, role_policy_details=True):
     fixture.need(not capability_member()["can_set_account_access"],"old account toggle Allow is still visible")
     change(dict(action_grant,kind="revoke"),actor=operator)
     member_page(operator,capability_scope,{403})
+    # A Deny in one project must prevent the whole request, and must survive
+    # selection of the otherwise allowed role. Test the ordinary and both
+    # explicit-scope batch forms against the same real Policy and audit revision.
+    grant_projects = [change({"kind":"project","account":capability_scope,
+        "code":f"delegation-{index}","name":f"Delegation target {index}"})[0]["id"] for index in range(2)]
+    allowed_project, denied_project = grant_projects
+    delegation_role = capability_role("Delegation fixture writer", [
+        {"Effect":"Allow","Action":read_actions+["iam:GetGroup","iam:GetProject","iam:GrantRole","iam:RevokeRole"],
+         "Resource":"*"}
+    ])
+    change(dict(action_grant,role=delegation_role))
+    selected_delegate={"account":capability_scope,"role":delegation_role}
+    project_deny=change({"kind":"policy","scope":denied_project,"name":"Project delegation deny",
+        "document_json":json.dumps({"Version":"2012-10-17","Statement":[
+            {"Effect":"Deny","Action":["iam:GrantRole","iam:RevokeRole"],"Resource":"*"}]})})[0]["id"]
+    deny_role=change({"kind":"role","scope":denied_project,"name":"Project denial","policies":[project_deny]})[0]["id"]
+    deny_binding=dict(action_grant,scope=denied_project,role=deny_role)
+    change(deny_binding)
+    target_roles=[change({"kind":"role","scope":capability_scope,"reusable":True,
+        "name":f"Delegation target role {index}"})[0]["id"] for index in range(2)]
+    target_group=change({"kind":"group","scope":capability_scope,"code":"delegation-target",
+                         "name":"Delegation subject group"})[0]["id"]
+    direct={"kind":"grant","scope":denied_project,"role":target_roles[0],
+            "subject_kind":"user","subject":"capability-subject"}
+    targets={"kind":"projects","ids":grant_projects}
+    bulk={"kind":"grant_targets","account":capability_scope,"target":targets,
+          "role":direct["role"],"subject_kind":direct["subject_kind"],"subject":direct["subject"]}
+    group_bulk={"kind":"group_role_grants","account":capability_scope,"target":targets,
+                "roles":target_roles,"group":target_group}
+    def delegation_revision():
+        return expect(request(iam,"/api/session",cookie=admin),{200},"delegation revision")[0]["revision"]
+    before_denials=delegation_revision()
+    for operation in (direct,bulk,group_bulk):
+        change(operation,{403},actor=operator,active_role=selected_delegate)
+    fixture.need(delegation_revision()==before_denials,"denial left a partial grant or audit revision")
+    # An allowed grant and revoke elsewhere must remain possible.
+    change(dict(direct,scope=allowed_project),actor=operator,active_role=selected_delegate)
+    change(dict(direct,kind="revoke",scope=allowed_project),actor=operator,active_role=selected_delegate)
+    change(direct)
+    change(dict(direct,kind="revoke"),{403},actor=operator,active_role=selected_delegate)
+    change(dict(direct,kind="revoke"))
+    change(dict(deny_binding,kind="revoke"))
+    change(bulk,actor=operator,active_role=selected_delegate)
+    change(group_bulk,actor=operator,active_role=selected_delegate)
+    for scope in grant_projects:
+        change(dict(direct,kind="revoke",scope=scope),actor=operator,active_role=selected_delegate)
     owner_scope = "a/policy-owner-fixture"
     change({"kind":"account","code":"policy-owner-fixture","name":"Policy owner fixture",
             "owner_user":"capability-subject"})
@@ -979,7 +1025,7 @@ def workflows(ports, unavailable, nodes, password, *, role_policy_details=True):
             "role_policy_audit_details": ("exact create/detach/attach; no-op omitted; audit failure rolls back"
                                           if role_policy_details else "legacy schema keeps generic audit"),
             "role_policy_audit_page": "permission, scope, cursor and reference boundary verified",
-            "real_owner_persistence": True, "same_session_revoke": "passed",
+            "binding_authorization_parity": True, "real_owner_persistence": True, "same_session_revoke": "passed",
             "membership_without_implicit_roles": "account/project joins denied resource reads; explicit grant and revoke verified",
             "default_account_owned_role": "editable, grants to user and group, scoped and revocable",
             "policy_revision_barrier": "passed", "account_and_policy_outages_fail_closed": True,
