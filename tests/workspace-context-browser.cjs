@@ -56,6 +56,13 @@ try{
   assert.equal(entry.selected.id,project);
   assert.equal(entry.account.id,account);
   assert.equal(entry.account.access,false);
+  const slug=account.split('/').at(-1);
+  assert.equal(entry.account.name,slug);
+  assert.equal(entry.account.public_id,null);
+  assert.equal(entry.account.arn,null);
+  const accountPage='/api/scoped/workspace-accounts-page';
+  assert.deepEqual((await api(guest,accountPage,{query:'范围 '+slug,limit:10})).body.items,[]);
+  assert.equal((await api(guest,accountPage,{query:slug,limit:10})).body.items[0]?.name,slug);
   assert.equal(entry.selected_role.id,reader);
   await guest.getByRole('heading',{name:'项目管理',exact:true}).waitFor();
   await guest.getByTestId('active-role').getByText(/只读/).waitFor();
@@ -79,6 +86,7 @@ try{
   assert.equal(privateChoices.status,200);assert.deepEqual(privateChoices.body.items,[]);
   const guestChoices=await api(guest,choiceApi,{limit:15,within:account,include_ancestors:false});
   assert.deepEqual(guestChoices.body.items.map(v=>v.id),[account,project]);
+  assert.equal(guestChoices.body.items[1].parent_name,slug);
   // Create-role searches only within the current account, even for staff
   // who could switch to the other account themselves.
   const initialAccount='a/compact-00000';

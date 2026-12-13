@@ -522,6 +522,18 @@ def workflows(ports, unavailable, nodes, password, *, role_policy_details=True):
     session, _ = expect(request(iam, "/api/session", cookie=member), {200}, "own workspace visibility")
     fixture.need(bool(session["default_scope"]) and any(row["id"] == project for row in session["scopes"]),
                  "fixture must expose a project before list denial")
+    parent = next(row for row in session["scopes"] if row["id"] == scope)
+    fixture.need(parent["access"] is False and parent["name"] == "isolation-fixture"
+                 and parent["public_id"] is None and parent["arn"] is None,
+                 "project navigation exposed account detail without GetAccount")
+    picked, _ = expect(request(iam,"/api/scoped/workspace-context",method="POST",cookie=member,
+                               payload={"product":"iam","scope":project}),{200},"readable project entry")
+    fixture.need(picked["selected"]["id"] == project and picked["account"] == parent,
+                 "project entry and full session returned different parent fields")
+    private_match, _ = expect(request(iam,"/api/scoped/workspace-accounts-page",method="POST",cookie=member,
+                                      payload={"query":"Isolation fixture","limit":1}),{200},"search visible account fields")
+    fixture.need(private_match["items"] == [] and private_match["next_cursor"] is None,
+                 "navigation search matched a hidden account display name")
     list_deny = own_workspace_rule("Deny")
     session, _ = expect(request(iam, "/api/session", cookie=member), {200}, "own identity with denied workspace discovery")
     fixture.need(session["user"]["id"] == member_id and session["scopes"] == []

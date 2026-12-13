@@ -412,12 +412,8 @@ impl Graph {
         }
         let visible:Vec<_>=self.scopes.values().filter_map(|scope|{
             let read=access[scope.id.as_str()];
-            (read||(scope.kind=="account"&&parents.contains(scope.id.as_str()))).then(||{
-                json!({"id":scope.id,"name":scope.name,"parent":scope.parent,"kind":scope.kind,"slug":scope.slug,
-                    "description":if read{scope.description.as_str()}else{""},"public_id":scope.public_id,"arn":self.scope_arn(scope),
-                    "is_default":scope.is_default_project(),
-                    "access":read})
-            })
+            (read||(scope.kind=="account"&&parents.contains(scope.id.as_str())))
+                .then(||workspace_context::row(self,scope,read))
         }).collect();
         let default_scope=visible.iter().find(|s|s["id"]=="system"&&s["access"]==true)
             .or_else(||visible.iter().find(|s|s["kind"]=="account"))

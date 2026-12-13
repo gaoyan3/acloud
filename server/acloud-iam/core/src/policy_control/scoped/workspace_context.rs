@@ -23,8 +23,10 @@ pub(super) fn read_scope(g:&Graph, actor:&str, scope:&Scope)->R<bool>{
     g.iam_read_checked(actor,&scope.id,None,kind,g.scope_arn(scope).as_deref())
 }
 
-pub(super) fn has_readable_wildcard_project(g:&Graph,actor:&str,account:&str)->R<bool>{
-    if project_wildcard::roles_for_account(g,actor,account).next().is_none(){return Ok(false);}
+pub(super) fn has_readable_project_via_account(g:&Graph,actor:&str,account:&str)->R<bool>{
+    if !g.access(actor,account)&&project_wildcard::roles_for_account(g,actor,account).next().is_none(){
+        return Ok(false);
+    }
     let checks=g.catalog_index.projects_in(account).into_iter().flatten().filter_map(|id|{
         let project=g.scopes.get(id)?;
         Some(Ok(((),read_batch::Check::one(id,IamKind::Project,g.scope_arn(project)))))
@@ -35,19 +37,22 @@ pub(super) fn has_readable_wildcard_project(g:&Graph,actor:&str,account:&str)->R
 pub(super) fn read_account(g:&Graph,actor:&str,scope:&Scope)->R<(bool,bool)>{
     if read_scope(g,actor,scope)?{return Ok((true,true));}
     if !g.account_visible(actor,&scope.id){return Ok((false,false));}
-    if has_readable_wildcard_project(g,actor,&scope.id)?{return Ok((true,false));}
-    for project in g.members.get(actor).into_iter().flat_map(|m|m.keys()).filter_map(|id|g.scopes.get(id)){
-        if project.kind=="project"&&project.parent==scope.id&&read_scope(g,actor,project)?{
-            return Ok((true,false));
-        }
-    }
-    Ok((false,false))
+    let readable=has_readable_project_via_account(g,actor,&scope.id)?
+        ||read_batch::any_readable_project(g,actor,&scope.id)?;
+    Ok((readable,false))
+}
+
+// Project viewers need the parent key and slug to switch workspaces. The
+// display name, description and account identifiers require GetAccount.
+pub(super) fn name(scope:&Scope,direct:bool)->&str{
+    if direct{&scope.name}else{&scope.slug}
 }
 
 pub(super) fn row(g:&Graph,scope:&Scope,direct:bool)->Value{
-    json!({"id":scope.id,"parent":scope.parent,"kind":scope.kind,"name":scope.name,"slug":scope.slug,
-        "description":if direct {scope.description.as_str()}else{""},"public_id":scope.public_id,
-        "arn":g.scope_arn(scope),"is_default":scope.is_default_project(),"access":direct})
+    json!({"id":scope.id,"parent":scope.parent,"kind":scope.kind,"name":name(scope,direct),"slug":scope.slug,
+        "description":if direct {scope.description.as_str()}else{""},
+        "public_id":if direct{scope.public_id.as_deref()}else{None},
+        "arn":if direct{g.scope_arn(scope)}else{None},"is_default":scope.is_default_project(),"access":direct})
 }
 
 fn can_list_system(g:&Graph,actor:&str)->R<bool>{
@@ -134,8 +139,10 @@ pub(super) fn read(g:&Graph,actor:&str,q:Query)->R<Value>{
         }
         account=if s.kind=="account"{Some(s)}else if s.kind=="project"{g.scopes.get(&s.parent)}else{None};
         if let Some(a)=account{
-            let (visible,read)=if s.kind=="account"{(true,direct)}else{read_account(g,actor,a)?};
-            if visible{out["account"]=row(g,a,read);}
+            // The selected project already passed its exact read check.
+            // Use it as the navigation witness, not the membership shape.
+            let read=if s.kind=="account"{direct}else{read_scope(g,actor,a)?};
+            out["account"]=row(g,a,read);
             if let Some(id)=q.role.as_ref(){
                 if let Some(e)=g.roles.get(id){
                     // Match exact chooser constraints, without evaluating the

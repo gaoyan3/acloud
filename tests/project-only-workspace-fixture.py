@@ -74,6 +74,14 @@ def seed(cur):
         rule(["iam:GetProject","iam:ListUsers","iam:GetUser"],projects=(0,)),
         rule(["iam:GetAccount","iam:ListWorkspace"],"Deny",resource=acct_arn)]),scopes[:1],account_member=True)
 
+    user("account-meta",role("account-meta",[
+        rule("iam:GetAccount"),rule("iam:GetProject",projects=(0,)),
+    ]),scopes[:1],account_member=True)
+
+    user("inherited-project",role("inherited-project",[
+        rule("iam:GetProject",projects=(0,)),
+    ]),[],account_member=True)
+
     role_arn=lambda id: f"arn:acloud:iam::{NUMBER}:role/{id}"
     shared=role("shared-proof")
     same=role("same-proof")
@@ -89,13 +97,13 @@ def seed(cur):
             grant(person,id,scope)
 
 
-def verify(backend,password,log):
+def verify(backend,password,log,*,navigation=False):
     def call(path,args,expected=200,cookie=None):
         headers={"Content-Type":"application/json"}
         if cookie:
             headers["Cookie"]=cookie
         try:
-            with urlopen(Request(backend+path,data=json.dumps(args).encode(),headers=headers),timeout=12) as res:
+            with urlopen(Request(backend+path,data=None if args is None else json.dumps(args).encode(),headers=headers),timeout=12) as res:
                 assert res.status==expected,(path,res.status,expected)
                 return json.load(res),res.headers.get("Set-Cookie")
         except HTTPError as exc:
@@ -105,6 +113,50 @@ def verify(backend,password,log):
 
     def login(code):
         return call("/api/login",{"username":"proof-"+code,"password":password})[1].split(";",1)[0]
+
+    if navigation:
+        accounts="/api/scoped/workspace-accounts-page"
+        context="/api/scoped/workspace-context"
+        choices="/api/scoped/workspace-choices-page"
+        project=PROJECTS[0][0]
+        display_name="Project view account"
+        for code,expected in [("get-only",False),("direct",False),("inherited-project",False),("account-meta",True)]:
+            cookie=login(code)
+            scopes=call("/api/session",None,cookie=cookie)[0]["scopes"]
+            acct=call(accounts,{"query":"project-view","limit":1},cookie=cookie)[0]["items"][0]
+            mixed=call(choices,{"within":project,"include_ancestors":True,"limit":4},cookie=cookie)[0]["items"]
+            rows=[next(row for row in source if row["id"]==ACCOUNT) for source in [scopes,mixed]]
+            for product in ("iam","kubernetes"):
+                entry=call(context,{"product":product,"scope":project},cookie=cookie)[0]
+                assert entry["selected"]["id"]==project and entry["selected"]["access"]
+                rows.append(entry["account"])
+            for row in [acct,*rows]:
+                assert row["id"]==ACCOUNT and row["slug"]=="project-view" and row["access"]==expected
+                assert row["name"]==(display_name if expected else "project-view"),(code,row)
+                assert row["public_id"]==(NUMBER if expected else None)
+                assert row["arn"]==(f"arn:acloud:iam::{NUMBER}:account/{NUMBER}" if expected else None)
+            assert next(row for row in mixed if row["id"]==project)["parent_name"]==acct["name"]
+            for term in (display_name,NUMBER):
+                page=call(accounts,{"query":term,"limit":1},cookie=cookie)[0]
+                assert [row["id"] for row in page["items"]]==([ACCOUNT] if expected else [])
+                assert page["next_cursor"] is None
+            page=call(choices,{"query":display_name,"within":project,"include_ancestors":True,"limit":4},
+                      cookie=cookie)[0]
+            assert [row["id"] for row in page["items"]]==([ACCOUNT,project] if expected else [])
+            if not expected:
+                # An expressly denied own-account read does not change child navigation.
+                page=call(choices,{"query":"project-view","within":project,"include_ancestors":True,"limit":4},
+                          cookie=cookie)[0]
+                assert [row["id"] for row in page["items"]]==[ACCOUNT,project]
+        print("Parent navigation: full session, IAM/Kubernetes entry, and both workspace pickers agree; "
+              "project-only and explicit account Deny get slug only, exact GetAccount restores fields and search.",flush=True)
+
+        cookie=login("get-only")
+        def navigation_outage(expected):
+            call(accounts,{"query":"project-view","limit":1},expected,cookie)
+            call(context,{"product":"iam","scope":project},expected,cookie)
+            call(choices,{"within":project,"include_ancestors":True,"limit":4},expected,cookie)
+        return navigation_outage
 
     def check(code,role_status,member_status):
         cookie=login(code)

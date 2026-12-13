@@ -31,7 +31,7 @@ pub(super) fn page(g:&Graph,actor:&str,q:Query)->R<Value>{
     let mut items=Vec::with_capacity(q.limit);
     let mut next=None;
     let mut last=None;
-    let mut parent_cache=BTreeMap::<&str,(bool,bool)>::new();
+    let mut parent_cache=BTreeMap::<&str,bool>::new();
     // Exact projects and account subtrees never scan unrelated workspaces.
     let candidates:Box<dyn Iterator<Item=&Scope>>=match q.within.as_ref().and_then(|id|g.scopes.get(id)){
         Some(s) if s.kind=="project"=>{
@@ -54,19 +54,24 @@ pub(super) fn page(g:&Graph,actor:&str,q:Query)->R<Value>{
         let parent=g.scopes.get(&s.parent).filter(|_|s.kind=="project");
         let own_match=query.is_empty()||[s.name.as_str(),s.slug.as_str(),s.id.as_str(),s.public_id.as_deref().unwrap_or("")]
             .into_iter().any(|v|v.to_lowercase().contains(&query));
-        if !own_match&&!parent.is_some_and(|a|a.name.to_lowercase().contains(&query)){continue;}
+        if !own_match&&!parent.is_some_and(|a|[a.name.as_str(),a.slug.as_str()]
+            .into_iter().any(|v|v.to_lowercase().contains(&query))){continue;}
         let (visible,direct)=if s.kind=="account"{workspace_context::read_account(g,actor,s)?}else{
             let allow=workspace_context::read_scope(g,actor,s)?;(allow,allow)
         };
         if !visible{continue;}
         let parent_name=if let Some(a)=parent{
-            let view=match parent_cache.entry(&a.id){
+            // This child already passed GetProject, so only the exact
+            // account metadata decision remains.
+            let readable=match parent_cache.entry(&a.id){
                 std::collections::btree_map::Entry::Occupied(e)=>*e.get(),
-                std::collections::btree_map::Entry::Vacant(e)=>*e.insert(workspace_context::read_account(g,actor,a)?),
+                std::collections::btree_map::Entry::Vacant(e)=>*e.insert(workspace_context::read_scope(g,actor,a)?),
             };
-            view.0.then_some(a.name.as_str())
+            Some(workspace_context::name(a,readable))
         }else{None};
-        if !own_match&&parent_name.is_none(){continue;}
+        let visible_match=own_match&&(direct||[s.slug.as_str(),id]
+            .into_iter().any(|v|v.to_lowercase().contains(&query)));
+        if !visible_match&&!parent_name.is_some_and(|name|name.to_lowercase().contains(&query)){continue;}
         if items.len()==q.limit{
             next=Some(URL_SAFE_NO_PAD.encode(serde_json::to_vec(&(&hash,last.take().unwrap())).map_err(|_|bad("分页位置无效"))?));
             break;

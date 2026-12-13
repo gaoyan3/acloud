@@ -154,7 +154,8 @@ with tempfile.TemporaryDirectory(prefix="acloud-products-") as d,contextlib.Exit
                                  ssl_disabled=True,autocommit=True) as db,db.cursor() as cur:
                 entry_fixture["seed"](cur)
         project_only_workspace=os.environ.get("ACLOUD_TEST_PROJECT_ONLY_WORKSPACE")=="1"
-        if project_only_workspace:
+        workspace_navigation=os.environ.get("ACLOUD_TEST_WORKSPACE_NAVIGATION")=="1"
+        if project_only_workspace or workspace_navigation:
             import runpy
             project_only_fixture=runpy.run_path(str(repo/"tests/project-only-workspace-fixture.py"))
             with pymysql.connect(host="127.0.0.1",port=mysql_port,user="root",database=test_db,
@@ -474,8 +475,8 @@ with tempfile.TemporaryDirectory(prefix="acloud-products-") as d,contextlib.Exit
             assert wait(policy_ready)
             check(200)
             print("Account entry outage: 200 before, 503 during, 200 after real Policy restart")
-        elif project_only_workspace:
-            check=project_only_fixture["verify"](backend,pw,tmp/"scoped-policy.log")
+        elif project_only_workspace or workspace_navigation:
+            check=project_only_fixture["verify"](backend,pw,tmp/"scoped-policy.log",navigation=workspace_navigation)
             edge_child.terminate();edge_child.wait(timeout=8)
             check(503)
             spawn(edge_cmd,edge_env,label="scoped-policy-project-only-restarted")
