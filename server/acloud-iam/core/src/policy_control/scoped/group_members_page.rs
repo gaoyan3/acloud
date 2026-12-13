@@ -34,22 +34,20 @@ pub(super) fn page(g:&Graph,actor:&str,q:Query)->R<Value>{
     if target.id!=view.id&&(!child||!g.account_visible(actor,&view.id)){
         return Err(forbidden());
     }
-    let workspace=|s:&Scope|->R<()>{
-        let kind=if s.kind=="project"{Some(IamKind::Project)}else if s.kind=="account"{Some(IamKind::Account)}else{None};
-        if !g.access(actor,&s.id){return Err(forbidden());}
-        if let Some(kind)=kind{
-            if !g.iam_read_checked(actor,&s.id,None,kind,g.scope_arn(s).as_deref())?{return Err(forbidden());}
-        }
-        default_roles::require(g,actor,&s.id,"iam:ListWorkspace",None,None)
-    };
-    if child&&g.access(actor,&view.id){workspace(view)?;}
-    workspace(target)?;
-    default_roles::require(g,actor,&target.id,"iam:ListUsers",None,active)?;
-    // Access to the group itself and every listed member remain independent Policy
-    // checks. In particular, a code and its legacy ID remain dual ARN aliases.
-    if !g.iam_entry_refs_read_checked(actor,&target.id,active,IamKind::Group,group)?{
-        return Err(forbidden());
+    if !g.access(actor,&target.id){return Err(forbidden());}
+    if child{
+        if let Some(role)=active{g.selected_at(actor,role,&target.id)?;}
     }
+    // The parent view is navigation context, not an additional permission.
+    // ListUsers is checked in the group's owning workspace and GetGroup on
+    // the exact group. Keep object-specific denies on member rows.
+    let checks=[
+        read_batch::Check::workspace(g,target,"iam:ListUsers"),
+        read_batch::Check::entry(g,&target.id,IamKind::Group,group),
+    ];
+    let decisions=read_batch::visibility(g,actor,active,&checks.iter().collect::<Vec<_>>())?;
+    if decisions.len()!=checks.len(){return Err(Fault(StatusCode::SERVICE_UNAVAILABLE,"Policy 判定不完整"));}
+    if !default_roles::check_outcome(&decisions)?{return Err(forbidden());}
 
     let term=q.query.trim().to_lowercase();
     let mut items=Vec::with_capacity(q.limit);
@@ -62,7 +60,7 @@ pub(super) fn page(g:&Graph,actor:&str,q:Query)->R<Value>{
             let user=g.users.get(id).filter(|u|matches(&term,u)||description.is_some_and(|d|d.to_lowercase().contains(&term)))?;
             Some(Ok(((id,user,description),read_batch::Check::one(&target.id,IamKind::User,g.user_arn(id)))))
         });
-        for row in read_batch::rows(g,actor,active,q.limit,candidates){
+        for row in read_batch::collection_rows(g,actor,active,q.limit,candidates){
             let (id,user,description)=row?;
             if items.len()==q.limit{next_after=last_visible;break;}
             items.push(json!({"id":id,"username":user.username,"name":user.name,"description":description,

@@ -221,12 +221,20 @@ with tempfile.TemporaryDirectory(prefix="acloud-products-") as d,contextlib.Exit
                 cur.execute("INSERT INTO scoped_member VALUES ('group-auditor',%s,FALSE)",(acct,))
                 role=acct+"/viewer"
                 policy={"Version":"2012-10-17","Statement":[
-                    {"Effect":"Allow","Action":["iam:GetAccount","iam:GetProject","iam:GetGroup","iam:GetUser","iam:ListWorkspace","iam:ListUsers"],"Resource":"*"},
-                    {"Effect":"Deny","Action":"iam:GetUser","Resource":"arn:acloud:iam:::user/member-01"}]}
+                    {"Effect":"Allow","Action":["iam:GetAccount","iam:GetProject","iam:GetGroup","iam:GetUser","iam:ListUsers"],"Resource":"*"},
+                    {"Effect":"Deny","Action":"iam:GetUser","Resource":"arn:acloud:iam:::user/member-01"},
+                    {"Effect":"Deny","Action":"iam:ListWorkspace","Resource":"*"}]}
                 cur.execute("INSERT INTO scoped_role VALUES (%s,%s,'受限组员查看者',TRUE)",(role,acct))
                 cur.execute("INSERT INTO scoped_policy VALUES (%s,%s,'隐藏一位组员',TRUE,%s)",(role,acct,json.dumps(policy)))
                 cur.execute("INSERT INTO scoped_role_policy VALUES (%s,%s)",(role,role))
                 cur.execute("INSERT INTO scoped_grant VALUES ('user','group-auditor',%s,%s),('user','group-auditor','system/personal-self-service','system')",(role,acct))
+                for key,actions in [("no-list",["iam:GetGroup","iam:GetUser"]),("no-group",["iam:ListUsers","iam:GetUser"])]:
+                    narrow=acct+"/"+key
+                    doc={"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":actions,"Resource":"*"}]}
+                    cur.execute("INSERT INTO scoped_role VALUES (%s,%s,%s,TRUE)",(narrow,acct,key))
+                    cur.execute("INSERT INTO scoped_policy VALUES (%s,%s,%s,TRUE,%s)",(narrow,acct,key,json.dumps(doc)))
+                    cur.execute("INSERT INTO scoped_role_policy VALUES (%s,%s)",(narrow,narrow))
+                    cur.execute("INSERT INTO scoped_grant VALUES ('user','group-auditor',%s,%s)",(narrow,acct))
         user_detail_check=os.environ.get("ACLOUD_TEST_USER_DETAIL_PAGING")=="1"
         user_roles_batch=os.environ.get("ACLOUD_TEST_USER_ROLES_BATCH")=="1"
         if user_detail_check or user_roles_batch:
@@ -523,6 +531,50 @@ with tempfile.TemporaryDirectory(prefix="acloud-products-") as d,contextlib.Exit
             subprocess.run(["node",str(repo/"tests"/browser_script)],env={**os.environ,
                 "ACLOUD_IAM_TEST":iam,"ACLOUD_DIRECT_WEB_PORT":str(iam_port),"ACLOUD_CONSOLE_BROWSER_PASSWORD":pw,"ACLOUD_CONSOLE_OUT":str(out),
                 "ACLOUD_CONSOLE_POLICY_LOG":str(tmp/"scoped-policy.log")},check=True)
+        if group_page:
+            import urllib.error
+            login=urllib.request.Request(backend+"/api/login",
+                data=json.dumps({"username":"group-auditor","password":pw}).encode(),
+                headers={"Content-Type":"application/json"})
+            with urllib.request.urlopen(login,timeout=5) as res:
+                group_cookie=res.headers["Set-Cookie"].split(";",1)[0]
+            def group_members(limit=15,query="",status=200,authenticated=True):
+                request=urllib.request.Request(backend+"/api/scoped/group-members-page",
+                    data=json.dumps({"scope":acct,"group":group,"limit":limit,"query":query}).encode(),
+                    headers={"Content-Type":"application/json",**({"Cookie":group_cookie} if authenticated else {})})
+                try: response=urllib.request.urlopen(request,timeout=5)
+                except urllib.error.HTTPError as error: response=error
+                with response:
+                    result=json.load(response)
+                    assert response.status==status,(response.status,status,result)
+                    if status!=200: assert "items" not in result
+                    return result
+            policy_log=tmp/"scoped-policy.log"
+            for size,query,expected_rows,expected_calls in [(15,"missing-member",0,1),(15,"",15,3),(30,"",24,2)]:
+                offset=policy_log.stat().st_size
+                assert len(group_members(size,query)["items"])==expected_rows
+                def page_audit():
+                    with policy_log.open("rb") as stream:
+                        stream.seek(offset)
+                        events=[json.loads(line) for line in stream if b'"event":"policy_decision"' in line]
+                    rows=[r for r in events if r.get("username")=="group-auditor"
+                        and r.get("action") in {"iam:ListUsers","iam:GetGroup","iam:GetUser","iam:ListWorkspace","iam:GetAccount","iam:GetProject"}]
+                    if len({r["policy_request_id"] for r in rows})<expected_calls:
+                        raise OSError("waiting for group Policy traces")
+                    return rows
+                rows=wait(page_audit)
+                endpoint=[r for r in rows if r["action"]!="iam:GetUser"]
+                assert sorted(r["action"] for r in endpoint)==["iam:GetGroup","iam:ListUsers"],rows
+                assert len({r["policy_request_id"] for r in endpoint})==1,rows
+                assert len({r["policy_request_id"] for r in rows})==expected_calls,rows
+                print(f"Group member page ({expected_rows} rows): {expected_calls} Policy RPCs",flush=True)
+            group_members(status=401,authenticated=False)
+            edge_child.terminate();edge_child.wait(timeout=8)
+            group_members(status=503)
+            spawn(edge_cmd,edge_env,label="scoped-policy-group-members-restarted")
+            assert wait(policy_ready)
+            group_members()
+            print("Group members with real Policy outage: 200 before, 503 without rows during, 200 after restart",flush=True)
         if resource_crud:
             with pymysql.connect(host="127.0.0.1",port=mysql_port,user="root",database=test_db,
                                  ssl_disabled=True,autocommit=True) as db,db.cursor() as cur:

@@ -51,12 +51,20 @@ groupPane.search=new URLSearchParams({scope,action:'members',id:group});
     assert.equal((await call({scope:'a/platform/default'})).status,403);
     assert.equal((await call({limit:101})).status,400);
     assert.equal((await call({active_role:{account,role:scope+'/unassigned'}})).status,403);
+    for(const slug of ['no-list','no-group']){
+      const blocked=await call({active_role:{account,role:account+'/'+slug}});
+      assert.equal(blocked.status,403,slug+' must not borrow permissions from another role');
+      assert.equal(blocked.body.items,undefined);
+    }
+    const chosen=await call({active_role:{account,role:account+'/viewer'}});
+    assert.equal(chosen.status,200);
+    assert.equal(chosen.body.items.length,15);
     const accountView=await call({scope:account});
     assert.equal(accountView.status,200);
     assert.equal(accountView.body.items.length,15);
     assert.equal(catalogRequests.length,0,'group detail must not fetch full catalog');
     await page.screenshot({path:path.join(process.env.ACLOUD_CONSOLE_OUT,'iam-group-members-search.png'),animations:'disabled'});
-    console.log('Group members: browser 15+9, whole-group server search, hidden member omitted, wrong scope/role denied, no catalog request');
+    console.log('Group members: browser 15+9, whole-group server search, hidden member omitted, ListWorkspace denied but exact reads allowed, selected role missing ListUsers or GetGroup denied, wrong scope denied, no catalog request');
   }finally{
     await browser.close();
   }
