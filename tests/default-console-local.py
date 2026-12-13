@@ -746,14 +746,19 @@ with tempfile.TemporaryDirectory(prefix="acloud-products-") as d,contextlib.Exit
         if product_check:
             with pymysql.connect(host="127.0.0.1",port=mysql_port,user="root",database=test_db,ssl_disabled=True) as db,db.cursor() as cur:
                 cur.execute("SELECT a.account_id,l.username,m.is_admin FROM scoped_account_owner a JOIN scoped_user_login l ON l.user_id=a.user_id JOIN scoped_member m ON m.user_id=a.user_id AND m.scope_id=a.account_id")
-                expected_owners={('a/engineering','portal-owner',1)}
+                expected_owners={('a/engineering','portal-owner',0),('a/delivery','gaoyan',0)}
                 if os.environ.get("ACLOUD_TEST_ACCOUNT_ALL_PAGING")=="1":
-                    expected_owners.update((f'a/paged-account-{n:02}','paging-user-16',1) for n in range(17))
-                assert set(cur.fetchall())==expected_owners
+                    expected_owners.update((f'a/paged-account-{n:02}','paging-user-16',0) for n in range(17))
+                owners=set(cur.fetchall())
+                assert owners==expected_owners,owners
                 cur.execute("SELECT COUNT(*) FROM scoped_scope WHERE id IN ('a/missing-owner','a/unknown-owner')")
                 assert cur.fetchone()==(0,)
                 cur.execute("SELECT m.scope_id FROM scoped_member m JOIN scoped_user_login l ON l.user_id=m.user_id WHERE l.username='portal-member' ORDER BY m.scope_id")
                 assert cur.fetchall()==(('a/delivery',),)
+                cur.execute("SELECT COUNT(*) FROM scoped_grant g JOIN scoped_user_login l ON l.user_id=g.subject_id "
+                            "WHERE l.username='portal-member' AND g.subject_kind='user' "
+                            "AND (g.scope_id=%s OR g.scope_id LIKE %s)", ("a/engineering", "a/engineering/%"))
+                assert cur.fetchone()==(0,)
                 cur.execute("SELECT COUNT(*) FROM scoped_account_suspension")
                 assert cur.fetchone()==(0,)
                 cur.execute("SELECT u.name,d.description,d.email,d.phone FROM scoped_user u JOIN scoped_user_login l ON l.user_id=u.id JOIN scoped_person_details d ON d.user_id=u.id WHERE l.username='portal-member'")

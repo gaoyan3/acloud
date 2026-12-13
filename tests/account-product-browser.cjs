@@ -33,17 +33,44 @@ const one='a/engineering',two='a/delivery';
         return {status:r.status,data:await r.json().catch(()=>null)};
       },{url,data,withIntent});
     }
+    async function workspace(page,scope,role=null){
+      const r=await api(page,'/scoped/workspace-context',{product:'iam',scope,role});
+      assert.equal(r.status,200,JSON.stringify(r.data));
+      return r.data;
+    }
+    async function requireWorkspace(page,scope,available,role=null){
+      const result=await workspace(page,scope,role);
+      if(available){
+        assert.equal(result.selected?.id,scope);
+        assert.equal(Boolean(result.role_unavailable),false);
+        if(role)assert.equal(result.selected_role?.id,role);
+      }else{
+        assert.equal(result.scope_unavailable,true);
+        assert.equal(result.selected,null);
+      }
+      return result;
+    }
+    const memberPage=(page,scope,active_role=null)=>api(page,'/scoped/workspace-members-page',{scope,limit:30,active_role});
+    async function membersOf(page,scope){
+      const result=await memberPage(page,scope);
+      assert.equal(result.status,200,JSON.stringify(result.data));
+      assert.equal(result.data.next_cursor,null);
+      return result.data;
+    }
     await login(admin,'gaoyan',process.env.ACLOUD_CONSOLE_BROWSER_PASSWORD);
     const adminSession=await api(admin,'/session');
     let rev=adminSession.data.revision;
     async function writeAs(page,change,status=201){
       const result=await (change.kind==='user'?accountPerson(page,{expected_revision:rev,change}):api(page,'/scoped/changes',{expected_revision:rev,change}));
-      assert.equal(result.status,status,JSON.stringify(result));
+      assert.equal(result.status,status,JSON.stringify({kind:change.kind,...result}));
       if(status===201)rev=result.data.revision;
       return result.data;
     }
     const write=change=>writeAs(admin,change);
-    for(const name of ['portal-member','portal-owner','portal-project-admin'])await write({kind:'user',username:name,password:pw});
+    for(const name of ['portal-member','portal-owner','portal-project-admin']){
+      const person=await write({kind:'user',username:name,password:pw});
+      await write({kind:'grant',scope:'system',subject_kind:'user',subject:person.id,role:'system/personal-self-service'});
+    }
     await login(member,'portal-member',pw);
     await admin.getByTestId('home-account').click();
     await admin.waitForURL(host('account')+'/');
@@ -97,9 +124,13 @@ const one='a/engineering',two='a/delivery';
       await page.locator('form [name=id]').fill(code);
       await page.locator('form [name=name]').fill(name);
       if(accountOwner){
+        const chosen=await api(page,'/account/owner-options-page',{query:accountOwner,limit:15});
+        assert.equal(chosen.status,200);
+        const [person]=chosen.data.users.filter(row=>row.username===accountOwner);
+        assert.ok(person,accountOwner);
         await page.getByRole('combobox',{name:'账号负责人'}).click();
-        await page.getByRole('combobox',{name:'账号负责人'}).locator('input').fill(accountOwner.split(' · ')[1]);
-        await page.getByRole('option',{name:accountOwner,exact:true}).click();
+        await page.getByRole('combobox',{name:'账号负责人'}).locator('input').fill(accountOwner);
+        await page.getByRole('option',{name:person.name+' · '+person.username,exact:true}).click();
       }
       if(code==='engineering')await page.screenshot({path:path.join(out,'03-新建账号指定负责人.png'),animations:'disabled'});
       await page.locator('form').getByRole('button',{name:'保存',exact:true}).click();
@@ -109,8 +140,8 @@ const one='a/engineering',two='a/delivery';
     for(const change of [{kind:'account',code:'missing-owner'},{kind:'account',code:'unknown-owner',owner_user:'unknown-person'}]){
       assert.equal((await api(admin,'/account/changes',{expected_revision:before.revision,change})).status,400);
     }
-    await create(admin,'账号','engineering','研发平台','portal-owner · portal-owner');
-    await create(admin,'账号','delivery','交付平台','高岩 · gaoyan');
+    await create(admin,'账号','engineering','研发平台','portal-owner');
+    await create(admin,'账号','delivery','交付平台','gaoyan');
     await admin.screenshot({path:path.join(out,'01-独立账号管理.png'),animations:'disabled'});
     assert.equal(await admin.getByRole('navigation').getByRole('link',{name:'项目管理',exact:true}).count(),0);
     const info=await api(admin,'/account/profile');
@@ -119,8 +150,8 @@ const one='a/engineering',two='a/delivery';
     assert.equal(info.data.scopes.some(s=>s.kind==='project'),false);
     assert.equal(info.data.scopes.find(s=>s.id===one).owner.username,'portal-owner');
     await member.goto(host('iam')+'/?'+new URLSearchParams({scope:one}));
-    assert.equal((await api(member,'/session')).data.scopes.some(s=>s.id===one),false);
-    assert.equal((await api(member,'/scoped/catalog/'+one)).status,403);
+    await requireWorkspace(member,one,false);
+    assert.equal((await memberPage(member,one)).status,403);
     assert.equal((await api(admin,'/account/changes',{expected_revision:info.data.revision,
       change:{kind:'account',code:'cross-site'}},false)).status,403);
     assert.equal((await api(admin,'/account/changes',{expected_revision:info.data.revision,
@@ -138,52 +169,51 @@ const one='a/engineering',two='a/delivery';
     await admin.getByRole('row').filter({hasText:'观测项目'}).waitFor();
     assert.equal((await api(admin,'/account/profile')).status,404);
     assert.equal((await api(admin,'/scoped/account-admin/profile')).status,404);
-    assert.match((await api(admin,'/session')).data.scopes.find(s=>s.id===one+'/observability').public_id,/^[1-9][0-9]{15}$/);
+    const project=one+'/observability';
+    assert.match((await requireWorkspace(admin,project,true)).selected.public_id,/^[1-9][0-9]{15}$/);
 
     rev=(await api(admin,'/session')).data.revision;
     await writeAs(admin,{kind:'remove_member',user:'portal-owner',scope:one},409);
     await writeAs(admin,{kind:'member',user:'portal-owner',scope:one,admin:false},400);
     await login(owner,'portal-owner',pw);
-    assert.equal((await api(owner,'/scoped/catalog/'+one)).status,403);
+    assert.equal((await memberPage(owner,one)).status,403);
     await writeAs(admin,{kind:'grant',scope:one,role:'system/builtin-account-admin',subject_kind:'user',subject:'portal-owner'});
     await owner.goto(host('iam')+'/?'+new URLSearchParams({scope:one}));
-    const ownerCatalog=(await api(owner,'/scoped/catalog/'+one)).data;
-    assert.equal(ownerCatalog.members.find(u=>u.username==='portal-owner').is_account_owner,true);
-    const project=one+'/observability';
-    const ownerProject=(await api(owner,'/scoped/catalog/'+project)).data;
-    const inherited=ownerProject.members.find(u=>u.username==='portal-owner');
+    const ownerAccount=await membersOf(owner,one);
+    assert.equal(ownerAccount.items.find(u=>u.username==='portal-owner').is_account_owner,true);
+    const ownerProject=await membersOf(owner,project);
+    const inherited=ownerProject.items.find(u=>u.username==='portal-owner');
     assert.ok(inherited, 'account owner must be visible in an empty child project');
     assert.equal(inherited.is_account_owner,true);
     assert.equal(inherited.inherited_from_account,true);
     assert.equal(inherited.direct_membership,false);
     assert.equal(inherited.can_remove_project_member,false);
-    assert.equal(ownerProject.members.length,1);
-    assert.equal(ownerProject.users.find(u=>u.username==='portal-owner').id,inherited.id);
+    assert.deepEqual(ownerProject.items.map(row=>row.id),[inherited.id]);
     assert.equal((await api(owner,'/scoped/identity/read',{scope:project,arn:inherited.arn})).status,200);
-    assert.equal((await api(owner,'/scoped/catalog/'+two+'/default')).status,403);
+    assert.equal((await memberPage(owner,two+'/default')).status,403);
     const duplicate=await api(owner,'/scoped/changes',{expected_revision:ownerProject.revision,
       change:{kind:'add_member',username:'portal-owner',scope:project}});
     assert.equal(duplicate.status,409);
-    assert.match(JSON.stringify(duplicate.data),/该用户已能访问此范围/);
+    assert.match(JSON.stringify(duplicate.data),/该用户已是此范围的成员/);
     await owner.goto(host('iam')+'/users?'+new URLSearchParams({scope:project}));
     const inheritedRow=owner.getByRole('row').filter({hasText:'portal-owner'});
-    await inheritedRow.getByRole('link',{name:'查看权限 portal-owner',exact:true}).waitFor();
+    await inheritedRow.getByRole('link',{name:'管理角色 portal-owner',exact:true}).waitFor();
     assert.equal(await owner.getByRole('columnheader',{name:'成员资格',exact:true}).count(),0);
     assert.equal(await inheritedRow.getByText('移除项目成员',{exact:true}).count(),0);
 
     await writeAs(owner,{kind:'member',user:'portal-member',scope:one},403);
     await writeAs(owner,{kind:'add_member',username:'portal-member',scope:one});
     const reader=await writeAs(owner,{kind:'policy',scope:one,name:'账号查看',document_json:JSON.stringify({
-      Version:'2012-10-17',Statement:[{Effect:'Allow',Action:'iam:GetAccount',Resource:'*'}]
+      Version:'2012-10-17',Statement:[{Effect:'Allow',Action:['iam:GetAccount','iam:GetProject','iam:GetRole','iam:ListWorkspace'],Resource:'*'}]
     })});
     const role=await writeAs(owner,{kind:'role',scope:one,name:'账号只读',policies:[reader.id]});
     await writeAs(owner,{kind:'grant',scope:one,subject_kind:'user',subject:'portal-member',role:role.id});
-    assert.equal((await api(member,'/session')).data.scopes.find(s=>s.id===one).access,true);
-    assert.equal((await api(member,'/scoped/catalog/'+one)).status,200);
-    assert.equal((await api(member,'/scoped/catalog/'+two)).status,403);
-    const narrowed=(await api(member,'/scoped/catalog/'+project+'?'+new URLSearchParams({role_account:one,role:role.id})));
-    assert.equal(narrowed.status,200);
-    assert.deepEqual(narrowed.data.members,[],'selected role without GetUser must not disclose members');
+    await requireWorkspace(member,one,true);
+    await requireWorkspace(member,two,false);
+    await requireWorkspace(member,project,true,role.id);
+    const selected={account:one,role:role.id};
+    assert.equal((await memberPage(member,project,selected)).status,403,'a selected role without ListUsers cannot enumerate members');
+    assert.equal((await api(member,'/scoped/identity/read',{scope:project,arn:inherited.arn,active_role:selected})).status,403);
 
     await member.goto(host('iam')+'/');
     await member.getByTestId('person-menu').click();
@@ -234,11 +264,23 @@ const one='a/engineering',two='a/delivery';
     await projectAdmin.getByRole('heading',{name:'项目管理',exact:true}).waitFor();
     await projectAdmin.getByRole('button',{name:'新建项目',exact:true}).waitFor();
     await projectAdmin.getByRole('button',{name:'编辑 观测项目'}).waitFor();
-    const version=(await api(projectAdmin,'/session')).data.revision;
-    assert.equal((await api(projectAdmin,'/scoped/changes',{expected_revision:version,
-      change:{kind:'edit_workspace',id:one+'/observability',name:'项目管理员不能改项目元数据'}})).status,403);
-    rev=(await api(owner,'/session')).data.revision;
-    await write({kind:'member',scope:two,user:'portal-member'});
+    const projectView=await requireWorkspace(projectAdmin,project,true);
+    rev=projectView.revision;
+    await writeAs(projectAdmin,{kind:'edit_workspace',id:project,name:'观测项目',description:'项目角色经 Policy 更新'});
+    const denyUpdate=await write({kind:'policy',scope:project,name:'禁止更新此项目',document_json:JSON.stringify({
+      Version:'2012-10-17',Statement:{Effect:'Deny',Action:'iam:UpdateProject',Resource:projectView.selected.arn},
+    })});
+    const denyUpdateRole=await write({kind:'role',scope:project,name:'冻结项目元数据',policies:[denyUpdate.id]});
+    const updateBlock={scope:project,role:denyUpdateRole.id,subject_kind:'user',subject:'portal-project-admin'};
+    await write({kind:'grant',...updateBlock});
+    await writeAs(projectAdmin,{kind:'edit_workspace',id:project,name:'不应修改'},403);
+    const unchanged=await requireWorkspace(projectAdmin,project,true);
+    assert.equal(unchanged.revision,rev);
+    assert.equal(unchanged.selected.name,'观测项目');
+    assert.equal(unchanged.selected.description,'项目角色经 Policy 更新');
+    await write({kind:'revoke',...updateBlock});
+    await write({kind:'add_member',scope:two,username:'portal-member'});
+    await write({kind:'grant',scope:two,subject_kind:'user',subject:'portal-member',role:'system/builtin-account-reader'});
     await write({kind:'member',scope:one+'/observability',user:'portal-member'});
     await admin.goto(host('account')+'/users');
     await admin.getByRole('heading',{name:'个人用户',exact:true}).waitFor();
@@ -258,23 +300,24 @@ const one='a/engineering',two='a/delivery';
     await admin.screenshot({path:path.join(out,'acloud-account-user-access.png'),animations:'disabled'});
     await admin.getByRole('link',{name:'返回个人用户列表'}).click();
     await accessDialog.waitFor({state:'hidden'});
-    const joined=(await api(owner,'/scoped/catalog/'+project)).data;
-    assert.equal(joined.members.filter(u=>u.username==='portal-member').length,1);
-    const both=joined.members.find(u=>u.username==='portal-member');
+    const joined=await membersOf(owner,project);
+    assert.equal(joined.items.filter(u=>u.username==='portal-member').length,1);
+    const both=joined.items.find(u=>u.username==='portal-member');
     assert.equal(both.direct_membership,true);
     assert.equal(both.inherited_from_account,true);
     assert.equal(both.can_remove_project_member,true);
 
     const projectOnly='portal-project-admin';
-    const managerCatalog=(await api(owner,'/scoped/catalog/'+one+'?projects=all')).data;
-    assert.equal(managerCatalog.members.find(u=>u.username===projectOnly).project_only,true);
+    assert.equal((await membersOf(owner,one)).items.find(u=>u.username===projectOnly).project_only,true);
     // Account ownership is not a suspension exemption. The account
     // membership itself is still required by the ownership record.
+    await admin.goto(host('iam')+'/users?'+new URLSearchParams({scope:one}));
     await writeAs(admin,{kind:'set_account_access',account:one,user:'portal-owner',disabled:true});
-    assert.equal((await api(owner,'/scoped/catalog/'+one)).status,403);
+    assert.equal((await memberPage(owner,one)).status,403);
     await writeAs(admin,{kind:'remove_account_access',account:one,user:'portal-owner'},409);
     await writeAs(admin,{kind:'set_account_access',account:one,user:'portal-owner',disabled:false});
-    assert.equal((await api(owner,'/scoped/catalog/'+one)).status,200);
+    assert.equal((await memberPage(owner,one)).status,200);
+    await admin.goto(host('account')+'/users');
     await writeAs(owner,{kind:'remove_account_access',account:two,user:'portal-member'},403);
     await owner.goto(host('iam')+'/users?'+new URLSearchParams({scope:one}));
     const memberRow=owner.getByRole('row').filter({hasText:'portal-member'});
@@ -284,21 +327,26 @@ const one='a/engineering',two='a/delivery';
       await owner.getByRole('dialog').getByRole('button',{name:name==='恢复访问'?'确定':'确认',exact:true}).click();
     };
     await member.goto(host('iam')+'/?'+new URLSearchParams({scope:one}));
-    const memberScopes=async()=>(await api(member,'/session')).data.scopes;
+    const verifyRemovedScope=async()=>{
+      await requireWorkspace(member,one,false);
+      await requireWorkspace(member,project,false);
+      await requireWorkspace(member,two,true);
+      assert.equal((await memberPage(member,one)).status,403);
+      assert.equal((await memberPage(member,project)).status,403);
+      assert.equal((await memberPage(member,two)).status,200);
+    };
     await perform('禁用账号访问');
     await memberRow.getByText('已禁用',{exact:true}).waitFor();
     assert.deepEqual(await requested('portal-member'),[[two,'account'],[one,'suspended']]);
-    assert.equal((await memberScopes()).some(s=>s.id===one||s.id.startsWith(one+'/')),false);
-    assert.equal((await memberScopes()).some(s=>s.id===two&&s.access),true);
-    assert.equal((await api(member,'/scoped/catalog/'+one)).status,403);
-    assert.equal((await api(member,'/scoped/catalog/'+one+'/observability')).status,403);
-    assert.equal((await api(member,'/scoped/catalog/'+two)).status,200);
+    await verifyRemovedScope();
     await owner.screenshot({path:path.join(out,'04-禁用账号访问.png'),animations:'disabled'});
     await perform('恢复访问');
     await memberRow.getByText('正常',{exact:true}).waitFor();
-    const restored=(await api(member,'/session')).data;
-    assert.equal(restored.scopes.some(s=>s.id===one&&s.access),true);
-    assert.equal(restored.roles_by_account[one].some(r=>r.id===role.id),true);
+    await requireWorkspace(member,one,true,role.id);
+    const roleBindings=()=>api(owner,'/scoped/grants-page',{scope:one,all_projects:true,limit:15,query:'账号只读'});
+    const beforeRemove=await roleBindings();
+    assert.equal(beforeRemove.status,200);
+    assert.deepEqual(beforeRemove.data.items.map(row=>row.role),[role.id]);
     await perform('移除账号权限');
     await memberRow.waitFor({state:'hidden'});
     assert.deepEqual(await requested('portal-member'),[[two,'account']]);
@@ -306,7 +354,8 @@ const one='a/engineering',two='a/delivery';
     // and individual user; never leak hidden rows or their names.
     rev=(await api(admin,'/account/profile')).data.revision;
     await admin.goto(host('iam')+'/');
-    await write({kind:'user',username:'directory-delegate',password:pw});
+    const delegateUser=await write({kind:'user',username:'directory-delegate',password:pw});
+    await write({kind:'grant',scope:'system',subject_kind:'user',subject:delegateUser.id,role:'system/personal-self-service'});
     const twoArn=info.data.scopes.find(s=>s.id===two).arn;
     assert.ok(twoArn);
     const delegatedPolicy=await write({kind:'policy',scope:'system',name:'委派个人目录读取',document_json:JSON.stringify({
@@ -485,13 +534,13 @@ const one='a/engineering',two='a/delivery';
       await owner.goto(host('iam')+'/');
     }
 
-    assert.equal((await memberScopes()).some(s=>s.id===one||s.id.startsWith(one+'/')),false);
-    assert.equal((await memberScopes()).some(s=>s.id===two&&s.access),true);
-    assert.equal((await api(member,'/scoped/catalog/'+one+'/observability')).status,403);
-    const outstanding=(await api(owner,'/scoped/catalog/'+one+'?projects=all')).data.grants;
-    assert.equal(outstanding.some(g=>g.role===role.id),false);
+    await verifyRemovedScope();
+    const outstanding=await roleBindings();
+    assert.equal(outstanding.status,200);
+    assert.deepEqual(outstanding.data.items,[]);
+    assert.equal(outstanding.data.next_cursor,null);
     console.log('Account access: disabled all projects, preserved other accounts, restored the original role, then removed account/project access.');
     assert.deepEqual(errors,[]);
-    console.log('Account console: dedicated domain and service, shared login, platform and scoped admins, wrong host and cross-account forgery denied, account-only mutations on Account; owner-only project management on IAM.');
+    console.log('Account console: dedicated domain and service, shared login, platform and scoped admins, wrong host and cross-account forgery denied, account-only mutations on Account; Policy-controlled project management on IAM.');
   }finally{await browser.close();}
 })().catch(e=>{console.error(e);process.exitCode=1;});
