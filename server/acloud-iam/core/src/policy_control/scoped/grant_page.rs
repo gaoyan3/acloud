@@ -1,5 +1,6 @@
 //! Console role bindings, not the legacy identity export.
 use super::*;
+use std::cell::Cell;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -52,20 +53,26 @@ pub(super) fn page(g:&Graph,actor:&str,q:Query)->R<Value>{
         std::iter::from_fn(move||if exact.is_some(){exact_targets.next()}else{catalogue.next()})
             .filter(|child|g.access(actor,child))
     };
-    let local=g.access(actor,scope);
-    if local{
+    let local=if g.access(actor,scope){
         let kind=match obj.kind.as_str(){"account"=>Some(IamKind::Account),"project"=>Some(IamKind::Project),_=>None};
-        if let Some(kind)=kind{
-            if !g.iam_read_checked(actor,scope,None,kind,g.scope_arn(obj).as_deref())?{return Err(forbidden());}
+        match kind{
+            Some(kind)=>g.iam_read_checked(actor,scope,None,kind,g.scope_arn(obj).as_deref())?,
+            None=>true,
         }
-        if !gate(g,actor,scope,"iam:ListWorkspace",None)?{return Err(forbidden());}
-    }else{
-        if exact.is_some()||!q.all_projects||!g.account_visible(actor,scope){return Err(forbidden());}
-        let mut visible=read_batch::rows(g,actor,None,q.limit,
-            children().map(|child|
-                Ok(((),read_batch::Check::workspace(g,&g.scopes[child],"iam:ListWorkspace")))));
-        if visible.next().transpose()?.is_none(){return Err(forbidden());}
+    }else{false};
+    // A system session role can make structural access true without granting
+    // account metadata. A project member still has a separate child-only
+    // path; neither the account name nor its bindings are read on that path.
+    if !local&&(exact.is_some()||!q.all_projects||!g.account_visible(actor,scope)
+        ||g.workspace_member(actor,scope)||!g.has_account_membership(actor,scope)){
+        return Err(forbidden());
     }
+    let include_children=q.all_projects&&(active.is_none()||exact.is_some());
+    let local_list=local&&gate(g,actor,scope,"iam:ListRoleGrants",active)?;
+    if !local_list&&exact.is_some(){return Err(forbidden());}
+    // A cross-project query may be authorized by a child even when there
+    // are no bindings there. Do not mistake row existence for permission.
+    let admitted=Cell::new(local);
     let query=q.query.trim().to_lowercase();
     // The token is a continuation hint, never a grant. Context fingerprint
     // prevents accidental reuse in different queries; all rows are rechecked.
@@ -84,9 +91,8 @@ pub(super) fn page(g:&Graph,actor:&str,q:Query)->R<Value>{
         Ok(key)
     }).transpose()?;
     let mut items=Vec::with_capacity(q.limit);
-    let include_children=q.all_projects&&(active.is_none()||exact.is_some());
     let mut peers=include_children.then(children).into_iter().flatten().peekable();
-    let own=(local&&exact.is_none()).then_some(scope);
+    let own=(local_list&&exact.is_none()).then_some(scope);
     // Preserve the scope/subject/role cursor order; skip projects with no
     // candidate bindings before doing any RPC.
     let mut own=own;
@@ -94,8 +100,8 @@ pub(super) fn page(g:&Graph,actor:&str,q:Query)->R<Value>{
         if own.is_some_and(|id|peers.peek().is_none_or(|&child|id<child)){own.take()}else{peers.next()}
     });
     let eligible=targets.filter(|&target|{
-        !after.as_ref().is_some_and(|key|target<key.0.as_str())
-            && (g.grant_order.contains_key(target)||g.wildcard_order.contains_key(target)||exact.is_some())
+        !admitted.get() || (!after.as_ref().is_some_and(|key|target<key.0.as_str())
+            && (g.grant_order.contains_key(target)||g.wildcard_order.contains_key(target)||exact.is_some()))
     });
     let mut ordered=eligible.peekable();
     let mut pending=Vec::new().into_iter();
@@ -107,7 +113,7 @@ pub(super) fn page(g:&Graph,actor:&str,q:Query)->R<Value>{
             ordered.next();
             return Some((|| {
                 let read_others=gate(g,actor,scope,"iam:ListScopeRoleGrants",active)?;
-                Ok(gate(g,actor,scope,"iam:ListRoleGrants",active)?.then_some((scope,read_others)))
+                Ok(Some((scope,read_others)))
             })());
         }
         let batch:Vec<_>=std::iter::from_fn(||{
@@ -119,20 +125,20 @@ pub(super) fn page(g:&Graph,actor:&str,q:Query)->R<Value>{
         let checks=batch.iter().flat_map(|target|{
             let child=&g.scopes[*target];
             [read_batch::Check::workspace(g,child,"iam:ListScopeRoleGrants"),
-                read_batch::Check::workspace(g,child,"iam:ListRoleGrants")]
-                .into_iter().chain(exact.map(|_|read_batch::Check::one(target,IamKind::Project,g.scope_arn(child))))
+                read_batch::Check::workspace(g,child,"iam:ListRoleGrants"),
+                read_batch::Check::one(target,IamKind::Project,g.scope_arn(child))]
         }).collect::<Vec<_>>();
         let verdicts=match read_batch::visibility(g,actor,active,&checks.iter().collect::<Vec<_>>()){
             Ok(verdicts)=>verdicts,
             Err(e)=>return Some(Err(e)),
         };
-        let per_scope=if exact.is_some(){3}else{2};
+        let per_scope=3;
         if verdicts.len()!=batch.len()*per_scope{
             return Some(Err(Fault(StatusCode::SERVICE_UNAVAILABLE,"Policy 判定不完整")));
         }
         let mut allowed=Vec::new();
         for (target,decisions) in batch.into_iter().zip(verdicts.chunks_exact(per_scope)){
-            if decisions.iter().all(|d|*d==Decision::Allow){allowed.push(Some((target,true)));}
+            if decisions.iter().all(|d|*d==Decision::Allow){admitted.set(true);allowed.push(Some((target,true)));}
             else if decisions.iter().any(|d|!matches!(d,Decision::Allow|Decision::ExplicitDeny|Decision::ImplicitDeny)){
                 return Some(Err(Fault(StatusCode::SERVICE_UNAVAILABLE,"Policy 未能完成权限判定")));
             }
@@ -144,7 +150,6 @@ pub(super) fn page(g:&Graph,actor:&str,q:Query)->R<Value>{
     let (list_check,name)=if exact.is_some(){
         let target=scope;
         let read_others=gate(g,actor,scope,"iam:ListScopeRoleGrants",active)?;
-        if !gate(g,actor,scope,"iam:ListRoleGrants",active)?{return Err(forbidden());}
         if let Some(user)=q.user.as_deref(){
             // Never reveal whether another subject has any direct bindings
             // outside the scope-level read permission or the self path.
@@ -226,6 +231,7 @@ pub(super) fn page(g:&Graph,actor:&str,q:Query)->R<Value>{
                 "scope":target,"scope_name":g.scopes[target].name,"scope_kind":g.scopes[target].kind,"all_projects":all}));
         }
     }
+    if !admitted.get(){return Err(forbidden());}
     let can_revoke=default_roles::revoke_permissions(g,actor,active,row_bindings.iter().copied())?;
     for (row,key) in items.iter_mut().zip(row_bindings){
         row["can_revoke"]=json!(can_revoke[&key]);

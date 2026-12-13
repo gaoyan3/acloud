@@ -316,6 +316,43 @@ const route='/api/scoped/grants-page';
     await page.waitForURL(u=>urlScope(u)==='a/zz-account-10');
     assert.equal(fullRequests,0);
     page.off('request',monitor);
+
+    // Pin the open browser to the project before changing menu permissions.
+    await page.goto(iam.origin+'/grants?'+new URLSearchParams({scope:project}));
+    await page.getByRole('heading',{name:'授权绑定',exact:true}).waitFor();
+    const addDeny=async(action,suffix)=>{
+      const id=await change({kind:'policy',scope:project,name:'绑定验证 '+suffix,
+        document_json:JSON.stringify({Version:'2012-10-17',Statement:[{Effect:'Deny',Action:action,Resource:'*'}]})});
+      const role=await change({kind:'role',scope:project,name:'绑定验证 '+suffix,policies:[id]});
+      const grant={scope:project,subject_kind:'user',subject:session.user.id,role};
+      await change({kind:'grant',...grant});
+      return grant;
+    };
+    await addDeny('iam:ListWorkspace','菜单');
+    const probeIndex=roles.findIndex(id=>id!==later.role);
+    const probeName=names(probeIndex),probeRole=roles[probeIndex];
+    const probe={scope:project,limit:15,query:probeName};
+    assert.deepEqual((await request(route,probe)).items.map(x=>x.role),[probeRole]);
+    assert.deepEqual((await request(route,{...probe,user:session.user.id})).items.map(x=>x.role),[probeRole]);
+    const exactReply=page.waitForResponse(r=>r.url().endsWith(route)&&r.request().postDataJSON()?.query===probeName);
+    await page.getByRole('textbox',{name:'搜索授权绑定'}).fill(probeName);
+    await page.getByRole('button',{name:'搜索',exact:true}).click();
+    assert.equal((await exactReply).status(),200);
+    await page.getByRole('row').filter({hasText:probeName}).waitFor();
+
+    const denyList=await addDeny('iam:ListRoleGrants','列表');
+    assert.deepEqual((await request(route,probe)).items,[]);
+    await request(route,{...probe,user:session.user.id},403);
+    assert.deepEqual((await request(route,{...q,query:probeName})).items,[]);
+    await change({kind:'revoke',...denyList});
+    assert.deepEqual((await request(route,probe)).items.map(x=>x.role),[probeRole]);
+
+    const denyMetadata=await addDeny('iam:GetProject','项目名称');
+    await request(route,probe,403);
+    assert.deepEqual((await request(route,{...q,query:probeName})).items,[]);
+    await change({kind:'revoke',...denyMetadata});
+    assert.deepEqual((await request(route,{...q,query:probeName})).items.map(x=>x.role),[probeRole]);
+    console.log('Bindings use exact Policy: real browser list and exact subject unaffected by workspace menu Deny; exact ListRoleGrants and child GetProject Deny enforced, same-session revoke restores reads.');
     console.log('IAM Users entry + switch account: backend page 2 and deep search; no aggregate catalogue fetched.');
     console.log('IAM bindings backend paging: '+expected.length+' persisted fixture bindings, page 15 + '+second.items.length+', deep search, stable cursor across unrelated update, revoked row disappears, no full catalogue fetched by table.');
   }finally{await browser.close();}

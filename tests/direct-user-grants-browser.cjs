@@ -136,6 +136,28 @@ async function call(page,path,body,status=200){
     assert.deepEqual((await call(admin,publicRoute,{...pageQuery,query:'0997'})).value.items,[]);
 
     await call(observer,publicRoute,{...pageQuery,active_role:{account,role:scope+'/observer'}},403);
+    // A project-only viewer must be admitted by exact child permissions,
+    // not by access to the parent menu or the presence of matching rows.
+    let revision=(await call(admin,publicRoute,pageQuery)).value.revision;
+    const edit=async change=>{
+      const response=(await call(admin,'/api/scoped/changes',{expected_revision:revision,change},201)).value;
+      revision=response.revision;
+      return response.id;
+    };
+    const policy=await edit({kind:'policy',scope,name:'独立项目列表拒绝目录菜单',
+      document_json:JSON.stringify({Version:'2012-10-17',Statement:[
+        {Effect:'Deny',Action:'iam:ListWorkspace',Resource:'*'},
+      ]})});
+    const menuDeny=await edit({kind:'role',scope,name:'独立项目列表拒绝目录菜单',policies:[policy]});
+    await edit({kind:'grant',scope,subject_kind:'user',subject:'direct-observer',role:menuDeny});
+    await call(observer,publicRoute,{scope:account,limit:15},403);
+    const childPage={scope:account,all_projects:true,query:'0002',limit:15};
+    const child=(await call(observer,publicRoute,childPage)).value.items;
+    assert.deepEqual(child.map(r=>[r.scope,r.role]),[[scope,role(2)]]);
+    assert.deepEqual((await call(observer,publicRoute,{...childPage,query:'NO-SUCH-BINDING'})).value.items,[]);
+    await edit({kind:'revoke',scope,subject_kind:'user',subject:'direct-observer',role:scope+'/observer-scope-list'});
+    await call(observer,publicRoute,childPage,403);
+    console.log('Project-only role binding directory: exact child permission grants matched and empty queries, menu Deny is independent, and same-session list revocation returns 403.');
     const foreign=await login('direct-foreign');
     await call(foreign,publicRoute,pageQuery,403);
     await call(foreign,options,optionQuery,403);
