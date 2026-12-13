@@ -73,6 +73,18 @@ const initialRow={revision:307,operation:'grant',actor_username:'admin',subject_
     assert.deepEqual(await queryGroup.getByRole('link').allTextContents(),['授权全览','变更记录']);
     assert.equal(await bindingLink.getAttribute('aria-current'),'page');
     assert.equal(await page.getByRole('button',{name:'查看变更记录',exact:true}).count(),0);
+    if(!dist){
+      const bindings=page.getByRole('region',{name:'授权绑定列表',exact:true});
+      const response=page.waitForResponse(r=>new URL(r.url()).pathname==='/api/scoped/grants-page'
+        &&r.request().postDataJSON()?.query===roleName);
+      await bindings.getByRole('textbox',{name:'搜索授权绑定',exact:true}).fill(roleName);
+      await bindings.getByRole('button',{name:'搜索',exact:true}).click();
+      const list=await response;
+      assert.equal(list.status(),200,await list.text());
+      assert.deepEqual(list.request().postDataJSON().active_role,{account:account.id,role:activeRole});
+      assert.ok((await list.json()).items.some(item=>item.role===row.role&&item.scope===project.id));
+      await bindings.getByRole('row').filter({hasText:roleName}).waitFor();
+    }
     const requested=[];
     page.on('request',req=>requested.push(new URL(req.url()).pathname));
     const firstPage=page.waitForResponse(r=>new URL(r.url()).pathname===endpoint);

@@ -86,7 +86,7 @@ pub(super) fn page(g:&Graph,actor:&str,q:Query)->R<Value>{
     let mut items=Vec::with_capacity(q.limit);
     let include_children=q.all_projects&&(active.is_none()||exact.is_some());
     let mut peers=include_children.then(children).into_iter().flatten().peekable();
-    let own=(local&&active.is_none()&&exact.is_none()).then_some(scope);
+    let own=(local&&exact.is_none()).then_some(scope);
     // Preserve the scope/subject/role cursor order; skip projects with no
     // candidate bindings before doing any RPC.
     let mut own=own;
@@ -106,7 +106,7 @@ pub(super) fn page(g:&Graph,actor:&str,q:Query)->R<Value>{
         if ordered.peek()==Some(&scope){
             ordered.next();
             return Some((|| {
-                let manager=gate(g,actor,scope,"iam:ManageWorkspace",None)?;
+                let manager=gate(g,actor,scope,"iam:ManageWorkspace",active)?;
                 Ok(gate(g,actor,scope,"iam:ListRoleGrants",active)?.then_some((scope,manager)))
             })());
         }

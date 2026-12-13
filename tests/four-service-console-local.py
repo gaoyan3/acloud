@@ -945,6 +945,24 @@ def workflows(ports, unavailable, nodes, password, *, role_policy_details=True):
         return next(row for row in page["items"] if row["role"]==action_role)
     fixture.need(not capability_grant()["can_revoke"],"explicit revoke Deny must suppress the action")
     change(dict(action_grant,kind="revoke"),{403},actor=operator)
+    def selected_rows(role):
+        page,_=expect(request(iam,"/api/scoped/grants-page",method="POST",cookie=operator,payload={
+            **grant_payload,"active_role":{"account":capability_scope,"role":role},
+        }),{200},"selected role current-scope grant list")
+        return page["items"]
+    fixture.need(any(r["role"]==action_role and not r["can_revoke"] for r in selected_rows(action_role)),
+                 "selected role could not read its current-scope grant list")
+    no_grants=capability_role("Current-scope grant list denied", [
+        {"Effect":"Allow","Action":["iam:GetUser","iam:GetRole"],"Resource":"*"},
+        {"Effect":"Deny","Action":"iam:ListRoleGrants","Resource":"*"},
+    ])
+    no_grants_binding=dict(action_grant,role=no_grants)
+    change(no_grants_binding)
+    fixture.need(selected_rows(no_grants)==[],"grant list ignored selected-role denial")
+    fixture.need(selected_rows(action_role)==[],"another active binding's explicit denial was ignored")
+    change(dict(no_grants_binding,kind="revoke"))
+    fixture.need(any(r["role"]==action_role for r in selected_rows(action_role)),
+                 "current-scope reads did not recover after deny binding was revoked")
     # Change the attached policy document, not the person or their session.
     policy_id = nodes["iam"].root("SELECT policy_id FROM `acloud-iam`.scoped_role_policy "
                                   f"WHERE role_id='{action_role}';")[0][0]
