@@ -34,6 +34,7 @@ const active_role=null;
       groups.push(await write({kind:'group',scope:account,code:'g'+id,name:'组 '+id}));
     }
     const only=await write({kind:'role',scope:p1,name:'单项目专用角色',policies:[]});
+    const systemOnly=await write({kind:'role',scope:'system',name:'系统专用角色',reusable:false,policies:[]});
     const scopedGroup=await write({kind:'group',scope:p1,code:'only',name:'单项目专用组'});
     const target={kind:'projects',ids:[p1,p18]}, params={account,target,active_role,limit:15,for_group:true};
     const opts='/scoped/grant-options-page';
@@ -47,7 +48,7 @@ const active_role=null;
     assert.equal((await request(opts,{...params,target:changed,kind:'role',cursor:first.data.next_cursor})).status,400);
     const ids=new Set([...first.data.items,...next.data.items].map(e=>e.id));
     assert(roles.every(id=>ids.has(id)));assert(!ids.has(only));
-    assert(!ids.has('system/builtin-project-admin'));
+    assert(!ids.has(systemOnly),'a non-reusable system role must not appear in project options');
     assert.equal((await request(opts,{...params,kind:'group',cursor:first.data.next_cursor})).status,400);
     const secondGroup=await request(opts,{...params,kind:'group',query:'单项目专用组'});
     assert.deepEqual(secondGroup.data.items,[]);assert(scopedGroup);
@@ -107,10 +108,14 @@ const active_role=null;
     revision=(await request('/session')).data.revision;
     const projectPage=await request('/scoped/projects-page',{account,query:'p18',limit:15});
     const workspace=projectPage.data.items.find(row=>row.id===p18);
-    const catalog=await request('/scoped/catalog/'+account);
-    assert.equal(catalog.status,200);
-    const roleArn=catalog.data.roles.find(row=>row.id===roles[18]).arn;
-    const groupArn=catalog.data.groups.find(row=>row.id===groups[18]).arn;
+    const roleDetail=await request('/scoped/catalog-item',{workspace:{scope:account},kind:'role',id:roles[18]});
+    assert.equal(roleDetail.status,200);
+    assert.equal(roleDetail.data.item.id,roles[18]);
+    const roleArn=roleDetail.data.item.arn;
+    const groupPage=await request('/scoped/groups-page',{scope:account,query:'组 19',limit:15});
+    assert.equal(groupPage.status,200);
+    assert.deepEqual(groupPage.data.items.map(row=>row.id),[groups[18]]);
+    const groupArn=groupPage.data.items[0].arn;
     const denyInB=(Action,Resource)=>({Effect:'Deny',Action,Resource,
       Condition:{StringEquals:{'acloud:workspaceproject':workspace.public_id}}});
     async function denySubject(name,statements){
