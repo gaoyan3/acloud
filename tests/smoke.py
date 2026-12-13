@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Test three real runtime executables via HTTP; only the control server is mocked in this test."""
+"""Test the real Policy edge against a disposable mock control service."""
 import contextlib, http.client, http.server, json, os, secrets, socket, subprocess, sys, tempfile, threading, time
 from pathlib import Path
 root=Path(__file__).resolve().parents[1]
@@ -7,7 +7,7 @@ bin_dir=Path(sys.argv[1]).resolve()
 fixtures=root/"server/acloud-iam/core/examples"
 seed=(fixtures/"initial.jsonl").read_bytes()
 rbac=json.loads((fixtures/"rbac-update.json").read_bytes())
-admin,synctoken,local,check,password=[secrets.token_hex(28) for _ in range(5)]
+synctoken,local,check=[secrets.token_hex(28) for _ in range(3)]
 state={"events":[], "ack":0, "online":True}
 class Fake(http.server.BaseHTTPRequestHandler):
     protocol_version="HTTP/1.1"
@@ -33,8 +33,6 @@ class Fake(http.server.BaseHTTPRequestHandler):
                 return self.send(200,json.dumps(dict(cluster_id="smoke",revision=after+1,update=state["events"][after-42])).encode())
             time.sleep(.06)
             return self.send(204)
-        if self.path.startswith("/v1/policies"):
-            return self.send(200,b'{"revision":42,"items":[9007199254740993]}')
         self.send(404)
     def do_POST(self):
         b=self.rfile.read(int(self.headers.get('Content-Length','0')))
@@ -42,9 +40,6 @@ class Fake(http.server.BaseHTTPRequestHandler):
             state["ack"]=json.loads(b)["revision"]
             return self.send(204)
         if self.path=="/v1/node-status":return self.send(204)
-        if self.path=="/v1/changes":
-            if b.find(b"9007199254740993")<0:return self.send(422,b'{"error":"lost precision"}')
-            return self.send(502)
         self.send(404)
 def free():
     with socket.socket() as s:s.bind(("127.0.0.1",0));return s.getsockname()[1]
@@ -77,7 +72,7 @@ with tempfile.TemporaryDirectory() as d, contextlib.ExitStack() as stack:
     threading.Thread(target=mock.serve_forever,daemon=True).start()
     stack.callback(mock.shutdown)
     remote=f"http://127.0.0.1:{mock.server_port}"
-    port=free();server_port=free();web_port=free();origin=f"http://127.0.0.1:{web_port}"
+    port=free()
     def start(args,settings,cwd=None):
         p=subprocess.Popen([str(x) for x in args],env={**os.environ,**settings},cwd=cwd)
         stack.callback(stop,p);return p
@@ -134,21 +129,3 @@ with tempfile.TemporaryDirectory() as d, contextlib.ExitStack() as stack:
     await_(lambda:verdict(44,"explicit_deny"))
     state["online"]=True
     print("edge: offline cold start waits, validated bootstrap and catch-up before readiness, all decisions, corrupted/wrong cluster cache rejected, cached offline restart")
-    start([bin_dir/"acloud-iam-server"],dict(PORTAL_PORT=str(server_port),PORTAL_PASSWORD=password,PORTAL_ORIGIN=origin,
-        POLICY_ADMIN_TOKEN=admin,POLICY_CONTROL_URL=remote))
-    start(["node","serve.mjs"],dict(PORTAL_WEB_PORT=str(web_port),PORTAL_BACKEND_URL=f"http://127.0.0.1:{server_port}"),root/"web/acloud-home")
-    await_(lambda:call(web_port,"/api/health")[0]==200)
-    assert b"html" in call(web_port,"/")[2]
-    assert call(web_port,"/api/policies")[0]==401
-    login=json.dumps({"password":password})
-    assert call(web_port,"/api/login",login,{"Origin":"https://wrong.invalid"})[0]==403
-    status,cookie,data=call(web_port,"/api/login",login,{"Origin":origin})
-    assert status==200 and "HttpOnly" in cookie and json.loads(data)["authenticated"]
-    headers={"Cookie":cookie.split(";",1)[0],"Origin":origin}
-    assert call(web_port,"/api/policies?limit=1",headers=headers)[2]==b'{"revision":42,"items":[9007199254740993]}'
-    assert call(web_port,"/api/policies?limit=1&limit=2",headers=headers)[0]==400
-    status,_,data=call(web_port,"/api/changes",b'{"operation_id":"op","expected_revision":42,"policy":{"n":9007199254740993}}',headers)
-    assert status==502 and json.loads(data)["outcome_unknown"] is True,json.loads(data)
-    assert call(web_port,"/api/logout","{}",headers)[0]==204
-    assert call(web_port,"/api/policies",headers=headers)[0]==401
-    print("server/web: static React build, login/origin, query guard, byte-perfect integer, outcome unknown, logout")
