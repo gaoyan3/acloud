@@ -497,6 +497,28 @@ def workflows(ports, unavailable, nodes, password, *, role_policy_details=True):
     change(scope_role)
     member_page(member,scope,{403})
     member_page(member,project,{200})
+    def own_workspace_rule(effect):
+        name = f"Fixture {effect} own workspace listing"
+        document = json.dumps({"Version": "2012-10-17", "Statement": [
+            {"Effect": effect, "Action": "iam:ListOwnWorkspaces", "Resource": own_arn}
+        ]})
+        policy, _ = change({"kind": "policy", "scope": "system", "name": name, "document_json": document})
+        role, _ = change({"kind": "role", "scope": "system", "name": name, "policies": [policy["id"]]})
+        binding = {"scope": "system", "subject_kind": "user", "subject": member_id, "role": role["id"]}
+        change(dict(binding, kind="grant"))
+        return binding
+    list_allow = own_workspace_rule("Allow")
+    session, _ = expect(request(iam, "/api/session", cookie=member), {200}, "own workspace visibility")
+    fixture.need(bool(session["default_scope"]) and any(row["id"] == project for row in session["scopes"]),
+                 "fixture must expose a project before list denial")
+    list_deny = own_workspace_rule("Deny")
+    session, _ = expect(request(iam, "/api/session", cookie=member), {200}, "own identity with denied workspace discovery")
+    fixture.need(session["user"]["id"] == member_id and session["scopes"] == []
+                 and session["roles_by_account"] == {} and session["default_scope"] is None,
+                 "session leaked a default workspace under explicit denial")
+    member_page(member,project,{200})
+    for binding in (list_deny, list_allow):
+        change(dict(binding, kind="revoke"))
     change(dict(scope_role,kind="revoke"))
     member_page(member,project,{403})
 

@@ -2098,12 +2098,16 @@ fn bridge_subject(s:&App,bridge:&ConsoleBridge,grant:&str)->R<String> {
 }
 fn session_catalog(view:&Graph,actor:&str)->R<Value>{
     default_roles::require_self(view,actor,"iam:GetOwnSession")?;
-    let mut catalog=view.catalog(actor);
-    if default_roles::require_self(view,actor,"iam:ListOwnWorkspaces").is_err(){
-        catalog["scopes"]=json!([]);
-        catalog["roles_by_account"]=json!({});
+    match default_roles::require_self(view,actor,"iam:ListOwnWorkspaces"){
+        Ok(())=>Ok(view.catalog(actor)),
+        Err(Fault(StatusCode::FORBIDDEN,_))=>Ok(json!({
+            "authenticated":true,"mode":"scoped-db","revision":view.revision,
+            "user":{"id":actor,"arn":view.user_arn(actor),
+                "username":view.users[actor].username,"display_name":view.users[actor].name},
+            "scopes":[],"default_scope":Value::Null,"roles_by_account":{}
+        })),
+        Err(error)=>Err(error),
     }
-    Ok(catalog)
 }
 // Home is only a launcher. Keep the existing session permission and cookie
 // contract, but do not expand any workspace, membership or role collection.
