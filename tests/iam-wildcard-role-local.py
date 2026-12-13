@@ -40,6 +40,8 @@ with database as nodes:
         project=home+'/default'
         sam=change('user',via_account=True,username='wildcard-test-user',name='Wildcard test user',password=pwd)['id']
         change('add_member',scope=home,username='wildcard-test-user')
+        # Give the fixture explicit login access, independently of its project grants.
+        change('grant',scope='system',role='system/personal-self-service',subject_kind='user',subject=sam)
         sam_cookie=login('wildcard-test-user')
         change('account',code='other-for-wildcard',name='Other for wildcard',owner_user='admin')
         other='a/other-for-wildcard/default'
