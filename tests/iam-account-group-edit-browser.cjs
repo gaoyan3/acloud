@@ -81,6 +81,44 @@ const editRole='system/builtin-account-admin',readRole='system/builtin-account-r
     const unchanged=await rev(page);
     await change(page,{kind:'edit_group',group:accountGroup,name:'not authorized',description:''},403,readRole);
     assert.equal(await rev(page),unchanged);
+    const readOnlyContext=(role,extra={})=>post(page,'/scoped/groups-page',{scope:project,active_role:{account,role},limit:15,...extra});
+    const directory=await readOnlyContext(readRole);
+    assert.equal(directory.status(),200,await directory.text());
+    assert((await directory.json()).items.some(row=>row.id===accountGroup&&row.owner_name==='Group edit lab'));
+    const ownedOnly=await readOnlyContext(readRole,{project_only:true});
+    assert.equal(ownedOnly.status(),200);
+    assert.deepEqual((await ownedOnly.json()).items.map(row=>row.id),[projectGroup]);
+    await page.goto(list('default',readRole));
+    await page.getByRole('region',{name:'用户组列表'}).getByRole('row').filter({hasText:'account-sample'}).waitFor();
+
+    // The same user has a broader role, but a selected project-only reader
+    // cannot borrow its account/group read. A separate deny wins over Allows.
+    const metadata=(await (await post(platform,'/scoped/groups-page',{scope:account,limit:15})).json()).items;
+    const parentArn=metadata.find(row=>row.id===accountGroup).arn;
+    const ownedMetadata=(await (await post(platform,'/scoped/groups-page',{scope:project,limit:15})).json()).items;
+    const childArn=ownedMetadata.find(row=>row.id===projectGroup).arn;
+    const roleFor=async(name,statements)=>{
+      const policy=(await change(platform,{kind:'policy',scope:account,name,
+        document_json:JSON.stringify({Version:'2012-10-17',Statement:statements})})).id;
+      return (await change(platform,{kind:'role',scope:account,name,policies:[policy]})).id;
+    };
+    const projectReader=await roleFor('Exact project group reader',[
+      {Effect:'Allow',Action:['iam:ListWorkspace','iam:GetAccount','iam:GetProject','iam:GetRole'],Resource:'*'},
+      {Effect:'Allow',Action:'iam:GetGroup',Resource:childArn},
+    ]);
+    await change(platform,{kind:'grant',scope:account,role:projectReader,subject_kind:'user',subject:user});
+    const narrow=await readOnlyContext(projectReader);
+    assert.equal(narrow.status(),200);
+    assert.deepEqual((await narrow.json()).items.map(row=>row.id),[projectGroup]);
+    const denyRole=await roleFor('Parent group deny',[{Effect:'Deny',Action:'iam:GetGroup',Resource:parentArn}]);
+    const deny={scope:account,role:denyRole,subject_kind:'user',subject:user};
+    await change(platform,{kind:'grant',...deny});
+    const denied=await readOnlyContext(readRole);
+    assert.equal(denied.status(),200);
+    assert.deepEqual((await denied.json()).items.map(row=>row.id),[projectGroup]);
+    await change(platform,{kind:'revoke',...deny});
+    const restored=await readOnlyContext(readRole);
+    assert((await restored.json()).items.some(row=>row.id===accountGroup));
     assert.deepEqual(catalogRequests,[]);
     console.log('Account-admin group editing: inherited account group and native account/project rows, exact ownership, workspace preserved, foreign/mismatched targets and read-only mutation denied.');
   }finally{await browser.close();}

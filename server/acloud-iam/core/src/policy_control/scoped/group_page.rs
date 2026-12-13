@@ -43,10 +43,33 @@ pub(super) fn item(g:&Graph,actor:&str,q:ItemQuery)->R<Value>{
     }}))
 }
 
-fn gate(g:&Graph,actor:&str,view:&str,action:&str)->R<bool>{
-    match default_roles::require(g,actor,view,action,None,None){
-        Ok(())=>Ok(true),Err(Fault(StatusCode::FORBIDDEN|StatusCode::NOT_FOUND,_))=>Ok(false),Err(e)=>Err(e),
+// An ancestor is a separate directory, not an extension of the current
+// project's permissions. Prove its metadata and listing permissions in the
+// ancestor itself, then check each group there using the same selected role.
+fn readable_ancestors<'a>(g:&'a Graph,actor:&str,view:&str,active:Option<&ActiveRole>)->R<BTreeSet<&'a str>>{
+    let ancestors:Vec<_>=g.ancestry(view).into_iter().filter(|&id|
+        id!=view&&g.access(actor,id)&&g.catalog_index.groups_in(id).is_some()
+            &&active.is_none_or(|role|g.selected_at(actor,role,id).is_ok())).collect();
+    let mut checks=Vec::new();
+    let mut ranges=Vec::new();
+    for &id in &ancestors{
+        let start=checks.len();
+        let scope=&g.scopes[id];
+        checks.push(read_batch::Check::workspace(g,scope,"iam:ListWorkspace"));
+        if scope.kind=="account"{
+            checks.push(read_batch::Check::one(id,IamKind::Account,g.scope_arn(scope)));
+        }
+        ranges.push(start..checks.len());
     }
+    let verdicts=read_batch::visibility(g,actor,active,&checks.iter().collect::<Vec<_>>())?;
+    if verdicts.len()!=checks.len(){return Err(Fault(StatusCode::SERVICE_UNAVAILABLE,"Policy 判定不完整"));}
+    ancestors.into_iter().zip(ranges).filter_map(|(id,range)|{
+        let result=&verdicts[range];
+        if result.iter().any(|d|matches!(d,Decision::ExplicitDeny|Decision::ImplicitDeny)){return None;}
+        Some(if result.iter().all(|d|*d==Decision::Allow){Ok(id)}else{
+            Err(Fault(StatusCode::SERVICE_UNAVAILABLE,"Policy 未能完成权限判定"))
+        })
+    }).collect()
 }
 
 pub(super) fn page(g:&Graph,actor:&str,q:Query)->R<Value>{
@@ -70,8 +93,8 @@ pub(super) fn page(g:&Graph,actor:&str,q:Query)->R<Value>{
             read_batch::require_directory_workspace(g,actor,s)?;
         }
         owners.insert(view);
-        if !q.project_only&&active.is_none()&&gate(g,actor,view,"iam:ManageWorkspace")?{
-            owners.extend(g.ancestry(view).into_iter().filter(|id|g.access(actor,id)));
+        if !q.project_only{
+            owners.extend(readable_ancestors(g,actor,view,active)?);
         }
     }
     if q.all_projects && g.account_visible(actor,view){
@@ -136,9 +159,7 @@ pub(super) fn page(g:&Graph,actor:&str,q:Query)->R<Value>{
         let user_count=g.members_by_group.get(id).map_or(0,BTreeSet::len);
         items.push(json!({"id":id,"arn":g.entry_arn(IamKind::Group,e),"name":e.name,
             "owner":owner,"ownership":g.ownership(owner),
-            // The current view and its direct children passed the workspace
-            // metadata gate above. Do not expose names for unchecked ancestors.
-            "owner_name":(owner==view||g.scopes[owner].parent==view).then(||g.scopes[owner].name.as_str()),
+            "owner_name":g.scopes[owner].name,
             "description":description,"code":code,"reusable":e.reusable,
             "user_count":user_count,"policy_count":policy_count,"created_at":g.group_created.get(id)}));
     }
