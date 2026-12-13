@@ -41,10 +41,12 @@ impl View<'_>{
             "project"=>g.iam_read_checked(v,scope,None,IamKind::Project,g.scope_arn(s).as_deref())?,
             _=>false,
         };
+        // Viewing a person's bindings is independent of managing the workspace.
+        // The Policy target is the resolved subject ARN, not a workspace wildcard.
+        let Some(arn)=self.arn.as_deref() else{return Ok(false);};
         let allowed=scope_read
-            &&permitted(default_roles::require(g,v,scope,"iam:ManageWorkspace",None,None))?
-            &&permitted(default_roles::require(g,v,scope,"iam:ViewMemberPermissions",self.arn.clone(),None))?
-            &&g.iam_read_checked(v,scope,None,IamKind::User,self.arn.as_deref())?;
+            &&permitted(default_roles::require(g,v,scope,"iam:ViewMemberPermissions",Some(arn.to_owned()),None))?
+            &&g.iam_read_checked(v,scope,None,IamKind::User,Some(arn))?;
         self.checked.insert(scope.to_owned(),allowed);
         Ok(allowed)
     }

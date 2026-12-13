@@ -80,11 +80,27 @@ const password=process.env.ACLOUD_CONSOLE_BROWSER_PASSWORD;
     assert.equal(readable.status(),200,await readable.text());
     const [firstEntry]=(await readable.json()).items;
     assert.equal(firstEntry.id,first);
-    const readOnlyPolicy=(await change({kind:'policy',scope:'system',name:'Role directory read only',
-      document_json:JSON.stringify({Version:'2012-10-17',Statement:[{
-        Effect:'Allow',Action:['iam:ViewAccountConsole','iam:ListWorkspace','iam:GetRole','iam:ListRoleGrants','iam:ListPersonalUsers','iam:GetUser','iam:ManageWorkspace','iam:ViewMemberPermissions'],
-        Resource:'*',
-      },{Effect:'Deny',Action:'iam:ListRoleGrants',Resource:firstEntry.arn}]})})).id;
+    const relationAccount='a/system-details-fixture';
+    await change({kind:'account',code:'system-details-fixture',name:'个人关联验收账号',
+      owner_user:'system-role-fixture-alice'},'/account/changes');
+    const project=(await change({kind:'project',account:relationAccount,code:'relations',name:'个人关联验收项目'})).id;
+    const teamName='个人关联验收组';
+    const group=(await change({kind:'group',scope:project,code:'relations',name:teamName})).id;
+    // Both users are in the same group; only Alice is readable as an association target.
+    for(const subject of [alice,bob]){
+      await change({kind:'member',scope:project,user:subject});
+      await change({kind:'group_member',group,user:subject});
+    }
+    const aliceArn='arn:acloud:iam:::user/'+alice;
+    const readerPolicyName='Role directory read only';
+    const readerStatements=[{
+      Effect:'Allow',Action:['iam:ViewAccountConsole','iam:ListWorkspace','iam:GetRole','iam:ListRoleGrants',
+        'iam:ListPersonalUsers','iam:GetUser','iam:GetProject','iam:GetGroup'],Resource:'*',
+    },{Effect:'Allow',Action:'iam:ViewMemberPermissions',Resource:aliceArn},
+    {Effect:'Deny',Action:'iam:ListRoleGrants',Resource:firstEntry.arn}];
+    const document=Statement=>JSON.stringify({Version:'2012-10-17',Statement});
+    const readOnlyPolicy=(await change({kind:'policy',scope:'system',name:readerPolicyName,
+      document_json:document(readerStatements)})).id;
     const readerRole=(await change({kind:'role',scope:'system',name:'Role directory reader',policies:[readOnlyPolicy]})).id;
     await change({kind:'grant',role:readerRole,scope:'system',subject_kind:'user',subject:bob},'/account/changes');
     const reader=await browser.newPage({viewport:{width:1440,height:960}});
@@ -109,6 +125,22 @@ const password=process.env.ACLOUD_CONSOLE_BROWSER_PASSWORD;
     const readerRoles=reader.getByTestId('personal-user-details');
     await readerRoles.getByRole('row').filter({hasText:secondName}).waitFor();
     assert.equal(await readerRoles.getByRole('button',{name:'撤销',exact:true}).count(),0);
+    await readerRoles.getByRole('tab',{name:'用户组',exact:true}).click();
+    await readerRoles.getByRole('row').filter({hasText:teamName}).waitFor();
+    async function personGroups(user){
+      const response=await post('/account/user-relations-page',{user,tab:'groups',page:{limit:30}},reader);
+      assert.equal(response.status(),200,await response.text());
+      return (await response.json()).items.map(row=>row.id);
+    }
+    assert.deepEqual(await personGroups(bob),[],'another directory user is not an authorized relation target');
+    const editReader=statements=>change({kind:'edit_policy',policy:readOnlyPolicy,name:readerPolicyName,
+      description:'Local browser regression fixture',document_json:document(statements)});
+    await editReader([...readerStatements,{Effect:'Deny',Action:'iam:ViewMemberPermissions',Resource:aliceArn}]);
+    assert.deepEqual(await personGroups(alice),[],'explicit Deny must hide the relation in the same session');
+    await editReader(readerStatements);
+    assert.deepEqual(await personGroups(alice),[group]);
+    await readerRoles.getByRole('tab',{name:'角色',exact:true}).click();
+
 
     await page.goto(origin+'/account/admins');
     await select(secondName);
