@@ -65,3 +65,5 @@ Account 后端只转发操作。IAM 对可授予角色分别做系统级角色�
 旧版全量 `GET /api/account/profile` 已移除。入口用 `GET /api/account/summary`；账号目录和单个账号身份分别用分页列表和精确详情接口。
 
 个人用户与所属账号只提供后端分页：`POST /api/account/users-page` 和 `POST /api/account/user-accounts-page`。账号关系仍按目标用户和账号检查 `iam:ViewMemberPermissions`，目录读取权限不会自动授予查看关系的权限。Policy 不可用时返回 503，不以空列表表示无权访问。
+
+项目切换器 `POST /api/scoped/projects-page` 仍要求本人有 `iam:ListOwnWorkspaces`，并保留项目范围内的 `iam:GetProject` 决策。IAM Policy 按账号和实际挂载的策略生成允许集合，再筛选候选并分页；不为每个候选项目单独请求鉴权。选定角色只缩小可见范围、不能推翻明确拒绝；上级账号名称仍由独立的 `iam:GetAccount` 决定是否显示。Policy 不可用或不能安全推导时返回 503。此次改动仅替换项目切换器的列表鉴权，不影响项目详情、其他管理列表和账号切换器。IAM API 与 IAM Policy 镜像需一起更新。

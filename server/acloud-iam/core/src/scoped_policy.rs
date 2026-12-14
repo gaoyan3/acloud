@@ -1,6 +1,6 @@
 //! Trusted console-to-PDP protocol. The console resolves identity and ownership;
 //! only the Policy process evaluates the supplied, version-bound policy inputs.
-use crate::{http_access::{AccessLog,DecisionCounts,PolicyFailure,PolicyFailureReason,PolicyLogDetails,PolicyLogRow,Route,access},iam_http::decision_counts,iam_runtime::{Decision,Request as EvalRequest,Snapshot,dns_collection_projection::{self,Coverage},kube_collection_projection::{self,Collection},account_collection_projection::{self,AccountProof},group_source_projection::{self as group_sources,DecisionNode as GroupSourceProof}}};
+use crate::{http_access::{AccessLog,DecisionCounts,PolicyFailure,PolicyFailureReason,PolicyLogDetails,PolicyLogRow,Route,access},iam_http::decision_counts,iam_runtime::{Decision,Request as EvalRequest,Snapshot,dns_collection_projection::{self,Coverage},kube_collection_projection::{self,Collection},account_collection_projection::{self,AccountProof},group_source_projection::{self as group_sources,DecisionNode as GroupSourceProof},workspace_project_projection::{self as workspace_projects,Plan as WorkspaceProjectProof}}};
 use arc_swap::ArcSwapOption;
 use axum::{body::to_bytes,extract::{Request,State},http::{HeaderMap,Method,StatusCode,header},response::{Response,IntoResponse},Json,Router};
 use serde::{Deserialize,Serialize};
@@ -110,7 +110,7 @@ impl PolicyLogDetails{
             username:log_hint(headers,REQUESTER_USERNAME,48).map(str::to_owned),
             selected_role:log_hint(headers,SELECTED_ROLE,200).map(str::to_owned),
             requested_revision:revision,
-            rows:Vec::new(),omitted:0,group_source_programs:None,
+            rows:Vec::new(),omitted:0,group_source_programs:None,workspace_project_programs:None,
         }
     }
     fn capture(&mut self,checks:&[EvalRequest],bases:Option<&str>){
@@ -151,6 +151,7 @@ enum Projection {
     Kubernetes(Vec<Value>),
     Account(Vec<Value>),
     GroupSources,
+    WorkspaceProjects,
 }
 
 #[cfg(feature="control")]
@@ -182,15 +183,21 @@ impl Remote {
         self.send(revision,hash,requests,&[],Some(Projection::GroupSources),log)?
             .group_sources.ok_or(RemoteError::Unavailable)
     }
+    pub(crate) fn workspace_projects(&self,revision:u64,hash:&str,requests:Vec<Value>,log:DecisionLogContext<'_>)
+        ->Result<Vec<Option<WorkspaceProjectProof>>,RemoteError>{
+        self.send(revision,hash,requests,&[],Some(Projection::WorkspaceProjects),log)?
+            .workspace_projects.ok_or(RemoteError::Unavailable)
+    }
     fn send(&self,revision:u64,hash:&str,requests:Vec<Value>, project:&[usize], projection:Option<Projection>,
                            log:DecisionLogContext<'_>)->Result<Verdicts,RemoteError>{
         let count=requests.len();
         let kube=matches!(projection,Some(Projection::Kubernetes(_)));
         let account=matches!(projection,Some(Projection::Account(_)));
         let groups=matches!(projection,Some(Projection::GroupSources));
+        let projects=matches!(projection,Some(Projection::WorkspaceProjects));
         let decision_count=match &projection{
             Some(Projection::Kubernetes(admission)|Projection::Account(admission))=>admission.len(),
-            Some(Projection::GroupSources)=>0,
+            Some(Projection::GroupSources|Projection::WorkspaceProjects)=>0,
             None=>count,
         };
         // Scoped read helpers are synchronous; park their worker while the
@@ -211,6 +218,7 @@ impl Remote {
                     Projection::Kubernetes(admission)=>("kube_collections","kube_admission",admission),
                     Projection::Account(admission)=>("account_collections","account_admission",admission),
                     Projection::GroupSources=>("group_sources","",Vec::new()),
+                    Projection::WorkspaceProjects=>("workspace_projects","",Vec::new()),
                 };
                 input[key]=json!(true);
                 if !admission.is_empty(){input[admission_key]=json!(admission);}
@@ -226,6 +234,7 @@ impl Remote {
                 ||data.kube_collections.as_ref().map(Vec::len)!=kube.then_some(count)
                 ||data.account_collections.as_ref().map(Vec::len)!=account.then_some(count)
                 ||data.group_sources.as_ref().map(Vec::len)!=groups.then_some(count)
+                ||data.workspace_projects.as_ref().map(Vec::len)!=projects.then_some(count)
                 ||!data.dns_children.keys().copied().eq(project.iter().copied()) {
                 return Err(RemoteError::Unavailable);
             }
@@ -252,6 +261,8 @@ struct Checks {
     account_admission:Vec<EvalRequest>,
     #[serde(default)]
     group_sources:bool,
+    #[serde(default)]
+    workspace_projects:bool,
 }
 #[derive(Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -267,6 +278,8 @@ struct Verdicts {
     account_collections:Option<Vec<Option<AccountProof>>>,
     #[serde(default,skip_serializing_if="Option::is_none")]
     group_sources:Option<Vec<Option<GroupSourceProof>>>,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    workspace_projects:Option<Vec<Option<WorkspaceProjectProof>>>,
 }
 struct Installed{revision:u64,fingerprint:String,snapshot:Arc<Snapshot>}
 
@@ -346,11 +359,13 @@ async fn handler(State(s):State<Arc<Edge>>,req:Request)->Response {
     let Ok(mut q)=serde_json::from_slice::<Checks>(&raw) else{return StatusCode::BAD_REQUEST.into_response()};
     let limit=if q.kube_collections{kube_collection_projection::MAX_CHECKS}
         else if q.account_collections{account_collection_projection::MAX_CHECKS}
-        else if q.group_sources{group_sources::MAX_CHECKS}else{256};
+        else if q.group_sources{group_sources::MAX_CHECKS}
+        else if q.workspace_projects{workspace_projects::MAX_CHECKS}else{256};
     if q.revision==0||q.fingerprint.len()!=64||q.checks.len()>limit
         ||(q.kube_collections&&(q.account_collections||!q.dns_children.is_empty()))
         ||(q.account_collections&&!q.dns_children.is_empty())
         ||(q.group_sources&&(q.kube_collections||q.account_collections||!q.dns_children.is_empty()))
+        ||(q.workspace_projects&&(q.kube_collections||q.account_collections||q.group_sources||!q.dns_children.is_empty()))
         ||q.account_admission.len()>1||(!q.account_collections&&!q.account_admission.is_empty())
         ||q.kube_admission.len()>2||(!q.kube_collections&&!q.kube_admission.is_empty())
         ||q.dns_children.len()>2||q.dns_children.windows(2).any(|pair|pair[0]>=pair[1])
@@ -363,6 +378,8 @@ async fn handler(State(s):State<Arc<Edge>>,req:Request)->Response {
             // Trace only the scope-program count. No per-group IDs or
             // synthetic representer decisions are logged.
             details.group_source_programs=Some(q.checks.len());
+        }else if q.workspace_projects{
+            details.workspace_project_programs=Some(q.checks.len());
         }else{
             details.capture(&q.checks,log_hint(&parts.headers,POLICY_BASES,256));
         }
@@ -415,6 +432,8 @@ async fn handler(State(s):State<Arc<Edge>>,req:Request)->Response {
     let mut group_sources=q.group_sources.then(||Vec::with_capacity(q.checks.len()));
     let mut groups_work=0usize;
     let mut groups_nodes=0usize;
+    let mut workspace_projects=q.workspace_projects.then(||Vec::with_capacity(q.checks.len()));
+    let (mut projects_work,mut projects_nodes)=(0usize,0usize);
     let mut account_terms=0usize;
     let mut account_budget=account_collection_projection::Budget::default();
     for (index,check) in q.checks.iter_mut().enumerate(){
@@ -450,6 +469,14 @@ async fn handler(State(s):State<Arc<Edge>>,req:Request)->Response {
             collections.push(result);
             continue;
         }
+        if let Some(collections)=&mut workspace_projects {
+            let result=workspace_projects::compile_scoped(&check,&mut projects_work).ok();
+            if projects_work>workspace_projects::MAX_TOTAL_WORK{return StatusCode::SERVICE_UNAVAILABLE.into_response();}
+            projects_nodes+=result.as_ref().map_or(0,WorkspaceProjectProof::nodes);
+            if projects_nodes>workspace_projects::MAX_RESPONSE_NODES{return StatusCode::SERVICE_UNAVAILABLE.into_response();}
+            collections.push(result);
+            continue;
+        }
         decisions.push(check.evaluate().decision);
         if q.dns_children.contains(&index) {
             dns_children.insert(index,dns_collection_projection::deny_plan(&check));
@@ -457,7 +484,7 @@ async fn handler(State(s):State<Arc<Edge>>,req:Request)->Response {
     }
     if let Some(ref mut details)=details{details.finish(&decisions);}
     let counts=decision_counts(v.revision,decisions.iter().copied());
-    let mut response=Json(Verdicts{revision:v.revision,fingerprint:v.fingerprint.clone(),decisions,dns_children,kube_collections,account_collections,group_sources}).into_response();
+    let mut response=Json(Verdicts{revision:v.revision,fingerprint:v.fingerprint.clone(),decisions,dns_children,kube_collections,account_collections,group_sources,workspace_projects}).into_response();
     response.extensions_mut().insert(counts);
     if let Some(details)=details{response.extensions_mut().insert(details);}
     response
@@ -626,6 +653,66 @@ mod reuse_tests{
         assert!(traced>0);
         (result.revision,result.decision)
     }
+    #[tokio::test]
+    async fn workspace_project_wire_returns_authorized_project_sets_only(){
+        let action="iam:GetProject";
+        let owner="123456789012";
+        let first="1000000000000000";
+        let second="1000000000000001";
+        let arn=format!("arn:acloud:iam::{owner}:project/{first}");
+        let document=json!({"Version":"2012-10-17","Statement":[
+            {"Effect":"Allow","Action":action,"Resource":format!("arn:acloud:iam::{owner}:project/*")},
+            {"Effect":"Deny","Action":action,"Resource":"*","Condition":{
+                "StringEquals":{"acloud:workspaceproject":second}
+            }}
+        ]}).to_string();
+        let (installed,_)=built(Bundle{revision:51,registry:json!({"actions":{(action):{
+            "resource_types":{"project":"arn:acloud:iam::*:*"},"required_types":["project"]}}}),
+            policies:BTreeMap::from([("fixture/project".into(),document)])},None);
+        let fingerprint=installed.fingerprint.clone();
+        let dir=std::env::temp_dir().join(format!("acloud-workspace-project-wire-unit-{}",std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (signal,_)=tokio::sync::watch::channel(51);
+        let edge=Arc::new(Edge{
+            active:ArcSwapOption::new(Some(Arc::new(installed))),key:"test-only-credential".into(),signal,
+            cache:Mutex::new(crate::sqlite_store::ScopedReviewCache::open_console_policy(&dir.join("policy.sqlite")).unwrap()),
+            detail_log:true,
+        });
+        let evaluate=|project:bool,multiple:bool,token:&str,revision:u64,context:&str|{
+            let mut body=json!({"revision":revision,"fingerprint":fingerprint,"checks":[{
+                "action":action,"caller":{"kind":"user","id":format!("arn:aws:iam::{owner}:user/fixture"),
+                    "account":owner,"identity_scopes":["fixture/project"]},
+                "checks":[{"action":action,"resource":arn,"resource_type":"project","resource_account":owner,
+                    "attributes":{"acloud:resourcearn":arn,"acloud:workspaceaccount":owner,"acloud:workspaceproject":context}}]
+            }]});
+            if project{body["workspace_projects"]=json!(true);}
+            if multiple{body["group_sources"]=json!(true);}
+            let req=Request::builder().method(Method::POST).uri("/v1/scoped/evaluate")
+                .header(header::AUTHORIZATION,format!("Bearer {token}"))
+                .body(axum::body::Body::from(body.to_string())).unwrap();
+            handler(State(edge.clone()),req)
+        };
+        let response=evaluate(true,false,"test-only-credential",51,first).await;
+        assert_eq!(response.status(),StatusCode::OK);
+        let data:Verdicts=serde_json::from_slice(&to_bytes(response.into_body(),65536).await.unwrap()).unwrap();
+        assert!(data.decisions.is_empty());
+        let sources=data.workspace_projects.unwrap();
+        let [Some(proof)]=sources.as_slice() else{panic!("expected a single project set")};
+        assert_eq!(proof.lookup(first),Some(workspace_projects::Visibility::Allow));
+        assert_eq!(proof.lookup(second),Some(workspace_projects::Visibility::Deny));
+        assert!(proof.lookup("unfinished-id").is_none());
+        let ordinary=evaluate(false,false,"test-only-credential",51,first).await;
+        let exact:Verdicts=serde_json::from_slice(&to_bytes(ordinary.into_body(),4096).await.unwrap()).unwrap();
+        assert_eq!(exact.decisions,[Decision::Allow]);
+        assert!(exact.workspace_projects.is_none());
+        let malformed=evaluate(true,false,"test-only-credential",51,second).await;
+        let refused:Verdicts=serde_json::from_slice(&to_bytes(malformed.into_body(),4096).await.unwrap()).unwrap();
+        assert!(refused.workspace_projects.unwrap()[0].is_none());
+        assert_eq!(evaluate(true,true,"test-only-credential",51,first).await.status(),StatusCode::BAD_REQUEST);
+        assert_eq!(evaluate(true,false,"bad-key",51,first).await.status(),StatusCode::UNAUTHORIZED);
+        assert_eq!(evaluate(true,false,"test-only-credential",50,first).await.status(),StatusCode::SERVICE_UNAVAILABLE);
+    }
+
     #[tokio::test]
     async fn group_source_wire_has_one_bounded_projection_no_named_verdicts(){
         let action="iam:GetGroup";

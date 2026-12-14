@@ -102,6 +102,7 @@ fn page_with_parent(g:&Graph,actor:&str,q:Query,purpose:Purpose<'_>)->R<Value>{
                 g.iam_read_checked(actor,&parent.id,active,IamKind::Account,g.scope_arn(parent).as_deref())?)),
         }
     };
+    let mut authority=workspace_project_authority::Authority::new(g,actor,active);
     'pages:for ordinary in [false,true]{
         if after.as_ref().is_some_and(|k|ordinary<k.0){continue;}
         let start=after.as_ref().filter(|k|ordinary==k.0).map(|k|k.1.as_str()).unwrap_or(&prefix);
@@ -144,13 +145,32 @@ fn page_with_parent(g:&Graph,actor:&str,q:Query,purpose:Purpose<'_>)->R<Value>{
             })();
             candidate.transpose()
         });
-        let rows:Box<dyn Iterator<Item=R<_>>>=if picker{
-            let checks=candidates.map(|row|row.map(|(id,s,arn)|{
-                let check=read_batch::Check::one(id,IamKind::Project,arn.clone());
-                ((id,s,arn),check)
-            }));
-            Box::new(read_batch::rows(g,actor,active,q.limit-items.len(),checks))
-        }else{Box::new(candidates)};
+        let mut candidates=candidates;
+        let limit=q.limit;
+        let authority=&mut authority;
+        let mut pending=Vec::new().into_iter();
+        let rows=std::iter::from_fn(move||{
+            if !picker{return candidates.next();}
+            loop{
+                if let Some(row)=pending.next(){return Some(row);}
+                // Cast a bounded lookahead window of account-level
+                // programs. Already admitted owners are cached; neither
+                // this window nor pagination sends one verdict per project.
+                let chunk=candidates.by_ref().take(limit.saturating_add(1).clamp(16,64))
+                    .collect::<R<Vec<_>>>();
+                let chunk=match chunk{Ok(rows) if rows.is_empty()=>return None,Ok(rows)=>rows,Err(e)=>return Some(Err(e))};
+                if let Err(e)=authority.compile(chunk.iter().map(|(_,scope,_)|*scope)){return Some(Err(e));}
+                let mut visible=Vec::new();
+                for row in chunk{
+                    match authority.visible(row.1){
+                        Ok(true)=>visible.push(Ok(row)),
+                        Ok(false)=>{},
+                        Err(e)=>{visible.push(Err(e));break;},
+                    }
+                }
+                pending=visible.into_iter();
+            }
+        });
         for row in rows{
             let (id,s,arn)=row?;
             if items.len()==q.limit{

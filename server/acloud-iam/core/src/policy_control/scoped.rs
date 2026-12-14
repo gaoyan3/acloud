@@ -20,6 +20,7 @@ mod grant_audit;
 mod role_policy_audit;
 mod project_wildcard;
 mod project_page;
+mod workspace_project_authority;
 mod group_page;
 mod user_permission_page;
 mod workspace_accounts;
@@ -182,6 +183,17 @@ impl Graph {
                 }
                 Ok((decisions,projections))
             },
+        }
+    }
+    fn workspace_project_plans(&self,checks:Vec<Value>,log:DecisionLogContext<'_>)
+        ->R<Vec<Option<crate::iam_runtime::workspace_project_projection::Plan>>>{
+        match &self.evaluator{
+            Evaluator::Remote{client,hash,..}=>client.workspace_projects(self.revision,hash,checks,log)
+                .map_err(|error|Fault(StatusCode::SERVICE_UNAVAILABLE,match error{
+                    RemoteError::Unavailable=>POLICY_UNAVAILABLE,
+                    RemoteError::EdgeAdvanced=>POLICY_EDGE_ADVANCED,
+                })),
+            Evaluator::Review(_)=>Err(Fault(StatusCode::SERVICE_UNAVAILABLE,POLICY_UNAVAILABLE)),
         }
     }
     fn group_source_plans(&self,checks:Vec<Value>,log:DecisionLogContext<'_>)

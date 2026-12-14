@@ -1,0 +1,214 @@
+//! Group project visibility by real account and attached policy documents.
+use super::*;
+use crate::iam_runtime::workspace_project_projection::{self,Plan,Visibility};
+type PolicyIds<'a> = BTreeSet<&'a str>;
+
+struct ProjectAttachments<'a>{
+    common:PolicyIds<'a>,
+    local:BTreeMap<&'a str,PolicyIds<'a>>,
+}
+
+impl<'a> ProjectAttachments<'a>{
+    fn load(g:&'a Graph,actor:&'a str,account:&'a str,selected:Option<&ActiveRole>)->Self{
+        let mut attachments=Self{common:BTreeSet::new(),local:BTreeMap::new()};
+        if g.account_disabled(actor,account)||selected.is_some_and(|r|r.account!=account){
+            return attachments;
+        }
+        let selected=selected.map(|a|a.role.as_str());
+        for (role_id,owner) in g.bindings(actor){
+            if selected.is_some_and(|id|id!=role_id)||!g.access(actor,owner){continue;}
+            let Some(role)=g.roles.get(role_id)else{continue;};
+            if owner=="system"||owner==account{
+                attachments.common.extend(g.linked_policy_ids(role));
+            }else if g.scopes.get(owner).is_some_and(|scope|scope.kind=="project"&&scope.parent==account){
+                attachments.local.entry(owner).or_default().extend(g.linked_policy_ids(role));
+            }
+        }
+        // Only project targets may use these bindings. roles_for_account
+        // preserves the stricter recipient-membership requirement.
+        for role in project_wildcard::roles_for_account(g,actor,account){
+            if selected.is_some_and(|id|id!=role){continue;}
+            if let Some(role)=g.roles.get(role){attachments.common.extend(g.linked_policy_ids(role));}
+        }
+        attachments
+    }
+
+    fn input_classes(&self,g:&Graph)->R<(Option<usize>,BTreeMap<&'a str,Option<usize>>,Vec<Vec<&'a str>>)>{
+        // Actual Policy evaluation indexes semantic documents. If distinct
+        // IDs hold identical policies, all and selected must still compare
+        // behavioral equality; duplicates must not grow the wire.
+        let mut documents=BTreeMap::<&str,usize>::new();
+        let mut signatures=BTreeMap::<BTreeSet<usize>,usize>::new();
+        let mut programs=Vec::new();
+        let mut register=|ids:&PolicyIds<'a>|->R<Option<usize>>{
+            if ids.is_empty(){return Ok(None);}
+            let mut signature=BTreeSet::new();
+            for id in ids{
+                let Some((_,text))=g.policies.get(*id)else{
+                    return Err(Fault(StatusCode::SERVICE_UNAVAILABLE,"无法读取项目策略"));
+                };
+                let next=documents.len();
+                signature.insert(*documents.entry(text).or_insert(next));
+            }
+            let pos=*signatures.entry(signature).or_insert_with(||{
+                let pos=programs.len();
+                programs.push(ids.iter().copied().collect());
+                pos
+            });
+            Ok(Some(pos))
+        };
+        let common=register(&self.common)?;
+        let mut overrides=BTreeMap::new();
+        for (&id,local) in &self.local{
+            let all:PolicyIds=self.common.union(local).copied().collect();
+            let program=register(&all)?;
+            if program!=common{overrides.insert(id,program);}
+        }
+        Ok((common,overrides,programs))
+    }
+}
+
+fn unavailable()->Fault{Fault(StatusCode::SERVICE_UNAVAILABLE,"无法确认项目范围权限")}
+
+struct Basis<'a>{
+    common:Option<usize>,
+    overrides:BTreeMap<&'a str,Option<usize>>,
+}
+impl Basis<'_>{
+    fn position(&self,project:&str)->Option<usize>{
+        self.overrides.get(project).copied().unwrap_or(self.common)
+    }
+}
+struct Account<'a>{all:Basis<'a>,selected:Option<Basis<'a>>}
+
+// The picker can span accounts. Scope programs are submitted in bounded
+// groups, then retained for this request. A project never becomes a raw
+// GetProject input; representative ARNs only establish the trusted shape.
+pub(super) struct Authority<'a>{
+    g:&'a Graph,
+    actor:&'a str,
+    active:Option<&'a ActiveRole>,
+    accounts:BTreeMap<&'a str,Account<'a>>,
+    programs:Vec<Option<Plan>>,
+}
+impl<'a> Authority<'a>{
+    pub(super) fn new(g:&'a Graph,actor:&'a str,active:Option<&'a ActiveRole>)->Self{
+        Self{g,actor,active,accounts:BTreeMap::new(),programs:Vec::new()}
+    }
+
+    pub(super) fn compile(&mut self,scopes:impl Iterator<Item=&'a Scope>)->R<()>{
+        let g=self.g;
+        let mut seeds=BTreeMap::<&str,&Scope>::new();
+        for project in scopes{
+            if self.accounts.contains_key(project.parent.as_str())||project.public_id.is_none()
+                ||!g.access(self.actor,&project.id){continue;}
+            seeds.entry(&project.parent).or_insert(project);
+        }
+        if seeds.is_empty(){return Ok(());}
+        let mut requests=Vec::new();
+        let mut bases=String::new();
+        for (account,scope) in seeds {
+            let Some(arn)=g.scope_arn(scope)else{continue;};
+            let mut basis=|selected:Option<&ActiveRole>|->R<Basis<'a>>{
+                if !g.registry_action("iam:GetProject"){
+                    return Ok(Basis{common:None,overrides:BTreeMap::new()});
+                }
+                let (common,mut overrides,programs)=ProjectAttachments::load(g,self.actor,account,selected).input_classes(g)?;
+                let start=self.programs.len()+requests.len();
+                let resource=Resource{id:arn.clone(),owner:scope.id.clone(),name:String::new(),resource_type:"project".into()};
+                for policies in programs{
+                    requests.push(attachment_input(g,self.actor,"iam:GetProject",&resource,&policies));
+                    bases.push(if selected.is_some(){'s'}else{'a'});
+                }
+                for index in overrides.values_mut(){*index=index.map(|p|start+p);}
+                Ok(Basis{common:common.map(|p|start+p),overrides})
+            };
+            let all=basis(None)?;
+            let selected=self.active.map(|active|basis(Some(active))).transpose()?;
+            self.accounts.insert(account,Account{all,selected});
+        }
+        for (i,chunk) in requests.chunks(workspace_project_projection::MAX_CHECKS).enumerate(){
+            let start=i*workspace_project_projection::MAX_CHECKS;
+            let rows=g.workspace_project_plans(chunk.to_vec(),g.decision_log(self.actor,self.active,&bases[start..start+chunk.len()]))?;
+            if rows.len()!=chunk.len(){return Err(unavailable());}
+            self.programs.extend(rows);
+        }
+        Ok(())
+    }
+
+    pub(super) fn visible(&self,project:&Scope)->R<bool>{
+        let Some(id)=project.public_id.as_deref().filter(|_|self.g.access(self.actor,&project.id))else{return Ok(false);};
+        let Some(account)=self.accounts.get(project.parent.as_str())else{return Ok(false);};
+        let applies=|basis:&Basis<'_>|->R<bool>{
+            let Some(pos)=basis.position(&project.id)else{return Ok(false);};
+            let plan=self.programs.get(pos).and_then(Option::as_ref).ok_or_else(unavailable)?;
+            match plan.lookup(id){
+                Some(Visibility::Allow)=>Ok(true),
+                Some(Visibility::Deny)=>Ok(false),
+                _=>Err(unavailable()),
+            }
+        };
+        if !applies(&account.all)?{return Ok(false);}
+        if let Some(selected)=&account.selected{applies(selected)}else{Ok(true)}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn classes_match_graph_resolution_with_roles_and_cross_account_membership(){
+        let a="a/engineering";let b="a/external";
+        let p="a/engineering/project-0";let p1="a/engineering/project-1";
+        let x="a/external/project-0";
+        let wire:Wire=serde_json::from_value(json!({
+            "revision":7,"registry":{"actions":{"iam:GetProject":{
+                "resource_types":{"project":"arn:acloud:iam::*:*"},"required_types":["project"]
+            }}},
+            "scopes":{
+                "system":{"id":"system","parent":"","name":"root","kind":"system","slug":"system"},
+                (a):{"id":a,"parent":"system","name":"engineering","kind":"account","slug":"engineering"},
+                (b):{"id":b,"parent":"system","name":"external","kind":"account","slug":"external"},
+                (p):{"id":p,"parent":a,"kind":"project","name":"p","slug":"p"},
+                (p1):{"id":p1,"parent":a,"kind":"project","name":"p1","slug":"p1"},
+                (x):{"id":x,"parent":b,"kind":"project","name":"x","slug":"x"}
+            },
+            "users":{"engineer":false,"project-only":false},
+            "members":{"engineer":{(a):false,(x):false},"project-only":{(p):false}},
+            "policies":{},"roles":{},"role_policies":{},"resources":{},"groups":{},"user_groups":{},"grants":[]
+        })).unwrap();
+        let mut g=wire.compile().unwrap();
+        let mut add=|id:&str,owner:&str,kind:&str,subject:&str,scope:&str,reusable:bool|{
+            let policy=format!("{id}-policy");
+            let doc=json!({"Version":"2012-10-17","Statement":[{"Sid":id.replace("/",""),
+                "Effect":"Allow","Action":"iam:GetProject","Resource":"*"}]}).to_string();
+            let role=Entry{id:id.into(),owner:owner.into(),name:id.into(),reusable};
+            g.policies.insert(policy.clone(),(role.clone(),doc));
+            g.role_policies.insert(id.into(),BTreeSet::from([policy]));
+            g.roles.insert(id.into(),role);
+            if kind=="wildcard"{
+                g.project_wildcards.entry(("user".into(),subject.into())).or_default().insert((scope.into(),id.into()));
+            }else{
+                g.grants.entry((kind.into(),subject.into())).or_default().push((id.into(),scope.into()));
+            }
+        };
+        add("a/engineering/account-role",a,"user","engineer",a,true);
+        add("a/engineering/special-project",a,"user","engineer",p,true);
+        add("a/engineering/project-wildcard",a,"wildcard","engineer",a,true);
+        add("a/external/project-role",b,"user","engineer",x,true);
+        add("a/engineering/just-project",a,"user","project-only",p,true);
+        let selected=ActiveRole{account:a.into(),role:"a/engineering/special-project".into()};
+        for (actor,account,active) in [("engineer",a,None),("engineer",a,Some(&selected)),
+            ("engineer",b,None),("engineer",b,Some(&selected)),("project-only",a,None)]{
+            let inputs=ProjectAttachments::load(&g,actor,account,active);
+            let (common,delta,programs)=inputs.input_classes(&g).unwrap();
+            for scope in g.scopes.values().filter(|s|s.parent==account&&s.kind=="project"&&g.access(actor,&s.id)){
+                let target=Resource{id:"not-needed".into(),owner:scope.id.clone(),name:String::new(),resource_type:"project".into()};
+                let old=g.resolve(actor,&target,active);
+                let slot=delta.get(scope.id.as_str()).copied().unwrap_or(common);
+                let new=slot.map(|index|programs[index].clone()).unwrap_or_default();
+                assert_eq!(new,old,"{actor} {}",scope.id);
+            }
+        }
+    }
+}

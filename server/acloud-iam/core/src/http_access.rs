@@ -114,6 +114,7 @@ pub(crate) struct PolicyLogDetails {
     pub rows: Vec<PolicyLogRow>,
     pub omitted: usize,
     pub group_source_programs: Option<usize>,
+    pub workspace_project_programs: Option<usize>,
 }
 
 static POLICY_REQUEST_SEQUENCE: AtomicU64 = AtomicU64::new(1);
@@ -189,6 +190,14 @@ fn write_event(out: &mut impl Write, event: &Event) -> io::Result<()> {
         if let Some(programs)=policy.group_source_programs {
             serde_json::to_writer(&mut *out, &serde_json::json!({
                 "event":"group_source_projection", "service":event.service,
+                "policy_request_id":event.policy_request_id, "username":policy.username,
+                "evaluation_programs":programs, "status":event.status,
+            }))?;
+            out.write_all(b"\n")?;
+        }
+        if let Some(programs)=policy.workspace_project_programs {
+            serde_json::to_writer(&mut *out, &serde_json::json!({
+                "event":"workspace_project_projection", "service":event.service,
                 "policy_request_id":event.policy_request_id, "username":policy.username,
                 "evaluation_programs":programs, "status":event.status,
             }))?;
@@ -446,7 +455,7 @@ mod tests {
             caller_service:"test", entry_service:None, requester:None, username:None, selected_role:None, requested_revision:1,
             rows:vec![PolicyLogRow{check_index:0,principal:"fixture".into(),action:"docs:Get".into(),resource:"sample".into(),
                 resource_type:"object".into(),policy_basis:"all_roles",decision:Some("allow")}],
-            omitted:0, group_source_programs:None,
+            omitted:0, group_source_programs:None,workspace_project_programs:None,
         };
         log.record("POST", Route::named("/check"), 200, 2, None, Some(details.clone()));
         let event = http_event(receiver.try_recv().unwrap());

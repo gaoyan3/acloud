@@ -192,6 +192,49 @@ def verify(backend,password,log,*,navigation=False):
         selected=call(projects,args,cookie=cookie)[0]["items"]
         assert [(r["id"],r["account_name"]) for r in selected]==[(project,None)]
         assert call(projects,{**args,"query":display_name},cookie=cookie)[0]["items"]==[]
+        import hashlib
+        # Wider input scopes and later witnesses must not make Policy work
+        # simply proportional to DB result candidates. Preserve exact JSON.
+        for code in ("first","last","none","account-meta","system-exact-account"):
+            cookie=login(code)
+            for purpose,path,args in [
+                ("accounts",accounts,{"query":"project-view","limit":15}),
+                ("projects",projects,{"account":ACCOUNT,"limit":15}),
+            ]:
+                if code=="system-exact-account" and purpose=="projects":
+                    continue
+                expected=call(path,args,cookie=cookie)[0]
+                time.sleep(.12)
+                offset=log.stat().st_size
+                def apply(_):
+                    start=time.perf_counter()
+                    assert call(path,args,cookie=cookie)[0]==expected
+                    return (time.perf_counter()-start)*1000
+                for i in range(8):
+                    apply(i)
+                time.sleep(.12)
+                with log.open() as stream:
+                    stream.seek(offset)
+                    events=[json.loads(line) for line in stream if line.startswith("{") and line.rstrip().endswith("}")]
+                trips=sum(e.get("event")=="http_request" and e.get("route")=="/v1/scoped/evaluate" for e in events)
+                exact=Counter(e["action"].lower() for e in events
+                    if e.get("event")=="policy_decision" and e.get("username")=="proof-"+code)
+                assert trips%8==0 and all(count%8==0 for count in exact.values())
+                if purpose=="projects":
+                    programs=[e for e in events if e.get("event")=="workspace_project_projection"
+                        and e.get("username")=="proof-"+code]
+                    assert len(programs)==8 and all(e["status"]==200 for e in programs),(code,programs)
+                    assert exact["iam:getproject"]==0,(code,exact)
+                    local_row_ids={e["policy_request_id"] for e in events if e.get("event")=="policy_decision"
+                        and e.get("username")=="proof-"+code}
+                    assert (len(local_row_ids)+len(programs)) in (16,24),(code,local_row_ids,programs)
+
+                with ThreadPoolExecutor(max_workers=16) as pool:
+                    sample=sorted(pool.map(apply,range(128)))
+                digest=hashlib.sha256(json.dumps(expected,sort_keys=True,separators=(",",":")).encode()).hexdigest()
+                print(f"Workspace picker {purpose}/{code}: {len(expected.get('items',[]))} rows, {trips//8} RPCs, "
+                      f"exact {dict((action,count//8) for action,count in sorted(exact.items()))}, "
+                      f"P95 {sample[121]:.2f} ms, SHA256 {digest}",flush=True)
         print("Project picker: exact project reads preserved; account labels/search follow GetAccount, including with a selected role.",flush=True)
         print("Parent navigation: IAM/Kubernetes entry and both workspace pickers agree; "
               "project-only and explicit account Deny get slug only, exact GetAccount restores fields and search.",flush=True)
