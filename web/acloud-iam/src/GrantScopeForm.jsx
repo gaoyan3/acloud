@@ -122,7 +122,6 @@ export function GrantScopeForm({account,scope,scopes,activeRole,submit,close,sub
     :mode==='projects'&&projects.length?{kind:'projects',ids:projects.map(p=>p.id).sort()}:null;
   const optionKey=JSON.stringify([account.id,target,activeRole,kind,attempt]);
   const subject=subjectUser?.id??(kind==='group'?group?.id:fixedRole?pickedUser?.id:username.trim());
-  const userCandidateScope=target?.kind==='account'?account.id:target?.ids?.[0];
   const params=target?{account:account.id,target,active_role:activeRole??null,for_group:kind==='group'}:null;
   // Single-target options can hide existing bindings using the current role.
   const exactUser=subjectUser&&target&&(target.kind!=='projects'||target.ids.length===1)
@@ -137,16 +136,17 @@ export function GrantScopeForm({account,scope,scopes,activeRole,submit,close,sub
     setBusy(true);setError('');
     try{
       let chosen=role;
-      if(fixedRole){
+      if(fixedRole&&kind==='user'){
+        chosen={id:fixedRole.id,revision:pickedUser.revision};
+      }else if(fixedRole){
         const result=await api('/scoped/grant-options-page',{method:'POST',body:JSON.stringify({
           ...params,kind:'role',query:fixedRole.id,limit:100,
         })});
         if(!result.items?.some(entry=>entry.id===fixedRole.id)){
           setError('当前角色不能在所选范围内授予。');return;
         }
-        const selectedSubject=kind==='group'?group:pickedUser;
-        if(selectedSubject.revision!==result.revision){
-          clearChoices();setAttempt(n=>n+1);setError('授权选项已更新，请重新选择'+(kind==='group'?'用户组':'用户')+'。');return;
+        if(group.revision!==result.revision){
+          clearChoices();setAttempt(n=>n+1);setError('授权选项已更新，请重新选择用户组。');return;
         }
         chosen={id:fixedRole.id,revision:result.revision};
       }
@@ -189,10 +189,10 @@ export function GrantScopeForm({account,scope,scopes,activeRole,submit,close,sub
             selected={group} pick={setGroup} disabled={locked}
             format={fixedRole?item=>[item.name,groupOwnerLabel(item)].filter(Boolean).join(' · '):undefined}
             placeholder="选择所有目标都可用的用户组"/>
-            :fixedRole?<RemoteOptions key={'user'+optionKey} endpoint="/scoped/workspace-members-page"
-              params={userCandidateScope?{scope:userCandidateScope,active_role:activeRole??null}:null}
+            :fixedRole?<RemoteOptions key={'user'+optionKey} endpoint="/scoped/grant-user-options-page"
+              params={target?{account:account.id,role:fixedRole.id,target,active_role:activeRole??null}:null}
               label="选择用户" testId="grant-target-user" selected={pickedUser} pick={setPickedUser}
-              include={item=>!item.disabled} format={item=>item.name===item.username?item.username:item.name+' · '+item.username}
+              format={item=>item.name===item.username?item.username:item.name+' · '+item.username}
               disabled={locked} placeholder="搜索姓名或登录名"/>
             :<Input name="subject" value={username} onChange={setUsername} disabled={locked} placeholder="填写已有用户的登录名"/>}
         </Form.Item></>}

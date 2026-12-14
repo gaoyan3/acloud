@@ -101,6 +101,95 @@ fn action_decisions(g:&Graph,actor:&str,active:Option<&ActiveRole>,checks:&[read
     Ok(decisions)
 }
 
+// Ordinary member lists and mutation selectors share seek order, not
+// authorization or candidate eligibility.
+fn indexed_ids<'a>(g:&'a Graph,scope:&Scope,from:&'a str,include_account_extra:bool)->impl Iterator<Item=&'a String>+use<'a>{
+    let index=&g.workspace_member_index;
+    let mut direct=index.direct.get(&scope.id).into_iter().flat_map(move |set|set.range::<str,_>((Excluded(from),Unbounded))).peekable();
+    let extra=if scope.kind=="project"{index.direct.get(&scope.parent)}
+        else if include_account_extra{index.account_extra.get(&scope.id)}else{None};
+    let mut extra=extra.into_iter().flat_map(move |set|set.range::<str,_>((Excluded(from),Unbounded))).peekable();
+    std::iter::from_fn(move || match (direct.peek(),extra.peek()){
+        (Some(d),Some(e)) if d==e=>{extra.next();direct.next()},
+        (Some(d),Some(e)) if d>e=>extra.next(),
+        (Some(_),_)=>direct.next(),
+        (None,Some(_))=>extra.next(),
+        (None,None)=>None,
+    })
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct GrantUserQuery{
+    account:String,
+    role:String,
+    target:GrantTarget,
+    active_role:Option<ActiveRole>,
+    #[serde(default)]
+    query:String,
+    limit:usize,
+    cursor:Option<String>,
+}
+
+pub(super) fn grant_user_page(g:&Graph,actor:&str,q:GrantUserQuery)->R<Value>{
+    if !(1..=100).contains(&q.limit)||q.query.len()>256||matches!(q.target,GrantTarget::AllProjects){
+        return Err(bad("授权用户选项参数无效"));
+    }
+    let scopes=grant_scopes(g,actor,&q.account,&q.target)?;
+    let role=g.roles.get(&q.role).filter(|r|scopes.iter().all(|scope|g.can_reference(r,scope))).ok_or_else(forbidden)?;
+    let active=q.active_role.as_ref();
+    // Collection visibility is per target. The role read and grant check
+    // are evaluated for the same scope and binding context as the write.
+    // There is no GetUser (or other Policy request) per candidate row.
+    for chunk in scopes.chunks(32){
+        let mut checks=Vec::with_capacity(chunk.len()*3);
+        for &scope in chunk{
+            checks.push(read_batch::Check::workspace(g,&g.scopes[scope],"iam:ListUsers"));
+            checks.push(read_batch::Check::entry(g,scope,IamKind::Role,role));
+            checks.push(default_roles::binding_check(g,actor,scope,role,false,false,active)?);
+        }
+        if !default_roles::check_outcome(&action_decisions(g,actor,active,&checks)?)?{return Err(forbidden());}
+    }
+    let search=q.query.trim().to_lowercase();
+    let ctx=crate::scoped_policy::fingerprint(&serde_json::to_vec(&json!([
+        "fixed_role_grant_users",actor,&q.account,&q.role,&scopes,active.map(|r|[&r.account,&r.role]),&search
+    ])).map_err(|_|bad("分页参数无效"))?);
+    let after=q.cursor.as_deref().map(|raw|->R<String>{
+        if raw.len()>1024{return Err(bad("分页位置无效"));}
+        let bytes=URL_SAFE_NO_PAD.decode(raw).map_err(|_|bad("分页位置无效"))?;
+        let (hash,key):(String,String)=serde_json::from_slice(&bytes).map_err(|_|bad("分页位置无效"))?;
+        if hash!=ctx||key.is_empty()||key.len()>48{return Err(bad("分页位置无效"));}
+        Ok(key)
+    }).transpose()?;
+    // Projects share the same parent, so the narrowest direct project
+    // index minimizes work before the membership intersection.
+    let seed=scopes.iter().min_by_key(|&&id|g.workspace_member_index.direct.get(id).map_or(0,BTreeSet::len))
+        .ok_or_else(forbidden)?;
+    let mut items=Vec::with_capacity(q.limit);
+    let mut last=None;
+    let mut next_cursor=None;
+    for id in indexed_ids(g,&g.scopes[*seed],after.as_deref().unwrap_or(""),false){
+        let Some(user)=g.users.get(id) else{continue;};
+        if !search.is_empty()&&!user.username.to_lowercase().contains(&search)&&!user.name.to_lowercase().contains(&search){
+            continue;
+        }
+        if !scopes.iter().all(|scope|g.tenant_binding_recipient(id,scope)){continue;}
+        // A duplicate in any target would abort the entire atomic write.
+        if g.grants.get(&("user".into(),id.clone())).into_iter().flatten()
+            .any(|(r,scope)|r==&q.role&&scopes.binary_search(&scope.as_str()).is_ok()){
+            continue;
+        }
+        if items.len()==q.limit{
+            next_cursor=Some(URL_SAFE_NO_PAD.encode(serde_json::to_vec(&(&ctx,last.take().unwrap()))
+                .map_err(|_|bad("分页位置无效"))?));
+            break;
+        }
+        items.push(json!({"id":id,"username":user.username,"name":user.name}));
+        last=Some(id);
+    }
+    Ok(json!({"revision":g.revision,"items":items,"next_cursor":next_cursor}))
+}
+
 pub(super) fn page(g:&Graph,actor:&str,q:Query)->R<Value>{
     if !(1..=100).contains(&q.limit)||q.query.len()>256{return Err(bad("分页或搜索参数无效"));}
     let scope=q.scope.as_str();
@@ -130,20 +219,10 @@ pub(super) fn page(g:&Graph,actor:&str,q:Query)->R<Value>{
         Ok(key)
     }).transpose()?;
     let from=after.as_deref().unwrap_or("");
-    let index=&g.workspace_member_index;
-    let mut direct=index.direct.get(scope).into_iter().flat_map(|set|set.range::<str,_>((Excluded(from),Unbounded))).peekable();
-    let extra=if is_account{index.account_extra.get(scope)}else{index.direct.get(&obj.parent)};
-    let mut extra=extra.into_iter().flat_map(|set|set.range::<str,_>((Excluded(from),Unbounded))).peekable();
     let mut items=Vec::with_capacity(q.limit);
     let mut last=None;
     let mut next_cursor=None;
-    let candidates=std::iter::from_fn(move || match (direct.peek(),extra.peek()){
-        (Some(d),Some(e)) if d==e=>{extra.next();direct.next()},
-        (Some(d),Some(e)) if d>e=>extra.next(),
-        (Some(_),_)=>direct.next(),
-        (None,Some(_))=>extra.next(),
-        (None,None)=>None,
-    }).filter_map(|id|{
+    let candidates=indexed_ids(g,obj,from,true).filter_map(|id|{
         let u=g.users.get(id)?;
         let details=q.for_group.as_ref().and_then(|_|g.personal_details.get(id));
         // Reject text misses before walking memberships, after scope authorization.
