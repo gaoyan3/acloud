@@ -136,20 +136,8 @@ pub(super) fn grant_user_page(g:&Graph,actor:&str,q:GrantUserQuery)->R<Value>{
         return Err(bad("授权用户选项参数无效"));
     }
     let scopes=grant_scopes(g,actor,&q.account,&q.target)?;
-    let role=g.roles.get(&q.role).filter(|r|scopes.iter().all(|scope|g.can_reference(r,scope))).ok_or_else(forbidden)?;
     let active=q.active_role.as_ref();
-    // Collection visibility is per target. The role read and grant check
-    // are evaluated for the same scope and binding context as the write.
-    // There is no GetUser (or other Policy request) per candidate row.
-    for chunk in scopes.chunks(32){
-        let mut checks=Vec::with_capacity(chunk.len()*3);
-        for &scope in chunk{
-            checks.push(read_batch::Check::workspace(g,&g.scopes[scope],"iam:ListUsers"));
-            checks.push(read_batch::Check::entry(g,scope,IamKind::Role,role));
-            checks.push(default_roles::binding_check(g,actor,scope,role,false,false,active)?);
-        }
-        if !default_roles::check_outcome(&action_decisions(g,actor,active,&checks)?)?{return Err(forbidden());}
-    }
+    let readable=grant_options_page::fixed_role_targets(g,actor,&scopes,&q.role,active,Some("iam:ListUsers"))?;
     let search=q.query.trim().to_lowercase();
     let ctx=crate::scoped_policy::fingerprint(&serde_json::to_vec(&json!([
         "fixed_role_grant_users",actor,&q.account,&q.role,&scopes,active.map(|r|[&r.account,&r.role]),&search
@@ -174,11 +162,7 @@ pub(super) fn grant_user_page(g:&Graph,actor:&str,q:GrantUserQuery)->R<Value>{
             continue;
         }
         if !scopes.iter().all(|scope|g.tenant_binding_recipient(id,scope)){continue;}
-        // A duplicate in any target would abort the entire atomic write.
-        if g.grants.get(&("user".into(),id.clone())).into_iter().flatten()
-            .any(|(r,scope)|r==&q.role&&scopes.binary_search(&scope.as_str()).is_ok()){
-            continue;
-        }
+        if grant_options_page::is_visible_duplicate(g,"user",id,&q.role,&readable){continue;}
         if items.len()==q.limit{
             next_cursor=Some(URL_SAFE_NO_PAD.encode(serde_json::to_vec(&(&ctx,last.take().unwrap()))
                 .map_err(|_|bad("分页位置无效"))?));

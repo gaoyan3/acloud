@@ -135,21 +135,7 @@ export function GrantScopeForm({account,scope,scopes,activeRole,submit,close,sub
     if(pendingRef)pendingRef.current=true;
     setBusy(true);setError('');
     try{
-      let chosen=role;
-      if(fixedRole&&kind==='user'){
-        chosen={id:fixedRole.id,revision:pickedUser.revision};
-      }else if(fixedRole){
-        const result=await api('/scoped/grant-options-page',{method:'POST',body:JSON.stringify({
-          ...params,kind:'role',query:fixedRole.id,limit:100,
-        })});
-        if(!result.items?.some(entry=>entry.id===fixedRole.id)){
-          setError('当前角色不能在所选范围内授予。');return;
-        }
-        if(group.revision!==result.revision){
-          clearChoices();setAttempt(n=>n+1);setError('授权选项已更新，请重新选择用户组。');return;
-        }
-        chosen={id:fixedRole.id,revision:result.revision};
-      }
+      const chosen=fixedRole?{id:fixedRole.id,revision:(kind==='group'?group:pickedUser).revision}:role;
       await submit({kind:'grant_targets',account:account.id,target,subject_kind:kind,subject,role:chosen.id},chosen.revision);
       close(target.kind==='projects'?'已授权 '+target.ids.length+' 个项目':'已授权 '+accountLabel);
     }catch(e){
@@ -185,7 +171,7 @@ export function GrantScopeForm({account,scope,scopes,activeRole,submit,close,sub
         </Form.Item>}
         <Form.Item label={kind==='group'?'用户组':fixedRole?'用户':'现有用户名'} required>
           {kind==='group'?<RemoteOptions key={'group'+optionKey} endpoint="/scoped/grant-options-page"
-            params={params&&{...params,kind:'group'}} label="用户组" testId="grant-target-group"
+            params={params&&{...params,kind:'group',...(fixedRole?{fixed_role:fixedRole.id}:{})}} label="用户组" testId="grant-target-group"
             selected={group} pick={setGroup} disabled={locked}
             format={fixedRole?item=>[item.name,groupOwnerLabel(item)].filter(Boolean).join(' · '):undefined}
             placeholder="选择所有目标都可用的用户组"/>

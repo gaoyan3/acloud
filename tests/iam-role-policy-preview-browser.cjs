@@ -686,6 +686,11 @@ const mockRole={id:'preview-fixture-role',owner:account.id,owner_kind:'account',
           if(username!==memberA)await write({kind:'add_member',username,scope:projectB});
         }
         await write({kind:'grant',scope:projectB,subject_kind:'user',subject:people[memberC],role:pickerRole});
+        const groupNameA='候选用户组仅甲',groupNameB='候选用户组两边可用',groupNameC='候选用户组乙已绑定';
+        const groupA=await write({kind:'group',scope:projectA,code:'grant-multi-only-a',name:groupNameA});
+        const groupB=await write({kind:'group',scope:account.id,code:'grant-multi-both',name:groupNameB});
+        const groupC=await write({kind:'group',scope:account.id,code:'grant-multi-already',name:groupNameC});
+        await write({kind:'grant',scope:projectB,subject_kind:'group',subject:groupC,role:pickerRole});
         const selected={kind:'projects',ids:[projectA,projectB]};
         const lookup=(target,extra={})=>post('/scoped/grant-user-options-page',{
           account:account.id,role:pickerRole,target,query:'grant-picker-joined-',limit:15,...extra,
@@ -734,6 +739,53 @@ const mockRole={id:'preview-fixture-role',owner:account.id,owner_kind:'account',
         await grant.waitFor({state:'hidden'});
         assert.deepEqual(await names(await lookup(selected)),new Set());
         rev=(await result.json()).revision;
+
+        const groupQuery=(target,extra={})=>({
+          account:account.id,target,kind:'group',for_group:true,fixed_role:pickerRole,
+          query:'候选用户组',limit:15,...extra,
+        });
+        const groupLookup=(target,extra={})=>post('/scoped/grant-options-page',groupQuery(target,extra));
+        const groupIds=async response=>{
+          assert.equal(response.status(),200,await response.text());
+          return new Set((await response.json()).items.map(g=>g.id));
+        };
+        const onlyA={kind:'projects',ids:[projectA]};
+        assert.deepEqual(await groupIds(await groupLookup(onlyA)),new Set([groupA,groupB,groupC]));
+        assert.deepEqual(await groupIds(await groupLookup(selected)),new Set([groupB]));
+        assert.deepEqual(await groupIds(await groupLookup({kind:'projects',ids:[projectB,projectA]})),new Set([groupB]));
+        const groupCursor=(await (await groupLookup(onlyA,{limit:1})).json()).next_cursor;
+        assert.ok(groupCursor);
+        assert.equal((await groupLookup(onlyA,{fixed_role:null,cursor:groupCursor})).status(),400);
+        assert.equal((await groupLookup({kind:'projects',ids:[projectA,'a/outside/project']})).status(),403);
+        await roleDetail.getByRole('tab',{name:'关联用户组',exact:true}).click();
+        await roleDetail.getByRole('button',{name:'授权用户组',exact:true}).click();
+        const groupGrant=page.getByRole('dialog',{name:'授权用户组',exact:true});
+        await groupGrant.getByTestId('grant-target-mode').click();
+        await page.getByRole('option',{name:'指定项目',exact:true}).click();
+        for(const label of ['候选范围甲','候选范围乙']){
+          const projects=groupGrant.getByTestId('grant-target-projects');
+          await projects.click();
+          await projects.locator('input').fill(label);
+          await page.getByRole('option',{name:new RegExp('^'+label+' · ')}).click();
+          await page.keyboard.press('Escape');
+        }
+        const groupPicker=groupGrant.getByTestId('grant-target-group');
+        await groupPicker.click();
+        await groupPicker.locator('input').fill('候选用户组');
+        const usable=page.getByRole('option',{name:groupNameB+' · 账号级 · default',exact:true});
+        await usable.waitFor();
+        assert.equal(await page.getByRole('option',{name:new RegExp('^'+groupNameA+' · ')}).count(),0);
+        assert.equal(await page.getByRole('option',{name:new RegExp('^'+groupNameC+' · ')}).count(),0);
+        await usable.click();
+        const savingGroup=page.waitForResponse(r=>new URL(r.url()).pathname==='/api/scoped/changes');
+        await groupGrant.getByRole('button',{name:'确认授权',exact:true}).click();
+        const groupResult=await savingGroup;
+        assert.equal(groupResult.status(),201,await groupResult.text());
+        assert.deepEqual(groupResult.request().postDataJSON().change,{kind:'grant_targets',account:account.id,
+          target:selected,subject_kind:'group',subject:groupB,role:pickerRole});
+        await groupGrant.waitFor({state:'hidden'});
+        assert.deepEqual(await groupIds(await groupLookup(selected)),new Set());
+        rev=(await groupResult.json()).revision;
         const policy=(scope,name,Statement)=>write({kind:'policy',scope,name,
           document_json:JSON.stringify({Version:'2012-10-17',Statement})});
         const sessionPolicy=await policy('system','Scoped user picker test session',[{
@@ -741,10 +793,11 @@ const mockRole={id:'preview-fixture-role',owner:account.id,owner_kind:'account',
         }]);
         const sessionRole=await write({kind:'role',scope:'system',name:'Scoped user picker test session',policies:[sessionPolicy]});
         await write({kind:'grant',scope:'system',subject_kind:'user',subject:people[memberB],role:sessionRole});
-        const allow=await policy(account.id,'Scoped user picker allowance',[
-          {Effect:'Allow',Action:['iam:ListUsers','iam:GetRole','iam:GrantRole'],Resource:'*'},
+        const rules=[
+          {Effect:'Allow',Action:['iam:ListUsers','iam:GetRole','iam:GetGroup','iam:GrantRole'],Resource:'*'},
           {Effect:'Deny',Action:'iam:ListGrantOptions',Resource:'*'},
-        ]);
+        ];
+        const allow=await policy(account.id,'Scoped user picker allowance',rules);
         const deny=await policy(account.id,'Scoped user picker refusal',[{Effect:'Deny',Action:'iam:GrantRole',Resource:'*'}]);
         const operator=await write({kind:'role',scope:account.id,name:'Scoped user picker operator',reusable:true,policies:[allow]});
         const blocker=await write({kind:'role',scope:account.id,name:'Scoped user picker blocker',reusable:true,policies:[deny]});
@@ -761,13 +814,30 @@ const mockRole={id:'preview-fixture-role',owner:account.id,owner_kind:'account',
           account:account.id,role:pickerRole,target,active_role:{account:account.id,role:operator},
           query:'grant-picker-joined-',limit:15,
         });
-        assert.deepEqual(await names(await asOperator({kind:'projects',ids:[projectA]})),new Set([memberA,memberC]));
+        const groupOperator=target=>send('/scoped/grant-options-page',groupQuery(target,{
+          active_role:{account:account.id,role:operator},
+        }));
+        assert.deepEqual(await names(await asOperator(onlyA)),new Set([memberA,memberB,memberC]));
+        assert.deepEqual(await groupIds(await groupOperator(onlyA)),new Set([groupA,groupB,groupC]));
+        const groupRefused=await groupOperator(selected);
+        assert.equal(groupRefused.status(),403,await groupRefused.text());
+        assert.equal((await groupRefused.json()).items,undefined);
         const refused=await asOperator(selected);
         assert.equal(refused.status(),403,await refused.text());
         assert.equal((await refused.json()).items,undefined);
         await write({...denyBinding,kind:'revoke'});
+        // A delegate that cannot view the role's bindings must not learn
+        // cached duplicate state from which options disappear.
+        assert.deepEqual(await names(await asOperator(selected)),new Set([memberB,memberC]));
+        assert.deepEqual(await groupIds(await groupOperator(selected)),new Set([groupB,groupC]));
+        await write({kind:'edit_policy',policy:allow,name:'Scoped user picker allowance',description:'',
+          document_json:JSON.stringify({Version:'2012-10-17',Statement:[...rules,{
+            Effect:'Allow',Action:'iam:ListRoleSubjects',Resource:'*',
+          }]})});
         assert.deepEqual(await names(await asOperator(selected)),new Set());
+        assert.deepEqual(await groupIds(await groupOperator(selected)),new Set());
         await viewer.close();
+        console.log('Fixed-role group picker: actual multi-project grant, second-scope Deny, and duplicate visibility requires explicit role-subject read for both pickers.');
         console.log('Fixed-role user picker: intersects membership and excludes duplicates across both projects, independent of order; actual browser grant committed.');
       }
 

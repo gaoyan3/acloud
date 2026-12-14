@@ -12,6 +12,7 @@ pub(super) struct Query {
     account: String,
     user: Option<String>,
     group: Option<String>,
+    fixed_role: Option<String>,
     target: GrantTarget,
     active_role: Option<ActiveRole>,
     kind: Kind,
@@ -57,6 +58,39 @@ pub(super) fn require_targets(
     Ok(())
 }
 
+/// Fixed-role pickers share the write's exact role read and binding
+/// evaluation. The optional subject-list decision controls whether the
+/// picker may consult existing binding edges in that target.
+pub(super) fn fixed_role_targets<'a>(
+    g:&Graph,actor:&str,scopes:&[&'a str],role_id:&str,active:Option<&ActiveRole>,collection:Option<&'static str>,
+)->R<BTreeSet<&'a str>>{
+    let role=g.roles.get(role_id).filter(|r|scopes.iter().all(|scope|g.can_reference(r,scope))).ok_or_else(forbidden)?;
+    let arn=g.entry_arn(IamKind::Role,role).ok_or_else(forbidden)?;
+    let width=3+usize::from(collection.is_some());
+    let mut readable=BTreeSet::new();
+    for chunk in scopes.chunks(32){
+        let mut checks=Vec::with_capacity(chunk.len()*width);
+        for &scope in chunk{
+            if let Some(action)=collection{checks.push(read_batch::Check::workspace(g,&g.scopes[scope],action));}
+            checks.push(read_batch::Check::entry(g,scope,IamKind::Role,role));
+            checks.push(default_roles::binding_check(g,actor,scope,role,false,false,active)?);
+            checks.push(read_batch::Check::target(scope,"iam:ListRoleSubjects",Some(arn.clone())));
+        }
+        let decisions=read_batch::visibility(g,actor,active,&checks.iter().collect::<Vec<_>>())?;
+        if decisions.len()!=checks.len(){return Err(Fault(StatusCode::SERVICE_UNAVAILABLE,"Policy 判定不完整"));}
+        for (&scope,result) in chunk.iter().zip(decisions.chunks_exact(width)){
+            if !default_roles::check_outcome(&result[..width-1])?{return Err(forbidden());}
+            if default_roles::check_outcome(&result[width-1..])?{readable.insert(scope);}
+        }
+    }
+    Ok(readable)
+}
+
+pub(super) fn is_visible_duplicate(g:&Graph,kind:&str,id:&str,role:&str,readable:&BTreeSet<&str>)->bool{
+    !readable.is_empty()&&g.grants.get(&(kind.into(),id.into())).into_iter().flatten()
+        .any(|(bound,scope)|bound==role&&readable.contains(scope.as_str()))
+}
+
 // Every option needs a positive decision in every selected scope. Keep matched
 // indexes rather than joining results from different roles or resources.
 pub(super) fn allowed_options<'a>(
@@ -78,7 +112,15 @@ pub(super) fn page(g:&Graph,actor:&str,q:Query)->R<Value>{
     let scopes=grant_scopes(g,actor,&q.account,&q.target)?;
     let active=q.active_role.as_ref();
     let all=matches!(q.target,GrantTarget::AllProjects);
-    require_targets(g,actor,&scopes,active)?;
+    let fixed=if let Some(role)=q.fixed_role.as_deref(){
+        if !matches!(q.kind,Kind::Group)||!q.for_group||all||q.user.is_some()||q.group.is_some(){
+            return Err(bad("指定角色时仅支持账号或指定项目的用户组选项"));
+        }
+        Some((role,fixed_role_targets(g,actor,&scopes,role,active,None)?))
+    }else{
+        require_targets(g,actor,&scopes,active)?;
+        None
+    };
     // This optional filter is for one exact, already selected editable user.
     // Guard subject details before using existing edges to filter choices.
     // For groups, ListRoleGrants and GetGroup protect these edges. The picker
@@ -144,6 +186,7 @@ pub(super) fn page(g:&Graph,actor:&str,q:Query)->R<Value>{
     let query=q.query.trim().to_lowercase();
     let mut cursor_context=vec![json!(actor),json!(q.account),json!(scopes),json!(all),json!(query),json!(q.kind),
         json!(q.for_group),json!(active.map(|a|[&a.account,&a.role]))];
+    if let Some(role)=q.fixed_role.as_deref(){cursor_context.push(json!(["fixed_role",role]));}
     if let Some(user)=q.user.as_deref(){cursor_context.push(json!(user));}
     if let Some(group)=q.group.as_deref(){cursor_context.push(json!(["group",group]));}
     let context=crate::scoped_policy::fingerprint(&serde_json::to_vec(&cursor_context).map_err(|_|bad("分页参数无效"))?);
@@ -190,6 +233,9 @@ pub(super) fn page(g:&Graph,actor:&str,q:Query)->R<Value>{
             let allowed=allowed_options(g,actor,active,&scopes,&chunk)?;
             for ((item,_),allowed) in chunk.into_iter().zip(allowed){
                 if !allowed{continue;}
+                if fixed.as_ref().is_some_and(|(role,readable)|is_visible_duplicate(g,"group",&item.id,role,readable)){
+                    continue;
+                }
                 if items.len()==q.limit{
                     next_cursor=Some(URL_SAFE_NO_PAD.encode(serde_json::to_vec(&(&context,last.take().unwrap()))
                         .map_err(|_|bad("分页位置无效"))?));
