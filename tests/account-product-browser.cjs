@@ -614,6 +614,51 @@ const one='a/engineering',two='a/delivery';
     assert.deepEqual(outstanding.data.items,[]);
     assert.equal(outstanding.data.next_cursor,null);
     console.log('Account access: disabled all projects, preserved other accounts, restored the original role, then removed account/project access.');
+    // One readable direct project proves the target's status without
+    // evaluating every other membership. Scoped Deny must not create a witness.
+    await admin.goto(host('iam')+'/');
+    rev=(await api(admin,'/session')).data.revision;
+    const laterProject=one+'/zz-witness-0';
+    for(let i=0;i<7;i++){
+      const createdProject=await write({kind:'project',account:one,code:'zz-witness-'+i,name:'项目访问验证 '+i});
+      assert.equal(createdProject.id,one+'/zz-witness-'+i);
+      await write({kind:'add_member',scope:createdProject.id,username:projectOnly});
+    }
+    const accountProbe=await browser.newPage();
+    await login(accountProbe,'gaoyan',process.env.ACLOUD_CONSOLE_BROWSER_PASSWORD);
+    await accountProbe.goto(host('account')+'/');
+    await accountProbe.getByRole('heading',{name:'账号管理',exact:true}).waitFor();
+    const readTarget=async()=>{
+      const r=await api(accountProbe,'/account/user-accounts-page',{user:projectOnly,page:{limit:15}});
+      assert.equal(r.status,200,JSON.stringify(r));
+      return r.data.accounts.map(row=>[row.id,row.status]);
+    };
+    const projectOffset=policyLog&&fs.statSync(policyLog).size;
+    assert.deepEqual(await readTarget(),[[one,'projects']]);
+    if(policyLog){
+      await new Promise(resolve=>setTimeout(resolve,40));
+      const decisions=fs.readFileSync(policyLog).subarray(projectOffset).toString().split('\n')
+        .filter(line=>line.startsWith('{')).map(JSON.parse)
+        .filter(row=>row.event==='policy_decision'&&row.action==='iam:GetProject');
+      assert.equal(decisions.length,1);
+      assert.equal(decisions[0].decision,'allow');
+      console.log('Project-only status: one target GetProject proof for eight project memberships.');
+    }
+    const subjectBinding={scope:laterProject,role:'system/builtin-project-admin',subject_kind:'user',subject:projectOnly};
+    await write({kind:'grant',...subjectBinding});
+    const blockFirst=await write({kind:'policy',scope:project,name:'拒绝第一个项目见证',
+      document_json:JSON.stringify({Version:'2012-10-17',Statement:[
+        {Effect:'Deny',Action:'iam:GetProject',Resource:'*'}
+      ]})});
+    const blockFirstRole=await write({kind:'role',scope:project,name:'首个项目不允许访问',policies:[blockFirst.id]});
+    const blockFirstBinding={scope:project,role:blockFirstRole.id,subject_kind:'user',subject:projectOnly};
+    await write({kind:'grant',...blockFirstBinding});
+    assert.deepEqual(await readTarget(),[[one,'projects']],'another project can establish its own Allow');
+    await write({kind:'revoke',...subjectBinding});
+    assert.deepEqual(await readTarget(),[[one,'restricted']],'membership alone cannot be an access witness');
+    await write({kind:'revoke',...blockFirstBinding});
+    assert.deepEqual(await readTarget(),[[one,'projects']]);
+    await accountProbe.close();
     assert.deepEqual(errors,[]);
     console.log('Account console: dedicated domain and service, shared login, platform and scoped admins, wrong host and cross-account forgery denied, account-only mutations on Account; Policy-controlled project management on IAM.');
   }finally{await browser.close();}

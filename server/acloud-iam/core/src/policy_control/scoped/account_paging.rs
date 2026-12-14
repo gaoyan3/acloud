@@ -171,6 +171,50 @@ pub(super) fn visible_person<'a>(g:&'a Graph,viewer:&str,user:&str)->R<(&'a str,
     if !g.iam_read_checked(viewer,"system",None,IamKind::User,g.user_arn(subject).as_deref())?{return Err(forbidden());}
     Ok((subject,&g.users[subject]))
 }
+/// An account needs one readable direct project, not a scan of every
+/// project's status after a witness has already been found.
+fn project_access_witnesses<'a>(
+    g:&'a Graph, viewer:&str, subject:&'a str,
+    accounts:impl Iterator<Item=&'a str>,
+    member_scopes:&BTreeMap<&'a str,Vec<&'a str>>,
+)->R<BTreeSet<&'a str>>{
+    let mut pending:std::collections::VecDeque<_>=accounts.map(|id|{
+        let projects=member_scopes.get(id).into_iter().flatten().filter_map(move|key|{
+            let scope=g.scopes.get(*key)?;
+            (scope.kind=="project"&&scope.parent==id).then_some(scope)
+        }).peekable();
+        (id,projects,1usize)
+    }).collect();
+    let mut allowed=BTreeSet::new();
+    while !pending.is_empty(){
+        let mut groups=Vec::new();
+        let mut checks=Vec::new();
+        for _ in 0..pending.len(){
+            let (id,mut projects,width)=pending.pop_front().unwrap();
+            let start=checks.len();
+            for project in projects.by_ref().take(width.min(64-start)){
+                checks.push(read_batch::Check::one(&project.id,IamKind::Project,g.scope_arn(project)).for_subject(subject));
+            }
+            if checks.len()>start{groups.push((id,projects,width,start..checks.len()));}
+            if checks.len()==64{break;}
+        }
+        let decisions=read_batch::visibility(g,viewer,None,&checks.iter().collect::<Vec<_>>())?;
+        if decisions.len()!=checks.len(){return Err(Fault(StatusCode::SERVICE_UNAVAILABLE,"Policy 判定不完整"));}
+        for (id,mut projects,width,range) in groups{
+            for decision in &decisions[range]{
+                if default_roles::check_outcome(std::slice::from_ref(decision))?{
+                    allowed.insert(id);
+                    break;
+                }
+            }
+            if !allowed.contains(id)&&projects.peek().is_some(){
+                pending.push_back((id,projects,(width*4).min(8)));
+            }
+        }
+    }
+    Ok(allowed)
+}
+
 pub(super) fn user_access(g:&Graph,viewer:&str,request:UserAccessPage)->R<Value>{
     let (subject,user)=visible_person(g,viewer,&request.user)?;
     let subject_arn=g.user_arn(subject);
@@ -226,12 +270,9 @@ pub(super) fn user_access(g:&Graph,viewer:&str,request:UserAccessPage)->R<Value>
         let direct=visible.iter().filter(|(id,_)|!g.account_disabled(subject,id)).map(|&(id,scope)|
             Ok((id,read_batch::Check::one(id,IamKind::Account,g.scope_arn(scope)).for_subject(subject))));
         let direct=read_batch::rows(g,viewer,None,63,direct).collect::<R<BTreeSet<_>>>()?;
-        let projects=visible.iter().filter(|(id,_)|!g.account_disabled(subject,id)&&!direct.contains(id))
-            .flat_map(|&(id,_)|member_scopes.get(id).into_iter().flatten().filter_map(move |p|{
-                let p=&g.scopes[*p];
-                (p.kind=="project").then(||Ok((id,read_batch::Check::one(&p.id,IamKind::Project,g.scope_arn(p)).for_subject(subject))))
-            }));
-        let projects=read_batch::rows(g,viewer,None,63,projects).collect::<R<BTreeSet<_>>>()?;
+        let remaining=visible.iter().map(|&(id,_)|id)
+            .filter(|id|!g.account_disabled(subject,id)&&!direct.contains(id));
+        let projects=project_access_witnesses(g,viewer,subject,remaining,&member_scopes)?;
         for (id,scope) in visible{
             let status=if g.account_disabled(subject,id){"suspended"}
                 else if direct.contains(id){"account"}
