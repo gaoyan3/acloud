@@ -302,6 +302,69 @@ def serve(binaries, dbs, credentials, output, *, fixture_password, policy_proxy=
             raise
 
 
+def role_policy_operation_batches(ports, password, policy_log):
+    iam = ports["iam"]
+    _, _, headers = request(iam, "/api/login", method="POST",
+                            payload={"username": "admin", "password": password})
+    admin = headers["set-cookie"].split(";", 1)[0]
+    current = expect(request(iam, "/api/session", cookie=admin), {200}, "role batch session")[0]["revision"]
+
+    def write(change):
+        nonlocal current
+        data = expect(request(iam, "/api/scoped/changes", method="POST", cookie=admin,
+                              payload={"expected_revision": current, "change": change}),
+                      {201}, "role batch fixture write")[0]
+        current = data["revision"]
+        return data
+
+    scope = "a/default"
+    role = write({"kind": "role", "scope": scope, "name": "Batched policy-change fixture"})["id"]
+    doc = json.dumps({"Version": "2012-10-17", "Statement": [
+        {"Effect": "Allow", "Action": "docs:Get", "Resource": "*"}]})
+    ids = [write({"kind": "policy", "scope": scope, "name": f"Batched change {n:02}",
+                  "document_json": doc})["id"] for n in range(16)]
+    role_arn = expect(request(iam, "/api/scoped/catalog-item", method="POST", cookie=admin,
+                              payload={"workspace": {"scope": scope}, "kind": "role", "id": role}),
+                      {200}, "role batch fixture ARN")[0]["item"]["arn"]
+
+    def verify(start, width):
+        expected = {"iam:AttachRolePolicy": 1, "iam:GetRole": 1, "iam:GetPolicy": width, "iam:AttachPolicy": width}
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            with policy_log.open() as log:
+                log.seek(start)
+                events = [json.loads(line) for line in log
+                          if line.startswith("{") and line.rstrip().endswith("}")]
+            rows = [row for row in events if row.get("event") == "policy_decision" and row.get("username") == "admin"]
+            actions = {row["action"] for row in rows}
+            counted = {action: sum(row["action"] == action for row in rows) for action in expected}
+            if all(counted[action] >= expected[action] for action in expected):
+                cohort = [row for row in rows if row["action"] in expected]
+                batches = {row["policy_request_id"] for row in cohort}
+                fixture.need(counted == expected and len(batches) == 1 and
+                             any(row["action"] == "iam:AttachRolePolicy" and row["resource"] == role_arn for row in cohort),
+                             f"role-policy {width} targets need one exact batch, observed {counted} across {len(batches)}")
+                return len(batches)
+            time.sleep(.05)
+        raise AssertionError(f"role-policy batch decisions missing from Policy log: {width}, {actions}, {counted}")
+
+    observed = {}
+    preview_path = "/api/scoped/role-policy-preview"
+    for width, targets in ((1, ids[:1]), (15, ids[1:])):
+        change = {"kind": "role_policy_delta", "role": role, "attach": targets, "detach": []}
+        before = policy_log.stat().st_size
+        preview = expect(request(iam, preview_path, method="POST", cookie=admin,
+                                 payload={"expected_revision": current, "change": change}),
+                         {200}, "batched link preview")[0]
+        fixture.need([item["id"] for item in preview["attach"]] == targets and preview["revision"] == current,
+                     "preview must preserve exact targets and revision")
+        preview_count = verify(before, width)
+        before = policy_log.stat().st_size
+        write(change)
+        observed[str(width)] = {"preview_rpc": preview_count, "write_rpc": verify(before, width)}
+    return observed
+
+
 def workflows(ports, unavailable, nodes, password, *, role_policy_details=True):
     iam, account, dns, kube = (ports[key] for key in ("iam", "account", "dns", "kubernetes"))
 
@@ -1984,6 +2047,7 @@ def main():
                 summary.update(workflows(ports, unavailable, nodes, password,
                                          role_policy_details=not args.without_role_policy_audit))
                 if not args.without_role_policy_audit:
+                    summary["role_policy_operation_batches"] = role_policy_operation_batches(ports, password, args.out / "policy.log")
                     summary["group_role_batch_atomicity"] = group_batch_atomicity(
                         ports, nodes, password, capacity=args.group_batch_capacity)
     (args.out / "summary.json").write_text(json.dumps(summary, indent=2, sort_keys=True) + "\n")

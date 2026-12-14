@@ -245,28 +245,39 @@ pub(super) fn authorize_change(g:&Graph,actor:&str,change:&Change,active:Option<
         }
         Change::RolePolicyDelta{role:id,attach,detach}=>{
             let target=role(id)?;
-            check(&target.owner,"iam:AttachRolePolicy",g.entry_arn(IamKind::Role,target))?;
-            if !g.iam_entry_refs_read_checked(actor,&target.owner,active,IamKind::Role,target)?{return Err(forbidden());}
-            if attach.is_empty()&&detach.is_empty(){return Err(bad("没有选择关联变更"));}
-            let unique:BTreeSet<_>=attach.iter().chain(detach).collect();
-            if unique.len()!=attach.len()+detach.len(){return Err(bad("策略重复或变更冲突"));}
-            let mut operations=Vec::with_capacity(unique.len());
+            let scope=&target.owner;
+            if !g.access(actor,scope){return Err(forbidden());}
+            if let Some(active)=active{g.selected_at(actor,active,scope)?;}
+            let arn=g.entry_arn(IamKind::Role,target).ok_or_else(forbidden)?;
+            let mut checks=vec![
+                read_batch::Check::target(scope,"iam:AttachRolePolicy",Some(arn)),
+                read_batch::Check::entry(g,scope,IamKind::Role,target),
+            ];
+            // Authorize the role before disclosing an invalid request, while
+            // keeping the ordinary valid request on one bounded Policy plan.
+            let shape=if attach.is_empty()&&detach.is_empty(){Err(bad("没有选择关联变更"))}
+                else if attach.iter().chain(detach).collect::<BTreeSet<_>>().len()!=attach.len()+detach.len(){
+                    Err(bad("策略重复或变更冲突"))
+                }else{Ok(())};
+            if let Err(error)=shape{
+                require_binding(g,actor,&checks,active)?;
+                return Err(error);
+            }
             for (ids,action) in [(attach,"iam:AttachPolicy"),(detach,"iam:DetachPolicy")]{
                 for id in ids{
-                    let (policy,_)=g.policies.get(id).filter(|(p,_)|g.can_reference(p,&target.owner))
-                        .ok_or_else(forbidden)?;
-                    // Updates can target only explicitly selected, visible policies;
-                    // an omitted or invisible attachment never implies removal.
-                    if !g.iam_entry_refs_read_checked(actor,&target.owner,active,IamKind::Policy,policy)?{return Err(forbidden());}
-                    let arn=g.entry_arn(IamKind::Policy,policy).ok_or_else(forbidden)?;
-                    operations.push((action,Resource{id:arn,owner:target.owner.clone(),name:String::new(),resource_type:"iam-target".into()}));
+                    let policy=g.policies.get(id).filter(|(p,_)|g.can_reference(p,scope))
+                        .and_then(|(entry,_)|g.entry_arn(IamKind::Policy,entry).map(|arn|(entry,arn)));
+                    let Some((entry,arn))=policy else{
+                        require_binding(g,actor,&checks,active)?;
+                        return Err(forbidden());
+                    };
+                    // Keep distinct read and mutation actions for each named
+                    // target. In particular GetPolicy is not AttachPolicy.
+                    checks.push(read_batch::Check::entry(g,scope,IamKind::Policy,entry));
+                    checks.push(read_batch::Check::target(scope,action,Some(arn)));
                 }
             }
-            let inputs:Vec<_>=operations.iter().map(|(action,target)|(*action,target)).collect();
-            let outcomes=evaluate_scoped_many(g,actor,&inputs,active)?;
-            if outcomes.contains(&Decision::Indeterminate){
-                Err(Fault(StatusCode::SERVICE_UNAVAILABLE,"Policy 未能完成权限判定"))
-            }else if outcomes.iter().all(|d|*d==Decision::Allow){Ok(())}else{Err(forbidden())}
+            require_binding(g,actor,&checks,active)
         }
         Change::Group{scope,..}=>check(scope,"iam:CreateGroup",None),
         Change::EditGroup{group:id,..}|Change::GroupMember{group:id,..}
