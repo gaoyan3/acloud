@@ -3,11 +3,11 @@ import {Button} from '@arco-design/web-react';
 import {EscapeSelect as Select} from '@acloud/console-shell';
 import {api,errorText} from './api.mjs';
 
-export function useServerPage(path,{userId,account,tab,roleId,available=false,initialLimit=15}={}){
+export function useServerPage(path,{userId,account,tab,roleId,initialLimit=15}={}){
   const [query,setQuery]=useState(''),[limit,setLimit]=useState(initialLimit),[trail,setTrail]=useState([]);
   const [retry,setRetry]=useState(0),[versionChanged,setVersionChanged]=useState(false),[result,setResult]=useState(null);
   const search=query.trim(),cursor=trail.at(-1);
-  const key=JSON.stringify([path,userId,account,tab,roleId,available,search,limit,trail,retry]);
+  const key=JSON.stringify([path,userId,account,tab,roleId,search,limit,trail,retry]);
   const current=result?.key===key?result:null;
   useEffect(()=>{
     const ctl=new AbortController();
@@ -16,7 +16,7 @@ export function useServerPage(path,{userId,account,tab,roleId,available=false,in
         const page={query:search,limit,...cursor};
         const data=await api(path,{method:'POST',headers:{
           'Content-Type':'application/json','X-ACloud-Intent':'account-admin',
-        },body:JSON.stringify(userId?{user:userId,...(tab?{tab}:{}),page}:account?{account,tab,...page}:roleId?{role:roleId,available,...page}:page),signal:ctl.signal});
+        },body:JSON.stringify(userId?{user:userId,...(tab?{tab}:{}),page}:account?{account,tab,...page}:roleId?{role:roleId,...page}:page),signal:ctl.signal});
         if(!ctl.signal.aborted)setResult({key,data});
       }catch(e){
         if(ctl.signal.aborted)return;
@@ -25,7 +25,7 @@ export function useServerPage(path,{userId,account,tab,roleId,available=false,in
       }
     },search&&!cursor?180:0);
     return()=>{clearTimeout(timer);ctl.abort();};
-  },[key,search,limit,cursor,path,userId,account,tab,roleId,available]);
+  },[key,search,limit,cursor,path,userId,account,tab,roleId]);
   const data=current?.data;
   const nextPage=data?.next_cursor?{cursor:data.next_cursor}:data?.next_after?{after:data.next_after,revision:data.revision}:null;
   return {

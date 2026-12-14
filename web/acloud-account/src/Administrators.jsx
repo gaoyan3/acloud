@@ -12,7 +12,7 @@ const directoryPath='/account/system-role-directory-page';
 const binding=role=>({role:role.id,scope:'system',subject_kind:'user'});
 
 function PersonPicker({role,operation,update,refresh,close}){
-  const page=useServerPage(memberPath,{roleId:role.id,available:true,initialLimit:15});
+  const page=useServerPage('/account/users-page',{initialLimit:15});
   const [chosen,setChosen]=useState(null),[busy,setBusy]=useState(false),[error,setError]=useState('');
   const prior=operation.person;
   async function submit(){
@@ -33,13 +33,13 @@ function PersonPicker({role,operation,update,refresh,close}){
       onChange={value=>{page.changeQuery(value);setChosen(null);}}/>
     {(error||page.error)&&<Alert type="error" content={error||page.error}/>}
     <Table rowKey="id" size="small" border={false} pagination={false} loading={page.loading}
-      data={page.data?.items??[]} columns={[
+      data={page.data?.users??[]} columns={[
         {title:'登录名',dataIndex:'username'},
         {title:'姓名',dataIndex:'name'},
         {title:'选择',width:86,render:(_,p)=><Button size="mini" type={chosen?.id===p.id?'primary':'secondary'}
           aria-label={'选择 '+p.username} onClick={()=>setChosen(p)}>{chosen?.id===p.id?'已选择':'选择'}</Button>},
       ]}/>
-    <ServerPager state={page} count={page.data?.items.length??0} label="可添加用户分页" sizePicker={false}/>
+    <ServerPager state={page} count={page.data?.users.length??0} label="可添加用户分页" sizePicker={false}/>
     {chosen&&<p>已选：{chosen.username}</p>}
   </Modal>;
 }

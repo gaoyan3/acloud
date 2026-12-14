@@ -290,14 +290,14 @@ fn member_capability(g:&Graph,viewer:&str,role:&Entry,revoke:bool)->R<bool>{
 #[serde(deny_unknown_fields)]
 pub(super) struct RoleMembersQuery {
     role: String,
-    #[serde(default)]
-    available: bool,
     query: Option<String>,
     limit: usize,
     cursor: Option<String>,
 }
 
-/// A role-centric list of direct system bindings, independent of the role's name.
+/// Direct bindings for one explicitly selected system role. This is not a
+/// person-picker endpoint: pickers use the ListPersonalUsers directory and
+/// never evaluate permissions for individual candidate rows.
 pub(super) fn members(g: &Graph, viewer: &str, q: RoleMembersQuery) -> R<Value> {
     let scope = "system";
     let raw = q.query.as_deref().unwrap_or("");
@@ -308,16 +308,13 @@ pub(super) fn members(g: &Graph, viewer: &str, q: RoleMembersQuery) -> R<Value> 
     let role = g.roles.get(&q.role).filter(|r| r.owner == scope).ok_or_else(forbidden)?;
     let arn = g.entry_arn(IamKind::Role, role).ok_or_else(forbidden)?;
     if !g.iam_entry_refs_read_checked(viewer, scope, None, IamKind::Role, role)? { return Err(forbidden()); }
-    if !q.available {
-        default_roles::require(g,viewer,scope,"iam:ListRoleGrants",Some(arn),None)?;
-    }
+    default_roles::require(g,viewer,scope,"iam:ListRoleGrants",Some(arn),None)?;
     let can_grant=permitted(default_roles::require(g,viewer,scope,"iam:ListPersonalUsers",None,None))?
         &&member_capability(g,viewer,role,false)?;
-    if q.available&&!can_grant{return Err(forbidden());}
-    let can_revoke=!q.available&&member_capability(g,viewer,role,true)?;
+    let can_revoke=member_capability(g,viewer,role,true)?;
     let search = raw.trim().to_lowercase();
     let key = crate::scoped_policy::fingerprint(
-        &json!(["system_role_members", viewer, &role.id, q.available, &search]).to_string().into_bytes());
+        &json!(["system_role_members", viewer, &role.id, &search]).to_string().into_bytes());
     let marker = q.cursor.as_deref().map(|cursor| -> R<String> {
         if cursor.len() > 4096 { return Err(bad("分页位置无效")); }
         let bytes = URL_SAFE_NO_PAD.decode(cursor).map_err(|_| bad("分页位置无效"))?;
@@ -331,29 +328,16 @@ pub(super) fn members(g: &Graph, viewer: &str, q: RoleMembersQuery) -> R<Value> 
     let grants = g.grant_order.get(scope).map(Vec::as_slice).unwrap_or(&[]);
     let matching = |u: &User| search.is_empty() || u.name.to_lowercase().contains(&search)
         || u.username.to_lowercase().contains(&search);
-    let candidates: Box<dyn Iterator<Item = (&String, &User)>> = if q.available {
-        let bound = marker.as_deref().map_or(Unbounded, Excluded);
-        Box::new(g.users.range::<str, _>((bound, Unbounded))
-            .filter(|(id, u)| matching(u) && !g.has_direct_role(id, &role.id, scope)))
-    } else {
-        let offsets = offsets.map(Vec::as_slice).unwrap_or(&[]);
-        let start = offsets.partition_point(|&i| grants[i].0.as_str() < "user"
-            || (grants[i].0 == "user" && marker.as_ref().is_some_and(|id| grants[i].1 <= *id)));
-        Box::new(offsets[start..].iter().filter_map(|&i| {
-            let (kind, id, _) = &grants[i];
-            let u = g.users.get(id)?;
-            (kind == "user" && matching(u)).then_some((id, u))
-        }))
-    };
-    // ListRoleGrants authorizes the existing binding collection. Available
-    // subjects are different: never offer identities this operator cannot read.
-    let visible:Box<dyn Iterator<Item=R<(&String,&User)>>> = if q.available {
-        Box::new(read_batch::rows(g,viewer,None,q.limit,candidates.map(|(id,u)|
-            Ok(((id,u),read_batch::Check::one(scope,IamKind::User,g.user_arn(id)))))))
-    }else{Box::new(candidates.map(Ok))};
+    let offsets = offsets.map(Vec::as_slice).unwrap_or(&[]);
+    let start = offsets.partition_point(|&i| grants[i].0.as_str() < "user"
+        || (grants[i].0 == "user" && marker.as_ref().is_some_and(|id| grants[i].1 <= *id)));
+    let candidates=offsets[start..].iter().filter_map(|&i|{
+        let (kind,id,_)=&grants[i];
+        let u=g.users.get(id)?;
+        (kind=="user"&&matching(u)).then_some((id,u))
+    });
     let mut items=Vec::with_capacity(q.limit+1);
-    for row in visible.take(q.limit+1){
-        let (id,u)=row?;
+    for (id,u) in candidates.take(q.limit+1){
         items.push(json!({"id":id,"name":u.name,"username":u.username}));
     }
     let next_cursor = if items.len() > q.limit {

@@ -65,7 +65,12 @@ const password=process.env.ACLOUD_CONSOLE_BROWSER_PASSWORD;
     await select(firstName);
     await members.getByRole('button',{name:'添加角色成员'}).click();
     const add=page.getByRole('dialog',{name:'添加角色成员'});
+    const directoryResponse=page.waitForResponse(r=>new URL(r.url()).pathname==='/api/account/users-page'
+      &&r.request().postDataJSON()?.query==='system-role-fixture-alice');
     await add.getByRole('textbox',{name:'搜索可添加用户'}).fill('system-role-fixture-alice');
+    const candidateList=await directoryResponse;
+    assert.equal(candidateList.status(),200,await candidateList.text());
+    assert.equal(candidateList.request().postDataJSON().role,undefined);
     await add.getByRole('button',{name:'选择 system-role-fixture-alice'}).click();
     await write(add,'确认授权',{...grantSecond,role:first});
     await members.getByRole('button',{name:'更换 system-role-fixture-alice'}).click();
@@ -127,8 +132,9 @@ const password=process.env.ACLOUD_CONSOLE_BROWSER_PASSWORD;
     assert.equal(await readerMembers.getByRole('button',{name:'添加角色成员'}).count(),0);
     assert.equal(await readerMembers.getByRole('button',{name:'更换 system-role-fixture-alice'}).count(),0);
     assert.equal(await readerMembers.getByRole('button',{name:'移除 system-role-fixture-alice'}).count(),0);
-    const candidatesForReader=await post('/account/system-role-members-page',{role:second,available:true,limit:15},reader);
-    assert.equal(candidatesForReader.status(),403,'read-only role cannot open a grant candidate list');
+    const candidatesForReader=await post('/account/users-page',{query:'system-role-fixture-',limit:15},reader);
+    assert.equal(candidatesForReader.status(),200,await candidatesForReader.text());
+    assert.deepEqual(new Set((await candidatesForReader.json()).users.map(row=>row.id)),new Set([alice,bob]));
     await readerMembers.getByRole('link',{name:'system-role-fixture-alice',exact:true}).click();
     const previewPath='/api/account/user-role-revoke-preview';
     let previewCount=0,readerWrites=0;
@@ -352,15 +358,13 @@ const password=process.env.ACLOUD_CONSOLE_BROWSER_PASSWORD;
     const optionsPath='/account/system-role-options-page';
     const optionRequest=(user=alice)=>post(optionsPath,{user,page:{query:pickerPrefix.trim(),limit:15}},delegate);
     assert.equal((await optionRequest(bob)).status(),403,'target must be visible');
-    const candidatesForDelegate=(role=selectable)=>post('/account/system-role-members-page',
-      {role,available:true,limit:15},delegate);
+    const candidatesForDelegate=()=>post('/account/users-page',{query:'system-role-fixture-',limit:15},delegate);
     const eligible=await candidatesForDelegate();
     assert.equal(eligible.status(),200,await eligible.text());
     const eligibleBody=await eligible.json();
-    assert.deepEqual(eligibleBody.items.map(row=>row.id),[alice],'candidate results must not expose unreadable users');
-    assert.equal(eligibleBody.next_cursor,null);
-    assert.equal((await candidatesForDelegate(unavailableRole)).status(),403);
-    assert.equal((await candidatesForDelegate(unreadableRole)).status(),403);
+    assert.deepEqual(new Set(eligibleBody.users.map(row=>row.id)),new Set([alice,bob]),
+      'ListPersonalUsers is sufficient for candidate summaries; GetUser protects detail');
+    assert.equal(eligibleBody.next_after,null);
     assert.equal((await post('/account/system-role-members-page',{role:selectable,limit:15},delegate)).status(),403,
       'GrantRole does not imply ListRoleGrants');
     await delegate.goto(origin+'/account/users/detail/roles?'+new URLSearchParams({user:alice}));
@@ -387,8 +391,11 @@ const password=process.env.ACLOUD_CONSOLE_BROWSER_PASSWORD;
       new Set([unavailableRole,unreadableRole]));
     const remaining=await candidatesForDelegate();
     assert.equal(remaining.status(),200);
-    assert.deepEqual((await remaining.json()).items,[],'an existing role member is not an available candidate');
+    assert.deepEqual(new Set((await remaining.json()).users.map(row=>row.id)),new Set([alice,bob]),
+      'the collection must not reveal role bindings by excluding candidates');
     const revBefore=(await (await page.request.get(origin+'/api/session')).json()).revision;
+    const duplicate=await post('/account/changes',{expected_revision:revBefore,change:{...grantSecond,role:selectable}},delegate);
+    assert.equal(duplicate.status(),409,await duplicate.text());
     assert.equal((await post('/account/changes',{expected_revision:revBefore,change:{...grantSecond,role:unavailableRole}},delegate)).status(),403);
     assert.equal((await (await page.request.get(origin+'/api/session')).json()).revision,revBefore);
     assert.deepEqual(await list(unavailableRole),[]);
@@ -399,9 +406,11 @@ const password=process.env.ACLOUD_CONSOLE_BROWSER_PASSWORD;
     console.log('System role directory uses ListRoles only; exact detail permission and grants remain independent.');
     console.log('Exact system-role picker: no menu permission required; visible target, conditional grant, explicit Deny, duplicate exclusion and product admission verified.');
 
-    // The existing directory reader cannot see owner choices without the create action.
+    // Owners are listed by directory permission, not delegation permission.
     const ownerOptions=(query,who=reader)=>post('/account/owner-options-page',{query,limit:15},who);
-    assert.equal((await ownerOptions('system-role-fixture-')).status(),403);
+    const readOnlyOwners=await ownerOptions('system-role-fixture-');
+    assert.equal(readOnlyOwners.status(),200,await readOnlyOwners.text());
+    assert.deepEqual(new Set((await readOnlyOwners.json()).users.map(user=>user.id)),new Set([alice,bob]));
     const creatorName='验收 · 委派创建账号';
     const creatorPolicy=(await change({kind:'policy',scope:'system',name:creatorName,document_json:document([
       {Effect:'Allow',Action:'iam:CreateAccount',Resource:'arn:acloud:iam:::workspace/system'},
@@ -413,7 +422,7 @@ const password=process.env.ACLOUD_CONSOLE_BROWSER_PASSWORD;
     await change(creatorBinding);
     const choices=await ownerOptions('system-role-fixture-');
     assert.equal(choices.status(),200,await choices.text());
-    assert.deepEqual((await choices.json()).users.map(user=>user.id),[alice]);
+    assert.deepEqual(new Set((await choices.json()).users.map(user=>user.id)),new Set([alice,bob]));
     let rev=(await (await page.request.get(origin+'/api/session')).json()).revision;
     const invalid=(await post('/account/changes',{expected_revision:rev,
       change:{kind:'account',code:'denied-delegation-test',name:'Denied owner fixture',owner_user:bob}},reader));
@@ -435,7 +444,15 @@ const password=process.env.ACLOUD_CONSOLE_BROWSER_PASSWORD;
     assert.equal(accepted.status(),201,await accepted.text());
     assert.equal(accepted.request().postDataJSON().change.owner_user,alice);
     await change({...creatorBinding,kind:'revoke'});
+    assert.equal((await ownerOptions('system-role-fixture-')).status(),200);
+    rev=(await (await page.request.get(origin+'/api/session')).json()).revision;
+    const cannotCreate=await post('/account/changes',{expected_revision:rev,
+      change:{kind:'account',code:'creator-revoked-fixture',name:'Creator revoked',owner_user:alice}},reader);
+    assert.equal(cannotCreate.status(),403);
+    assert.equal((await (await page.request.get(origin+'/api/session')).json()).revision,rev);
+    await editReader([...readerStatements,{Effect:'Deny',Action:'iam:ListPersonalUsers',Resource:'*'}]);
     assert.equal((await ownerOptions('system-role-fixture-')).status(),403);
-    console.log('Custom system role lifecycle, exact owner picker and explicit-only authority after Account console creation verified.');
+    assert.equal((await post('/account/users-page',{query:'system-role-fixture-',limit:15},reader)).status(),403);
+    console.log('Owner and available-person options use ListPersonalUsers; denied delegation or grant still fails on submission.');
   }finally{await browser.close();}
 })().catch(error=>{console.error(error);process.exitCode=1;});

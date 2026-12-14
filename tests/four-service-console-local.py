@@ -356,9 +356,24 @@ def role_policy_operation_batches(ports, password, policy_log):
     picker = {str(len(expected)): {"draft_rpc": picker_rpc(search, expected, False),
                                  "selected_role_target_rpc": picker_rpc(search, expected, True)}
               for search, expected in (("Batched change 00", ids[:1]), ("Batched change", ids))}
+    role_read_start = policy_log.stat().st_size
     role_arn = expect(request(iam, "/api/scoped/catalog-item", method="POST", cookie=admin,
                               payload={"workspace": {"scope": scope}, "kind": "role", "id": role}),
                       {200}, "role batch fixture ARN")[0]["item"]["arn"]
+    # The logger writes asynchronously. Finish the standalone detail event
+    # before measuring the subsequent preview's required role read.
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        with policy_log.open() as log:
+            log.seek(role_read_start)
+            events = [json.loads(line) for line in log
+                      if line.startswith("{") and line.rstrip().endswith("}")]
+        if any(row.get("event") == "policy_decision" and row.get("username") == "admin"
+               and row.get("action") == "iam:GetRole" and row.get("resource") == role_arn for row in events):
+            break
+        time.sleep(.05)
+    else:
+        raise AssertionError("standalone role detail missing from Policy log")
 
     def verify(start, width):
         expected = {"iam:AttachRolePolicy": 1, "iam:GetRole": 1, "iam:GetPolicy": width, "iam:AttachPolicy": width}
@@ -396,6 +411,54 @@ def role_policy_operation_batches(ports, password, policy_log):
         write(change)
         observed[str(width)] = {"preview_rpc": preview_count, "write_rpc": verify(before, width)}
     return observed | {"picker": picker}
+
+
+def account_people_picker_batches(ports, password, policy_log):
+    iam, account = ports["iam"], ports["account"]
+    _, _, headers = request(iam, "/api/login", method="POST",
+                            payload={"username": "admin", "password": password})
+    cookie = headers["set-cookie"].split(";", 1)[0]
+    revision = expect(request(iam, "/api/session", cookie=cookie), {200}, "people picker session")[0]["revision"]
+    names = [f"account-people-fixture-{n:02}" for n in range(16)]
+    for username in names:
+        revision = expect(request(account, "/api/account/changes", method="POST", cookie=cookie, intent="account-admin",
+                                  payload={"expected_revision": revision, "change": {
+                                      "kind": "user", "username": username, "password": password}}),
+                          {201}, "people picker fixture")[0]["revision"]
+    expected_checks = {
+        "owners": {"iam:ViewAccountConsole": 1, "iam:ListPersonalUsers": 1},
+        "people": {"iam:ListPersonalUsers": 1},
+    }
+    included = set(expected_checks["owners"]) | {"iam:GetRole", "iam:GrantRole", "iam:ListRoleGrants", "iam:GetUser", "iam:DelegateWorkspaceAdmin", "iam:CreateAccount"}
+    result = {}
+    for kind, path, args, field in (
+        ("owners", "/owner-options-page", {}, "users"),
+        ("people", "/users-page", {}, "users"),
+    ):
+        for query, expected in ((names[0], names[:1]), ("account-people-fixture-", names)):
+            start = policy_log.stat().st_size
+            data = expect(request(account, "/api/account" + path, method="POST", cookie=cookie, intent="account-admin",
+                                  payload=dict(args, query=query, limit=30)), {200}, "collection-only picker")[0]
+            fixture.need({row["username"] for row in data[field]} == set(expected), f"{kind} picker lost collection rows")
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                with policy_log.open() as log:
+                    log.seek(start)
+                    events = [json.loads(line) for line in log if line.startswith("{") and line.rstrip().endswith("}")]
+                rows = [row for row in events if row.get("event") == "policy_decision"
+                        and row.get("username") == "admin" and row.get("action") in included]
+                counts = {a: sum(row["action"] == a for row in rows) for a in {row["action"] for row in rows}}
+                if any(counts.get(a, 0) < count for a, count in expected_checks[kind].items()):
+                    time.sleep(.05)
+                    continue
+                rpcs = {row["policy_request_id"] for row in rows}
+                fixture.need(counts == expected_checks[kind] and len(rpcs) == sum(expected_checks[kind].values()),
+                             f"{kind} picker should use fixed-size request plans, observed {counts} across {rpcs}")
+                result[f"{kind}_{len(expected)}_rpcs"] = len(rpcs)
+                break
+            else:
+                raise AssertionError(f"missing {kind} Policy log: {counts}")
+    return result
 
 
 def workflows(ports, unavailable, nodes, password, *, policy_log, role_policy_details=True):
@@ -2124,6 +2187,7 @@ def main():
                 summary.update(workflows(ports, unavailable, nodes, password, policy_log=args.out / "policy.log",
                                          role_policy_details=not args.without_role_policy_audit))
                 if not args.without_role_policy_audit:
+                    summary["account_people_picker_batches"] = account_people_picker_batches(ports, password, args.out / "policy.log")
                     summary["role_policy_operation_batches"] = role_policy_operation_batches(ports, password, args.out / "policy.log")
                     summary["group_role_batch_atomicity"] = group_batch_atomicity(
                         ports, nodes, password, capacity=args.group_batch_capacity)

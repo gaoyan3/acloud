@@ -134,24 +134,17 @@ pub(super) fn accounts(g:&Graph,actor:&str,q:Page)->R<Value>{
 }
 
 pub(super) fn owners(g:&Graph,actor:&str,q:Page)->R<Value>{
-    // This picker serves account creation; require the same Policy actions as the write.
+    // Listing people does not authorize appointing one. Account creation
+    // validates CreateAccount and DelegateWorkspaceAdmin on submission.
     require_console(g,actor)?;
-    default_roles::require(g,actor,"system","iam:CreateAccount",None,None)?;
+    default_roles::require(g,actor,"system","iam:ListPersonalUsers",None,None)?;
     let query=q.validate(g,slug)?;
     let mut rows=Vec::with_capacity(q.limit);
     let mut last=None;
     let mut next=None;
-    let candidates=g.login_ids.range::<str,_>((Excluded(q.after()),Unbounded)).filter_map(|(login,id)|{
+    for (login,id) in g.login_ids.range::<str,_>((Excluded(q.after()),Unbounded)){
         let u=&g.users[id];
-        matches_query(&query,&[login,&u.name]).then(||Ok(((login,id,u),
-            read_batch::Check::one("system",IamKind::User,g.user_arn(id)))))
-    });
-    let delegatable=read_batch::rows(g,actor,None,q.limit,candidates).map(|row|row.map(|(login,id,u)|{
-        let check=read_batch::Check::target("system","iam:DelegateWorkspaceAdmin",g.user_arn(id));
-        ((login,id,u),check)
-    }));
-    for row in read_batch::rows(g,actor,None,q.limit,delegatable){
-        let (login,id,u)=row?;
+        if !matches_query(&query,&[login,&u.name]){continue;}
         if rows.len()==q.limit{next=last;break;}
         rows.push(json!({"id":id,"username":login,"name":u.name}));
         last=Some(login);
