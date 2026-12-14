@@ -1547,7 +1547,7 @@ def workflows(ports, unavailable, nodes, password, *, role_policy_details=True):
     # all-roles mode a project-level Deny still hides that project's relations.
     auditor_role = capability_role("Read configured user relations", [{
         "Effect":"Allow","Action":["iam:GetAccount","iam:GetProject","iam:GetUser","iam:GetGroup",
-                                  "iam:GetRole","iam:GetPolicy","iam:ViewMemberPermissions"],"Resource":"*",
+                                  "iam:GetRole","iam:GetPolicy","iam:ViewMemberPermissions","iam:ListGroups"],"Resource":"*",
     }])
     auditor_grant = dict(action_grant, role=auditor_role)
     change(auditor_grant)
@@ -1585,6 +1585,18 @@ def workflows(ports, unavailable, nodes, password, *, role_policy_details=True):
                  "explicit Deny did not hide the project's group")
     relation_rows("roles",scope=denied_project,all_projects=False,statuses={403})
     change(dict(hidden_binding,kind="revoke"))
+    group_list_deny = change({"kind":"policy","scope":denied_project,"name":"Deny group collection only",
+        "document_json":json.dumps({"Version":"2012-10-17","Statement":[
+            {"Effect":"Deny","Action":"iam:ListGroups","Resource":"*"}]})})[0]["id"]
+    group_list_role = change({"kind":"role","scope":denied_project,"name":"Deny group collection only",
+                             "policies":[group_list_deny]})[0]["id"]
+    group_list_binding = dict(auditor_grant,scope=denied_project,role=group_list_role)
+    change(group_list_binding)
+    fixture.need({r["id"] for r in relation_rows("groups")}=={audit_groups[0]},
+                 "denying ListGroups in one project hid unrelated groups or leaked that project")
+    fixture.need({r["scope"] for r in relation_rows("roles")}==set(grant_projects),
+                 "denying ListGroups changed the separate role list")
+    change(dict(group_list_binding,kind="revoke"))
     change(dict(auditor_grant,kind="revoke"))
     relation_rows("roles",statuses={403})
     owner_scope = "a/policy-owner-fixture"

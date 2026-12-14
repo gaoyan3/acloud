@@ -41,7 +41,7 @@ const detailHref=(params={})=>iam.origin+'/users/permissions?'+new URLSearchPara
       workspace:{scope},kind:'policy',id:observerId
     })).item;
     const observerDocument=JSON.parse(observerItem.document);
-    observerDocument.Statement.push({Effect:'Allow',Action:'iam:ListPolicies',Resource:'*'});
+    observerDocument.Statement.push({Effect:'Allow',Action:['iam:ListPolicies','iam:ListGroups'],Resource:'*'});
     await change({kind:'edit_policy',policy:observerId,name:observerItem.name,description:observerItem.description,
       document_json:JSON.stringify(observerDocument)});
     await login(page,'detail-auditor');
@@ -68,10 +68,10 @@ const detailHref=(params={})=>iam.origin+'/users/permissions?'+new URLSearchPara
       .map(i=>scope+'/'+prefix+String(i).padStart(2,'0'));
     assert.deepEqual(roles.returned.filter(r=>r.source==='user').map(r=>r.role).sort(),fixtureIds('r-'));
     assert.deepEqual(roles.returned.filter(r=>r.source==='group').map(r=>[r.grant.source_id,r.role]),[[scope+'/g-24',scope+'/r-00']]);
-    assert.deepEqual(groups.returned.map(x=>x.id).sort(),fixtureIds('g-'));
+    assert.deepEqual(groups.returned.map(x=>x.id).sort(),[...fixtureIds('g-'),scope+'/g-01'].sort());
     assert.deepEqual(policies.returned.map(x=>x.id).sort(),[...fixtureIds('p-'),scope+'/p-01'].sort());
     assert.equal(roles.returned.length,25);
-    assert.equal(groups.returned.length,24);
+    assert.equal(groups.returned.length,25);
     assert.equal(policies.returned.length,25);
     assert(!roles.returned.some(r=>r.role.endsWith('/r-01')||r.grant.source_id.endsWith('/g-01')));
     assert(!policies.returned.some(p=>'document' in p));
@@ -84,6 +84,7 @@ const detailHref=(params={})=>iam.origin+'/users/permissions?'+new URLSearchPara
     await call({collection:'policy',grant:{...primary.grant,role:scope+'/observer'},policy:scope+'/p-24'},403);
     await call({collection:'policy',grant:{...primary.grant,source:'group',source_id:scope+'/g-01'},policy:scope+'/p-24'},403);
     await call({collection:'roles',scope:'a/unrelated/default'},403);
+    await request(page,'/api/scoped/group-item',{scope,group:scope+'/g-01'},403);
     const selected=await call({collection:'roles',active_role:{account,role:scope+'/observer'}});
     assert.deepEqual(selected.items,roles.first.items);
     await call({collection:'roles',active_role:{account,role:scope+'/r-00'}},403);
@@ -91,28 +92,34 @@ const detailHref=(params={})=>iam.origin+'/users/permissions?'+new URLSearchPara
     await call({collection:'roles',limit:101},400);
     const log=process.env.ACLOUD_CONSOLE_POLICY_LOG;
     if(log){
-      async function measure(limit){
+      async function measure(collection,action,detail,limit){
         const offset=fs.statSync(log).size;
-        assert.equal((await call({collection:'policies',grant:primary.grant,limit})).items.length,limit);
+        assert.equal((await call({collection,...(collection==='policies'?{grant:primary.grant}:{}),limit})).items.length,limit);
         await new Promise(resolve=>setTimeout(resolve,25));
         const events=fs.readFileSync(log).subarray(offset).toString().split('\n').filter(line=>line.startsWith('{'))
           .map(JSON.parse).filter(e=>e.event==='policy_decision'&&e.username==='detail-auditor');
         const actions=events.map(e=>e.action).sort();
-        assert.equal(actions.filter(a=>a==='iam:ListPolicies').length,1);
-        assert(!actions.includes('iam:GetPolicy'));
+        assert.equal(actions.filter(a=>a===action).length,1);
+        assert(!actions.includes(detail));
         return {actions,rpc:new Set(events.map(e=>e.policy_request_id)).size};
       }
-      const one=await measure(1),many=await measure(15);
-      assert.deepEqual(one,many);
-      console.log(JSON.stringify({user_grant_policy_rows:[1,15],...many}));
+      for(const [collection,action,detail] of [
+        ['policies','iam:ListPolicies','iam:GetPolicy'],['groups','iam:ListGroups','iam:GetGroup']
+      ]){
+        const one=await measure(collection,action,detail,1),many=await measure(collection,action,detail,15);
+        assert.deepEqual(one,many);
+        console.log(JSON.stringify({user_detail_collection:collection,rows:[1,15],...many}));
+      }
     }
     const listDenyId=await change({kind:'policy',scope,name:'拒绝关联策略列表',document_json:JSON.stringify({
-      Version:'2012-10-17',Statement:[{Effect:'Deny',Action:'iam:ListPolicies',Resource:'*'}]
+      Version:'2012-10-17',Statement:[{Effect:'Deny',Action:['iam:ListPolicies','iam:ListGroups'],Resource:'*'}]
     })});
     const listDenyRole=await change({kind:'role',scope,name:'列表拒绝样本',policies:[listDenyId]});
     const listDenyBinding={scope,subject_kind:'user',subject:'detail-auditor',role:listDenyRole};
     await change({kind:'grant',...listDenyBinding});
     await call({collection:'policies',grant:primary.grant},403);
+    await call({collection:'groups'},403);
+    await request(page,'/api/scoped/group-item',{scope,group:scope+'/g-24'});
     assert.equal((await call({collection:'policy',grant:primary.grant,policy:scope+'/p-24'})).name,'策略 24');
     await change({kind:'revoke',...listDenyBinding});
     assert.equal((await call({collection:'policies',grant:primary.grant})).items.length,5);

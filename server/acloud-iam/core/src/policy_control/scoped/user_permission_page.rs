@@ -375,6 +375,13 @@ impl<'a> View<'a> {
             Some(Position::Group(id)) if valid_id(&id)=>Some(id),
             _=>return Err(bad("分页位置无效")),
         };
+        let graph=self.graph;
+        let active=self.request.active_role.as_ref();
+        let scope=&graph.scopes[&self.request.scope];
+        let local=read_batch::collection_scope(graph,self.viewer,active,scope,"iam:ListGroups")?;
+        let child_lists=read_batch::collection_owners(graph,self.viewer,active,limit,"iam:ListGroups",
+            self.projects.iter().map(|&id|(id,Some(&graph.scopes[id])))).collect::<R<BTreeSet<_>>>()?;
+        if !local&&child_lists.is_empty(){return Err(forbidden());}
         let tokens=terms(&self.request.query);
         let mut items=Vec::with_capacity(limit);
         let mut last=None;
@@ -384,14 +391,16 @@ impl<'a> View<'a> {
             let candidates=groups.range::<str,_>((bound,Unbounded)).filter_map(|id|{
                 let group=self.graph.groups.get(id)?;
                 let child=self.projects.contains(group.owner.as_str());
-                if !child&&self.group_structural(id).is_none(){return None;}
-                let checked_scope=if child{group.owner.as_str()}else{self.request.scope.as_str()};
+                if child{
+                    if !child_lists.contains(group.owner.as_str()){return None;}
+                }else if !local||self.group_structural(id).is_none(){
+                    return None;
+                }
                 let owner_name=if child{self.graph.scopes[&group.owner].name.as_str()}else{""};
                 contains(&tokens,&[&group.name,&group.id,&group.owner,owner_name]).then(||
-                    Ok(((id,group,child),read_batch::Check::entry(self.graph,checked_scope,IamKind::Group,group))))
+                    (id,group,child))
             });
-            for row in read_batch::rows(self.graph,self.viewer,self.request.active_role.as_ref(),limit,candidates){
-                let (id,group,child)=row?;
+            for (id,group,child) in candidates{
                 if items.len()==limit{next=last.take().map(Position::Group);break;}
                 let owner=&self.graph.scopes[&group.owner];
                 let owner_name=if child||self.graph.members.get(self.actor).is_some_and(|m|m.contains_key(&group.owner)){
