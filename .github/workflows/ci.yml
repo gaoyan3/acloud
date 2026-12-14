@@ -309,7 +309,22 @@ jobs:
             type=ref,event=tag
             type=raw,value=latest,enable=${{ steps.latest.outputs.publish == 'true' }}
       - name: Log in to Alibaba Cloud ACR
+        id: acr_login
         if: needs.plan.outputs.publish == 'true'
+        # A transport failure in ACR's regional auth endpoint may be transient.
+        # Only this attempt is soft-failed; the retry still fails the job.
+        continue-on-error: true
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ${{ env.ACR_REGISTRY }}
+          username: ${{ secrets.ACR_USERNAME }}
+          password: ${{ secrets.ACR_PASSWORD }}
+      - name: Wait before retrying ACR login
+        if: needs.plan.outputs.publish == 'true' && steps.acr_login.outcome == 'failure'
+        run: sleep 15
+      - name: Retry Alibaba Cloud ACR login
+        id: acr_login_retry
+        if: needs.plan.outputs.publish == 'true' && steps.acr_login.outcome == 'failure'
         uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         with:
           registry: ${{ env.ACR_REGISTRY }}
@@ -317,6 +332,7 @@ jobs:
           password: ${{ secrets.ACR_PASSWORD }}
       - name: Build image and publish when enabled
         id: build
+        if: needs.plan.outputs.publish != 'true' || steps.acr_login.outcome == 'success' || steps.acr_login_retry.outcome == 'success'
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: .
@@ -331,7 +347,7 @@ jobs:
           provenance: false
           sbom: false
       - name: Record published digest
-        if: needs.plan.outputs.publish == 'true'
+        if: needs.plan.outputs.publish == 'true' && steps.build.outcome == 'success'
         env:
           IMAGE: ${{ env.ACR_REGISTRY }}/${{ env.ACR_NAMESPACE }}/${{ matrix.image }}
           DIGEST: ${{ steps.build.outputs.digest }}
