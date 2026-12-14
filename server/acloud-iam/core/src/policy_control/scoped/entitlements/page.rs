@@ -178,6 +178,7 @@ struct Viewer<'a> {
     base:&'a str,
     covered:BTreeMap<&'a str,bool>,
     project_role_list:bool,
+    preview_role_lists:BTreeMap<&'a str,bool>,
     policy_role_collections:BTreeMap<(&'a str,&'a str),bool>,
     policy_reads:BTreeMap<(&'a str,&'a str),bool>,
 }
@@ -216,17 +217,49 @@ impl<'a> Viewer<'a> {
         }
     }
     fn cover_many(&mut self,ids:impl IntoIterator<Item=&'a str>)->R<()>{
+        self.cover_with_role_previews(ids,false)
+    }
+    fn cover_with_role_previews(&mut self,ids:impl IntoIterator<Item=&'a str>,role_previews:bool)->R<()>{
         let mut missing=BTreeSet::new();
         for id in ids{
-            if self.covered.contains_key(id){continue;}
+            if self.covered.get(id)==Some(&false)
+                ||self.covered.contains_key(id)&&(!role_previews||self.preview_role_lists.contains_key(id)){
+                continue;
+            }
             if self.g.contains(self.base,id)&&self.g.access(self.actor,id){
                 missing.insert(id);
             }else{self.covered.insert(id,false);}
         }
         let ids:Vec<_>=missing.into_iter().collect();
         for chunk in ids.chunks(32){
-            for (&id,decision) in chunk.iter().zip(workspace_coverage(self.g,self.actor,self.active,chunk)?){
-                self.covered.insert(id,decision);
+            if !role_previews{
+                for (&id,decision) in chunk.iter().zip(workspace_coverage(self.g,self.actor,self.active,chunk)?){
+                    self.covered.insert(id,decision);
+                }
+                continue;
+            }
+            let mut checks=Vec::with_capacity(chunk.len()*2);
+            let mut positions=Vec::with_capacity(chunk.len());
+            for &id in chunk{
+                let scope=&self.g.scopes[id];
+                let coverage=if self.covered.contains_key(id){None}else{
+                    let index=checks.len();
+                    checks.push(read_batch::Check::workspace(self.g,scope,"iam:ViewEntitlements"));
+                    Some(index)
+                };
+                let list=checks.len();
+                checks.push(read_batch::Check::workspace(self.g,scope,"iam:ListRoles"));
+                positions.push((id,coverage,list));
+            }
+            let decisions=read_batch::visibility(self.g,self.actor,self.active,&checks.iter().collect::<Vec<_>>())?;
+            if decisions.len()!=checks.len(){return Err(Fault(StatusCode::SERVICE_UNAVAILABLE,"Policy 判定不完整"));}
+            for (id,coverage,list) in positions{
+                if let Some(index)=coverage{
+                    let allowed=default_roles::check_outcome(&decisions[index..=index])?;
+                    self.covered.insert(id,allowed);
+                }
+                let visible=self.covered[id]&&default_roles::check_outcome(&decisions[list..=list])?;
+                self.preview_role_lists.insert(id,visible);
             }
         }
         Ok(())
@@ -336,7 +369,7 @@ impl<'a> Viewer<'a> {
         loop{
             let chunk:Vec<_>=candidates.by_ref().take((limit-out.len()+1).clamp(32,64)).collect();
             if chunk.is_empty(){return Ok((out,false));}
-            let chosen=self.role_collection_views(&chunk)?;
+            let chosen=self.role_collection_views(&chunk,false)?;
             self.allow_policy_role_collections(policy,chosen.values().copied())?;
             for role in chunk{
                 let Some(&view)=chosen.get(role.id.as_str())else{continue;};
@@ -401,9 +434,9 @@ impl<'a> Viewer<'a> {
     }
     /// Choose views using collection coverage and structural references.
     /// This is separate from role_views, which still handles exact reads.
-    fn role_collection_views(&mut self,roles:&[&'a Entry])->R<BTreeMap<&'a str,&'a str>>{
+    fn role_collection_views(&mut self,roles:&[&'a Entry],role_previews:bool)->R<BTreeMap<&'a str,&'a str>>{
         let g=self.g;
-        self.cover_many(roles.iter().map(|r|r.owner.as_str()))?;
+        self.cover_with_role_previews(roles.iter().map(|r|r.owner.as_str()),role_previews)?;
         let mut chosen=BTreeMap::new();
         let mut fallback=Vec::new();
         for &role in roles{
@@ -442,11 +475,12 @@ impl<'a> Viewer<'a> {
             }
             // Resolve only distinct scopes, never the candidate role IDs or
             // the user/group rows from the binding index.
-            self.cover_many(batch.iter().map(|&(_,view)|view))?;
+            self.cover_with_role_previews(batch.iter().map(|&(_,view)|view),role_previews)?;
             for (role,view) in batch{
                 if self.covered[view]{chosen.entry(role).or_insert(view);}
             }
         }
+        if role_previews{self.cover_with_role_previews(chosen.values().copied(),true)?;}
         Ok(chosen)
     }
     fn roles(&mut self,after:&[String],term:&str,filter:Option<&str>,limit:usize)->R<(Vec<Value>,Option<Vec<String>>)>{
@@ -467,7 +501,7 @@ impl<'a> Viewer<'a> {
         while !more{
             let chunk:Vec<_>=candidates.by_ref().take((limit-page.len()+9).clamp(16,32)).collect();
             if chunk.is_empty(){break;}
-            let views=self.role_collection_views(&chunk.iter().map(|(role,_)|*role).collect::<Vec<_>>())?;
+            let views=self.role_collection_views(&chunk.iter().map(|(role,_)|*role).collect::<Vec<_>>(),false)?;
             for (role,data) in chunk{
                 let Some(&view)=views.get(role.id.as_str())else{continue;};
                 let key=(view,role.id.as_str());
@@ -537,12 +571,15 @@ impl<'a> Viewer<'a> {
                 if exhausted{*stream=None;}else{pending.push_back(slot);}
                 if batch.len()==64{break;}
             }
-            let views=self.role_collection_views(&batch.iter().map(|(_,role,_,_)|*role).collect::<Vec<_>>())?;
+            let views=self.role_collection_views(&batch.iter().map(|(_,role,_,_)|*role).collect::<Vec<_>>(),true)?;
             for (slot,role,data,search_only) in batch{
                 let Some(&view)=views.get(role.id.as_str())else{continue;};
                 let row=&mut rows[slot];
                 if !g.can_reference(row.policy,view){continue;}
                 row.visible=true;
+                // The policy's own visibility is independent of permission to
+                // list, preview or search for its linked role names.
+                if self.preview_role_lists.get(view)!=Some(&true){continue;}
                 row.matched|=search_only&&matches_entry(&data,term);
                 if !search_only&&row.preview.len()<=PREVIEW{row.preview.push(data);}
             }
@@ -620,7 +657,7 @@ pub(in crate::policy_control::scoped) fn load_page(g:&Graph,actor:&str,q:Query)-
     let scope=scope_view(g,&q.scope).ok_or_else(forbidden)?;
     let active=q.active_role.as_ref();
     if let Some(role)=active{g.selected_at(actor,role,scope.id)?;}
-    let mut viewer=Viewer{g,actor,active,base:scope.id,covered:BTreeMap::new(),project_role_list:false,policy_role_collections:BTreeMap::new(),policy_reads:BTreeMap::new()};
+    let mut viewer=Viewer{g,actor,active,base:scope.id,covered:BTreeMap::new(),project_role_list:false,preview_role_lists:BTreeMap::new(),policy_role_collections:BTreeMap::new(),policy_reads:BTreeMap::new()};
     let project_inverse=matches!(q.tab,Tab::PolicyRoles)&&scope.kind=="project";
     let role_link_view=if matches!(q.tab,Tab::RolePolicies){
         // The role list already supplies its exact effective scope. Never

@@ -13,6 +13,7 @@ base=runpy.run_path(str(Path(__file__).with_name("overview-batch-fixture.py")))
 ACCOUNT,PROJECTS,USER,ROUTE,ADMIN_ROLE=(base[k] for k in ("ACCOUNT","PROJECTS","USER","ROUTE","ADMIN_ROLE"))
 FALLBACK_ACTOR="overview-policy-fallback"
 FALLBACK_VIEW=PROJECTS[3][0]
+LIST_DENIED=PROJECTS[4][0]
 LINKED_POLICY=ACCOUNT+"/shared-policy-0"
 DORMANT_POLICY=ACCOUNT+"/shared-policy-dormant"
 
@@ -25,6 +26,10 @@ def seed(cur):
     doc["Statement"].append({
         "Effect":"Deny","Action":"iam:GetPolicy","Resource":"*",
         "Condition":{"StringEquals":{"acloud:workspaceproject":PROJECTS[3][1]}}
+    })
+    doc["Statement"].append({
+        "Effect":"Deny","Action":"iam:ListRoles",
+        "Resource":f"arn:acloud:iam::{base['fixture']['NUMBER']}:project/{PROJECTS[4][1]}",
     })
     cur.execute("UPDATE scoped_policy SET doc=%s WHERE id=%s",(json.dumps(doc),ADMIN_ROLE))
     body=json.dumps({"Version":"2012-10-17","Statement":[
@@ -87,7 +92,8 @@ def verify(backend,password,log,wait):
         flat=[row for page in batches for row in page["items"]]
         assert [(row["scope"]["id"],row["id"]) for row in flat]==expected
         assert all(not row["more_links"] for row in flat)
-        assert all([r["id"] for r in row["links"]]==[row["scope"]["id"]+"/local-role"] for row in flat)
+        assert all([r["id"] for r in row["links"]]==(
+            [] if row["scope"]["id"]==LIST_DENIED else [row["scope"]["id"]+"/local-role"]) for row in flat)
         assert flat[0] in get(params,query="被授角色 02")["items"]
         assert flat[-1] in get(params,query="被授角色 35")["items"]
         print(description+" ordered SHA256:",hashlib.sha256(json.dumps(
@@ -112,8 +118,8 @@ def verify(backend,password,log,wait):
             if rpc%30:
                 raise OSError("waiting for complete Policy request log")
             rpc//=30
-            assert 2<=rpc<=4,rpc
-            assert all(r["action"].lower()=="iam:viewentitlements" for r in details),details[:5]
+            assert 2<=rpc<=6,rpc
+            assert {r["action"].lower() for r in details}=={"iam:viewentitlements","iam:listroles"},details[:5]
             return rpc
         def perf(ms):
             return f"P50 {statistics.median(ms):.2f} ms, P95 {sorted(ms)[(len(ms)*95+99)//100-1]:.2f} ms"
@@ -128,12 +134,19 @@ def verify(backend,password,log,wait):
     call(ROUTE,{"scope":FALLBACK_VIEW,"tab":"policy_roles","target":FALLBACK_VIEW+"/local-policy",
                 "link_view":FALLBACK_VIEW,"limit":15},cookie,403)
     call(ROUTE,policy_args|{"scope":PROJECTS[1][0]},cookie,403)
+    hidden=LIST_DENIED+"/local-policy"
+    for scope in (ACCOUNT,LIST_DENIED):
+        items=get(policy_args,scope=scope,query="本地策略 04")["items"]
+        assert [(r["id"],r["links"]) for r in items]==[(hidden,[])]
+        assert not get(policy_args,scope=scope,query="被授角色 04")["items"]
+    call(ROUTE,{"scope":LIST_DENIED,"tab":"policy_roles","target":hidden,"limit":15},cookie,403)
     fallback_cookie=call("/api/login",{"username":FALLBACK_ACTOR,"password":password})[1].split(";",1)[0]
     fallback_query={"scope":"system","tab":"policies","query":"共享关联","limit":15}
     fallback=call(ROUTE,fallback_query,fallback_cookie)[0]["items"]
     assert DORMANT_POLICY not in {r["id"] for r in fallback}
     linked=next(r for r in fallback if r["id"]==LINKED_POLICY)
-    assert [r["id"] for r in linked["links"]]==[FALLBACK_VIEW+"/local-role"],linked
+    assert linked["links"]==[] and not linked["more_links"],linked
+    assert not call(ROUTE,fallback_query|{"query":"被授角色 03"},fallback_cookie)[0]["items"]
     call(ROUTE,fallback_query|{"scope":ACCOUNT},fallback_cookie,403)
     project_without_role_list=call(ROUTE,policy_args|{"scope":FALLBACK_VIEW},fallback_cookie)[0]["items"]
     assert [r["id"] for r in project_without_role_list]==[FALLBACK_VIEW+"/local-policy"]
