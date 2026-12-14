@@ -295,6 +295,46 @@ const [route,object]=['/scoped/catalog-page','/scoped/catalog-item'];
     await write({kind:'revoke',...deniedChild});
     assert.equal((await call(reader,object,roleItem)).status,200);
     assert.equal((await call(reader,object,childItem)).status,200);
+    const linkedQuery={workspace:{...workspace,active_role},kind:'policy',linked_role:parentRole,limit:15};
+    const linkedOne={workspace:{...workspace,active_role},kind:'policy',id:linked[0]};
+    const exactLink=await call(reader,object,linkedOne);
+    assert.equal(exactLink.status,200);
+    const linkedGetDeny=await restrictReader('拒绝关联策略详情不影响列表',[
+      {Effect:'Deny',Action:'iam:GetPolicy',Resource:exactLink.body.item.arn},
+    ]);
+    const linkedPage=await call(reader,route,{...linkedQuery,search:exactLink.body.item.name});
+    assert.equal(linkedPage.status,200,JSON.stringify(linkedPage.body));
+    assert(linkedPage.body.items.some(row=>row.id===linked[0]&&!Object.hasOwn(row,'document')));
+    assert.equal((await call(reader,object,linkedOne)).status,403);
+    const linkedListDeny=await restrictReader('拒绝关联策略列表',[
+      {Effect:'Deny',Action:'iam:ListPolicies',Resource:'*'},
+    ]);
+    assert.equal((await call(reader,route,linkedQuery)).status,403);
+    assert.equal((await call(reader,object,roleItem)).status,200);
+    await write({kind:'revoke',...linkedListDeny});
+    await write({kind:'revoke',...linkedGetDeny});
+    assert.equal((await call(reader,route,linkedQuery)).status,200);
+    const policyLog=process.env.ACLOUD_CONSOLE_POLICY_LOG;
+    if(policyLog){
+      const measure=async(limit)=>{
+        const offset=fs.statSync(policyLog).size;
+        const result=await call(reader,route,{...linkedQuery,limit});
+        assert.equal(result.status,200);assert.equal(result.body.items.length,limit);
+        await new Promise(resolve=>setTimeout(resolve,25));
+        const observed=fs.readFileSync(policyLog).subarray(offset).toString().split('\n')
+          .filter(line=>line.startsWith('{')).map(JSON.parse)
+          .filter(event=>event.event==='policy_decision'&&event.username==='catalogue-reader');
+        const actions=observed.map(event=>event.action).sort();
+        assert(actions.includes('iam:ListPolicies')&&actions.includes('iam:GetRole'));
+        assert(!actions.includes('iam:GetPolicy')&&!actions.includes('iam:ListWorkspace'));
+        return {actions,rpc:new Set(observed.map(event=>event.policy_request_id)).size};
+      };
+      const short=await measure(1), long=await measure(15);
+      assert.deepEqual(short,long);
+      console.log(JSON.stringify({linked_policy_rows:[1,15],...long}));
+    }
+    console.log('Linked policy list: menu Deny does not block list, exact GetPolicy Deny hides detail only, ListPolicies Deny blocks the table, revoke restores same session.');
+
     console.log('Exact catalogue item: real permalink pages under menu Deny; explicit object Deny, selected role, sibling isolation and same-session restoration.');
     console.log(JSON.stringify({checks:'roles/policies/34 linked policies; scoped child search; live cursor; forged context; deny; no aggregate requests',
       first_page_bytes:page.bytes,linked_role:parentRole,requests}));

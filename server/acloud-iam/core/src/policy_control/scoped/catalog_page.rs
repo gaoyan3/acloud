@@ -186,7 +186,10 @@ pub(super) fn page(g:&Graph,actor:&str,q:Query)->R<Value>{
     let context=context(actor,&q,&search)?;
     let key=q.cursor.as_deref().map(|s|decode(s,&context)).transpose()?;
     let scope=q.workspace.scope.as_str();
-    let listing=q.linked_role.is_none()&&!q.assignable;
+    if let Some(role_id)=q.linked_role.as_deref(){
+        return linked_policies(g,actor,&q,&search,&context,key.as_ref(),role_id);
+    }
+    let listing=!q.assignable;
     let local=if listing{
         let base=g.scopes.get(scope).ok_or_else(forbidden)?;
         if q.workspace.all_projects&&base.kind!="account"{return Err(bad("全部项目筛选仅适用于账号"));}
@@ -211,12 +214,7 @@ pub(super) fn page(g:&Graph,actor:&str,q:Query)->R<Value>{
     let active=q.workspace.active_role.as_ref();
     let scan=Scan{g,kind,term:&search,assignable:q.assignable,excluded};
     let project_only=q.project_only;
-    let list:Box<dyn Iterator<Item=R<_>>+'_>=if let Some(role_id)=q.linked_role.as_deref(){
-        let role=g.roles.get(role_id).ok_or_else(forbidden)?;
-        let view=authorized_item_view(g,actor,&q.workspace,local,q.view.as_deref(),role,Kind::Role)?;
-        Box::new(g.role_policies.get(role_id).into_iter().flat_map(move|links|
-            scan.candidates(view,"",links,bounds.map_or("",|key|key.2.as_str()))))
-    }else{
+    let list:Box<dyn Iterator<Item=R<_>>+'_>={
         let local_view=local.then_some(scope).filter(|v|bounds.is_none_or(|key|*v>=key.0.as_str()));
         let children=g.catalog_index.children.get(scope).into_iter().flatten().filter_map(|id|{
             let id=id.as_str();
@@ -244,7 +242,7 @@ pub(super) fn page(g:&Graph,actor:&str,q:Query)->R<Value>{
             }).flat_map(move|(view,owner,ids,after)|scan.candidates(view,owner,ids,after))
         })))
     };
-    // Linked policies and mutation candidates keep their original exact reads.
+    // Mutation candidates retain individual policy visibility checks.
     let admitted:Box<dyn Iterator<Item=R<_>>+'_>=if listing{
         list
     }else{Box::new(read_batch::rows(g,actor,active,q.limit,list.map(|row|row.map(|entry|
@@ -256,6 +254,34 @@ pub(super) fn page(g:&Graph,actor:&str,q:Query)->R<Value>{
         last=Some((view.to_owned(),owner.to_owned(),id.to_owned()));
     }
     let next_cursor=if more{last.as_ref().map(|key|encode(&context,key)).transpose()?}else{None};
+    Ok(json!({"revision":g.revision,"items":items,"next_cursor":next_cursor}))
+}
+
+/// The related-policy table is a list, not the mutation picker. Prove the
+/// exact parent role, then ListPolicies for its requested view. Policy
+/// documents still require GetPolicy at the separate detail endpoint.
+fn linked_policies(g:&Graph,actor:&str,q:&Query,search:&str,context:&str,key:Option<&Key>,role_id:&str)->R<Value>{
+    let role=g.roles.get(role_id).ok_or_else(forbidden)?;
+    let view=authorized_detail_view(g,actor,&q.workspace,q.view.as_deref(),role,Kind::Role)?;
+    let scope=g.scopes.get(view).ok_or_else(forbidden)?;
+    let active=q.workspace.active_role.as_ref();
+    if !read_batch::collection_scope(g,actor,active,scope,Kind::Policy.list())?{
+        return Err(forbidden());
+    }
+    let scan=Scan{g,kind:Kind::Policy,term:search,assignable:false,excluded:None};
+    let after=key.map_or("",|key|key.2.as_str());
+    let mut visible=g.role_policies.get(role_id).into_iter()
+        .flat_map(|links|scan.candidates(view,"",links,after));
+    let mut items=Vec::with_capacity(q.limit);
+    let mut last=None;
+    for row in visible.by_ref().take(q.limit){
+        let (_,owner,id,entry)=row?;
+        items.push(summary(g,Kind::Policy,entry,view));
+        last=Some((view.to_owned(),owner.to_owned(),id.to_owned()));
+    }
+    let next_cursor=if visible.next().transpose()?.is_some(){
+        last.as_ref().map(|key|encode(context,key)).transpose()?
+    }else{None};
     Ok(json!({"revision":g.revision,"items":items,"next_cursor":next_cursor}))
 }
 
@@ -276,14 +302,13 @@ fn authorized_item_view<'a>(g:&Graph,actor:&str,q:&'a Workspace,local:bool,view:
     Ok(view)
 }
 
-pub(super) fn item(g:&Graph,actor:&str,q:ItemQuery)->R<Value>{
-    let ws=&q.workspace;
+fn authorized_detail_view<'a>(g:&Graph,actor:&str,ws:&'a Workspace,requested:Option<&'a str>,
+                              entry:&'a Entry,kind:Kind)->R<&'a str>{
     let base=g.scopes.get(&ws.scope).ok_or_else(forbidden)?;
     if ws.all_projects&&base.kind!="account"{return Err(bad("全部项目筛选仅适用于账号"));}
     let active=ws.active_role.as_ref();
     if let Some(role)=active{g.selected_at(actor,role,&base.id)?;}
-    let entry=q.kind.find(g,&q.id).ok_or_else(forbidden)?;
-    let view=requested_item_view(g,ws,q.view.as_deref(),entry);
+    let view=requested_item_view(g,ws,requested,entry);
     if !g.can_reference(entry,view){return Err(forbidden());}
 
     // Retain the workspace identity boundary, but never require permission
@@ -304,7 +329,13 @@ pub(super) fn item(g:&Graph,actor:&str,q:ItemQuery)->R<Value>{
         if let Some(role)=active{g.selected_at(actor,role,view)?;}
         if !g.iam_read_checked(actor,view,active,IamKind::Project,g.scope_arn(child).as_deref())?{return Err(forbidden());}
     }
-    if !g.iam_entry_refs_read_checked(actor,view,active,q.kind.iam(),entry)?{return Err(forbidden());}
+    if !g.iam_entry_refs_read_checked(actor,view,active,kind.iam(),entry)?{return Err(forbidden());}
+    Ok(view)
+}
+
+pub(super) fn item(g:&Graph,actor:&str,q:ItemQuery)->R<Value>{
+    let entry=q.kind.find(g,&q.id).ok_or_else(forbidden)?;
+    let view=authorized_detail_view(g,actor,&q.workspace,q.view.as_deref(),entry,q.kind)?;
     let mut result=summary(g,q.kind,entry,view);
     // Managed policy and role templates share their id; the grant-level
     // constraint is distinct from template ownership or the requested view.
