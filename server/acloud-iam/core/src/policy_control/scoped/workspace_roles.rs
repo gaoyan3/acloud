@@ -25,7 +25,8 @@ fn read_scope(g:&Graph,actor:&str,scope:&Scope)->R<bool>{
     };
     g.iam_read_checked(actor,&scope.id,None,kind,g.scope_arn(scope).as_deref())
 }
-fn workspace<'a>(g:&'a Graph,actor:&str,q:&Query)->R<(&'a Scope,bool)>{
+fn workspace<'a>(g:&'a Graph,actor:&str,q:&Query,
+    projects:&mut workspace_project_authority::Authority<'a>)->R<(&'a Scope,bool)>{
     let account=g.scopes.get(&q.account).filter(|s|s.kind=="account").ok_or_else(forbidden)?;
     let scope=g.scopes.get(&q.scope).filter(|s|s.id==account.id||s.kind=="project"&&s.parent==account.id)
         .ok_or_else(forbidden)?;
@@ -42,8 +43,15 @@ fn workspace<'a>(g:&'a Graph,actor:&str,q:&Query)->R<(&'a Scope,bool)>{
     if read_scope(g,actor,scope)?{return Ok((scope,true));}
     // A project-only member can open the parent picker using a real
     // project read. The choices remain limited to their own bindings.
-    if scope.id==account.id&&g.has_account_membership(actor,&account.id)
-        &&read_batch::any_readable_project(g,actor,&account.id)?{return Ok((scope,false));}
+    if scope.id==account.id&&g.has_account_membership(actor,&account.id){
+        let direct_children=||g.members.get(actor).into_iter().flat_map(|m|m.keys())
+            .filter_map(|id|g.scopes.get(id))
+            .filter(|s|s.kind=="project"&&s.parent==account.id&&g.access(actor,&s.id));
+        projects.compile(direct_children().take(1))?;
+        for child in direct_children(){
+            if projects.visible(child)?{return Ok((scope,false));}
+        }
+    }
     Err(forbidden())
 }
 pub(super) fn visible(g:&Graph,actor:&str,at:&Scope,role:&Entry,bindings:&BTreeSet<&str>,
@@ -63,6 +71,38 @@ pub(super) fn visible(g:&Graph,actor:&str,at:&Scope,role:&Entry,bindings:&BTreeS
         if view{return Ok(true);}
     }
     Ok(false)
+}
+
+fn compile_labels<'a>(g:&'a Graph,actor:&'a str,
+    labels:&mut Option<account_collection::Authority<'a>>,
+    projects:&mut workspace_project_authority::Authority<'a>,
+    cache:&mut BTreeMap<String,bool>,missing:BTreeSet<&str>)->R<()>{
+    prime_labels(g,actor,labels,projects,&missing)?;
+    for scope in missing.into_iter().filter_map(|id|g.scopes.get(id)){
+        let readable=label_visible(g,actor,labels.as_ref(),projects,scope)?;
+        cache.insert(scope.id.clone(),readable);
+    }
+    Ok(())
+}
+fn prime_labels<'a>(g:&'a Graph,actor:&'a str,
+    labels:&mut Option<account_collection::Authority<'a>>,
+    projects:&mut workspace_project_authority::Authority<'a>,missing:&BTreeSet<&str>)->R<()>{
+    let scopes=||missing.iter().filter_map(|key|g.scopes.get(*key));
+    projects.compile(scopes().filter(|s|s.kind=="project"))?;
+    if labels.is_none()&&scopes().any(|s|s.kind=="account"&&g.access(actor,&s.id)){
+        *labels=Some(account_collection::Authority::workspace_metadata(g,actor)?);
+    }
+    Ok(())
+}
+fn label_visible(g:&Graph,actor:&str,labels:Option<&account_collection::Authority<'_>>,
+    projects:&workspace_project_authority::Authority<'_>,scope:&Scope)->R<bool>{
+    if !g.access(actor,&scope.id){return Ok(false);}
+    match scope.kind.as_str(){
+        "system"=>Ok(true),
+        "project"=>projects.visible(scope),
+        "account"=>Ok(labels.map(|labels|labels.contains(scope)).transpose()?.unwrap_or(false)),
+        _=>Ok(false),
+    }
 }
 
 fn matches_scope(scope:&Scope,query:&str)->bool{
@@ -97,7 +137,8 @@ pub(super) fn page(g:&Graph,actor:&str,q:&Query)->R<Value>{
     if !(1..=100).contains(&q.limit)||q.query.len()>256
         ||q.selected_role.as_ref().is_some_and(|r|r.len()>512){return Err(bad("分页或搜索参数无效"));}
     default_roles::require_self(g,actor,"iam:ListOwnWorkspaces")?;
-    let (at,direct)=workspace(g,actor,q)?;
+    let mut projects=workspace_project_authority::Authority::new(g,actor,None);
+    let (at,direct)=workspace(g,actor,q,&mut projects)?;
     let query=q.query.trim().to_lowercase();
     let key=if q.product.is_some(){json!([actor,&q.account,&q.scope,&query,&q.product])}
         else{json!([actor,&q.account,&q.scope,&query])};
@@ -148,11 +189,23 @@ pub(super) fn page(g:&Graph,actor:&str,q:&Query)->R<Value>{
 
     let row=|id:&str,role:&Entry|json!({"id":id,"name":role.name,"arn":g.entry_arn(IamKind::Role,role)});
     let mut scope_cache=BTreeMap::new();
+    let mut labels=None;
     scope_cache.insert(at.id.clone(),direct);
     let mut selected=None;
     if let Some(id)=q.selected_role.as_deref(){
         if let Some((binding,role))=candidates.get(id).zip(g.roles.get(id)){
-            if visible(g,actor,at,role,binding,&mut scope_cache)?{selected=Some(row(id,role));}
+            let missing=binding.iter().copied().filter(|scope|!scope_cache.contains_key(*scope)
+                &&(at.kind!="project"||g.contains(scope,&at.id))&&g.can_reference(role,scope)).collect::<BTreeSet<_>>();
+            prime_labels(g,actor,&mut labels,&mut projects,&missing)?;
+            for scope in binding{
+                if (at.kind=="project"&&!g.contains(scope,&at.id))||!g.can_reference(role,scope){continue;}
+                let view=if let Some(view)=scope_cache.get(*scope){*view}else{
+                    let view=label_visible(g,actor,labels.as_ref(),&projects,&g.scopes[*scope])?;
+                    scope_cache.insert(scope.to_string(),view);
+                    view
+                };
+                if view{selected=Some(row(id,role));break;}
+            }
         }
     }
     let mut next=None;
@@ -176,20 +229,7 @@ pub(super) fn page(g:&Graph,actor:&str,q:&Query)->R<Value>{
         });
         let missing=bindings().map(|(_,_,binding)|binding).filter(|b|!scope_cache.contains_key(*b))
             .collect::<BTreeSet<_>>();
-        let mut scope_checks=Vec::new();
-        for binding in missing{
-            let scope=&g.scopes[binding];
-            scope_cache.insert(binding.to_owned(),false);
-            let kind=match scope.kind.as_str(){
-                "project"=>IamKind::Project,"account"=>IamKind::Account,
-                "system"=>{scope_cache.insert(binding.to_owned(),g.access(actor,binding));continue;},
-                _=>continue,
-            };
-            if g.access(actor,binding){scope_checks.push(Ok((binding,read_batch::Check::one(binding,kind,g.scope_arn(scope)))));}
-        }
-        for binding in read_batch::rows(g,actor,None,63,scope_checks.into_iter()){
-            scope_cache.insert(binding?.to_owned(),true);
-        }
+        compile_labels(g,actor,&mut labels,&mut projects,&mut scope_cache,missing)?;
         let mut allows=BTreeMap::<_,GrantSummary>::new();
         // Scope labels are governed by scope visibility, cached across
         // roles. Never make an independent GetRole request for each choice.

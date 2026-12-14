@@ -69,3 +69,5 @@ Account 后端只转发操作。IAM 对可授予角色分别做系统级角色�
 项目切换器 `POST /api/scoped/projects-page` 仍要求本人有 `iam:ListOwnWorkspaces`，并保留项目范围内的 `iam:GetProject` 决策。IAM Policy 按账号和实际挂载的策略生成允许集合，再筛选候选并分页；不为每个候选项目单独请求鉴权。选定角色只缩小可见范围、不能推翻明确拒绝；上级账号名称仍由独立的 `iam:GetAccount` 决定是否显示。Policy 不可用或不能安全推导时返回 503。此次改动仅替换项目切换器的列表鉴权，不影响项目详情和其他管理列表。IAM API 与 IAM Policy 镜像需一起更新。
 
 账号切换器 `POST /api/scoped/workspace-accounts-page` 用账号元数据集合和可导航子项目集合决定可见行，不再挨个提交 `iam:GetAccount` 或 `iam:GetProject`。只有账号元数据允许时才显示账号名称、说明、编号和 ARN；仅能通过授权子项目进入时，列表只返回导航所需的账号标识和 slug，也不能用隐藏的名称或编号搜到该账号。本人 `iam:ListOwnWorkspaces`、账号停用和成员资格边界仍然生效，Policy 不可用或无法安全推导时拒绝返回数据。
+
+角色切换器 `POST /api/scoped/workspace-roles-page` 只读取当前用户的角色绑定。账号下有多个项目时，IAM 复用 Policy 推导的项目可见集合来判断是否可进入账号，以及哪些授权范围名称可显示或用于搜索；不把每个绑定的项目提交为独立 `iam:GetProject` 判定。当前工作区仍有独立的准入检查，显式拒绝优先。切换角色不会授予角色详情或业务操作权限。DNS 的角色选择器不变。

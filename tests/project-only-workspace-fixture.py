@@ -332,6 +332,7 @@ def verify(backend,password,log,*,navigation=False):
 
     for code,expected in [("first",200),("last",200),("none",403)]:
         for path,args,status in [(ROLE_PAGE,q|{"query":"absent from fixture"},expected),
+                                 (ROLE_PAGE,q|{"limit":15},expected),
                                  (MEMBER_PAGE,{"scope":ACCOUNT,"limit":15},403)]:
             cookie=cookies[code]
             reference=call(path,args,status,cookie)[0]
@@ -348,15 +349,21 @@ def verify(backend,password,log,*,navigation=False):
                 events=[json.loads(line) for line in stream if line.startswith("{") and line.rstrip().endswith("}")]
             rows=[e for e in events if e.get("event")=="policy_decision" and e.get("username")=="proof-"+code]
             counts=Counter(e["action"].lower() for e in rows)
-            trips=len({e["policy_request_id"] for e in rows})
+            requests={e["policy_request_id"] for e in rows}
+            projections=[e for e in events if e.get("event") in
+                {"account_collection_projection","workspace_project_projection"}
+                and e.get("username")=="proof-"+code]
+            trips=len(requests)+len(projections)
             if path==MEMBER_PAGE:
                 assert trips==8 and counts=={"iam:listusers":8},(code,path,counts,trips)
             else:
-                assert trips and trips%8==0 and all(v%8==0 for v in counts.values()),(code,path,counts,trips)
+                assert counts=={"iam:listownworkspaces":8,"iam:getaccount":8},(code,path,counts)
+                assert trips in (24,32) and all(e["status"]==200 for e in projections),(code,path,trips)
+                assert all(e.get("event")=="workspace_project_projection" for e in projections),(code,projections)
             with ThreadPoolExecutor(max_workers=16) as pool:
                 burst=sorted(pool.map(one,range(128)))
             digest=hashlib.sha256(json.dumps(reference,sort_keys=True,separators=(",",":")).encode()).hexdigest()
-            print(f"Project-only {code} {path.rsplit('/',1)[1]}: status {status}, {trips//8} RPCs, "
+            print(f"Project-only {code} {path.rsplit('/',1)[1]} {args.get('query') or 'unfiltered'}: status {status}, {trips//8} RPCs, "
                   f"checks {dict((k,v//8) for k,v in sorted(counts.items()))}, P50 {statistics.median(elapsed):.2f} ms, "
                   f"16-concurrent P95 {burst[121]:.2f} ms, 136/136 exact, SHA256 {digest}",flush=True)
 
