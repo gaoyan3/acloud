@@ -132,8 +132,7 @@ jobs:
       - name: Install Rust and native dependencies
         if: matrix.kind == 'rust'
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends build-essential pkg-config libmariadb-dev libsqlite3-dev
+          bash .github/scripts/apt-ubuntu-runner.sh build-essential pkg-config libmariadb-dev libsqlite3-dev
           rustup toolchain install 1.85.1 --profile minimal
           rustup override set 1.85.1
       - name: Build and test Rust service
@@ -170,8 +169,7 @@ jobs:
           cache-dependency-path: web/*/package-lock.json
       - name: Install Rust and native dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends build-essential pkg-config libmariadb-dev libsqlite3-dev
+          bash .github/scripts/apt-ubuntu-runner.sh build-essential pkg-config libmariadb-dev libsqlite3-dev
           rustup toolchain install 1.85.1 --profile minimal
           rustup override set 1.85.1
       - run: |
@@ -215,8 +213,7 @@ jobs:
             tests/iam-browser/package-lock.json
       - name: Install fixture dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends build-essential pkg-config libmariadb-dev libsqlite3-dev python3-argon2
+          bash .github/scripts/apt-ubuntu-runner.sh build-essential pkg-config libmariadb-dev libsqlite3-dev python3-argon2
           rustup toolchain install 1.85.1 --profile minimal
           rustup override set 1.85.1
           npm ci --prefix tests/iam-browser --ignore-scripts
