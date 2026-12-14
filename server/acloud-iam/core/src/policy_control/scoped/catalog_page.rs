@@ -401,9 +401,13 @@ pub(super) fn relations(g:&Graph,actor:&str,q:RelationQuery)->R<Value>{
         ||!matches!((q.kind,q.relation),(Kind::Role,Relation::Users|Relation::Groups)|(Kind::Policy,Relation::Roles)){
         return Err(bad("关联分页参数无效"));
     }
-    let local=workspace(g,actor,&q.workspace,false)?;
     let entry=q.kind.find(g,&q.id).ok_or_else(forbidden)?;
-    let view=authorized_item_view(g,actor,&q.workspace,local,q.view.as_deref(),entry,q.kind)?;
+    let view=if matches!(q.relation,Relation::Roles){
+        authorized_detail_view(g,actor,&q.workspace,q.view.as_deref(),entry,q.kind)?
+    }else{
+        let local=workspace(g,actor,&q.workspace,false)?;
+        authorized_item_view(g,actor,&q.workspace,local,q.view.as_deref(),entry,q.kind)?
+    };
     let active=q.workspace.active_role.as_ref();
     let search=q.query.trim().to_lowercase();
     let context=crate::scoped_policy::fingerprint(&serde_json::to_vec(&json!([
@@ -424,20 +428,42 @@ pub(super) fn relations(g:&Graph,actor:&str,q:RelationQuery)->R<Value>{
     let mut more=false;
     match q.relation{
         Relation::Roles=>{
+            let scope=g.scopes.get(view).ok_or_else(forbidden)?;
+            let local=read_batch::collection_scope(g,actor,active,scope,Kind::Role.list())?;
+            let include_children=q.workspace.all_projects&&scope.kind=="account"&&view==q.workspace.scope;
+            if !local&&!include_children{return Err(forbidden());}
+            let mut owner_gates=BTreeMap::new();
+            if !local{
+                // Establish whether any child list is allowed even when the
+                // current search or cursor has no candidates in that child.
+                let children=g.catalog_index.children.get(view).into_iter().flatten()
+                    .filter_map(|id|g.scopes.get(id).filter(|p|p.kind=="project"&&p.parent==view))
+                    .filter(|p|g.access(actor,&p.id)&&active.is_none_or(|r|g.selected_at(actor,r,&p.id).is_ok()))
+                    .map(|p|(p.id.as_str(),Some(p)));
+                let mut any=false;
+                for id in read_batch::collection_owners(g,actor,active,q.limit,Kind::Role.list(),children){
+                    owner_gates.insert(id?,true);
+                    any=true;
+                }
+                if !any{return Err(forbidden());}
+            }
             let mut candidates=g.entitlements_index.roles_of(&q.id).into_iter()
                 .flat_map(|ids|ids.range::<str,_>((Excluded(after.2.as_str()),Unbounded)))
                 .filter_map(|id|{
                     let role=g.roles.get(id)?;
                     let owner=&g.scopes[&role.owner];
-                    let child=if g.can_reference(role,view){None}
-                        else if q.workspace.all_projects&&g.scopes[view].kind=="account"
-                            &&owner.kind=="project"&&owner.parent==view&&owner.parent==q.workspace.scope{Some(owner)}
+                    let child=if g.can_reference(role,view){
+                            if !local{return None;}
+                            None
+                        }else if include_children&&owner.kind=="project"&&owner.parent==view
+                            &&g.access(actor,&owner.id)&&active.is_none_or(|r|g.selected_at(actor,r,&owner.id).is_ok()){
+                            Some(owner)
+                        }
                         else{return None;};
                     let arn=g.entry_arn(IamKind::Role,role);
                     search_matches(&role.name,id,arn.as_deref(),&owner.name).then_some((id,role,owner,arn,child))
                 });
-            // Cache only evaluated owner gates from this immutable request view.
-            let mut owner_gates=BTreeMap::new();
+            // Cache the list gate per distinct project in this request.
             let mut empty_stripe=false;
             'stripes:loop{
                 let previous=items.len();
@@ -445,22 +471,14 @@ pub(super) fn relations(g:&Graph,actor:&str,q:RelationQuery)->R<Value>{
                 let stripe:Vec<_>=candidates.by_ref().take(width).collect();
                 if stripe.is_empty(){break;}
                 let missing:BTreeSet<_>=stripe.iter().filter_map(|(_,_,_,_,child)|child.map(|p|p.id.as_str()))
-                    .filter(|id|!owner_gates.contains_key(id)).collect();
+                    .filter(|id|local&&!owner_gates.contains_key(id)).collect();
                 if !missing.is_empty(){
-                    let allowed=read_batch::project_owners(g,actor,active,width,missing.iter()
+                    let allowed=read_batch::collection_owners(g,actor,active,width,Kind::Role.list(),missing.iter()
                         .map(|&id|(id,Some(&g.scopes[id])))).collect::<R<BTreeSet<_>>>()?;
                     owner_gates.extend(missing.iter().map(|&id|(id,allowed.contains(id))));
                 }
-                let open=stripe.into_iter().filter_map(|(id,role,owner,arn,child)|{
-                    let target=match child{
-                        None=>view,
-                        Some(p) if owner_gates.get(p.id.as_str())==Some(&true)=>p.id.as_str(),
-                        Some(_)=>return None,
-                    };
-                    Some(Ok(((id,role,owner,arn),read_batch::Check::entry(g,target,IamKind::Role,role))))
-                });
-                for row in read_batch::rows(g,actor,active,width,open){
-                    let (id,role,owner,arn)=row?;
+                for (id,role,owner,arn,_) in stripe.into_iter().filter(|(_,_,_,_,child)|
+                    child.is_none_or(|p|owner_gates.get(p.id.as_str())==Some(&true))){
                     if items.len()==q.limit{more=true;break 'stripes;}
                     last=Some((false,String::new(),id.clone()));
                     items.push(json!({"id":id,"name":role.name,"arn":arn,"scope":owner.id,"scope_name":owner.name}));

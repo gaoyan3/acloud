@@ -240,7 +240,9 @@ const [route,object]=['/scoped/catalog-page','/scoped/catalog-item'];
     async function restrict(name,statements){
       const policy=await write({kind:'policy',scope,name,document_json:JSON.stringify({Version:'2012-10-17',Statement:statements})});
       const role=await write({kind:'role',scope,name,policies:[policy]});
-      await write({kind:'grant',scope,subject_kind:'user',subject:username,role});
+      const binding={scope,subject_kind:'user',subject:username,role};
+      await write({kind:'grant',...binding});
+      return binding;
     }
     const groupRelation={...rp,workspace:accountOnly,limit:2};
     const policyLogForSubjects=process.env.ACLOUD_CONSOLE_POLICY_LOG;
@@ -278,15 +280,40 @@ const [route,object]=['/scoped/catalog-page','/scoped/catalog-item'];
     assert.deepEqual(await scopes(workspace),[scope,a]);
     assert.equal((await call(admin,relations,{...users,workspace:inProject(b)})).status,403);
     assert.deepEqual((await relationRows({...users,relation:'groups'})).map(row=>[row.scope,row.id]),[[b,sharedGroup]]);
-    assert.deepEqual(new Set(await roleIds(workspace)),new Set([homeRole,roleB]));
-    assert.deepEqual(await roleIds(workspace,'需隐藏的子角色甲'),[]);
+    assert.deepEqual(new Set(await roleIds(workspace)),new Set([homeRole,roleA,roleB]));
+    assert.deepEqual(await roleIds(workspace,'需隐藏的子角色甲'),[roleA]);
+    assert.equal((await call(admin,object,{workspace,kind:'role',id:roleA})).status,403);
+    const deniedChildRoleList=await restrict('拒绝子项目关联角色列表',[
+      {Effect:'Deny',Action:'iam:ListRoles',Resource:'*',Condition:{StringEquals:{'acloud:workspaceproject':bNumber}}},
+    ]);
+    assert.deepEqual(new Set(await roleIds(workspace)),new Set([homeRole,roleA]));
+    assert.equal((await call(admin,object,{workspace,kind:'role',id:roleB})).status,200);
+    await write({kind:'revoke',...deniedChildRoleList});
     assert.deepEqual(await roleIds(workspace,'可见的子角色乙'),[roleB]);
     await restrict('详情视图关联集合拒绝',[{Effect:'Deny',Action:'iam:ListRoleGrants',Resource:'*',
       Condition:{Null:{'acloud:workspaceproject':'true'}}}]);
     assert.equal((await call(admin,relations,users)).status,403);
     assert.equal((await call(admin,relations,{...users,relation:'groups'})).status,403);
-    assert.deepEqual(new Set(await roleIds(workspace)),new Set([homeRole,roleB]));
-    console.log('Catalogue relations: base gate 403, secondary scope skipped, duplicate subject preserves each scope, ancestor retained, ListUsers only for users, child role visibility respected.');
+    assert.deepEqual(new Set(await roleIds(workspace)),new Set([homeRole,roleA,roleB]));
+    console.log('Catalogue relations: base gate 403, denied child collections skipped, duplicate subject preserves each scope, ancestor retained, item Deny stays separate from ListRoles.');
+    if(policyLogForSubjects){
+      const measure=async(limit)=>{
+        const offset=fs.statSync(policyLogForSubjects).size;
+        const result=await call(admin,relations,{workspace:accountOnly,kind:'policy',id:linked[0],relation:'roles',limit});
+        assert.equal(result.status,200);assert.equal(result.body.items.length,limit);
+        await new Promise(resolve=>setTimeout(resolve,25));
+        const events=fs.readFileSync(policyLogForSubjects).subarray(offset).toString().split('\n')
+          .filter(line=>line.startsWith('{')).map(JSON.parse)
+          .filter(event=>event.event==='policy_decision'&&event.username===username);
+        const actions=events.map(event=>event.action).sort();
+        assert(actions.includes('iam:ListRoles')&&actions.includes('iam:GetPolicy'));
+        assert(!actions.includes('iam:GetRole')&&!actions.includes('iam:ListWorkspace'));
+        return {actions,rpc:new Set(events.map(event=>event.policy_request_id)).size};
+      };
+      const inverseOne=await measure(1), inverseTwo=await measure(2);
+      assert.deepEqual(inverseOne,inverseTwo);
+      console.log(JSON.stringify({policy_role_rows:[1,2],...inverseTwo}));
+    }
     async function restrictReader(name,statements){
       const policy=await write({kind:'policy',scope,name,document_json:JSON.stringify({Version:'2012-10-17',Statement:statements})});
       const role=await write({kind:'role',scope,name,policies:[policy]});
