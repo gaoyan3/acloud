@@ -37,7 +37,7 @@ def verify(backend,pw,log,mode):
         suffix=f"{n:02}"
         policies.append(write("policy",scope=scope,id="proof-policy-"+suffix,name="Proof policy "+suffix,
             document_json=document({"Effect":"Allow","Action":"iam:GetRole","Resource":"*"})))
-        write("role",scope=scope,id="proof-role-"+suffix,name="Proof role "+suffix,policies=[])
+        role=write("role",scope=scope,id="proof-role-"+suffix,name="Proof role "+suffix,policies=[])
         write("group",scope=scope,code="proof-group-"+suffix,name="Proof group "+suffix)
     write("policy",scope=scope+"/nested",id="child-proof",name="Child-only proof",
         document_json=document({"Effect":"Allow","Action":"iam:GetRole","Resource":"*"}))
@@ -65,6 +65,23 @@ def verify(backend,pw,log,mode):
                     if len(lists)==1 and read=="iam:GetAccount" and not gate.get("selected_role"):
                         assert (gate["policy_request_id"]==lists[0]["policy_request_id"])==(mode=="workspace-after"),(mode,gate,lists)
         return result,collections.Counter(x["action"] for x in events),len({x["policy_request_id"] for x in events}),duration
+
+    if mode=="item-outage":
+        for kind,entry in (("role",role),("policy",policies[2])):
+            query={"workspace":workspace,"kind":kind,"id":entry}
+            reply,counts,rpc,_=traced(item,query)
+            assert reply["item"]["id"]==entry
+            assert counts=={"iam:GetAccount":1,"iam:Get"+kind.title():1} and rpc==2,(kind,counts,rpc)
+            assert ("document" in reply["item"])==(kind=="policy")
+        print("Exact item trace: two batched-transport calls per detail, GetAccount + GetRole/GetPolicy, no layout or directory permission.",flush=True)
+        def check_items(status):
+            for kind,entry in (("role",role),("policy",policies[2])):
+                _,data=api(item,{"workspace":workspace,"kind":kind,"id":entry},cookie,status)
+                if status==200:
+                    assert data["item"]["id"]==entry
+                else:
+                    assert "item" not in data
+        return check_items
 
     for kind in ("policy","role","group"):
         query=({"scope":scope,"query":"proof-group","limit":15} if kind=="group"

@@ -470,7 +470,7 @@ with tempfile.TemporaryDirectory(prefix="acloud-products-") as d,contextlib.Exit
         if os.environ.get("ACLOUD_TEST_NODE_PAGING")=="1":
             import runpy
             runpy.run_path(str(repo/"tests/control-paging-fixture.py"))["verify"](api,env,port(),spawn,wait)
-        if os.environ.get("ACLOUD_TEST_COLLECTION_EQUIVALENCE") in ("baseline","candidate","workspace-before","workspace-after"):
+        if os.environ.get("ACLOUD_TEST_COLLECTION_EQUIVALENCE") in ("baseline","candidate","workspace-before","workspace-after","item-outage"):
             import runpy
             check_collection=runpy.run_path(str(repo/"tests/iam-collection-equivalence.py"))["verify"](
                 backend,pw,tmp/"scoped-policy.log",os.environ["ACLOUD_TEST_COLLECTION_EQUIVALENCE"])
@@ -479,7 +479,7 @@ with tempfile.TemporaryDirectory(prefix="acloud-products-") as d,contextlib.Exit
             spawn(edge_cmd,edge_env,label="scoped-policy-collection-restarted")
             assert wait(policy_ready)
             check_collection(200)
-            print("Collection equivalence: an actual Policy restart returns 200 / 503 / 200",flush=True)
+            print("Collection/item verification: an actual Policy restart returns 200 / 503 / 200",flush=True)
             sys.exit(0)
         if project_batch:
             project_fixture["verify"](backend,pw,tmp/"scoped-policy.log",wait)

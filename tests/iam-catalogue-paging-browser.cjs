@@ -106,6 +106,7 @@ const [route,object]=['/scoped/catalog-page','/scoped/catalog-item'];
     await findRole.fill('附带多项策略');await findRole.press('Enter');
     await admin.getByRole('link',{name:'附带多项策略',exact:true}).click();
     await admin.waitForURL(u=>u.pathname==='/iam/roles/actions'&&u.searchParams.get('id')===parentRole);
+    const roleDetailUrl=admin.url();
     assert.equal(await admin.getByRole('dialog').count(),0);
     assert.equal(await admin.getByRole('region',{name:'角色列表',exact:true}).count(),0);
     await admin.reload();
@@ -160,6 +161,7 @@ const [route,object]=['/scoped/catalog-page','/scoped/catalog-item'];
     await policies.getByText('第 1 页 · 本页 1 条',{exact:true}).waitFor();
     await admin.getByRole('link',{name:'查看策略 子项目分页策略',exact:true}).click();
     await admin.waitForURL(u=>u.pathname==='/iam/policies/actions'&&u.searchParams.has('resource_view'));
+    const childPolicyUrl=admin.url();
     await admin.reload();
     assert.equal(await admin.getByRole('dialog').count(),0);
     await admin.getByTestId('policy-details').getByRole('table',{name:'策略规则'}).waitFor();
@@ -256,6 +258,40 @@ const [route,object]=['/scoped/catalog-page','/scoped/catalog-item'];
     assert.equal((await call(admin,relations,{...users,relation:'groups'})).status,403);
     assert.deepEqual(new Set(await roleIds(workspace)),new Set([homeRole,roleB]));
     console.log('Catalogue relations: base gate 403, secondary scope skipped, duplicate subject preserves each scope, ancestor retained, ListUsers only for users, child role visibility respected.');
+    async function restrictReader(name,statements){
+      const policy=await write({kind:'policy',scope,name,document_json:JSON.stringify({Version:'2012-10-17',Statement:statements})});
+      const role=await write({kind:'role',scope,name,policies:[policy]});
+      const binding={scope,subject_kind:'user',subject:'catalogue-reader',role};
+      await write({kind:'grant',...binding});
+      return binding;
+    }
+    await restrictReader('拒绝目录但允许精确详情',[{Effect:'Deny',Action:'iam:ListWorkspace',Resource:'*'}]);
+    const active_role={account:scope,role:viewerRole};
+    const roleItem={workspace:{...workspace,active_role},kind:'role',id:parentRole};
+    const childItem={workspace:{...workspace,active_role},kind:'policy',id:child,view:a};
+    assert.equal((await call(reader,route,{workspace,kind:'role',limit:15})).status,403);
+    assert.equal((await call(reader,object,roleItem)).body.item.name,'附带多项策略');
+    const visiblePolicy=await call(reader,object,childItem);
+    assert.equal(visiblePolicy.status,200,JSON.stringify(visiblePolicy.body));
+    assert.equal(visiblePolicy.body.item.document,policyDocument);
+    assert.equal((await call(reader,object,{...childItem,view:b})).status,403);
+    assert.equal((await call(reader,object,{...childItem,workspace:{scope:b}})).status,403);
+    assert.equal((await call(reader,object,{...roleItem,workspace:{...workspace,active_role:{account:scope,role:parentRole}}})).status,403);
+    await reader.goto(roleDetailUrl);
+    await reader.getByTestId('role-policy-details').getByRole('heading',{name:'附带多项策略',exact:true}).waitFor();
+    await reader.goto(childPolicyUrl);
+    await reader.getByTestId('policy-details').getByRole('table',{name:'策略规则'}).waitFor();
+    const deniedChild=await restrictReader('精确禁止角色和子项目策略',[
+      {Effect:'Deny',Action:'iam:GetRole',Resource:(await call(reader,object,roleItem)).body.item.arn},
+      {Effect:'Deny',Action:'iam:GetPolicy',Resource:visiblePolicy.body.item.arn},
+    ]);
+    assert.equal((await call(reader,object,roleItem)).status,403);
+    const blocked=await call(reader,object,childItem);
+    assert.equal(blocked.status,403);assert.equal(blocked.body.item,undefined);
+    await write({kind:'revoke',...deniedChild});
+    assert.equal((await call(reader,object,roleItem)).status,200);
+    assert.equal((await call(reader,object,childItem)).status,200);
+    console.log('Exact catalogue item: real permalink pages under menu Deny; explicit object Deny, selected role, sibling isolation and same-session restoration.');
     console.log(JSON.stringify({checks:'roles/policies/34 linked policies; scoped child search; live cursor; forged context; deny; no aggregate requests',
       first_page_bytes:page.bytes,linked_role:parentRole,requests}));
   }finally{await browser.close();}

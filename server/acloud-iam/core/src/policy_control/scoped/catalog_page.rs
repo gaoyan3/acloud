@@ -240,10 +240,16 @@ pub(super) fn page(g:&Graph,actor:&str,q:Query)->R<Value>{
     Ok(json!({"revision":g.revision,"items":items,"next_cursor":next_cursor}))
 }
 
+fn requested_item_view<'a>(g:&Graph,q:&'a Workspace,view:Option<&'a str>,entry:&'a Entry)->&'a str{
+    view.unwrap_or_else(||if q.all_projects&&g.scopes.get(&entry.owner).is_some_and(|p|p.parent==q.scope){
+        &entry.owner
+    }else{&q.scope})
+}
+
 fn authorized_item_view<'a>(g:&Graph,actor:&str,q:&'a Workspace,local:bool,view:Option<&'a str>,
                             entry:&'a Entry,kind:Kind)->R<&'a str>{
     let scope=q.scope.as_str();
-    let view=view.unwrap_or_else(||if q.all_projects&&g.scopes.get(&entry.owner).is_some_and(|p|p.parent==scope){&entry.owner}else{scope});
+    let view=requested_item_view(g,q,view,entry);
     if !((view==scope&&local)||(view!=scope&&project_gate(g,actor,q,view)?))
         || !readable(g,actor,q,kind,view,entry)?{
         return Err(forbidden());
@@ -252,9 +258,34 @@ fn authorized_item_view<'a>(g:&Graph,actor:&str,q:&'a Workspace,local:bool,view:
 }
 
 pub(super) fn item(g:&Graph,actor:&str,q:ItemQuery)->R<Value>{
-    let local=workspace(g,actor,&q.workspace,false)?;
+    let ws=&q.workspace;
+    let base=g.scopes.get(&ws.scope).ok_or_else(forbidden)?;
+    if ws.all_projects&&base.kind!="account"{return Err(bad("全部项目筛选仅适用于账号"));}
+    let active=ws.active_role.as_ref();
+    if let Some(role)=active{g.selected_at(actor,role,&base.id)?;}
     let entry=q.kind.find(g,&q.id).ok_or_else(forbidden)?;
-    let view=authorized_item_view(g,actor,&q.workspace,local,q.view.as_deref(),entry,q.kind)?;
+    let view=requested_item_view(g,ws,q.view.as_deref(),entry);
+    if !g.can_reference(entry,view){return Err(forbidden());}
+
+    // Retain the workspace identity boundary, but never require permission
+    // to enumerate a workspace or unrelated projects to read a known item.
+    if g.access(actor,&base.id){
+        let metadata=match base.kind.as_str(){
+            "account"=>Some(IamKind::Account),"project"=>Some(IamKind::Project),_=>None,
+        };
+        if let Some(kind)=metadata{
+            if !g.iam_read_checked(actor,&base.id,None,kind,g.scope_arn(base).as_deref())?{return Err(forbidden());}
+        }
+    }else if view==base.id||!ws.all_projects||!g.account_visible(actor,&base.id){
+        return Err(forbidden());
+    }
+    if view!=base.id{
+        let child=g.scopes.get(view).filter(|p|ws.all_projects&&p.kind=="project"&&p.parent==base.id)
+            .ok_or_else(forbidden)?;
+        if let Some(role)=active{g.selected_at(actor,role,view)?;}
+        if !g.iam_read_checked(actor,view,active,IamKind::Project,g.scope_arn(child).as_deref())?{return Err(forbidden());}
+    }
+    if !g.iam_entry_refs_read_checked(actor,view,active,q.kind.iam(),entry)?{return Err(forbidden());}
     let mut result=summary(g,q.kind,entry,view);
     // Managed policy and role templates share their id; the grant-level
     // constraint is distinct from template ownership or the requested view.
