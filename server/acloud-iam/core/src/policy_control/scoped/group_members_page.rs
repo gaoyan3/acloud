@@ -40,7 +40,7 @@ pub(super) fn page(g:&Graph,actor:&str,q:Query)->R<Value>{
     }
     // The parent view is navigation context, not an additional permission.
     // ListUsers is checked in the group's owning workspace and GetGroup on
-    // the exact group. Keep object-specific denies on member rows.
+    // the exact group whose metadata is returned. ListUsers covers member rows.
     let checks=[
         read_batch::Check::workspace(g,target,"iam:ListUsers"),
         read_batch::Check::entry(g,&target.id,IamKind::Group,group),
@@ -58,10 +58,9 @@ pub(super) fn page(g:&Graph,actor:&str,q:Query)->R<Value>{
         let candidates=members.range::<str,_>((lower,Unbounded)).filter_map(|id|{
             let description=g.personal_details.get(id).map(|d|d.description.as_str());
             let user=g.users.get(id).filter(|u|matches(&term,u)||description.is_some_and(|d|d.to_lowercase().contains(&term)))?;
-            Some(Ok(((id,user,description),read_batch::Check::one(&target.id,IamKind::User,g.user_arn(id)))))
+            Some((id,user,description))
         });
-        for row in read_batch::collection_rows(g,actor,active,q.limit,candidates){
-            let (id,user,description)=row?;
+        for (id,user,description) in candidates{
             if items.len()==q.limit{next_after=last_visible;break;}
             items.push(json!({"id":id,"username":user.username,"name":user.name,"description":description,
                 "added_at":g.group_member_added.get(&(group.id.clone(),id.clone()))}));

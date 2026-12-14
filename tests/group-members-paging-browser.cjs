@@ -23,17 +23,17 @@ groupPane.search=new URLSearchParams({scope,action:'members',id:group});
     const panel=page.getByRole('region',{name:'用户组成员'});
     const rows=panel.locator('tbody tr');
     await panel.getByText('member-02',{exact:true}).waitFor();
-    assert.equal(await rows.count(),24,'default is 30 rows per page');
+    assert.equal(await rows.count(),25,'default is 30 rows per page');
     await panel.getByLabel('每页条数',{exact:true}).click();
     await page.getByRole('option',{name:'15 条 / 页',exact:true}).click();
     await panel.getByText('第 1 页 · 本页 15 条',{exact:true}).waitFor();
 
     assert.equal(await rows.count(),15);
-    assert.equal(await panel.getByText('member-01',{exact:true}).count(),0);
+    assert.equal(await panel.getByText('member-01',{exact:true}).count(),1);
     assert.equal(await panel.getByText('member-25',{exact:true}).count(),0);
     await panel.getByRole('button',{name:'下一页',exact:true}).click();
     await panel.getByText('member-25',{exact:true}).waitFor();
-    assert.equal(await rows.count(),9);
+    assert.equal(await rows.count(),10);
     assert.equal(await panel.getByRole('button',{name:'下一页',exact:true}).isDisabled(),true);
     await panel.getByRole('button',{name:'上一页',exact:true}).click();
     await panel.getByText('member-02',{exact:true}).waitFor();
@@ -46,7 +46,7 @@ groupPane.search=new URLSearchParams({scope,action:'members',id:group});
       const r=await fetch('/api/scoped/group-members-page',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(req)});
       return {status:r.status,body:await r.json()};
     },{scope,group,limit:15,...body});
-    assert.deepEqual((await call({query:'member-01'})).body.items,[]);
+    assert.deepEqual((await call({query:'member-01'})).body.items.map(row=>row.username),['member-01']);
     assert.equal((await call({query:'group-auditor'})).body.items.length,0);
     assert.equal((await call({scope:'a/platform/default'})).status,403);
     assert.equal((await call({limit:101})).status,400);
@@ -64,7 +64,7 @@ groupPane.search=new URLSearchParams({scope,action:'members',id:group});
     assert.equal(accountView.body.items.length,15);
     assert.equal(catalogRequests.length,0,'group detail must not fetch full catalog');
     await page.screenshot({path:path.join(process.env.ACLOUD_CONSOLE_OUT,'iam-group-members-search.png'),animations:'disabled'});
-    console.log('Group members: browser 15+9, whole-group server search, hidden member omitted, ListWorkspace denied but exact reads allowed, selected role missing ListUsers or GetGroup denied, wrong scope denied, no catalog request');
+    console.log('Group members: browser 15+10, whole-group server search, individual GetUser Deny does not filter ListUsers, ListWorkspace denied but exact reads allowed, selected role missing ListUsers or GetGroup denied, wrong scope denied, no catalog request');
   }finally{
     await browser.close();
   }
