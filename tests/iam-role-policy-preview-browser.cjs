@@ -567,6 +567,101 @@ const mockRole={id:'preview-fixture-role',owner:account.id,owner_kind:'account',
       assert.equal((await persistedSeed.json()).item.description,'浏览器验证：由策略授权，不按内置名称锁定');
       console.log('Seeded global IAM reader can be edited through the real catalog by a Policy-authorized system operator.');
 
+      {
+        // A delegate can attach a readable policy without a workspace-list
+        // grant; ordinary ListPolicies does not filter individual rows.
+        let revision=(await (await page.request.get(origin+'/api/session')).json()).revision;
+        const write=async change=>{
+          const result=await post('/scoped/changes',{expected_revision:revision,change});
+          assert.equal(result.status(),201,await result.text());
+          const saved=await result.json();
+          revision=saved.revision;
+          return saved.id;
+        };
+        const scope='a/policy-picker-exact';
+        await write({kind:'account',code:'policy-picker-exact',name:'关联选项验收账号',owner_user:'admin'});
+        const makePolicy=(name,Statement)=>write({kind:'policy',scope,name,
+          document_json:JSON.stringify({Version:'2012-10-17',Statement})});
+        const placeholder={Effect:'Allow',Action:'docs:Get',Resource:'*'};
+        const permit=await makePolicy('Exact picker allowed',placeholder);
+        const noAttach=await makePolicy('Exact picker attachment denied',placeholder);
+        const noRead=await makePolicy('Exact picker unreadable',placeholder);
+        const target=await write({kind:'role',scope,name:'Exact picker target',policies:[]});
+        const roleArn=async id=>(await (await post('/scoped/catalog-item',{workspace:{scope},kind:'role',id})).json()).item.arn;
+        const policyArn=async id=>(await (await post('/scoped/catalog-item',{workspace:{scope},kind:'policy',id})).json()).item.arn;
+        const operatorPolicy=await makePolicy('Delegate attachment actions',[
+          {Effect:'Allow',Action:['iam:GetAccount','iam:GetRole','iam:ListRoles','iam:ListPolicies',
+            'iam:GetPolicy','iam:CreateRole','iam:AttachRolePolicy','iam:AttachPolicy'],Resource:'*'},
+          {Effect:'Deny',Action:'iam:ListWorkspace',Resource:'*'},
+          {Effect:'Deny',Action:'iam:AttachPolicy',Resource:await policyArn(noAttach)},
+          {Effect:'Deny',Action:'iam:GetPolicy',Resource:await policyArn(noRead)},
+        ]);
+        const readerPolicy=await makePolicy('Read only picker test',[
+          {Effect:'Allow',Action:['iam:GetRole','iam:GetPolicy','iam:ListPolicies'],Resource:'*'},
+        ]);
+        const operator=await write({kind:'role',scope,name:'Exact picker delegate',policies:[operatorPolicy]});
+        const reader=await write({kind:'role',scope,name:'Exact picker reader',policies:[readerPolicy]});
+        const username='exact-picker-delegate';
+        const password=require('node:crypto').randomBytes(24).toString('base64url');
+        const person=await page.request.post(origin+'/api/account/changes',{headers:{Origin:origin,'X-ACloud-Intent':'account-admin'},
+          data:{expected_revision:revision,change:{kind:'user',username,password}}});
+        assert.equal(person.status(),201,await person.text());
+        const created=await person.json(); revision=created.revision;
+        const loginPolicy=await write({kind:'policy',scope:'system',name:'Attachment delegate self session',
+          document_json:JSON.stringify({Version:'2012-10-17',Statement:[{
+            Effect:'Allow',Action:['iam:GetOwnSession','iam:ListOwnWorkspaces'],Resource:'arn:acloud:iam:::user/'+created.id,
+          }]})});
+        const loginRole=await write({kind:'role',scope:'system',name:'Attachment delegate self session',policies:[loginPolicy]});
+        await write({kind:'grant',scope:'system',subject_kind:'user',subject:created.id,role:loginRole});
+        await write({kind:'add_member',scope,username});
+        for(const role of [operator,reader])await write({kind:'grant',scope,subject_kind:'user',subject:created.id,role});
+        const delegate=await browser.newPage({viewport:{width:1380,height:900}});
+        const send=(url,data)=>delegate.request.post(origin+'/api'+url,{data,headers:{Origin:origin}});
+        const signedIn=await send('/login',{username,password});
+        assert.equal(signedIn.status(),200,await signedIn.text());
+        const getPage=(args={})=>send('/scoped/catalog-page',{
+          workspace:{scope,active_role:{account:scope,role:operator}},kind:'policy',limit:15,
+          search:'Exact picker',...args,
+        });
+        const options={assignable:true,exclude_linked_role:target};
+        const picked=await getPage(options);
+        assert.equal(picked.status(),200,await picked.text());
+        assert.deepEqual((await picked.json()).items.map(r=>r.id),[permit]);
+        const drafting=await getPage({assignable:true});
+        assert.equal(drafting.status(),200,await drafting.text());
+        assert.deepEqual((await drafting.json()).items.map(r=>r.id),[permit]);
+        const ordinary=await getPage();
+        assert.equal(ordinary.status(),200,await ordinary.text());
+        assert.deepEqual(new Set((await ordinary.json()).items.map(r=>r.id)),new Set([permit,noAttach,noRead]));
+        assert.equal((await getPage({...options,workspace:{scope,active_role:{account:scope,role:reader}}})).status(),403);
+        assert.equal((await getPage({...options,workspace:{scope:account.id}})).status(),403);
+        assert.equal((await getPage({assignable:true,workspace:{scope,all_projects:true}})).status(),400);
+        const unrelated=await write({kind:'role',scope,name:'Exact picker other role',policies:[]});
+        const explicitRoleDeny=await makePolicy('Unrelated role attachment denied',[
+          {Effect:'Deny',Action:'iam:AttachRolePolicy',Resource:await roleArn(unrelated)},
+        ]);
+        await write({kind:'role_policy_delta',role:reader,attach:[explicitRoleDeny],detach:[]});
+        assert.equal((await getPage({...options,exclude_linked_role:unrelated})).status(),403);
+        await delegate.goto(origin+'/iam/roles?account=policy-picker-exact&project=&role=');
+        await delegate.getByRole('button',{name:'新增授权 Exact picker target',exact:true}).click();
+        const delegatedDialog=delegate.getByRole('dialog',{name:'新增授权',exact:true});
+        const delegatedPicker=delegatedDialog.getByTestId('quick-role-policies');
+        await delegatedPicker.click();
+        await delegatedPicker.locator('input').fill('Exact picker allowed');
+        await delegate.getByRole('option',{name:'Exact picker allowed · '+permit,exact:true}).click();
+        await delegatedDialog.getByText('Exact picker target',{exact:true}).click();
+        await delegatedDialog.getByRole('button',{name:'预览授权',exact:true}).click();
+        await delegatedDialog.getByRole('heading',{name:'将关联以下策略',exact:true}).waitFor();
+        const linkedReply=delegate.waitForResponse(r=>new URL(r.url()).pathname==='/api/scoped/changes');
+        await delegatedDialog.getByRole('button',{name:'确认授权',exact:true}).click();
+        assert.equal((await linkedReply).status(),201);
+        const afterAttach=await getPage(options);
+        assert.equal(afterAttach.status(),200,await afterAttach.text());
+        assert.deepEqual((await afterAttach.json()).items,[]);
+        await delegate.close();
+        console.log('Exact policy picker: explicit workspace deny, object allow/deny, selected role, ordinary list and confirmed delegate attachment.');
+      }
+
     }
     console.log('Role policy preview names exact policies by ARN/ID before one confirmed write.');
   }finally{

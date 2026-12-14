@@ -82,49 +82,28 @@ pub(super) struct ItemQuery {
     view: Option<String>,
 }
 
-fn workspace(g:&Graph,actor:&str,q:&Workspace,project_only:bool)->R<bool>{
-    let s=g.scopes.get(&q.scope).ok_or_else(forbidden)?;
-    if q.all_projects&&s.kind!="account"{return Err(bad("全部项目筛选仅适用于账号"));}
-    if project_only&&s.kind!="project"{return Err(bad("仅项目自有对象筛选需要项目范围"));}
-    if let Some(role)=q.active_role.as_ref(){g.selected_at(actor,role,&q.scope)?;}
-    if g.access(actor,&q.scope){
-        let active=if project_only{q.active_role.as_ref()}else{None};
-        if active.is_none(){
-            read_batch::require_directory_workspace(g,actor,s)?;
-            return Ok(true);
-        }
-        let kind=match s.kind.as_str(){"project"=>Some(IamKind::Project),"account"=>Some(IamKind::Account),_=>None};
-        if let Some(k)=kind{
-            if !g.iam_read_checked(actor,&q.scope,active,k,g.scope_arn(s).as_deref())?{return Err(forbidden());}
-        }
-        default_roles::require(g,actor,&q.scope,"iam:ListWorkspace",None,active)?;
-        return Ok(true);
-    }
-    if q.all_projects&&g.account_visible(actor,&q.scope){
-        let candidates=g.catalog_index.children.get(&q.scope).into_iter().flatten().filter_map(|id|{
-            let p=g.scopes.get(id).filter(|p|g.access(actor,&p.id))?;
-            Some(Ok(((),read_batch::Check::workspace(g,p,"iam:ListWorkspace"))))
-        });
-        if read_batch::rows(g,actor,None,15,candidates).next().transpose()?.is_some(){return Ok(false);}
-    }
-    Err(forbidden())
-}
-
-fn project_gate(g:&Graph,actor:&str,q:&Workspace,scope:&str)->R<bool>{
-    let Some(p)=g.scopes.get(scope).filter(|p|p.kind=="project"&&p.parent==q.scope) else{return Ok(false);};
-    if !q.all_projects||!g.iam_read_checked(actor,scope,q.active_role.as_ref(),IamKind::Project,g.scope_arn(p).as_deref())?{
-        return Ok(false);
-    }
-    match default_roles::require(g,actor,scope,"iam:ListWorkspace",None,None){
-        Ok(())=>Ok(true),
-        Err(Fault(StatusCode::FORBIDDEN|StatusCode::NOT_FOUND,_))=>Ok(false),
-        Err(e)=>Err(e),
-    }
-}
-
-fn readable(g:&Graph,actor:&str,q:&Workspace,kind:Kind,view:&str,entry:&Entry)->R<bool>{
-    if !g.can_reference(entry,view){return Ok(false);}
-    g.iam_entry_refs_read_checked(actor,view,q.active_role.as_ref(),kind.iam(),entry)
+fn attachment_picker(g:&Graph,actor:&str,q:&Query)->R<()>{
+    let scope=&q.workspace.scope;
+    let workspace=g.scopes.get(scope).ok_or_else(forbidden)?;
+    if !g.access(actor,scope){return Err(forbidden());}
+    let active=q.workspace.active_role.as_ref();
+    if let Some(role)=active{g.selected_at(actor,role,scope)?;}
+    let checks=if let Some(id)=q.exclude_linked_role.as_ref(){
+        let role=g.roles.get(id).filter(|r|r.owner==*scope).ok_or_else(forbidden)?;
+        [
+            read_batch::Check::entry(g,scope,IamKind::Role,role),
+            read_batch::Check::target(scope,"iam:AttachRolePolicy",g.entry_arn(IamKind::Role,role)),
+        ]
+    }else{
+        [
+            read_batch::Check::workspace(g,workspace,"iam:CreateRole"),
+            read_batch::Check::workspace(g,workspace,"iam:AttachRolePolicy"),
+        ]
+    };
+    let decisions=read_batch::visibility(g,actor,active,&checks.iter().collect::<Vec<_>>())?;
+    if decisions.len()!=checks.len(){return Err(Fault(StatusCode::SERVICE_UNAVAILABLE,"Policy 判定不完整"));}
+    if !default_roles::check_outcome(&decisions)?{return Err(forbidden());}
+    Ok(())
 }
 
 fn summary(g:&Graph,kind:Kind,e:&Entry,view:&str)->Value{
@@ -177,7 +156,7 @@ pub(super) fn page(g:&Graph,actor:&str,q:Query)->R<Value>{
     if !(1..=100).contains(&q.limit)||q.search.len()>256
         ||q.view.is_some()&&q.linked_role.is_none()
         ||q.linked_role.is_some()&&!matches!(q.kind,Kind::Policy)
-        ||q.assignable&&(!matches!(q.kind,Kind::Policy)||q.linked_role.is_some())
+        ||q.assignable&&(!matches!(q.kind,Kind::Policy)||q.linked_role.is_some()||q.workspace.all_projects)
         ||q.exclude_linked_role.is_some()&&(!q.assignable||q.workspace.all_projects)
         ||q.project_only&&(q.linked_role.is_some()||q.assignable){
         return Err(bad("列表参数无效"));
@@ -199,12 +178,11 @@ pub(super) fn page(g:&Graph,actor:&str,q:Query)->R<Value>{
         let local=read_batch::collection_scope(g,actor,active,base,q.kind.list())?;
         if !local&&(!q.workspace.all_projects||!g.account_visible(actor,scope)){return Err(forbidden());}
         local
-    }else{workspace(g,actor,&q.workspace,q.project_only)?};
-    let excluded=if let Some(id)=q.exclude_linked_role.as_ref(){
-        let role=g.roles.get(id).filter(|r|r.owner==scope).ok_or_else(forbidden)?;
-        authorized_item_view(g,actor,&q.workspace,local,Some(scope),role,Kind::Role)?;
-        g.role_policies.get(id)
-    }else{None};
+    }else{
+        attachment_picker(g,actor,&q)?;
+        true
+    };
+    let excluded=q.exclude_linked_role.as_ref().and_then(|id|g.role_policies.get(id));
     let mut items=Vec::with_capacity(q.limit);
     let mut last=None;
     let mut more=false;
@@ -218,19 +196,19 @@ pub(super) fn page(g:&Graph,actor:&str,q:Query)->R<Value>{
         let local_view=local.then_some(scope).filter(|v|bounds.is_none_or(|key|*v>=key.0.as_str()));
         let children=g.catalog_index.children.get(scope).into_iter().flatten().filter_map(|id|{
             let id=id.as_str();
-            if !q.workspace.all_projects||(!listing||local)&&(bounds.is_some_and(|key|id<key.0.as_str())
+            if !q.workspace.all_projects||local&&(bounds.is_some_and(|key|id<key.0.as_str())
                 ||!g.catalog_index.entries(kind).contains_key(id))||!g.access(actor,id){return None;}
-            if listing&&active.is_some_and(|role|g.selected_at(actor,role,id).is_err()){return None;}
+            if active.is_some_and(|role|g.selected_at(actor,role,id).is_err()){return None;}
             let p=g.scopes.get(id).filter(|p|p.kind=="project"&&p.parent==scope)?;
             Some((id,Some(p)))
         });
-        let projects:Box<dyn Iterator<Item=R<&str>>>=if listing{
+        let projects={
             let mut rows=read_batch::collection_owners(g,actor,active,q.limit,kind.list(),children).peekable();
             if !local{
                 match rows.peek(){None=>return Err(forbidden()),Some(Err(error))=>return Err(Fault(error.0,error.1)),_=>()}
             }
-            Box::new(rows.filter(|r|r.as_ref().map_or(true,|id|bounds.is_none_or(|k|*id>=k.0.as_str()))))
-        }else{Box::new(read_batch::project_owners(g,actor,active,q.limit,children))};
+            rows.filter(|r|r.as_ref().map_or(true,|id|bounds.is_none_or(|k|*id>=k.0.as_str())))
+        };
         let views=local_view.into_iter().map(Ok).chain(projects);
         Box::new(views.flat_map(move|view|read_batch::expand(view,move|view|{
             let owners=if view==scope&&!project_only{g.ancestry(view).into_iter().collect()}else{BTreeSet::from([view])};
@@ -242,11 +220,15 @@ pub(super) fn page(g:&Graph,actor:&str,q:Query)->R<Value>{
             }).flat_map(move|(view,owner,ids,after)|scan.candidates(view,owner,ids,after))
         })))
     };
-    // Mutation candidates retain individual policy visibility checks.
+    // A mutation picker is not a ListPolicies table: require exact read
+    // and attachment permissions for each candidate, in bounded batches.
     let admitted:Box<dyn Iterator<Item=R<_>>+'_>=if listing{
         list
-    }else{Box::new(read_batch::rows(g,actor,active,q.limit,list.map(|row|row.map(|entry|
-        (entry,read_batch::Check::entry(g,entry.0,kind.iam(),entry.3))))))};
+    }else{Box::new(read_batch::paired_rows(g,actor,active,q.limit,list.map(|row|row.map(|entry|
+        (entry,[
+            read_batch::Check::entry(g,entry.0,IamKind::Policy,entry.3),
+            read_batch::Check::target(entry.0,"iam:AttachPolicy",g.entry_arn(IamKind::Policy,entry.3)),
+        ])))))};
     for row in admitted{
         let (view,owner,id,e)=row?;
         if items.len()==q.limit{more=true;break;}
@@ -293,17 +275,6 @@ fn requested_item_view<'a>(g:&Graph,q:&'a Workspace,view:Option<&'a str>,entry:&
     view.unwrap_or_else(||if q.all_projects&&g.scopes.get(&entry.owner).is_some_and(|p|p.parent==q.scope){
         &entry.owner
     }else{&q.scope})
-}
-
-fn authorized_item_view<'a>(g:&Graph,actor:&str,q:&'a Workspace,local:bool,view:Option<&'a str>,
-                            entry:&'a Entry,kind:Kind)->R<&'a str>{
-    let scope=q.scope.as_str();
-    let view=requested_item_view(g,q,view,entry);
-    if !((view==scope&&local)||(view!=scope&&project_gate(g,actor,q,view)?))
-        || !readable(g,actor,q,kind,view,entry)?{
-        return Err(forbidden());
-    }
-    Ok(view)
 }
 
 // Navigating through an account or project is not reading its record.

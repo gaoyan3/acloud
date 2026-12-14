@@ -316,6 +316,37 @@ fn page_rows<'a,T:'a>(g:&'a Graph,actor:&'a str,active:Option<&'a ActiveRole>,pa
     })
 }
 
+/// A mutation candidate must pass both object checks. Do not treat an
+/// incomplete verdict batch as a denied row or return a partial page.
+pub(super) fn paired_rows<'a,T:'a>(g:&'a Graph,actor:&'a str,active:Option<&'a ActiveRole>,page_size:usize,
+    mut candidates:impl Iterator<Item=R<(T,[Check<'a>;2])>>+'a)->impl Iterator<Item=R<T>>+'a{
+    let width=page_size.saturating_add(1).clamp(16,64);
+    let mut pending=Vec::new().into_iter();
+    let mut stopped=false;
+    std::iter::from_fn(move||{
+        while !stopped{
+            if let Some(row)=pending.next(){return Some(Ok(row));}
+            let checked=(||->R<Vec<T>>{
+                let chunk=candidates.by_ref().take(width).collect::<R<Vec<_>>>()?;
+                if chunk.is_empty(){stopped=true;return Ok(Vec::new());}
+                let refs=chunk.iter().flat_map(|(_,checks)|checks).collect::<Vec<_>>();
+                let verdicts=visibility(g,actor,active,&refs)?;
+                if verdicts.len()!=refs.len(){return Err(Fault(StatusCode::SERVICE_UNAVAILABLE,"Policy 判定不完整"));}
+                let mut allowed=Vec::new();
+                for ((row,_),pair) in chunk.into_iter().zip(verdicts.chunks_exact(2)){
+                    if default_roles::check_outcome(pair)?{allowed.push(row);}
+                }
+                Ok(allowed)
+            })();
+            match checked{
+                Ok(rows)=>pending=rows.into_iter(),
+                Err(error)=>{stopped=true;return Some(Err(error));}
+            }
+        }
+        None
+    })
+}
+
 /// Keep the common first witness a single check, then grow bounded batches.
 pub(super) fn first_witness<T>(
     mut options:impl Iterator<Item=T>,mut evaluate:impl FnMut(&[T])->R<Vec<Decision>>,
@@ -374,47 +405,6 @@ pub(super) fn any_list_workspace(g:&Graph,actor:&str,account:&str)->R<bool>{
     })
 }
 
-/// Batch the two mandatory directory entry decisions for a single scope.
-/// The actions and resource types remain distinct, and do not grant access
-/// to any descendant or object. Role-narrowed entry continues to use the
-/// existing path so its order and evaluation domain are unchanged.
-pub(super) fn require_directory_workspace(g:&Graph, actor:&str, scope:&Scope)->R<()>{
-    if !g.access(actor,&scope.id){return Err(forbidden());}
-    let kind=match scope.kind.as_str(){
-        "account"=>IamKind::Account,
-        "project"=>IamKind::Project,
-        _=>return default_roles::require(g,actor,&scope.id,"iam:ListWorkspace",None,None),
-    };
-    let mut target=Resource{id:g.scope_arn(scope).ok_or_else(forbidden)?,
-        owner:scope.id.clone(),name:String::new(),resource_type:kind.segment().into()};
-    let all=g.resolve(actor,&target,None);
-    // Preserve the metadata read's local denial for an empty attachment set
-    // or an unregistered action; a workspace decision must not replace it.
-    if all.is_empty()||!g.registry_action(kind.action()){return Err(forbidden());}
-    let metadata=attachment_input(g,actor,kind.action(),&target,&all);
-    target.resource_type="iam-target".into();
-    let list=attachment_input(g,actor,"iam:ListWorkspace",&target,&all);
-    let verdicts=run(g,actor,None,'a',vec![metadata,list])?;
-    if verdicts.len()!=2{return Err(Fault(StatusCode::SERVICE_UNAVAILABLE,"Policy 判定不完整"));}
-    for decision in verdicts{
-        match decision{
-            Decision::Allow=>(),
-            Decision::Indeterminate=>return Err(Fault(StatusCode::SERVICE_UNAVAILABLE,"Policy 未能完成权限判定")),
-            _=>return Err(forbidden()),
-        }
-    }
-    Ok(())
-}
-
-/// Gate actual child workspaces in ordered chunks before expanding their
-/// object candidates. A None entry is a locally gated owner, not a child.
-pub(super) fn project_owners<'a>(
-    g: &'a Graph, actor: &'a str, read_role: Option<&'a ActiveRole>, page_size: usize,
-    owners: impl Iterator<Item = (&'a str, Option<&'a Scope>)> + 'a,
-) -> impl Iterator<Item = R<&'a str>> + 'a {
-    project_owners_with_list(g,actor,read_role,page_size,"iam:ListWorkspace",owners)
-}
-
 /// One collection decision on the exact scope. Structural membership and
 /// the requested role are checked before constructing its Policy input.
 pub(super) fn collection_scope(g:&Graph,actor:&str,active:Option<&ActiveRole>,scope:&Scope,action:&'static str)->R<bool>{
@@ -456,51 +446,6 @@ pub(super) fn collection_owners<'a>(
         }) {
             Ok(items) => pending = items.into_iter(),
             Err(error) => return Some(Err(error)),
-        }
-    })
-}
-
-pub(super) fn project_owners_with_list<'a>(
-    g: &'a Graph, actor: &'a str, read_role: Option<&'a ActiveRole>, page_size: usize,
-    action: &'static str, owners: impl Iterator<Item = (&'a str, Option<&'a Scope>)> + 'a,
-) -> impl Iterator<Item = R<&'a str>> + 'a {
-    let batch_size = page_size.saturating_add(1).clamp(16, 64);
-    let mut pending = Vec::new().into_iter();
-    let mut owners = owners.peekable();
-    std::iter::from_fn(move || loop {
-        if let Some(item) = pending.next() { return Some(Ok(item)); }
-        if owners.peek().is_some_and(|(_, project)| project.is_none()) {
-            return owners.next().map(|(id, _)| Ok(id));
-        }
-        let chunk: Vec<_> = owners.by_ref().take(batch_size).collect();
-        if chunk.is_empty() { return None; }
-        let checked = (|| -> R<Vec<&str>> {
-            let checks: Vec<_> = chunk.iter().filter_map(|&(id, project)| project.map(|p| {
-                [Check::one(id, IamKind::Project, g.scope_arn(p)),
-                    // The gate is evaluated with existing workspace roles,
-                    // independent of role narrowing on project metadata.
-                    Check::workspace(g, p, action).for_subject(actor)]
-            })).flatten().collect();
-            let inputs: Vec<_> = checks.iter().collect();
-            let mut verdicts = visibility(g, actor, read_role, &inputs)?.into_iter();
-            let mut out = Vec::with_capacity(chunk.len());
-            for (id, project) in chunk {
-                if project.is_none() { out.push(id); continue; }
-                let (Some(metadata), Some(list)) = (verdicts.next(), verdicts.next()) else {
-                    return Err(Fault(StatusCode::SERVICE_UNAVAILABLE, "Policy 判定不完整"));
-                };
-                match (metadata, list) {
-                    (Decision::Allow, Decision::Allow) => out.push(id),
-                    (Decision::ExplicitDeny | Decision::ImplicitDeny, _)
-                    | (Decision::Allow, Decision::ExplicitDeny | Decision::ImplicitDeny) => (),
-                    _ => return Err(Fault(StatusCode::SERVICE_UNAVAILABLE, "Policy 未能完成权限判定")),
-                }
-            }
-            Ok(out)
-        })();
-        match checked {
-            Ok(items) => pending = items.into_iter(),
-            Err(e) => return Some(Err(e)),
         }
     })
 }
