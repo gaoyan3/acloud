@@ -57,6 +57,11 @@ def verify(bin_dir, output):
                     "user":subject,"tab":"roles","page":{"limit":30},
                 },cookie,expect)
 
+            def preview(subject, selected, cookie=admin, expect=200, at=None):
+                return request(account,"/api/account/user-role-revoke-preview",{
+                    "user":subject,"role":selected,"expected_revision":rev if at is None else at,
+                },cookie,expect)
+
             def options(subject, cookie=admin, expect=200, query="", cursor=None):
                 p={"limit":15,"query":query}
                 if cursor is not None:p["cursor"]=cursor
@@ -71,7 +76,8 @@ def verify(bin_dir, output):
                       "subject_kind":"user","subject":account_only},port=iam)
             local=login("rbac-local-admin")
             peer=login("rbac-recipient")
-            assert any(row["id"]==role and row["scope"]=="system" and row["can_revoke"] for row in grants("admin")["items"])
+            assert any(row["id"]==role and row["scope"]=="system" for row in grants("admin")["items"])
+            assert preview("admin",role)["revision"]==rev
             assert [r["id"] for r in options(recipient,query="全局管理员")["items"]]==[role]
             assert any(row["id"]=="system/builtin-account-admin" for row in options(recipient)["items"])
             first=options(recipient,query="RBAC option")
@@ -103,10 +109,9 @@ def verify(bin_dir, output):
                                "Effect":"Deny","Action":"iam:RevokeRole","Resource":"*"}]})},port=iam)["id"]
             restricted=mutation({"kind":"role","scope":"system","name":"Revoke denied test","policies":[deny]},port=iam)["id"]
             mutation(dict(change,role=restricted))
-            assert not next(row for row in grants("admin",cookie=peer)["items"] if row["id"]==role)["can_revoke"]
-            assert next(row for row in grants("admin")["items"] if row["id"]==role)["can_revoke"]
-            assert not next(row for row in grants("admin",cookie=peer)["items"] if row["id"]==self_role)["can_revoke"]
-            assert next(row for row in grants("admin")["items"] if row["id"]==self_role)["can_revoke"]
+            for selected in (role,self_role):
+                preview("admin",selected,cookie=peer,expect=403)
+                preview("admin",selected)
             # Compare the paginated IAM binding view against the Account
             # relation view; neither role names nor hidden admin flags matter.
             def iam_binding_hints(cookie):
@@ -119,8 +124,11 @@ def verify(bin_dir, output):
             for cookie,can_revoke in ((admin,True),(peer,False)):
                 expected={self_role:can_revoke,role:can_revoke,restricted:can_revoke}
                 assert iam_binding_hints(cookie)==expected
-                assert {r["id"]:r["can_revoke"] for r in grants(recipient,cookie=cookie)["items"]
-                        if r["scope"]=="system" and r["source"]=="user"}==expected
+                account_rows=grants(recipient,cookie=cookie)["items"]
+                assert {r["id"] for r in account_rows if r["scope"]=="system" and r["source"]=="user"}==set(expected)
+                assert all("can_revoke" not in row for row in account_rows)
+                for selected,allowed in expected.items():
+                    preview(recipient,selected,cookie=cookie,expect=200 if allowed else 403)
             mutation(dict(change,kind="revoke",role=self_role),cookie=peer,expect=403)
             mutation(dict(change,kind="revoke"),cookie=peer,expect=403)
             mutation(dict(change,kind="revoke",role=restricted))
@@ -154,7 +162,7 @@ def verify(bin_dir, output):
                                cookie,expect)
             assert [r["id"] for r in directory("Test system role")["items"]]==[arbitrary]
             assert [r["id"] for r in directory("账号管理员")["items"]]==["system/builtin-account-admin"]
-            directory(cookie=local,expect=403)
+            assert directory(cookie=local)["items"]==[], "account scope cannot expose system role metadata"
             directory(cookie=None,expect=401)
             directory_first=directory("RBAC option")
             assert len(directory_first["items"])==15
@@ -201,6 +209,7 @@ def verify(bin_dir, output):
             mutation(dict(change,role=arbitrary,subject=back["items"][0]["id"],kind="revoke"))
             members(selected=arbitrary,query="fixture-role-page",cursor=front["next_cursor"],expect=409)
             with offline("policy"):
+                preview("admin",role,expect=503)
                 options(recipient,expect=503)
                 members(expect=503)
                 directory(expect=503)

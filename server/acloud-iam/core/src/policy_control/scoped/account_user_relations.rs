@@ -144,21 +144,7 @@ pub(super) fn page(g:&Graph,viewer:&str,q:Query)->R<Value>{
         Ok(position)
     }).transpose()?;
     let mut view=View{g,viewer,subject,user,arn:g.user_arn(subject),limit:q.page.limit,query,checked:BTreeMap::new()};
-    let (mut items,next)=match q.tab{Tab::Roles=>view.roles(after)?,Tab::Groups=>view.groups(after)?};
-    if matches!(q.tab,Tab::Roles){
-        // Consult the same Policy checks as the mutation, once for the
-        // visible page. Inherited and non-system links are not this action.
-        let direct_system=|row:&Value| row["scope_kind"]=="system"&&row["source"]=="user";
-        let permissions=default_roles::revoke_permissions(g,viewer,None,items.iter()
-            .filter(|row|direct_system(row))
-            .filter_map(|row|row["id"].as_str().and_then(|id|g.roles.get(id)))
-            .map(|role|("system",role.id.as_str(),false)))?;
-        for row in &mut items{
-            let can_revoke=direct_system(row)&&row["id"].as_str()
-                .is_some_and(|id|permissions.get(&("system",id,false))==Some(&true));
-            row["can_revoke"]=json!(can_revoke);
-        }
-    }
+    let (items,next)=match q.tab{Tab::Roles=>view.roles(after)?,Tab::Groups=>view.groups(after)?};
     let cursor=next.map(|key|serde_json::to_vec(&(&ctx,key)).map(|bytes|URL_SAFE_NO_PAD.encode(bytes))
         .map_err(|_|bad("分页位置无效"))).transpose()?;
     Ok(json!({"revision":g.revision,"user":{"id":subject,"name":view.user.name,"username":view.user.username},
@@ -256,6 +242,35 @@ pub(super) fn role_directory(g:&Graph,viewer:&str,q:Page)->R<Value>{
     let cursor=if more{Some(URL_SAFE_NO_PAD.encode(serde_json::to_vec(&(&context,g.revision,last))
         .map_err(|_|bad("分页位置无效"))?))}else{None};
     Ok(json!({"revision":g.revision,"items":items,"next_cursor":cursor}))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct RevokeQuery {
+    user:String,
+    role:String,
+    expected_revision:u64,
+}
+
+/// Preview only one current, direct system binding. The mutation independently
+/// rechecks authorization and its revision; a preview grants no write authority.
+pub(super) fn preview_revoke(g:&Graph,viewer:&str,q:RevokeQuery)->R<Value>{
+    let scope="system";
+    let (subject,_)=account_paging::visible_person(g,viewer,&q.user)?;
+    let role=g.roles.get(&q.role).filter(|r|r.owner==scope).ok_or_else(forbidden)?;
+    let change=Change::Revoke{scope:scope.into(),role:role.id.clone(),subject_kind:"user".into(),
+        subject:subject.into()};
+    account_admin_change(g,viewer,&change)?;
+    let subject_arn=g.user_arn(subject).ok_or_else(forbidden)?;
+    default_roles::require(g,viewer,scope,"iam:ViewMemberPermissions",Some(subject_arn),None)?;
+    if !g.iam_entry_refs_read_checked(viewer,scope,None,IamKind::Role,role)?{return Err(forbidden());}
+    default_roles::authorize_change(g,viewer,&change,None)?;
+    if q.expected_revision!=g.revision{return Err(conflict());}
+    if !g.grants.get(&("user".into(),subject.into())).is_some_and(|bindings|
+        bindings.iter().any(|(id,target)|id==&role.id&&target==scope)){
+        return Err(not_found());
+    }
+    Ok(json!({"revision":g.revision}))
 }
 
 fn member_capability(g:&Graph,viewer:&str,role:&Entry,revoke:bool)->R<bool>{

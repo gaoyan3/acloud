@@ -2246,6 +2246,10 @@ async fn core(s:&Arc<App>,req:Request)->R<Response>{
                 let q=body(req).await?;
                 return account_paging::read(s.live.load_full(),actor,move|g,actor|account_user_relations::role_options(g,actor,q)).await;
             }
+            "/api/scoped/account-admin/user-role-revoke-preview"=>{
+                let q=body(req).await?;
+                return account_paging::read(s.live.load_full(),actor,move|g,actor|account_user_relations::preview_revoke(g,actor,q)).await;
+            }
             "/api/scoped/account-admin/user-relations-page"=>{
                 let q=body(req).await?;
                 return account_paging::read(s.live.load_full(),actor,move|g,actor|account_user_relations::page(g,actor,q)).await;
@@ -2535,6 +2539,7 @@ fn scoped_log_route(path: &str) -> Route {
         "/api/scoped/account-admin/owner-options-page",
         "/api/scoped/account-admin/user-accounts-page",
         "/api/scoped/account-admin/user-relations-page",
+        "/api/scoped/account-admin/user-role-revoke-preview",
         "/api/scoped/account-admin/system-role-options-page",
         "/api/scoped/account-admin/system-role-members-page",
         "/api/scoped/account-admin/system-role-directory-page",

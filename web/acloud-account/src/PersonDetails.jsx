@@ -1,4 +1,4 @@
-import React,{useEffect,useState} from 'react';
+import React,{useEffect,useRef,useState} from 'react';
 import {Alert,Button,Empty,Input,Table,Tabs,Tag} from '@arco-design/web-react';
 import {EscapeModal as Modal} from '@acloud/console-shell';
 import '@arco-design/web-react/es/Tabs/style/css.js';
@@ -92,6 +92,26 @@ function PersonTab({id,tab,onUser}){
   const rows=(accounts?page.data?.accounts:page.data?.items)??[],label=tabs[tab];
   const [revocation,setRevocation]=useState(null);
   const [revoking,setRevoking]=useState(false);
+  const pending=useRef(null);
+  const [checking,setChecking]=useState(false);
+  useEffect(()=>()=>pending.current?.abort(),[]);
+  async function previewRevoke(row){
+    if(pending.current||!page.data||revocation||revoking)return;
+    const controller=new AbortController();
+    pending.current=controller;
+    setChecking(true);setWriteError('');
+    try{
+      const result=await api('/account/user-role-revoke-preview',{method:'POST',signal:controller.signal,
+        headers:{'Content-Type':'application/json','X-ACloud-Intent':'account-admin'},
+        body:JSON.stringify({user:id,role:row.id,expected_revision:page.data.revision})});
+      if(!controller.signal.aborted)setRevocation({role:row,revision:result.revision});
+    }catch(e){
+      if(!controller.signal.aborted){setWriteError(errorText(e));if(e.status===409)page.refresh();}
+    }finally{
+      pending.current=null;
+      if(!controller.signal.aborted)setChecking(false);
+    }
+  }
   async function revoke(){
     if(revoking||!revocation)return;
     setRevoking(true);setWriteError('');
@@ -102,8 +122,8 @@ function PersonTab({id,tab,onUser}){
     finally{setRevoking(false);}
   }
   const fields=columns(tab);
-  if(tab==='roles')fields.push({title:'操作',width:85,render:(_,row)=>row.can_revoke===true?
-    <Button type="text" size="mini" status="danger" onClick={()=>setRevocation({role:row,revision:page.data.revision})}>撤销</Button>:'—'});
+  if(tab==='roles')fields.push({title:'操作',width:85,render:(_,row)=>row.scope_kind==='system'&&row.source==='user'&&!row.all_projects?
+    <Button type="text" size="mini" status="danger" disabled={checking||revoking} onClick={()=>previewRevoke(row)}>撤销</Button>:'—'});
   return <section className="account-user-directory" aria-label={label+'列表'}>
     <div className="account-user-toolbar">
       <Input aria-label={accounts?'搜索可访问账号':'搜索'+label} placeholder={accounts?'搜索账号名称或 ID':'搜索'+label+'名称或范围'}
@@ -111,7 +131,7 @@ function PersonTab({id,tab,onUser}){
       <Button onClick={page.refresh}>刷新</Button>
       {tab==='roles'&&user&&<Button type="primary" onClick={()=>setPicker(true)}>授予系统角色</Button>}
     </div>
-    {writeError&&<Alert type="error" content={writeError}/>}
+    {writeError&&<Alert role="alert" type="error" content={writeError}/>}
     {revocation&&<Modal title="撤销系统角色" okText="撤销" visible focusLock maskClosable={false} confirmLoading={revoking}
       onCancel={()=>{if(!revoking)setRevocation(null);}} onOk={revoke}>
       撤销 {user?.username??id} 的「{revocation.role.name}」系统角色？账号和项目的独立授权不受影响。
@@ -137,7 +157,7 @@ export function PersonDetails({person,userPath,navigate}){
     {!id?<Alert type="error" content="用户链接无效，请返回列表选择用户。"/>:
       <Tabs className="ac-account-detail-tabs" activeTab={tab} onChange={next=>navigate(personDetailsHref(userPath,id,next))} lazyload destroyOnHide>
         {Object.entries(tabs).map(([key,name])=><Tabs.TabPane key={key} title={name}>
-          {tab===key&&<PersonTab id={id} tab={key} onUser={setUser}/>}
+          {tab===key&&<PersonTab key={id} id={id} tab={key} onUser={setUser}/>}
         </Tabs.TabPane>)}
       </Tabs>}
   </div>;
