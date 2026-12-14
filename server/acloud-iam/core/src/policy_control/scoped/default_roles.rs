@@ -337,13 +337,10 @@ pub(super) fn authorize_change(g:&Graph,actor:&str,change:&Change,active:Option<
                 for scope in &scopes{
                     if !g.can_reference(entry,scope){return Err(forbidden());}
                 }
-                Ok((entry,IamKind::Role))
+                Ok(entry)
             }).collect::<R<Vec<_>>>()?;
-            if !grant_options_page::allowed_options(g,actor,active,&scopes,&roles)?.into_iter().all(|v|v){
-                return Err(forbidden());
-            }
             let mut checks=Vec::with_capacity(roles.len()*scopes.len());
-            for (entry,_) in roles{
+            for entry in roles{
                 for scope in &scopes{
                     checks.extend(binding_checks(g,actor,scope,entry,false,false,active)?);
                 }

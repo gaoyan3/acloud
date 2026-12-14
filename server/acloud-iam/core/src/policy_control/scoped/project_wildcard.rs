@@ -79,8 +79,7 @@ pub(super) fn roles_for_account<'a>(g:&'a Graph,user:&'a str,account:&'a str)->i
 pub(super) fn add(db:&Db,g:&Graph,actor:&str,account:&str,kind:&str,subject:&str,role:&str,active:Option<&ActiveRole>)->R<String>{
     allowed(g,actor,account)?;
     if !g.scopes.get(account).is_some_and(|a|a.kind=="account"){return Err(forbidden());}
-    let entry=g.roles.get(role).filter(|e|eligible_role(e,account)).ok_or_else(forbidden)?;
-    if !g.iam_entry_refs_read_checked(actor,account,active,IamKind::Role,entry)?{return Err(forbidden());}
+    g.roles.get(role).filter(|e|eligible_role(e,account)).ok_or_else(forbidden)?;
     let subject=match kind{
         "user"=>g.user_id(subject).filter(|id|g.tenant_binding_recipient(id,account)).ok_or_else(forbidden)?,
         "group"=>{

@@ -137,7 +137,7 @@ pub(super) fn grant_user_page(g:&Graph,actor:&str,q:GrantUserQuery)->R<Value>{
     }
     let scopes=grant_scopes(g,actor,&q.account,&q.target)?;
     let active=q.active_role.as_ref();
-    let readable=grant_options_page::fixed_role_targets(g,actor,&scopes,&q.role,active,Some("iam:ListUsers"))?;
+    let readable=grant_options_page::fixed_role_targets(g,actor,&scopes,&q.role,active,"iam:ListUsers")?;
     let search=q.query.trim().to_lowercase();
     let ctx=crate::scoped_policy::fingerprint(&serde_json::to_vec(&json!([
         "fixed_role_grant_users",actor,&q.account,&q.role,&scopes,active.map(|r|[&r.account,&r.role]),&search

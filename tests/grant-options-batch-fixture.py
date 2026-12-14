@@ -38,10 +38,10 @@ def seed(cur):
 
 @contextlib.contextmanager
 def row_failure_proxy(policy_port):
-    """Pass through real decisions; inject a temporary GetRole transport failure."""
+    """Pass through real decisions; inject a temporary collection Policy transport failure."""
     fail = Event()
-    row_failed = Event()
-    gate_confirmed = Event()
+    request_failed = Event()
+    edge_confirmed = Event()
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
@@ -52,8 +52,8 @@ def row_failure_proxy(policy_port):
             assert self.path == "/v1/scoped/evaluate"
             body = self.rfile.read(int(self.headers["Content-Length"]))
             actions = {c["action"].lower() for c in json.loads(body)["checks"]}
-            if fail.is_set() and "iam:getrole" in actions:
-                row_failed.set()
+            if fail.is_set() and actions == {"iam:listgrantoptions"}:
+                request_failed.set()
                 status, result = 503, b"{}"
             else:
                 headers = {k:v for k,v in self.headers.items() if k.lower() not in ("host","connection")}
@@ -61,8 +61,8 @@ def row_failure_proxy(policy_port):
                     peer.request("POST",self.path,body,headers)
                     res = peer.getresponse()
                     status, result = res.status, res.read()
-                if fail.is_set() and status == 200 and actions == {"iam:listgrantoptions"}:
-                    gate_confirmed.set()
+                if status == 200 and actions == {"iam:listgrantoptions"}:
+                    edge_confirmed.set()
             self.send_response(status)
             self.send_header("Content-Type","application/json")
             self.send_header("Content-Length",str(len(result)))
@@ -73,7 +73,7 @@ def row_failure_proxy(policy_port):
         thread = Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
-            yield server.server_port, fail, row_failed, gate_confirmed
+            yield server.server_port, fail, request_failed, edge_confirmed
         finally:
             server.shutdown()
             thread.join()
@@ -101,21 +101,21 @@ def verify(backend,password,log,wait,fault):
     call(legacy_route,args,cookie,404)
     groups = call(page_route,page|{"kind":"group"},cookie)[0]
     assert groups["items"] == [{"id":ACCOUNT+"/fixture-group","name":"PickerFixture group",**owner}]
-    assert call(page_route,page|{"active_role":{"account":ACCOUNT,"role":LIST_ROLE}},cookie)[0]["items"] == []
+    assert call(page_route,page|{"active_role":{"account":ACCOUNT,"role":LIST_ROLE}},cookie)[0]["items"] == first["items"]
     call(page_route,page|{"active_role":{"account":ACCOUNT,"role":ACCOUNT+"/unbound"}},cookie,403)
     print("Grant options page payload SHA256:",
           hashlib.sha256(json.dumps([first,groups],sort_keys=True,separators=(",",":")).encode()).hexdigest(),flush=True)
     if fault:
-        _, fail, row_failed, gate_confirmed = fault
-        row_failed.clear(); gate_confirmed.clear()
+        _, fail, request_failed, edge_confirmed = fault
+        request_failed.clear(); edge_confirmed.clear()
         fail.set()
         try:
             call(page_route,page,cookie,503)
-            assert row_failed.is_set() and gate_confirmed.is_set()
+            assert request_failed.is_set() and not edge_confirmed.is_set()
         finally:
             fail.clear()
         assert call(page_route,page,cookie)[0] == first
-        print(f"{page_route}: collection reached Policy, required role read failed; HTTP 503, recovered",flush=True)
+        print(f"{page_route}: required collection check failed; HTTP 503, recovered",flush=True)
         return
 
     baseline = os.getenv("ACLOUD_TEST_GRANT_OPTIONS_BASELINE")=="1"
@@ -136,9 +136,7 @@ def verify(backend,password,log,wait,fault):
             gates=[r for r in details if r["action"].lower()=="iam:listgrantoptions"]
             if len(gates)<n*len(PROJECTS): raise OSError("waiting for Policy logs")
             if not baseline:
-                grants=[r for r in details if r["action"].lower()=="iam:grantrole"]
-                if len(grants)<n*len(PROJECTS): raise OSError("waiting for exact GrantRole decisions")
-                assert len(grants)==n*len(PROJECTS)
+                assert set(r["action"].lower() for r in details)=={"iam:listgrantoptions"}, details[:3]
             ids={r["policy_request_id"] for r in details}
             gate_ids={r["policy_request_id"] for r in gates}
             if len(ids)%n or len(gate_ids)%n: raise OSError("waiting for remaining Policy logs")
@@ -150,4 +148,4 @@ def verify(backend,password,log,wait,fault):
         p95=lambda x: sorted(x)[(len(x)*95+99)//100-1]
         print(f"{route}: 36 projects, Policy RPCs {count} (collection {gates}), 25/25 serial, 160/160 concurrent; "
               f"serial P50 {statistics.median(serial):.2f} ms, concurrent P95 {p95(burst):.2f} ms",flush=True)
-    measure(page_route,page,first,37 if baseline else 2,38 if baseline else 3)
+    measure(page_route,page,first,37 if baseline else 1,38 if baseline else 1)

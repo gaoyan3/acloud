@@ -131,7 +131,7 @@ const active_role=null;
       assert.deepEqual(single.data.items.map(item=>item.id),[id]);
       const pair=await request(opts,{...params,kind,query});
       assert.equal(pair.status,200);
-      assert.deepEqual(pair.data.items,[]);
+      assert.deepEqual(pair.data.items.map(item=>item.id),[id]);
     }
     const legacyRoute='/scoped/grant-options';
     const aggregate=await request(legacyRoute,{account,target});
@@ -153,7 +153,7 @@ const active_role=null;
       assert.equal((await request(opts,{...params,kind,target:reversed})).status,403);
       assert.equal((await request(opts,{...params,kind,target:{kind:'projects',ids:[p1]}})).status,200);
     }
-    console.log('Grant picker scope guard: cursor stable under target reordering, per-option Deny remains 200, collection Deny rejects the whole selection.');
+    console.log('Grant picker scope guard: cursor stable under target reordering, individual GetRole/GetGroup Deny leaves the candidate rows unchanged, collection Deny rejects the whole selection.');
     console.log('Grant picker: 19 projects/groups/roles, retain selected project across server searches, role continuation, exact target intersection, stale 409 then 201 with two grants, no aggregate request.');
   }finally{await browser.close();}
 })().catch(error=>{console.error(error);process.exit(1);});

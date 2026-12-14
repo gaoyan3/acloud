@@ -58,29 +58,54 @@ pub(super) fn require_targets(
     Ok(())
 }
 
-/// Fixed-role pickers share the write's exact role read and binding
-/// evaluation. The optional subject-list decision controls whether the
-/// picker may consult existing binding edges in that target.
+/// Authorize the collection and the selected group's binding reads before
+/// inspecting any existing edges. Preserve a decision for each target, but
+/// send them together; Check::entry also handles both group ARN spellings.
+fn require_group_targets(
+    g:&Graph,actor:&str,scopes:&[&str],group:&Entry,active:Option<&ActiveRole>,
+)->R<()>{
+    // Three logical checks per scope, at most four wire inputs with an alias.
+    for chunk in scopes.chunks(32){
+        let mut checks=Vec::with_capacity(3*chunk.len());
+        for &scope in chunk{
+            let workspace=&g.scopes[scope]; // validated by grant_scopes
+            if !g.access(actor,scope)||g.scope_arn(workspace).is_none(){return Err(forbidden());}
+            if let Some(role)=active{g.selected_at(actor,role,scope)?;}
+            checks.extend([
+                read_batch::Check::workspace(g,workspace,"iam:ListGrantOptions"),
+                read_batch::Check::workspace(g,workspace,"iam:ListRoleGrants"),
+                read_batch::Check::entry(g,scope,IamKind::Group,group),
+            ]);
+        }
+        let decisions=read_batch::visibility(g,actor,active,&checks.iter().collect::<Vec<_>>())?;
+        if decisions.len()!=checks.len(){return Err(Fault(StatusCode::SERVICE_UNAVAILABLE,"Policy 判定不完整"));}
+        if !default_roles::check_outcome(&decisions)?{return Err(forbidden());}
+    }
+    Ok(())
+}
+
+/// Authorize a fixed-role subject collection, without testing each candidate.
+/// The optional subject-list decision permits duplicate filtering only where
+/// those existing edges are readable. The grant itself checks GrantRole.
 pub(super) fn fixed_role_targets<'a>(
-    g:&Graph,actor:&str,scopes:&[&'a str],role_id:&str,active:Option<&ActiveRole>,collection:Option<&'static str>,
+    g:&Graph,actor:&str,scopes:&[&'a str],role_id:&str,active:Option<&ActiveRole>,collection:&'static str,
 )->R<BTreeSet<&'a str>>{
     let role=g.roles.get(role_id).filter(|r|scopes.iter().all(|scope|g.can_reference(r,scope))).ok_or_else(forbidden)?;
     let arn=g.entry_arn(IamKind::Role,role).ok_or_else(forbidden)?;
-    let width=3+usize::from(collection.is_some());
+    const WIDTH:usize=2;
     let mut readable=BTreeSet::new();
     for chunk in scopes.chunks(32){
-        let mut checks=Vec::with_capacity(chunk.len()*width);
+        let mut checks=Vec::with_capacity(chunk.len()*WIDTH);
         for &scope in chunk{
-            if let Some(action)=collection{checks.push(read_batch::Check::workspace(g,&g.scopes[scope],action));}
-            checks.push(read_batch::Check::entry(g,scope,IamKind::Role,role));
-            checks.push(default_roles::binding_check(g,actor,scope,role,false,false,active)?);
+            if let Some(role)=active{g.selected_at(actor,role,scope)?;}
+            checks.push(read_batch::Check::workspace(g,&g.scopes[scope],collection));
             checks.push(read_batch::Check::target(scope,"iam:ListRoleSubjects",Some(arn.clone())));
         }
         let decisions=read_batch::visibility(g,actor,active,&checks.iter().collect::<Vec<_>>())?;
         if decisions.len()!=checks.len(){return Err(Fault(StatusCode::SERVICE_UNAVAILABLE,"Policy 判定不完整"));}
-        for (&scope,result) in chunk.iter().zip(decisions.chunks_exact(width)){
-            if !default_roles::check_outcome(&result[..width-1])?{return Err(forbidden());}
-            if default_roles::check_outcome(&result[width-1..])?{readable.insert(scope);}
+        for (&scope,result) in chunk.iter().zip(decisions.chunks_exact(WIDTH)){
+            if !default_roles::check_outcome(&result[..1])?{return Err(forbidden());}
+            if default_roles::check_outcome(&result[1..])?{readable.insert(scope);}
         }
     }
     Ok(readable)
@@ -91,9 +116,8 @@ pub(super) fn is_visible_duplicate(g:&Graph,kind:&str,id:&str,role:&str,readable
         .any(|(bound,scope)|bound==role&&readable.contains(scope.as_str()))
 }
 
-// Every option needs a positive decision in every selected scope. Keep matched
-// indexes rather than joining results from different roles or resources.
-pub(super) fn allowed_options<'a>(
+// Exact checks for objects named in a submitted mutation, not for list rows.
+pub(super) fn submitted_objects_readable<'a>(
     g:&'a Graph,actor:&'a str,active:Option<&'a ActiveRole>,scopes:&[&'a str],
     chunk:&[(&'a Entry,IamKind)],
 )->R<Vec<bool>>{
@@ -101,23 +125,6 @@ pub(super) fn allowed_options<'a>(
         Ok((i,read_batch::Check::entry(g,scope,kind,item)))));
     let mut allowed=vec![0;chunk.len()];
     for index in read_batch::rows(g,actor,active,63,checks){allowed[index?]+=1;}
-    Ok(allowed.into_iter().map(|count|count==scopes.len()).collect())
-}
-
-/// Role candidates are operations, not general role reads. For every
-/// candidate use the same GrantRole binding context as the eventual write.
-fn grantable_roles<'a>(
-    g:&'a Graph,actor:&'a str,active:Option<&'a ActiveRole>,scopes:&[&'a str],all:bool,
-    candidates:&[(&'a Entry,IamKind)],
-)->R<Vec<bool>>{
-    let pairs=candidates.iter().enumerate().flat_map(|(i,&(role,_))|scopes.iter().map(move|&scope|{
-        Ok((i,[
-            read_batch::Check::entry(g,scope,IamKind::Role,role),
-            default_roles::binding_check(g,actor,scope,role,false,all,active)?,
-        ]))
-    }));
-    let mut allowed=vec![0;candidates.len()];
-    for index in read_batch::paired_rows(g,actor,active,63,pairs){allowed[index?]+=1;}
     Ok(allowed.into_iter().map(|count|count==scopes.len()).collect())
 }
 
@@ -133,9 +140,9 @@ pub(super) fn page(g:&Graph,actor:&str,q:Query)->R<Value>{
         if !matches!(q.kind,Kind::Group)||!q.for_group||all||q.user.is_some()||q.group.is_some(){
             return Err(bad("指定角色时仅支持账号或指定项目的用户组选项"));
         }
-        Some((role,fixed_role_targets(g,actor,&scopes,role,active,None)?))
+        Some((role,fixed_role_targets(g,actor,&scopes,role,active,"iam:ListGrantOptions")?))
     }else{
-        require_targets(g,actor,&scopes,active)?;
+        if q.group.is_none(){require_targets(g,actor,&scopes,active)?;}
         None
     };
     // This optional filter is for one exact, already selected editable user.
@@ -158,8 +165,7 @@ pub(super) fn page(g:&Graph,actor:&str,q:Query)->R<Value>{
                 return Err(bad("指定用户组时仅支持角色选项"));
             }
             let entry=g.groups.get(group).filter(|entry|entry.owner==q.account).ok_or_else(forbidden)?;
-            default_roles::require(g,actor,&q.account,"iam:ListRoleGrants",None,active)?;
-            if !g.iam_entry_refs_read_checked(actor,&q.account,active,IamKind::Group,entry)?{return Err(forbidden());}
+            require_group_targets(g,actor,&scopes,entry,active)?;
             g.project_wildcards.get(&("group".into(),group.to_owned())).into_iter().flatten()
                 .filter(|(account,_)|account==&q.account).map(|(_,role)|role.as_str()).collect()
         }else{BTreeSet::new()}
@@ -170,10 +176,7 @@ pub(super) fn page(g:&Graph,actor:&str,q:Query)->R<Value>{
         let entry=g.groups.get(group).filter(|e|g.access(actor,&e.owner)
             &&scopes.iter().all(|scope|g.contains(&e.owner,scope))).ok_or_else(forbidden)?;
         if scopes.len()>1&&entry.owner!=q.account{return Err(forbidden());}
-        for scope in &scopes{
-            default_roles::require(g,actor,scope,"iam:ListRoleGrants",None,active)?;
-            if !g.iam_entry_refs_read_checked(actor,scope,active,IamKind::Group,entry)?{return Err(forbidden());}
-        }
+        require_group_targets(g,actor,&scopes,entry,active)?;
         // GrantTargets writes every binding atomically. Hide a role already
         // directly bound in ANY target, or the whole batch would conflict.
         g.grants.get(&("group".to_owned(),group.to_owned())).into_iter().flatten()
@@ -229,7 +232,7 @@ pub(super) fn page(g:&Graph,actor:&str,q:Query)->R<Value>{
         };
         let Some(ids)=span else{continue;};
         let bound=after.as_ref().filter(|key|key.0==owner).map_or("",|key|key.1.as_str());
-        let mut candidates=ids.range::<str,_>((Excluded(bound),Unbounded)).filter_map(|id|{
+        let candidates=ids.range::<str,_>((Excluded(bound),Unbounded)).filter_map(|id|{
             if linked.contains(id.as_str()){return None;}
             let (item,kind)=match q.kind{
                 Kind::Role=>(&g.roles[id],IamKind::Role),
@@ -244,27 +247,18 @@ pub(super) fn page(g:&Graph,actor:&str,q:Query)->R<Value>{
             }
             Some((item,kind))
         });
-        loop{
-            let chunk:Vec<_>=candidates.by_ref().take((q.limit-items.len()+1).clamp(16,64)).collect();
-            if chunk.is_empty(){break;}
-            let allowed=match q.kind{
-                Kind::Role=>grantable_roles(g,actor,active,&scopes,all,&chunk)?,
-                Kind::Group=>allowed_options(g,actor,active,&scopes,&chunk)?,
-            };
-            for ((item,_),allowed) in chunk.into_iter().zip(allowed){
-                if !allowed{continue;}
-                if fixed.as_ref().is_some_and(|(role,readable)|is_visible_duplicate(g,"group",&item.id,role,readable)){
-                    continue;
-                }
-                if items.len()==q.limit{
-                    next_cursor=Some(URL_SAFE_NO_PAD.encode(serde_json::to_vec(&(&context,last.take().unwrap()))
-                        .map_err(|_|bad("分页位置无效"))?));
-                    break 'owners;
-                }
-                let owned=&g.scopes[&item.owner];
-                items.push(json!({"id":item.id,"name":item.name,"owner_kind":owned.kind,"owner_name":owned.name}));
-                last=Some((owner.to_owned(),item.id.clone()));
+        for (item,_) in candidates{
+            if fixed.as_ref().is_some_and(|(role,readable)|is_visible_duplicate(g,"group",&item.id,role,readable)){
+                continue;
             }
+            if items.len()==q.limit{
+                next_cursor=Some(URL_SAFE_NO_PAD.encode(serde_json::to_vec(&(&context,last.take().unwrap()))
+                    .map_err(|_|bad("分页参数无效"))?));
+                break 'owners;
+            }
+            let owned=&g.scopes[&item.owner];
+            items.push(json!({"id":item.id,"name":item.name,"owner_kind":owned.kind,"owner_name":owned.name}));
+            last=Some((owner.to_owned(),item.id.clone()));
         }
     }
     Ok(json!({"revision":g.revision,"items":items,"next_cursor":next_cursor}))
@@ -298,44 +292,22 @@ pub(super) fn system_page(g:&Graph,actor:&str,q:SystemQuery)->R<Value>{
         if key!=context{return Err(bad("分页位置无效"));}
         Ok(id)
     }).transpose()?;
-    let mut roles=g.catalog_index.roles_in(SCOPE).into_iter().flat_map(|ids|
+    let roles=g.catalog_index.roles_in(SCOPE).into_iter().flat_map(|ids|
         ids.range::<str,_>((Excluded(after.as_deref().unwrap_or("")),Unbounded)))
         .filter_map(|id|g.roles.get(id))
         .filter(|role|g.can_reference(role,SCOPE)&&
             (query.is_empty()||role.name.to_lowercase().contains(&query)||role.id.to_lowercase().contains(&query)));
     let mut items=Vec::with_capacity(q.limit);
     let mut last=None;
-    let next_cursor='pages:loop{
-        let chunk:Vec<_>=roles.by_ref().take((q.limit-items.len()+1).clamp(16,64)).collect();
-        if chunk.is_empty(){break None;}
-        let mut checks=Vec::with_capacity(2*chunk.len());
-        let mut ends=Vec::with_capacity(chunk.len());
-        for role in &chunk{
-            checks.push(read_batch::Check::entry(g,SCOPE,IamKind::Role,role));
-            checks.extend(default_roles::binding_checks(g,actor,SCOPE,role,false,false,active)?);
-            ends.push(checks.len());
+    let mut next_cursor=None;
+    for role in roles{
+        if items.len()==q.limit{
+            next_cursor=Some(URL_SAFE_NO_PAD.encode(serde_json::to_vec(&(&context,last))
+                .map_err(|_|bad("分页位置无效"))?));
+            break;
         }
-        let refs=checks.iter().collect::<Vec<_>>();
-        let decisions=read_batch::visibility(g,actor,active,&refs)?;
-        if decisions.len()!=refs.len(){
-            return Err(Fault(StatusCode::SERVICE_UNAVAILABLE,"Policy 判定不完整"));
-        }
-        let mut start=0;
-        let results=ends.into_iter().map(|end|{
-            let result=default_roles::check_outcome(&decisions[start..end]);
-            start=end;
-            result
-        }).collect::<R<Vec<_>>>()?;
-        for (role,allowed) in chunk.into_iter().zip(results){
-            if !allowed{continue;}
-            if items.len()==q.limit{
-                let cursor=URL_SAFE_NO_PAD.encode(serde_json::to_vec(&(&context,last))
-                    .map_err(|_|bad("分页位置无效"))?);
-                break 'pages Some(cursor);
-            }
-            items.push(json!({"id":role.id,"name":role.name,"owner_kind":"system"}));
-            last=Some(role.id.as_str());
-        }
-    };
+        items.push(json!({"id":role.id,"name":role.name,"owner_kind":"system"}));
+        last=Some(role.id.clone());
+    }
     Ok(json!({"revision":g.revision,"items":items,"next_cursor":next_cursor}))
 }

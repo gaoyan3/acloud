@@ -166,14 +166,14 @@ pub(super) fn page(g:&Graph,viewer:&str,q:Query)->R<Value>{
 #[serde(deny_unknown_fields)]
 pub(super) struct RoleOptionsQuery { user:String, page:Page }
 
-/// System-only grant options. Visibility and grant authority are separate
-/// and each comes from the same pinned IAM Policy revision.
+/// System-only grant options. The collection gate does not grant mutations.
 pub(super) fn role_options(g:&Graph,viewer:&str,q:RoleOptionsQuery)->R<Value>{
     if !matches!(q.page.limit,15|30|50)||q.page.query.len()>256{return Err(bad("分页或搜索参数无效"));}
     // Match the Account mutation's product gate. The menu permission
     // ListWorkspace is unrelated to reading and granting a specific role.
     require_account_admin(g,viewer)?;
     let (subject,_)=account_paging::visible_person(g,viewer,&q.user)?;
+    grant_options_page::require_targets(g,viewer,&["system"],None)?;
     let search=q.page.query.trim().to_lowercase();
     let ctx=crate::scoped_policy::fingerprint(&serde_json::to_vec(&json!([
         "account_system_role_options",viewer,subject,&search,
@@ -193,19 +193,12 @@ pub(super) fn role_options(g:&Graph,viewer:&str,q:RoleOptionsQuery)->R<Value>{
                 ||(!search.is_empty()&&!role.name.to_lowercase().contains(&search)&&!id.contains(&search)){
                 return None;
             }
-            Some(Ok((role,read_batch::Check::entry(g,"system",IamKind::Role,role))))
+            Some(role)
         });
-    let readable=read_batch::rows(g,viewer,None,q.page.limit,candidates);
-    let eligible=readable.map(|r|{
-        let entry=r?;
-        let check=default_roles::binding_check(g,viewer,"system",entry,false,false,None)?;
-        Ok((entry,check))
-    });
     let mut items=Vec::with_capacity(q.page.limit);
     let mut last=None;
     let mut more=false;
-    for row in read_batch::rows(g,viewer,None,q.page.limit,eligible){
-        let role=row?;
+    for role in candidates{
         if items.len()==q.page.limit{more=true;break;}
         items.push(json!({"id":role.id,"name":role.name,"arn":g.entry_arn(IamKind::Role,role)}));
         last=Some(&role.id);
@@ -215,11 +208,12 @@ pub(super) fn role_options(g:&Graph,viewer:&str,q:RoleOptionsQuery)->R<Value>{
     Ok(json!({"revision":g.revision,"items":items,"next_cursor":cursor}))
 }
 
-/// Readable system roles with readable direct bindings, not a named admin role.
+/// The system role directory is a collection, not a role or binding detail.
 pub(super) fn role_directory(g:&Graph,viewer:&str,q:Page)->R<Value>{
     if !matches!(q.limit,15|30|50)||q.query.len()>256{return Err(bad("分页或搜索参数无效"));}
     let scope="system";
     require_account_admin(g,viewer)?;
+    default_roles::require(g,viewer,scope,"iam:ListRoles",None,None)?;
     let search=q.query.trim().to_lowercase();
     let context=crate::scoped_policy::fingerprint(
         &json!(["account_system_role_directory",viewer,&search]).to_string().into_bytes());
@@ -236,16 +230,12 @@ pub(super) fn role_directory(g:&Graph,viewer:&str,q:Page)->R<Value>{
         .filter_map(|id|{
             let role=g.roles.get(id)?;
             if !search.is_empty()&&!role.name.to_lowercase().contains(&search)&&!id.contains(&search){return None;}
-            Some(Ok((role,read_batch::Check::entry(g,scope,IamKind::Role,role))))
+            Some(role)
         });
-    let readable=read_batch::rows(g,viewer,None,q.limit,candidates);
-    let bindings=readable.map(|r|r.map(|role|(role,
-        read_batch::Check::target(scope,"iam:ListRoleGrants",g.entry_arn(IamKind::Role,role)))));
     let mut items=Vec::with_capacity(q.limit);
     let mut last=None;
     let mut more=false;
-    for row in read_batch::rows(g,viewer,None,q.limit,bindings){
-        let role=row?;
+    for role in candidates{
         if items.len()==q.limit{more=true;break;}
         items.push(json!({"id":role.id,"name":role.name,"arn":g.entry_arn(IamKind::Role,role)}));
         last=Some(&role.id);

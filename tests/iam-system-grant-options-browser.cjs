@@ -56,16 +56,24 @@ const password=process.env.ACLOUD_CONSOLE_BROWSER_PASSWORD;
     const first=await expect(await options(),200);
     const second=await expect(await options({cursor:first.next_cursor}),200);
     assert.equal(first.items.length,1);assert.equal(second.items.length,1);
-    assert.equal(second.next_cursor,null);
-    assert.deepEqual([first.items[0].id,second.items[0].id],[alpha,beta].sort());
-    assert.ok(![first.items[0].id,second.items[0].id].includes(tenant));
+    const pages=[first,second];
+    for(let cursor=second.next_cursor;cursor;){
+      const next=await expect(await options({cursor}),200);
+      pages.push(next);cursor=next.next_cursor;
+      assert.ok(pages.length<=roleIds.length);
+    }
+    assert.deepEqual(pages.flatMap(r=>r.items.map(item=>item.id)),roleIds.slice().sort());
+    assert.ok(!pages.some(r=>r.items.some(item=>item.id===tenant)));
     await expect(await options({limit:101}),400);
     await expect(await options({query:'another query',cursor:first.next_cursor}),400);
     await expect(await options({cursor:first.next_cursor},root),400);
     await expect(await options({active_role:{account:'a/default',role:operatorRole}}),403);
     const previous=await rev(delegate);
     await change({kind:'grant',scope:'system',subject_kind:'user',subject:recipient,role:denied},delegate,403);
+    await change({kind:'grant',scope:'system',subject_kind:'user',subject:recipient,role:wrongCondition},delegate,403);
     assert.equal(await rev(delegate),previous);
+    // Lack of GetRole does not block a grant explicitly allowed by Policy.
+    await change({kind:'grant',scope:'system',subject_kind:'user',subject:recipient,role:noRead},delegate);
 
     const legacy=[];
     delegate.on('request',r=>{if(new URL(r.url()).pathname.startsWith('/api/scoped/catalog/'))legacy.push(r.url());});
@@ -78,7 +86,7 @@ const password=process.env.ACLOUD_CONSOLE_BROWSER_PASSWORD;
       &&r.request().postDataJSON()?.query===searchable&&r.status()===200);
     await picker.locator('input').fill(searchable);
     const page=await (await response).json();
-    assert.deepEqual(page.items.map(r=>r.id).sort(),[alpha,beta].sort());
+    assert.deepEqual(page.items.map(r=>r.id).sort(),roleIds.slice().sort());
     await delegate.getByRole('option',{name:searchable+' Alpha',exact:true}).click();
     assert.equal(await form.getByLabel('授权主体类型',{exact:true}).count(),0,'system targets only personal users');
     const saved=delegate.waitForResponse(r=>new URL(r.url()).pathname==='/api/scoped/changes');
@@ -93,6 +101,6 @@ const password=process.env.ACLOUD_CONSOLE_BROWSER_PASSWORD;
     assert.deepEqual(members.items.map(row=>row.id),[recipient]);
     await change({...operatorBinding,kind:'revoke'});
     await expect(await options(),403);
-    console.log('System grants: exact ListGrantOptions/GetRole/GrantRole checks; keyset pages and search; deny, role scope, and condition respected; real browser confirmation; no full catalog read.');
+    console.log('System grants: collection-only options and exact writes; keyset pages, real browser confirmation, independent Deny and condition on submit.');
   }finally{await browser.close();}
 })().catch(e=>{console.error(e);process.exitCode=1;});

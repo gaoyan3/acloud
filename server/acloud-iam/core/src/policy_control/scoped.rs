@@ -1471,12 +1471,11 @@ fn write(
             let scopes=grant_scopes(g,actor,&account,&target)?;
             let entry=g.roles.get(&role).ok_or_else(not_found)?;
             if !scopes.iter().all(|scope|g.can_reference(entry,scope)){return Err(forbidden());}
-            let mut reads=vec![(entry,IamKind::Role)];
             if subject_kind=="group"{
-                reads.push((g.groups.get(&subject).ok_or_else(forbidden)?,IamKind::Group));
-            }
-            if !grant_options_page::allowed_options(g,actor,active,&scopes,&reads)?.iter().all(|visible|*visible){
-                return Err(forbidden());
+                let group=g.groups.get(&subject).ok_or_else(forbidden)?;
+                if !grant_options_page::submitted_objects_readable(g,actor,active,&scopes,&[(group,IamKind::Group)])?[0]{
+                    return Err(forbidden());
+                }
             }
             let canonical=checked_grant(g,actor,&subject_kind,&subject,&role,scopes[0])?;
             for scope in &scopes[1..]{checked_grant(g,actor,&subject_kind,canonical,&role,scope)?;}

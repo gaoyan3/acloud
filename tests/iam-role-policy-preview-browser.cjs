@@ -873,8 +873,8 @@ const mockRole={id:'preview-fixture-role',owner:account.id,owner_kind:'account',
         const sessionRole=await write({kind:'role',scope:'system',name:'Scoped user picker test session',policies:[sessionPolicy]});
         await write({kind:'grant',scope:'system',subject_kind:'user',subject:people[memberB],role:sessionRole});
         const rules=[
-          {Effect:'Allow',Action:['iam:ListUsers','iam:GetRole','iam:GetGroup','iam:GrantRole'],Resource:'*'},
-          {Effect:'Deny',Action:'iam:ListGrantOptions',Resource:'*'},
+          {Effect:'Allow',Action:['iam:ListUsers','iam:ListGrantOptions','iam:GetGroup','iam:GrantRole'],Resource:'*'},
+          {Effect:'Deny',Action:'iam:GetRole',Resource:'*'},
         ];
         const allow=await policy(account.id,'Scoped user picker allowance',rules);
         const deny=await policy(account.id,'Scoped user picker refusal',[{Effect:'Deny',Action:'iam:GrantRole',Resource:'*'}]);
@@ -898,12 +898,17 @@ const mockRole={id:'preview-fixture-role',owner:account.id,owner_kind:'account',
         }));
         assert.deepEqual(await names(await asOperator(onlyA)),new Set([memberA,memberB,memberC]));
         assert.deepEqual(await groupIds(await groupOperator(onlyA)),new Set([groupA,groupB,groupC]));
-        const groupRefused=await groupOperator(selected);
-        assert.equal(groupRefused.status(),403,await groupRefused.text());
-        assert.equal((await groupRefused.json()).items,undefined);
-        const refused=await asOperator(selected);
-        assert.equal(refused.status(),403,await refused.text());
-        assert.equal((await refused.json()).items,undefined);
+        // Collection results do not change when a specific grant is denied.
+        assert.deepEqual(await names(await asOperator(selected)),new Set([memberB,memberC]));
+        assert.deepEqual(await groupIds(await groupOperator(selected)),new Set([groupB,groupC]));
+        const newTarget=await write({kind:'user',username:'scoped-grant-deny-target',password},true);
+        for(const scope of [projectA,projectB])await write({kind:'add_member',username:'scoped-grant-deny-target',scope});
+        const rejected=await send('/scoped/changes',{expected_revision:rev,
+          active_role:{account:account.id,role:operator},
+          change:{kind:'grant_targets',account:account.id,target:selected,subject_kind:'user',
+            subject:newTarget,role:pickerRole}});
+        assert.equal(rejected.status(),403,await rejected.text());
+        assert.equal((await (await page.request.get(origin+'/api/session')).json()).revision,rev);
         await write({...denyBinding,kind:'revoke'});
         // A delegate that cannot view the role's bindings must not learn
         // cached duplicate state from which options disappear.
@@ -916,7 +921,7 @@ const mockRole={id:'preview-fixture-role',owner:account.id,owner_kind:'account',
         assert.deepEqual(await names(await asOperator(selected)),new Set());
         assert.deepEqual(await groupIds(await groupOperator(selected)),new Set());
         await viewer.close();
-        console.log('Fixed-role group picker: actual multi-project grant, second-scope Deny, and duplicate visibility requires explicit role-subject read for both pickers.');
+        console.log('Fixed-role group picker: actual multi-project grant; lists ignore GrantRole Deny but the write refuses it, and duplicate visibility requires role-subject read for both pickers.');
         console.log('Fixed-role user picker: intersects membership and excludes duplicates across both projects, independent of order; actual browser grant committed.');
       }
 

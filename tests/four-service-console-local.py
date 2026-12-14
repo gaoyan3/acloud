@@ -365,7 +365,7 @@ def role_policy_operation_batches(ports, password, policy_log):
     return observed
 
 
-def workflows(ports, unavailable, nodes, password, *, role_policy_details=True):
+def workflows(ports, unavailable, nodes, password, *, policy_log, role_policy_details=True):
     iam, account, dns, kube = (ports[key] for key in ("iam", "account", "dns", "kubernetes"))
 
     def login(username, pw):
@@ -1458,10 +1458,10 @@ def workflows(ports, unavailable, nodes, password, *, role_policy_details=True):
           "role":direct["role"],"subject_kind":direct["subject_kind"],"subject":direct["subject"]}
     group_bulk={"kind":"group_role_grants","account":capability_scope,"target":targets,
                 "roles":target_roles,"group":target_group}
-    # Role metadata permission alone may not offer unusable grants. Check
-    # every target and keep all-role Deny even with a selected role.
+    # Listing roles is distinct from reading details or granting a role.
+    # Collection membership must not depend on either per-object decision.
     picker_role = capability_role("Group grant-options observer", [{
-        "Effect":"Allow","Action":["iam:GetGroup","iam:GetRole","iam:ListGrantOptions","iam:ListRoleGrants"],
+        "Effect":"Allow","Action":["iam:GetGroup","iam:ListGrantOptions","iam:ListRoleGrants"],
         "Resource":"*",
     }])
     picker_binding = dict(action_grant,role=picker_role)
@@ -1476,7 +1476,7 @@ def workflows(ports, unavailable, nodes, password, *, role_policy_details=True):
             payload=dict(picker_query,target=target,**extra)),statuses,"group grant-options Policy")
         return {row["id"] for row in result.get("items", [])}
     for selected_target in (account_target,targets,wildcard_target):
-        fixture.need(picker(selected_target)==set(),"read-only role offered ungrantable group options")
+        fixture.need(picker(selected_target)==set(target_roles),"ListGrantOptions must not require GetRole or GrantRole")
     picker(account_target,{403},group="a/default/not-this-account")
     change(dict(group_bulk,target=account_target),{403},actor=operator,active_role=picker_selection)
     def enable_picker_grant(role, extra_actions):
@@ -1484,16 +1484,41 @@ def workflows(ports, unavailable, nodes, password, *, role_policy_details=True):
                                    f"WHERE role_id=0x{role.encode('ascii').hex()};")
         change({"kind":"edit_policy","policy":policy[0],"name":"Authorized grant-options fixture","description":"",
                 "document_json":json.dumps({"Version":"2012-10-17","Statement":[{
-                    "Effect":"Allow","Action":extra_actions+["iam:GetRole","iam:ListGrantOptions",
+                    "Effect":"Allow","Action":extra_actions+["iam:ListGrantOptions",
                                                            "iam:ListRoleGrants","iam:GrantRole"],"Resource":"*",
-                }]})})
+                }, {"Effect":"Deny","Action":"iam:GetRole","Resource":"*"}]})})
     enable_picker_grant(picker_role,["iam:GetGroup"])
-    fixture.need(picker(targets)==set(),"selected role borrowed a GrantRole Allow over project Deny")
+    fixture.need(picker(targets)==set(target_roles),"GrantRole Deny must not filter a list")
+    change(group_bulk,{403},actor=operator,active_role=picker_selection)
     fixture.need(picker({"kind":"projects","ids":[allowed_project]})==set(target_roles),
                  "explicit GrantRole Deny in one project affected a sibling")
     change(dict(deny_binding,kind="revoke"))
     for selected_target in (account_target,targets,wildcard_target):
         fixture.need(picker(selected_target)==set(target_roles),"permitted role cannot list matching group options")
+    # Two projects and two rows: the selected group's preflight is one
+    # batch. No GetRole or GrantRole checks belong to candidate enumeration.
+    offset=policy_log.stat().st_size
+    fixture.need(picker(targets,active_role=None)==set(target_roles),"unselected group grant options differ")
+    preflight={"iam:ListGrantOptions":2,"iam:ListRoleGrants":2,"iam:GetGroup":2}
+    expected_actions=preflight|{"iam:GetRole":0,"iam:GrantRole":0}
+    deadline=time.monotonic()+5
+    while time.monotonic()<deadline:
+        with policy_log.open() as stream:
+            stream.seek(offset)
+            events=[json.loads(line) for line in stream
+                    if line.startswith("{") and line.rstrip().endswith("}")]
+        rows=[row for row in events if row.get("event")=="policy_decision" and
+              row.get("username")=="capability-operator" and row.get("selected_role") is None and
+              row.get("action") in expected_actions]
+        counts={action:sum(row["action"]==action for row in rows) for action in expected_actions}
+        if all(counts[action]>=count for action,count in expected_actions.items()):
+            batches={row["policy_request_id"] for row in rows}
+            fixture.need(counts==expected_actions and len(batches)==1,
+                         f"group picker should use a single preflight and no role checks: {counts}, {batches}")
+            break
+        time.sleep(.05)
+    else:
+        raise AssertionError(f"missing group-picker Policy decisions: {counts}")
     temporary_wildcard={"kind":"grant_targets","account":capability_scope,"target":wildcard_target,
                         "role":target_roles[0],"subject_kind":"group","subject":target_group}
     change(temporary_wildcard)
@@ -1520,7 +1545,7 @@ def workflows(ports, unavailable, nodes, password, *, role_policy_details=True):
         picker(account_target,{503})
     fixture.need(picker(account_target)==set(target_roles),"picker did not recover after Policy restart")
     user_picker_role=capability_role("Exact user grant-options observer", [{
-        "Effect":"Allow","Action":["iam:GetUser","iam:GetRole","iam:ListGrantOptions","iam:ListRoleGrants"],
+        "Effect":"Allow","Action":["iam:GetUser","iam:ListGrantOptions","iam:ListRoleGrants"],
         "Resource":"*",
     }])
     user_picker_binding=dict(action_grant,role=user_picker_role)
@@ -1534,11 +1559,11 @@ def workflows(ports, unavailable, nodes, password, *, role_policy_details=True):
         }),{status},"single-user picker Policy")
         return {row["id"] for row in result.get("items", [])}
     selected_user_picker={"account":capability_scope,"role":user_picker_role}
-    fixture.need(user_options(subject,selected_user_picker)==set(),"read-only role offered ungrantable user options")
+    fixture.need(user_options(subject,selected_user_picker)==set(target_roles),"user picker must follow collection permission")
     change(dict(wanted,role=target_roles[1]),{403},actor=operator,active_role=selected_user_picker)
     enable_picker_grant(user_picker_role,["iam:GetUser"])
     fixture.need(user_options(subject,selected_user_picker)==set(target_roles),"authorized role options missing")
-    change(wanted)
+    change(wanted,actor=operator,active_role=selected_user_picker)
     fixture.need(user_options(subject,selected_user_picker)=={target_roles[1]},"existing binding reappeared with exact list permissions alone")
     user_options(subject,picker_selection,403)  # Group-only role cannot borrow GetUser from other roles.
     change({"kind":"user","username":"picker-unrelated-user","password":password}, account_api=True)
@@ -1551,30 +1576,31 @@ def workflows(ports, unavailable, nodes, password, *, role_policy_details=True):
 
     def delegation_revision():
         return expect(request(iam,"/api/session",cookie=admin),{200},"delegation revision")[0]["revision"]
-    # Selected-role reads must match the existing group/role checks for a
-    # scoped grant. Unselected grants cannot supply missing picker visibility.
+    # Selection must narrow the actual write's checks. GetRole does not
+    # confer GrantRole or substitute for access to the submitted group.
     group_selected_wildcard={"kind":"grant_targets","account":capability_scope,
         "target":{"kind":"all_projects"},"role":target_roles[0],"subject_kind":"group","subject":target_group}
     group_selected_project=dict(group_selected_wildcard,target={"kind":"projects","ids":[allowed_project]},
                                 role=target_roles[1])
-    for visible_action in ("iam:GetRole","iam:GetGroup"):
-        narrow=capability_role("Exact selected object access "+visible_action,[{
-            "Effect":"Allow","Action":["iam:GrantRole",visible_action],"Resource":"*",
-        }])
-        binding=dict(action_grant,role=narrow)
-        change(binding)
-        at={"account":capability_scope,"role":narrow}
-        before=delegation_revision()
-        for grant in (group_selected_wildcard,group_selected_project):
-            change(grant,{403},actor=operator,active_role=at)
-        fixture.need(delegation_revision()==before,"failed selected visibility checks changed the revision")
-        change(dict(binding,kind="revoke"))
+    narrow=capability_role("Selected grant with no group read", [{
+        "Effect":"Allow","Action":["iam:GrantRole","iam:GetRole"],"Resource":"*",
+    }])
+    binding=dict(action_grant,role=narrow)
+    change(binding)
+    at={"account":capability_scope,"role":narrow}
+    before=delegation_revision()
+    for grant in (group_selected_wildcard,group_selected_project):
+        change(grant,{403},actor=operator,active_role=at)
+    fixture.need(delegation_revision()==before,"failed selected group visibility changed the revision")
+    change(dict(binding,kind="revoke"))
     # Use a distinct group to exercise successful direct and all-projects writes
     # without changing the later role/read fixture bindings in this account.
     checked_group=change({"kind":"group","scope":capability_scope,"code":"delegate-selected-regression",
                           "name":"Delegate using selected role"})[0]["id"]
-    change(dict(group_selected_wildcard,subject=checked_group),actor=operator,active_role=selected_delegate)
-    change(dict(group_selected_project,subject=checked_group),actor=operator,active_role=selected_delegate)
+    change(picker_binding)
+    change(dict(group_selected_wildcard,subject=checked_group),actor=operator,active_role=picker_selection)
+    change(dict(group_selected_project,subject=checked_group),actor=operator,active_role=picker_selection)
+    change(dict(picker_binding,kind="revoke"))
     change({"kind":"revoke_all_projects","account":capability_scope,"role":target_roles[0],
             "subject_kind":"group","subject":checked_group},actor=operator,active_role=selected_delegate)
     change({"kind":"revoke","scope":allowed_project,"role":target_roles[1],"subject_kind":"group",
@@ -2062,7 +2088,7 @@ def main():
             if args.previous_bin_dir:
                 summary.update(role_policy_registry_upgrade(ports, unavailable, nodes, password, overlap=overlap))
             else:
-                summary.update(workflows(ports, unavailable, nodes, password,
+                summary.update(workflows(ports, unavailable, nodes, password, policy_log=args.out / "policy.log",
                                          role_policy_details=not args.without_role_policy_audit))
                 if not args.without_role_policy_audit:
                     summary["role_policy_operation_batches"] = role_policy_operation_batches(ports, password, args.out / "policy.log")
