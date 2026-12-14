@@ -741,7 +741,7 @@ enum Change {
     RemoveMember { user:String, scope:String },
     SetAccountAccess { account:String, user:String, disabled:bool },
     RemoveAccountAccess { account:String, user:String },
-    Policy { scope:String, id:Option<String>, name:String, #[serde(default)] description:String, #[serde(default)] reusable:bool, document_json:String },
+    Policy { scope:String, id:Option<String>, code:Option<String>, name:String, #[serde(default)] description:String, #[serde(default)] reusable:bool, document_json:String },
     EditPolicy { policy:String, name:String, description:String, document_json:String },
     DeletePolicy { policy:String },
     EditRole { role:String, name:String, description:String },
@@ -966,6 +966,16 @@ fn preview_role_policy_delta(g:&Graph,actor:&str,q:Mutation)->R<Value>{
 }
 fn absent(exists:bool)->R<()> { if exists {Err(conflict())}else{Ok(())} }
 fn id_in(scope:&str,id:&str)->String { format!("{scope}/{id}") }
+fn named_policy_id(g:&Graph,scope:&str,code:&str)->R<String>{
+    let id=id_in(scope,code);
+    if id.len()>200{return Err(bad("策略英文标识或归属范围过长"));}
+    // The mutation runs under the revision transaction lock. Check the
+    // same owning scope so case-only duplicates cannot become ARN aliases.
+    if g.catalog_index.policies_in(scope).is_some_and(|ids|ids.iter().any(|other|other.eq_ignore_ascii_case(&id))){
+        return Err(Fault(StatusCode::CONFLICT,"该归属范围内的策略英文标识已被使用"));
+    }
+    Ok(id)
+}
 fn valid_group_code(code:&str)->bool{
     slug(code)&&code.as_bytes()[0].is_ascii_lowercase()
         &&!(code.len()==34&&code.starts_with("g_")&&code[2..].bytes().all(|b|b.is_ascii_hexdigit()))
@@ -1229,13 +1239,20 @@ fn write(
             db.exec(&format!("DELETE FROM scoped_member WHERE user_id={} AND scope_id={}",bin(&user),bin(&scope)))?;
             ("remove_member",format!("{scope}:{user}"))
         }
-        Change::Policy{scope,id,name,description,reusable,document_json:doc}=>{
+        Change::Policy{scope,id,code,name,description,reusable,document_json:doc}=>{
             allowed(g,actor,&scope)?;
             if !self::name(&name){return Err(bad("请输入有效的策略名称"));}
             let description=checked_description(&description)?;
-            let id=if let Some(id)=id{
+            if id.is_some()&&code.is_some(){return Err(bad("不能同时指定策略英文标识和 ID"));}
+            let id=if let Some(code)=code{
+                if !super::resource_name::policy_code(&code)||code.get(..2).is_some_and(|x|x.eq_ignore_ascii_case("p_"))
+                    &&code.len()==34&&code[2..].bytes().all(|x|x.is_ascii_hexdigit()){
+                    return Err(bad("英文标识以字母开头，只能使用字母、数字、点、下划线或连字符，最多 64 字符，且不能使用系统保留的 ID 格式"));
+                }
+                named_policy_id(g,&scope,&code)?
+            }else if let Some(id)=id{
                 labeled(&id,&name)?;
-                let id=id_in(&scope,&id);absent(g.policies.contains_key(&id))?;id
+                named_policy_id(g,&scope,&id)?
             }else{allocate_identity_id(|token|id_in(&scope,&format!("p_{token}")),|id|g.policies.contains_key(id))?};
             crate::iam_syntax::parse(doc.as_bytes(),crate::iam_syntax::Kind::Identity,false)
                 .map_err(|_|bad("无效的 IAM 身份策略 JSON"))?;

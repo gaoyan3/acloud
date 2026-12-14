@@ -175,6 +175,7 @@ const missing='arn:jaco:docs:::bucket/workflow/unregistered';
     await tab(admin,'策略');
     await admin.getByTestId('open-policy').click();
     assert.equal(await form('policy').locator('[name=id]').count(),0);
+    await field(form('policy'),'code','MonitorDocumentRead');
     await field(form('policy'),'name','监控文档规则');
     await field(form('policy'),'document_json',JSON.stringify({Version:'2012-10-17',Statement:[
       {Effect:'Allow',Action:'docs:Get',Resource:[allowed,denied,missing]},
@@ -212,7 +213,7 @@ const missing='arn:jaco:docs:::bucket/workflow/unregistered';
     const group=await groupItem();
     const role=await object('role',empty.id);
     const policyId=(await catalog('policy',{search:'监控文档规则'})).find(x=>x.name==='监控文档规则').id;
-    assert.match(policyId,/\/p_[0-9a-f]{32}$/);
+    assert.equal(policyId,project+'/MonitorDocumentRead');
     assert.equal(group.id,project+'/monitor-readers');
     assert.match(group.arn,/\/group\/monitor-readers$/);
     assert.match(role.id,/\/r_[0-9a-f]{32}$/);

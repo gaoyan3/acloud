@@ -138,11 +138,12 @@ function FormBox({kind,scope,account,scopes,submit,close,activeRole,recover}) {
     }
     switch(kind){
       case 'add_member':p.username=fields.username.trim();p.scope=scope;break;
-      case 'group':p.code=fields.code.trim();p.scope=owner;break;
+      case 'group':case 'policy':p.code=fields.code.trim();p.scope=owner;break;
       default:p.scope=owned?owner:scope;
     }
     // Validate without re-encoding the policy document (keeps numeric precision).
     if(kind==='policy'){
+      if(!/^[A-Za-z][A-Za-z0-9._-]{0,63}$/.test(p.code)){setError('英文标识以字母开头，只能使用字母、数字、点、下划线或连字符，最多 64 字符。');return;}
       try{JSON.parse(p.document_json);}catch{setError('请检查策略 JSON');return;}
     }
     setBusy(true);setError('');
@@ -154,7 +155,7 @@ function FormBox({kind,scope,account,scopes,submit,close,activeRole,recover}) {
     }catch(e){
       if(e.status===409&&recover){
         setPolicies([]);setPolicyReload(n=>n+1);
-        try{await recover();setError('权限或策略版本已更新，请重新确认并保存。');}
+        try{await recover();setError(kind==='policy'?errorText(e):'权限或策略版本已更新，请重新确认并保存。');}
         catch(refreshError){setError(errorText(refreshError));}
       }else setError(errorText(e));
     }finally{setBusy(false);}
@@ -168,8 +169,8 @@ function FormBox({kind,scope,account,scopes,submit,close,activeRole,recover}) {
         </Form.Item>}
         {names&&<>
           {kind==='group'&&<FieldInput label="英文组名" name="code" placeholder="例如 operators，创建后用于 ARN"/>}
-          <FieldInput label={kind==='group'?'显示名称':'名称'} name="name"/>
-          {kind==='policy'&&<p className="scope-ownership-hint">保存后自动生成策略 ID 和资源名。</p>}
+          {kind==='policy'&&<FieldInput label="英文标识" name="code" placeholder="例如 DNSReadOnlyAccess，创建后不能修改"/>}
+          <FieldInput label={kind==='group'||kind==='policy'?'显示名称':'名称'} name="name"/>
           {(kind==='group'||kind==='role'||kind==='policy')&&<FieldInput label="说明（可选）" name="description" optional/>}
         </>}
         {kind==='add_member'&&<>

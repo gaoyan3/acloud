@@ -109,7 +109,8 @@ fn attachment_picker(g:&Graph,actor:&str,q:&Query)->R<()>{
 fn summary(g:&Graph,kind:Kind,e:&Entry,view:&str)->Value{
     let ty=match kind{Kind::Role=>"role",Kind::Policy=>"policy"};
     let description=g.descriptions.get(&(ty.to_owned(),e.id.clone())).map_or("",String::as_str);
-    json!({"id":e.id,"arn":g.entry_arn(kind.iam(),e),"owner":e.owner,"view":view,"ownership":g.ownership(&e.owner),
+    let code=matches!(kind,Kind::Policy).then(||e.id.rsplit_once('/').map(|(_,code)|code)).flatten();
+    json!({"id":e.id,"code":code,"arn":g.entry_arn(kind.iam(),e),"owner":e.owner,"view":view,"ownership":g.ownership(&e.owner),
         "name":e.name,"metadata_protected":false,"description":description,"reusable":e.reusable})
 }
 fn matches(search:&str,e:&Entry)->bool{

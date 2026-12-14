@@ -568,6 +568,85 @@ const mockRole={id:'preview-fixture-role',owner:account.id,owner_kind:'account',
       console.log('Seeded global IAM reader can be edited through the real catalog by a Policy-authorized system operator.');
 
       {
+        const code='DNSRecordWrite-example.com';
+        const display='验证策略英文标识';
+        const initialRev=(await (await page.request.get(origin+'/api/session')).json()).revision;
+        const versioned=(expected_revision,change)=>post('/scoped/changes',{expected_revision,change});
+        const document_json=JSON.stringify({
+          Version:'2012-10-17',Statement:[{Effect:'Allow',Action:'dns:UpdateRecord',Resource:'*'}],
+        });
+        const create={kind:'policy',scope:account.id,code,name:display,document_json};
+        for(const invalid of ['中文','DNS/Path','DNS*',' DNS','p_'+ 'a'.repeat(32),'A'.repeat(65)]){
+          const refused=await versioned(initialRev,{...create,code:invalid});
+          assert.equal(refused.status(),400,await refused.text());
+        }
+        await page.goto(origin+'/iam/policies?account=default&project=&role=');
+        await page.getByTestId('open-policy').click();
+        const form=page.getByTestId('form-policy');
+        await form.locator('[name=code]').fill(code);
+        await form.locator('[name=name]').fill(display);
+        await form.locator('[name=document_json]').fill(document_json);
+        const saved=page.waitForResponse(r=>new URL(r.url()).pathname==='/api/scoped/changes');
+        await form.getByRole('button',{name:'保存',exact:true}).click();
+        const savedResponse=await saved;
+        assert.equal(savedResponse.status(),201,await savedResponse.text());
+        const first=await savedResponse.json();
+        assert.equal(first.id,account.id+'/'+code);
+        await form.waitFor({state:'hidden'});
+        const duplicate=await versioned(first.revision,{...create,code:code.toLowerCase()});
+        assert.equal(duplicate.status(),409,await duplicate.text());
+        const synthetic=await versioned(first.revision,{...create,code});
+        assert.equal(synthetic.status(),409,await synthetic.text());
+        const systemPolicy=await versioned(first.revision,{...create,scope:'system',name:display+'（系统）'});
+        assert.equal(systemPolicy.status(),201,await systemPolicy.text());
+        const systemSaved=await systemPolicy.json();
+        const system=await post('/scoped/catalog-item',{workspace:{scope:'system'},kind:'policy',id:systemSaved.id});
+        assert.equal(system.status(),200,await system.text());
+        assert.equal((await system.json()).item.arn,'arn:acloud:iam:::policy/'+code);
+        const project=await versioned(systemSaved.revision,{...create,scope:projectId,name:display+'（项目）'});
+        assert.equal(project.status(),201,await project.text());
+        const projectSaved=await project.json();
+        const inProject=await post('/scoped/catalog-item',{workspace:{scope:projectId},kind:'policy',id:projectSaved.id});
+        assert.equal(inProject.status(),200,await inProject.text());
+        assert.match((await inProject.json()).item.arn,/^arn:acloud:iam::[0-9]+:project\/[0-9]+\/policy\/DNSRecordWrite-example\.com$/);
+        const attached=await versioned(projectSaved.revision,{kind:'role',scope:account.id,name:'命名策略绑定验证',policies:[first.id]});
+        assert.equal(attached.status(),201,await attached.text());
+        const attachedRole=await attached.json();
+        await page.reload();
+        await page.getByRole('textbox',{name:'搜索策略',exact:true}).fill(display);
+        await page.getByRole('textbox',{name:'搜索策略',exact:true}).press('Enter');
+        await page.getByRole('link',{name:'查看策略 '+display,exact:true}).click();
+        const details=page.getByTestId('policy-details');
+        const info=details.getByRole('region',{name:'策略基本信息',exact:true});
+        await info.getByText(code,{exact:true}).waitFor();
+        const arn=await info.locator('code').textContent();
+        assert.match(arn,/^arn:acloud:iam::[0-9]+:policy\/DNSRecordWrite-example\.com$/);
+        await details.getByRole('button',{name:'编辑',exact:true}).click();
+        const editor=page.getByTestId('edit-policy-metadata');
+        assert.equal(await editor.locator('[name=code]').count(),0);
+        const updated='显示名改了，英文标识不变';
+        await editor.locator('[name=name]').fill(updated);
+        const changed=page.waitForResponse(r=>new URL(r.url()).pathname==='/api/scoped/changes');
+        await editor.getByRole('button',{name:'保存',exact:true}).click();
+        assert.equal((await changed).status(),201);
+        await editor.waitFor({state:'hidden'});
+        await page.getByRole('textbox',{name:'搜索策略',exact:true}).fill(updated);
+        await page.getByRole('textbox',{name:'搜索策略',exact:true}).press('Enter');
+        await page.getByRole('link',{name:'查看策略 '+updated,exact:true}).click();
+        await info.getByText(updated,{exact:true}).waitFor();
+        assert.equal(await info.locator('code').textContent(),arn);
+        const exact=await post('/scoped/identity/read',{scope:account.id,arn});
+        assert.equal(exact.status(),200,await exact.text());
+        assert.equal((await exact.json()).id,first.id);
+        const wrong=await post('/scoped/identity/read',{scope:account.id,arn:arn.replace(code,code.toLowerCase())});
+        assert.equal(wrong.status(),403,await wrong.text());
+        const linked=await post('/scoped/catalog-page',{workspace:{scope:account.id},kind:'policy',linked_role:attachedRole.id,limit:15});
+        assert.equal(linked.status(),200,await linked.text());
+        assert.deepEqual((await linked.json()).items.map(item=>[item.id,item.arn,item.name]),[[first.id,arn,updated]]);
+        console.log('Policy names: canonical account, project and system ARN; scope uniqueness, rejections, and display rename preserve attachment.');
+      }
+
+      {
         // A delegate can attach a readable policy without a workspace-list
         // grant; ordinary ListPolicies does not filter individual rows.
         let revision=(await (await page.request.get(origin+'/api/session')).json()).revision;

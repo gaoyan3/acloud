@@ -146,6 +146,7 @@ function DetailScope({item,kind,showOwner}){
   return <dl className="iam-detail-scope" aria-label="归属与授权范围">
     <div><dt>{kind==='policy'?'策略归属':'角色归属'}</dt><dd>{showOwner(item)}</dd></div>
     <div><dt>授权范围</dt><dd>由实际授权绑定和策略条件决定，与当前浏览范围无关。</dd></div>
+    {kind==='policy'&&item.code&&<div><dt>英文标识</dt><dd>{item.code}</dd></div>}
     {item.arn&&<div><dt>资源名</dt><dd><code className="iam-detail-arn">{item.arn}</code></dd></div>}
     {item.description&&<div><dt>说明</dt><dd>{item.description}</dd></div>}
   </dl>;
@@ -255,10 +256,10 @@ export function CatalogueMetadataEditor({workspace,kind,id,view,save,close}){
     {error?<Alert type="error" content={error}/>:!item?<p role="status">正在加载详情…</p>:
     <Form key={revision} layout="vertical" initialValues={{name:item.name,description:item.description,document_json:item.document}}
       onSubmit={write}>
-      <p className="scope-ownership-hint">{policy?'策略正文更新后会影响已关联此策略的角色。':'修改名称和说明不会改变角色绑定或关联策略。'}</p>
+      <p className="scope-ownership-hint">{policy?'修改显示名称不会改变 ARN。策略正文更新后会影响已关联此策略的角色。':'修改名称和说明不会改变角色绑定或关联策略。'}</p>
       <ResourceName arn={item.arn}/>
       <div className="scope-fields">
-        <Form.Item label="名称" field="name" rules={[{required:true,message:'请输入名称'}]}><Input name="name" maxLength={128}/></Form.Item>
+        <Form.Item label={policy?'显示名称':'名称'} field="name" rules={[{required:true,message:'请输入名称'}]}><Input name="name" maxLength={128}/></Form.Item>
         <Form.Item label="说明" field="description" className="scope-wide"><Input.TextArea name="description" maxLength={500}/></Form.Item>
         {policy&&<Form.Item label="IAM 策略 JSON" field="document_json" className="scope-wide" rules={[{required:true,message:'请输入策略 JSON'}]}>
           <Input.TextArea name="document_json" rows={8}/>

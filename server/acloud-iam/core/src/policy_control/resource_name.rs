@@ -18,6 +18,10 @@ fn decimal(s:&str,len:usize)->bool{s.len()==len&&!s.starts_with('0')&&s.bytes().
 fn account_number(s:&str)->bool{decimal(s,12)||decimal(s,16)}
 fn project_number(s:&str)->bool{decimal(s,16)||decimal(s,18)}
 fn object_id(s:&str)->bool{!s.is_empty()&&s.len()<=48&&s.bytes().all(|c|c.is_ascii_lowercase()||c.is_ascii_digit()||c==b'-'||c==b'_')}
+pub(super) fn policy_code(s:&str)->bool{
+    s.len()<=64&&s.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+        &&s.bytes().all(|c|c.is_ascii_alphanumeric()||matches!(c,b'.'|b'_'|b'-'))
+}
 impl<'a> Name<'a>{
     fn valid(&self)->bool{
         if self.account.is_some_and(|a|!account_number(a))||self.project.is_some_and(|p|self.account.is_none()||!project_number(p)){return false;}
@@ -25,6 +29,7 @@ impl<'a> Name<'a>{
             Kind::Account=>self.account==Some(self.id)&&self.project.is_none(),
             Kind::Project=>self.account.is_some()&&self.project.is_none()&&project_number(self.id),
             Kind::User=>self.account.is_none()&&self.project.is_none()&&object_id(self.id),
+            Kind::Policy=>object_id(self.id)||policy_code(self.id),
             _=>object_id(self.id),
         }
     }
@@ -67,6 +72,8 @@ mod tests{
             "arn:acloud:iam::100000000000:project/1000000000000000",
             "arn:acloud:iam::100000000000:project/1000000000000000/role/default-reader",
             "arn:acloud:iam:::role/default-reader",
+            "arn:acloud:iam:::policy/DNSReadOnlyAccess",
+            "arn:acloud:iam::100000000000:project/1000000000000000/policy/DNSRecordWrite-example.com",
             "arn:acloud:iam::1234567890123456:account/1234567890123456",
             "arn:acloud:iam::1234567890123456:project/123456789012345678",
             "arn:acloud:iam::1234567890123456:group/g_works",
@@ -77,6 +84,7 @@ mod tests{
     #[test]
     fn reject_wildcards_noncanonical_ids_and_invalid_parent_shapes(){
         for value in [
+            "arn:acloud:iam:::policy/DNS/*","arn:acloud:iam:::policy/DNS%2e","arn:acloud:iam:::policy/*.example.com",
             "arn:acloud:iam:::role/*","arn:acloud:iam:::role/%2A","arn:acloud:iam:::role/a/b",
             "arn:acloud:iam:::role/.","arn:acloud:iam:::role/A","arn:acloud:iam:x::role/a",
             "arn:acloud:iam:::project/123456789012345678/role/a",

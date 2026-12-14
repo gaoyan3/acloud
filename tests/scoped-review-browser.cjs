@@ -275,6 +275,7 @@ const deny='{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Action":"docs
     await policyForm.getByRole('button',{name:'保存'}).click();
     assert.equal((await list(scopes.two,'policy',{search:'界面创建的策略'})).items.some(p=>p.name==='界面创建的策略'),false);
     assert.equal(await policyForm.locator('[name=id]').count(),0);
+    await policyForm.locator('[name=code]').fill('ConsoleCreatedPolicy');
     await policyForm.locator('[name=name]').fill('界面创建的策略');
     await policyForm.locator('[name=document_json]').fill(allow);
     await policyForm.getByText('允许下级作用域引用',{exact:true}).click();
@@ -283,7 +284,7 @@ const deny='{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Action":"docs
     await policyForm.waitFor({state:'hidden'});
     const uiPolicy=(await list(scopes.two,'policy',{search:'界面创建的策略'})).items.find(p=>p.name==='界面创建的策略');
     assert(uiPolicy.reusable);
-    assert.match(uiPolicy.id,/\/p_[0-9a-f]{32}$/);
+    assert.match(uiPolicy.id,/\/ConsoleCreatedPolicy$/);
     await page.getByRole('link',{name:'角色',exact:true}).click();
     await page.getByTestId('open-role').click();
     const roleForm=page.getByTestId('form-role');
