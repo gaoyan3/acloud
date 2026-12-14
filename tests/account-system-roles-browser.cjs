@@ -99,7 +99,7 @@ const password=process.env.ACLOUD_CONSOLE_BROWSER_PASSWORD;
     const aliceArn='arn:acloud:iam:::user/'+alice;
     const readerPolicyName='Role directory read only';
     const readerStatements=[{
-      Effect:'Allow',Action:['iam:ViewAccountConsole','iam:GetRole','iam:ListRoleGrants',
+      Effect:'Allow',Action:['iam:ViewAccountConsole','iam:GetRole','iam:ListRoles','iam:ListRoleGrants',
         'iam:ListPersonalUsers','iam:GetUser','iam:GetProject','iam:ListGroups','iam:GetGroup'],Resource:'*',
     },{Effect:'Allow',Action:'iam:ViewMemberPermissions',Resource:aliceArn},
     {Effect:'Deny',Action:'iam:ListWorkspace',Resource:'*'},
@@ -185,12 +185,27 @@ const password=process.env.ACLOUD_CONSOLE_BROWSER_PASSWORD;
     assert.deepEqual((await personGroups(alice)).sort(),groupIds);
     const readableSecond=await post('/account/system-role-directory-page',{query:secondName,limit:15});
     const secondArn=(await readableSecond.json()).items.find(row=>row.id===second).arn;
-    await editReader([...readerStatements,{Effect:'Deny',Action:'iam:GetRole',Resource:secondArn}]);
+    const personRoles=async()=>{
+      const response=await post('/account/user-relations-page',{user:alice,tab:'roles',page:{limit:30}},reader);
+      assert.equal(response.status(),200,await response.text());
+      return response.json();
+    };
+    await editReader([...readerStatements,
+      {Effect:'Allow',Action:'iam:RevokeRole',Resource:secondArn},
+      {Effect:'Deny',Action:'iam:GetRole',Resource:secondArn}]);
+    const readableRelation=await personRoles();
+    assert.ok(readableRelation.items.some(row=>row.id===second),'GetRole Deny must not filter an authorized ListRoles collection');
+    assert.equal((await post('/account/user-role-revoke-preview',{
+      user:alice,role:second,expected_revision:readableRelation.revision
+    },reader)).status(),403,'exact revoke preview still requires the named role read in addition to RevokeRole');
     const hiddenSecond=await post('/account/system-role-directory-page',{query:secondName,limit:15},reader);
     assert.equal(hiddenSecond.status(),200);
     assert.deepEqual((await hiddenSecond.json()).items,[],'a grant-list Allow cannot override an explicit role read Deny');
     assert.equal((await post('/account/system-role-members-page',{role:second,limit:15},reader)).status(),403);
+    await editReader([...readerStatements,{Effect:'Deny',Action:'iam:ListRoles',Resource:'*'}]);
+    assert.deepEqual((await personRoles()).items,[],'explicit ListRoles Deny must hide the relation');
     await editReader(readerStatements);
+    assert.ok((await personRoles()).items.some(row=>row.id===second));
     await readerRoles.getByRole('tab',{name:'角色',exact:true}).click();
 
 

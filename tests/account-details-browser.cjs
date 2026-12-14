@@ -277,7 +277,7 @@ const tabs={users:'用户',projects:'项目',groups:'用户组',roles:'角色',p
     await create({kind:'grant',scope:'system',subject_kind:'user',subject:delegateUser,role:'system/personal-self-service'});
     const observerPolicy=await policy('system','目录范围观察员',[
       {Effect:'Allow',Action:['iam:ListPersonalUsers','iam:GetUser','iam:ViewAccountConsole','iam:GetAccount','iam:GetProject',
-        'iam:ViewMemberPermissions','iam:ListGroups','iam:GetGroup','iam:GetRole'],Resource:'*'},
+        'iam:ViewMemberPermissions','iam:ListGroups','iam:GetGroup','iam:ListRoles','iam:GetRole'],Resource:'*'},
       {Effect:'Deny',Action:'iam:GetProject',Resource:hiddenArn}
     ]);
     const observerRole=await create({kind:'role',scope:'system',name:'目录范围观察员',policies:[observerPolicy]});
@@ -301,7 +301,20 @@ const tabs={users:'用户',projects:'项目',groups:'用户组',roles:'角色',p
     assert(roleRows.some(r=>r.id===direct&&r.source==='user'));
     assert(roleRows.every(r=>r.scope===project));
     assert.equal((await api(observer,relations,query('roles',{query:'可见项目成员组'}))).items.length,1);
+    const groupsForPerson=(await api(observer,relations,query('groups'))).items;
+    assert.deepEqual(groupsForPerson.map(r=>r.id),[group]);
+    const sourceDenied=await policy('system','仅禁止读取角色来源组',[
+      {Effect:'Deny',Action:'iam:GetGroup',Resource:groupsForPerson[0].arn}
+    ]);
+    const sourceDeniedRole=await create({kind:'role',scope:'system',name:'来源组可见性核对',policies:[sourceDenied]});
+    const sourceDenyBinding={role:sourceDeniedRole,scope:'system',subject_kind:'user',subject:delegateUser};
+    await create({kind:'grant',...sourceDenyBinding});
+    assert.deepEqual((await api(observer,relations,query('roles',{query:'可见项目成员组'}))).items,[],
+      'ListRoles must not disclose the name of a separately denied source group');
+    assert.ok((await api(observer,relations,query('roles',{query:'直接授予样本'}))).items.some(r=>r.id===direct));
     assert.deepEqual((await api(observer,relations,query('groups'))).items.map(r=>r.id),[group]);
+    await create({kind:'revoke',...sourceDenyBinding});
+    assert.equal((await api(observer,relations,query('roles',{query:'可见项目成员组'}))).items.length,1);
     await api(observer,relations,query('groups',{cursor:firstRoles.next_cursor}),400);
     await api(outside,relations,query('roles'),403);
     await api(owner,relations,query('groups'),403);

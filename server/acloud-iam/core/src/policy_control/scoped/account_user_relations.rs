@@ -110,10 +110,11 @@ impl View<'_>{
                 let Some(group)=g.groups.get(source)else{continue;};
                 Some(group)
             }else{None};
+            // A role list is not permission to disclose a separate group
+            // name or membership. Check the exact source once, not per role.
             if let Some(group)=group{
                 if !self.group_visible(group)?{continue 'source;}
             }
-            let viewer=self.viewer;
             let subject=self.subject;
             let limit=self.limit;
             let ordinary=grants[start..].iter().map(|(id,scope)|(id,scope,false));
@@ -123,10 +124,10 @@ impl View<'_>{
             let candidates=ordinary.chain(all).filter_map(|(id,scope_id,all)| (||->R<_>{
                 let (Some(role),Some(scope))=(g.roles.get(id),g.scopes.get(scope_id))else{return Ok(None);};
                 if !g.can_reference(role,scope_id)||!self.matches(&[id,&role.name,&scope.id,&scope.name,
-                    group.map_or("",|e|e.name.as_str()),if all{"全部项目 *"}else{""}])||!self.scope_visible(scope_id,None)?{return Ok(None);}
-                Ok(Some(((id,role,scope,scope_id,all),read_batch::Check::entry(g,scope_id,IamKind::Role,role))))
+                    group.map_or("",|e|e.name.as_str()),if all{"全部项目 *"}else{""}])||!self.scope_visible(scope_id,Some("iam:ListRoles"))?{return Ok(None);}
+                Ok(Some((id,role,scope,scope_id,all)))
             })().transpose());
-            for row in read_batch::rows(g,viewer,None,limit-rows.len(),candidates){
+            for row in candidates{
                 let (id,role,scope,scope_id,all)=row?;
                 if rows.len()==limit{return Ok((rows,last));}
                 rows.push(json!({"id":id,"name":role.name,"arn":g.entry_arn(IamKind::Role,role),
