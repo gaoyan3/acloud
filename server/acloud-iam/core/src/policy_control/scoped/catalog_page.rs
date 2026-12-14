@@ -357,40 +357,34 @@ pub(super) struct RelationQuery {
     limit:usize, cursor:Option<String>,
 }
 
-fn relation_gate(result:R<()>)->R<bool>{
-    match result{
-        Ok(())=>Ok(true),
-        Err(Fault(StatusCode::FORBIDDEN|StatusCode::NOT_FOUND,_))=>Ok(false),
-        Err(e)=>Err(e),
+// Resource existence and tenant ownership are not substitutes for a
+// Policy decision. This validates only the requested view's boundaries.
+fn role_subject_view<'a>(g:&Graph,actor:&str,q:&'a Workspace,requested:Option<&'a str>,entry:&'a Entry)->R<&'a str>{
+    let base=g.scopes.get(&q.scope).ok_or_else(forbidden)?;
+    if q.all_projects&&base.kind!="account"{return Err(bad("全部项目筛选仅适用于账号"));}
+    if let Some(role)=q.active_role.as_ref(){g.selected_at(actor,role,&base.id)?;}
+    let view=requested_item_view(g,q,requested,entry);
+    if view!=base.id&&(!q.all_projects
+        ||!g.scopes.get(view).is_some_and(|p|p.kind=="project"&&p.parent==base.id)
+        ||!(g.access(actor,&base.id)||g.account_visible(actor,&base.id))){
+        return Err(forbidden());
     }
+    if !g.can_reference(entry,view){return Err(forbidden());}
+    Ok(view)
 }
 
-// Require an exact role-subject permission, independently of workspace management. An explicit denial of an
-// earlier gate omits the scope without consulting the later prerequisites.
-fn relation_subject_scopes<'a>(
-    g:&'a Graph,actor:&str,active:Option<&ActiveRole>,role:&Entry,
-    scopes:impl Iterator<Item=&'a Scope>,users:bool,
+fn role_subject_scopes<'a>(
+    g:&Graph,actor:&str,active:Option<&ActiveRole>,arn:&str,scopes:impl IntoIterator<Item=&'a str>,
 )->R<BTreeSet<&'a str>>{
-    let mut targets:Vec<_>=scopes.filter(|s|g.access(actor,&s.id)
-        && active.is_none_or(|a|g.selected_at(actor,a,&s.id).is_ok())).collect();
-    let role_arn=g.entry_arn(IamKind::Role,role).ok_or_else(forbidden)?;
-    for action in ["iam:ListRoleSubjects","iam:ListRoleGrants","iam:ListUsers"]{
-        if targets.is_empty() || (action=="iam:ListUsers"&&!users){break;}
-        let checks:Vec<_>=targets.iter().map(|scope|if action=="iam:ListRoleSubjects"{
-            read_batch::Check::target(&scope.id,action,Some(role_arn.clone()))
-        }else{read_batch::Check::workspace(g,scope,action)}).collect();
-        let verdicts=read_batch::visibility(g,actor,active,&checks.iter().collect::<Vec<_>>())?;
-        targets=targets.into_iter().zip(verdicts).filter_map(|(target,verdict)|match verdict{
-            Decision::Allow=>Some(Ok(target)),
-            Decision::ExplicitDeny|Decision::ImplicitDeny=>None,
-            _=>Some(Err(Fault(StatusCode::SERVICE_UNAVAILABLE,"Policy 未能完成权限判定"))),
-        }).collect::<R<Vec<_>>>()?;
-    }
-    if targets.is_empty(){return Ok(BTreeSet::new());}
-    let checks:Vec<_>=targets.iter().map(|scope|read_batch::Check::entry(g,&scope.id,IamKind::Role,role)).collect();
-    let verdicts=read_batch::visibility(g,actor,active,&checks.iter().collect::<Vec<_>>())?;
-    targets.into_iter().zip(verdicts).filter_map(|(scope,verdict)|match verdict{
-        Decision::Allow=>Some(Ok(scope.id.as_str())),
+    let eligible:Vec<_>=scopes.into_iter().filter(|scope|g.access(actor,scope)
+        &&active.is_none_or(|role|g.selected_at(actor,role,scope).is_ok())).collect();
+    let resources:Vec<_>=eligible.iter().map(|scope|Resource {
+        id:arn.into(),owner:(*scope).into(),name:String::new(),resource_type:"iam-target".into(),
+    }).collect();
+    let checks:Vec<_>=resources.iter().map(|target|("iam:ListRoleSubjects",target)).collect();
+    let verdicts=evaluate_scoped_many(g,actor,&checks,active)?;
+    eligible.into_iter().zip(verdicts).filter_map(|(scope,verdict)|match verdict{
+        Decision::Allow=>Some(Ok(scope)),
         Decision::ExplicitDeny|Decision::ImplicitDeny=>None,
         _=>Some(Err(Fault(StatusCode::SERVICE_UNAVAILABLE,"Policy 未能完成权限判定"))),
     }).collect()
@@ -405,8 +399,7 @@ pub(super) fn relations(g:&Graph,actor:&str,q:RelationQuery)->R<Value>{
     let view=if matches!(q.relation,Relation::Roles){
         authorized_detail_view(g,actor,&q.workspace,q.view.as_deref(),entry,q.kind)?
     }else{
-        let local=workspace(g,actor,&q.workspace,false)?;
-        authorized_item_view(g,actor,&q.workspace,local,q.view.as_deref(),entry,q.kind)?
+        role_subject_view(g,actor,&q.workspace,q.view.as_deref(),entry)?
     };
     let active=q.workspace.active_role.as_ref();
     let search=q.query.trim().to_lowercase();
@@ -489,9 +482,7 @@ pub(super) fn relations(g:&Graph,actor:&str,q:RelationQuery)->R<Value>{
         relation=>{
             let wanted=if matches!(relation,Relation::Users){"user"}else{"group"};
             let role_arn=g.entry_arn(IamKind::Role,entry).ok_or_else(forbidden)?;
-            if !(relation_gate(default_roles::require(g,actor,view,"iam:ListRoleSubjects",Some(role_arn),active))?
-                &&relation_gate(default_roles::require(g,actor,view,"iam:ListRoleGrants",None,active))?
-                &&(wanted!="user"||relation_gate(default_roles::require(g,actor,view,"iam:ListUsers",None,active))?)){
+            if role_subject_scopes(g,actor,active,&role_arn,[view])?.is_empty(){
                 return Err(forbidden());
             }
             let mut scopes=[
@@ -526,8 +517,7 @@ pub(super) fn relations(g:&Graph,actor:&str,q:RelationQuery)->R<Value>{
                 if stripe.is_empty(){break;}
                 let missing:BTreeSet<_>=stripe.iter().map(|(target,_,_,_)|target.id.as_str())
                     .filter(|id|*id!=view&&!scope_gates.contains_key(id)).collect();
-                let permitted=relation_subject_scopes(g,actor,active,entry,
-                    missing.iter().map(|&id|&g.scopes[id]),wanted=="user")?;
+                let permitted=role_subject_scopes(g,actor,active,&role_arn,missing.iter().copied())?;
                 scope_gates.extend(missing.into_iter().map(|id|(id,permitted.contains(id))));
                 // The collection is authorized above. An individual subject's
                 // Get permission is for its detail, not for membership rows.

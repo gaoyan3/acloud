@@ -1156,9 +1156,7 @@ def workflows(ports, unavailable, nodes, password, *, role_policy_details=True):
     relation_rows(relation_role,"users",403)  # ListRoleGrants alone is not enough.
     observer_name="Exact role subject reader"
     observer_policy={"Effect":"Allow","Action":"iam:ListRoleSubjects","Resource":relation_arn}
-    observer=capability_role(observer_name,[
-        {"Effect":"Allow","Action":[a for a in read_actions if a != "iam:ListScopeRoleGrants"]+["iam:GetGroup"],"Resource":"*"},
-        observer_policy])
+    observer=capability_role(observer_name,[observer_policy])
     observer_binding=dict(action_grant,role=observer)
     change(observer_binding)
     change(dict(action_grant,kind="revoke"))
@@ -1179,6 +1177,13 @@ def workflows(ports, unavailable, nodes, password, *, role_policy_details=True):
     relation_rows(relation_role,"users",403,active=selected_observer)
     change(dict(deny_observer_binding,kind="revoke"))
     relation_rows(relation_role,"users",active=selected_observer)
+    # Keep the narrow observer isolated from the other read scenarios.
+    change(dict(observer_binding,kind="revoke"))
+    observer=capability_role("Personal binding reader",[
+        {"Effect":"Allow","Action":[a for a in read_actions if a!="iam:ListScopeRoleGrants"]+["iam:GetGroup"],"Resource":"*"},
+        observer_policy])
+    observer_binding=dict(action_grant,role=observer)
+    change(observer_binding)
     other_subject = nodes["iam"].root("SELECT user_id FROM `acloud-iam`.scoped_user_login "
                                     "WHERE username='capability-subject';")[0][0]
     operator_id = nodes["iam"].root("SELECT user_id FROM `acloud-iam`.scoped_user_login "

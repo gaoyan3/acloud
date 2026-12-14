@@ -257,9 +257,10 @@ const [route,object]=['/scoped/catalog-page','/scoped/catalog-item'];
         .filter(line=>line.startsWith('{')).map(JSON.parse)
         .filter(event=>event.event==='policy_decision'&&event.username===username);
       const actions=events.map(event=>event.action).sort();
-      assert(actions.includes('iam:ListRoleSubjects'));
-      assert(!actions.some(action=>['iam:GetGroup','iam:GetUser','iam:RevokeRole'].includes(action)));
-      return {actions,rpc:new Set(events.map(event=>event.policy_request_id)).size};
+      assert.deepEqual(actions,['iam:ListRoleSubjects']);
+      const rpc=new Set(events.map(event=>event.policy_request_id)).size;
+      assert.equal(rpc,1);
+      return {actions,rpc};
     }
     const subjectsOne=await measureSubjects(1),subjectsTwo=await measureSubjects(2);
     assert.deepEqual(subjectsOne,subjectsTwo);
@@ -273,12 +274,21 @@ const [route,object]=['/scoped/catalog-page','/scoped/catalog-item'];
     assert.deepEqual(await scopes(accountOnly),[scope]);
     assert.deepEqual(new Set((await call(admin,relations,groupRelation)).body.items.map(row=>row.name)),
       new Set(['关联组甲','关联组乙']));
-    await restrict('按范围过滤关联',[
-      {Effect:'Deny',Action:'iam:ListUsers',Resource:'*',Condition:{StringEquals:{'acloud:workspaceproject':bNumber}}},
+    const genericDeny=await restrict('目录动作不影响关联列表',[
+      {Effect:'Deny',Action:['iam:ListUsers','iam:ListRoleGrants','iam:ListWorkspace'],Resource:'*'},
+    ]);
+    assert.deepEqual(await scopes(workspace),[scope,a,b]);
+    await write({kind:'revoke',...genericDeny});
+    await restrict('详情动作不影响反向关联列表',[
       {Effect:'Deny',Action:'iam:GetRole',Resource:roleAArn},
+    ]);
+    const denySubjects=await restrict('拒绝子项目角色关联',[
+      {Effect:'Deny',Action:'iam:ListRoleSubjects',Resource:'*',Condition:{StringEquals:{'acloud:workspaceproject':bNumber}}},
     ]);
     assert.deepEqual(await scopes(workspace),[scope,a]);
     assert.equal((await call(admin,relations,{...users,workspace:inProject(b)})).status,403);
+    assert.deepEqual(await relationRows({...users,relation:'groups'}),[]);
+    await write({kind:'revoke',...denySubjects});
     assert.deepEqual((await relationRows({...users,relation:'groups'})).map(row=>[row.scope,row.id]),[[b,sharedGroup]]);
     assert.deepEqual(new Set(await roleIds(workspace)),new Set([homeRole,roleA,roleB]));
     assert.deepEqual(await roleIds(workspace,'需隐藏的子角色甲'),[roleA]);
@@ -290,11 +300,12 @@ const [route,object]=['/scoped/catalog-page','/scoped/catalog-item'];
     assert.equal((await call(admin,object,{workspace,kind:'role',id:roleB})).status,200);
     await write({kind:'revoke',...deniedChildRoleList});
     assert.deepEqual(await roleIds(workspace,'可见的子角色乙'),[roleB]);
-    await restrict('详情视图关联集合拒绝',[{Effect:'Deny',Action:'iam:ListRoleGrants',Resource:'*',
+    const denyAccountSubjects=await restrict('详情视图关联集合拒绝',[{Effect:'Deny',Action:'iam:ListRoleSubjects',Resource:'*',
       Condition:{Null:{'acloud:workspaceproject':'true'}}}]);
     assert.equal((await call(admin,relations,users)).status,403);
     assert.equal((await call(admin,relations,{...users,relation:'groups'})).status,403);
     assert.deepEqual(new Set(await roleIds(workspace)),new Set([homeRole,roleA,roleB]));
+    await write({kind:'revoke',...denyAccountSubjects});
     console.log('Catalogue relations: base gate 403, denied child collections skipped, duplicate subject preserves each scope, ancestor retained, item Deny stays separate from ListRoles.');
     if(policyLogForSubjects){
       const measure=async(limit)=>{
