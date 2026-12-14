@@ -100,6 +100,7 @@ const doc=(action,effect='Allow')=>JSON.stringify({Version:'2012-10-17',Statemen
     const group=await write({kind:'group',scope,code:'stage-crud',name:'待编辑用户组'});
     const role=await write({kind:'role',scope,name:'待编辑角色',policies:[policy]});
     await write({kind:'user',username:user,password});
+    await write({kind:'grant',scope:'system',subject_kind:'user',subject:user,role:'system/personal-self-service'});
     await write({kind:'add_member',scope,username:user});
     await write({kind:'group_member',group,user});
     await write({kind:'grant',scope,subject_kind:'group',subject:group,role});
@@ -145,10 +146,11 @@ const doc=(action,effect='Allow')=>JSON.stringify({Version:'2012-10-17',Statemen
 
     // An exact UpdateProject grant at project scope must not be evaluated against the parent account.
     assert.equal(await write({kind:'project',account:scope,code:'sibling',name:'授权测试项目'}),sibling);
-    const siblingArn=(await session()).scopes.find(s=>s.id===sibling)?.arn;
+    const siblingArn=(await api(admin,'/scoped/workspace-context',{product:'iam',scope:sibling})).data.selected?.arn;
     assert.match(siblingArn,/^arn:acloud:iam::[1-9][0-9]{11}:project\/[1-9][0-9]{15}$/);
     const editorName='crud-project-editor';
     await write({kind:'user',username:editorName,password});
+    await write({kind:'grant',scope:'system',subject_kind:'user',subject:editorName,role:'system/personal-self-service'});
     await write({kind:'add_member',scope:sibling,username:editorName});
     const editPolicy=await write({kind:'policy',scope:sibling,name:'只允许编辑授权测试项目',
       document_json:JSON.stringify({Version:'2012-10-17',Statement:[
@@ -161,7 +163,7 @@ const doc=(action,effect='Allow')=>JSON.stringify({Version:'2012-10-17',Statemen
     const r=await mutate(editor,{kind:'edit_workspace',id:sibling,name:title,description:'项目级授权编辑'});
     assert.equal(r.status,201,JSON.stringify(r.data));
     assert.equal(r.data.revision,revision+1);revision=r.data.revision;
-    assert.equal((await session()).scopes.find(s=>s.id===sibling)?.name,title);
+    assert.equal((await api(admin,'/scoped/workspace-context',{product:'iam',scope:sibling})).data.selected?.name,title);
     await blocked(editor,{kind:'edit_workspace',id:project,name:'不能越权编辑'},403);
 
     const reader=await login(user,password);

@@ -95,7 +95,7 @@ const missing='arn:jaco:docs:::bucket/workflow/unregistered';
     const account=new URL(home);account.hostname='account.acloud.example.test';account.pathname='/users';
     await admin.goto(account.href);
     await admin.getByRole('heading',{name:'个人用户',exact:true}).waitFor();
-    const invalidRev=(await api(admin,'/account/profile')).data.revision;
+    const invalidRev=(await api(admin,'/account/summary')).data.revision;
     for(const invalid of ['', ' \t ', 'a'.repeat(1025)]){
       const rejected=await accountPerson(admin,{expected_revision:invalidRev,
         change:{kind:'user',username:'invalid-test-pass',password:invalid}});
@@ -123,7 +123,7 @@ const missing='arn:jaco:docs:::bucket/workflow/unregistered';
     await saved(person);
     await admin.getByText('已保存个人资料',{exact:true}).waitFor();
     assert.equal((await api(admin,'/account/users-page',{query:'monitor-reader',limit:15})).data.users.find(u=>u.username==='monitor-reader').details.description,'已更新的用户描述');
-    const profile=(await api(admin,'/account/profile')).data;
+    const profile=(await api(admin,'/account/summary')).data;
     assert.equal((await accountPerson(admin,{expected_revision:profile.revision,
       change:{kind:'user',username:'monitor-reader',password:pw}})).status,409);
     await admin.goto(iam.origin+'/users?'+new URLSearchParams({scope:project}));
@@ -133,7 +133,7 @@ const missing='arn:jaco:docs:::bucket/workflow/unregistered';
     });
     assert.equal(loginGrant.status,201,JSON.stringify(loginGrant.data));
     await login(guest,'monitor-reader',pw,true);
-    assert.equal((await api(guest,'/session')).data.scopes.some(s=>s.id===project),false);
+    assert.equal((await api(guest,'/scoped/workspace-context',{product:'iam',scope:project})).data.selected?.id===project,false);
     assert.equal((await members(guest)).status,403);
     const second=await accountPerson(admin,{expected_revision:(await api(admin,'/session')).data.revision,
       change:{kind:'user',username:'unadded-reader',name:'未添加用户',password:pw}});
@@ -166,7 +166,7 @@ const missing='arn:jaco:docs:::bucket/workflow/unregistered';
     const grantedReader=await api(admin,'/scoped/changes',{expected_revision:currentRev,
       change:{kind:'grant',scope:project,subject_kind:'user',subject:'monitor-reader',role:'system/builtin-project-reader'}});
     assert.equal(grantedReader.status,201);
-    assert.equal((await api(guest,'/session')).data.scopes.some(s=>s.id===project),true);
+    assert.equal((await api(guest,'/scoped/workspace-context',{product:'iam',scope:project})).data.selected?.id===project,true);
     const guestMembers=await members(guest);
     assert.equal(guestMembers.status,200);
     assert.equal(JSON.stringify(guestMembers.data).includes('monitor-reader@example.com'),false);
@@ -517,7 +517,7 @@ const missing='arn:jaco:docs:::bucket/workflow/unregistered';
     const roleDetail=admin.getByTestId('role-policy-details');
     const policyName=roleDetail.getByRole('link',{name:'查看策略 监控文档规则',exact:true});
     assert.equal(await policyName.textContent(),'监控文档规则');
-    assert.equal(await roleDetail.getByRole('columnheader',{name:'操作',exact:true}).count(),0);
+    assert.equal(await roleDetail.getByRole('columnheader',{name:'操作',exact:true}).count(),1);
     await checkPlainText(policyName);
     await policyName.click();
     const details=admin.getByTestId('policy-details');

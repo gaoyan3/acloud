@@ -2139,14 +2139,11 @@ async fn core(s:&Arc<App>,req:Request)->R<Response>{
         auth.retain(|_,v|v.expires>Instant::now());
         key.and_then(|k|auth.get(&k).map(|v|v.user.clone()))
     };
-    // Negotiated only on the browser's ordinary login/session methods.
-    // Missing, unknown and repeated values preserve the legacy representation.
-    let compact_home=one_header(req.headers(),header::HeaderName::from_static("x-acloud-session-view"),"home-v1");
     match (&method,path.as_str()) {
         (&Method::GET,"/api/session")=>{
             let g=s.live.load();
             let mut data=if let Some(id)=me.filter(|id|g.users.contains_key(id)){
-                if compact_home {home_session(&g,&id)?}else{session_catalog(&g,&id)?}
+                home_session(&g,&id)?
             }else{json!({"authenticated":false,"mode":"scoped-db","password_login":true})};
             if let Some(b)=&s.bridge {data["products"]=json!({"iam":s.origin,"kubernetes":b.kube_origin});}
             return Ok(Json(data).into_response());
@@ -2169,14 +2166,10 @@ async fn core(s:&Arc<App>,req:Request)->R<Response>{
                 s.fails.lock().unwrap_or_else(|e|e.into_inner()).1+=1;
                 return Err(Fault(StatusCode::UNAUTHORIZED,"用户名或密码错误"));
             };
-            // Construct and authorize either session response before replacing
-            // the old cookie or taking the session-map lock. Failed logins do
-            // not consume session slots or invalidate an existing session.
-            let data=if compact_home{
-                let mut data=home_session(&s.live.load(),&user_id)?;
-                if let Some(b)=&s.bridge{data["products"]=json!({"iam":s.origin,"kubernetes":b.kube_origin});}
-                data
-            }else{bridge_catalog(s,user_id.clone())?};
+            // Authorize identity before replacing the existing cookie. Workspace discovery
+            // has a separate collection permission and is never performed during login.
+            let mut data=home_session(&s.live.load(),&user_id)?;
+            if let Some(b)=&s.bridge{data["products"]=json!({"iam":s.origin,"kubernetes":b.kube_origin});}
             let keystr=URL_SAFE_NO_PAD.encode(random::<32>()?);
             let mut a=s.auth.lock().unwrap_or_else(|e|e.into_inner());
             if let Some(k)=key{a.remove(&k);}

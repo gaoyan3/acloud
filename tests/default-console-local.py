@@ -383,7 +383,7 @@ with tempfile.TemporaryDirectory(prefix="acloud-products-") as d,contextlib.Exit
             with urllib.request.urlopen(account_env["PORTAL_ACCOUNT_ORIGIN"]+"/account/",timeout=1) as r:return r.status
         assert wait(account_static_ready)==200
         dns_check=os.environ.get("ACLOUD_TEST_DNS")=="1"
-        home_compact=os.environ.get("ACLOUD_TEST_HOME_COMPACT") in {"1","legacy"}
+        home_compact=os.environ.get("ACLOUD_TEST_HOME_COMPACT")=="1"
         outage_check=os.environ.get("ACLOUD_TEST_IAM_OUTAGE")=="1"
         console_chrome=os.environ.get("ACLOUD_TEST_CONSOLE_CHROME")=="1"
         dns_env={}

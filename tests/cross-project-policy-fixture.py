@@ -1,6 +1,5 @@
 """Real MySQL/Policy HTTP regression for an IAM page spanning many projects."""
 import json
-import os
 import statistics
 import time
 import urllib.error
@@ -32,9 +31,9 @@ def seed(cur):
     cur.execute("INSERT INTO scoped_member VALUES (%s,%s,FALSE)", (USER, ACCOUNT))
     project_arn = lambda i: f"arn:acloud:iam::{NUMBER}:project/{PROJECTS[i][1]}"
     policy = {"Version":"2012-10-17","Statement":[
-        {"Effect":"Allow","Action":["iam:GetAccount","iam:GetProject","iam:GetGroup","iam:GetRole","iam:ListWorkspace"],"Resource":"*"},
+        {"Effect":"Allow","Action":["iam:GetAccount","iam:GetProject","iam:GetGroup","iam:GetRole","iam:ListGroups","iam:ListRoles"],"Resource":"*"},
         {"Effect":"Deny","Action":"iam:GetProject","Resource":project_arn(2)},
-        {"Effect":"Deny","Action":"iam:ListWorkspace","Resource":project_arn(3)},
+        {"Effect":"Deny","Action":["iam:ListRoles","iam:ListGroups"],"Resource":project_arn(3)},
         {"Effect":"Deny","Action":"iam:GetRole","Resource":project_arn(4)+"/role/local-role"},
     ]}
     cur.execute("INSERT INTO scoped_role VALUES (%s,%s,'跨项目读者',FALSE)", (ROLE, ACCOUNT))
@@ -80,8 +79,8 @@ def verify(backend, password, log, wait):
                 return rows
         raise AssertionError("cursor never reached end")
 
-    expected_roles = [project for project,_ in PROJECTS if project not in {BAD_SCOPE,BAD_LIST,BAD_ROLE}]
-    expected_groups = [project for project,_ in PROJECTS if project not in {BAD_SCOPE,BAD_LIST}]
+    expected_roles = expected_groups = [project for project,_ in PROJECTS if project != BAD_LIST]
+    assert BAD_SCOPE in expected_roles and BAD_ROLE in expected_roles
     for active in [None, {"account":ACCOUNT,"role":ROLE}]:
         workspace = {**params["workspace"],"active_role":active}
         assert collect(lambda after: role_page({**params,"workspace":workspace,"cursor":after})) == expected_roles
@@ -91,6 +90,8 @@ def verify(backend, password, log, wait):
             },cookie)[0]
         assert collect(groups) == expected_groups
         assert role_page({**params,"workspace":workspace,"search":"专用角色 35"})["items"][0]["owner"] == PROJECTS[-1][0]
+    call("/api/scoped/catalog-item", {"workspace":{"scope":BAD_ROLE,"all_projects":False},
+         "kind":"role","id":BAD_ROLE+"/local-role"},cookie,403)
     call("/api/scoped/catalog-page",{**params,"workspace":{"scope":"a/unrelated","all_projects":True}},cookie,403)
     _, single_session = call("/api/login", {"username":PROJECT_USER,"password":password})
     single_cookie = single_session.split(";",1)[0]
@@ -114,23 +115,17 @@ def verify(backend, password, log, wait):
             stream.seek(offset)
             lines = stream.read().splitlines()
         calls = set()
-        role_calls = set()
         for line in lines:
             if not line.startswith("{") or not line.endswith("}"):
                 continue
             row = json.loads(line)
             if row.get("event") != "policy_decision" or row.get("username") != USER:
                 continue
+            assert row.get("action","").lower() == "iam:listroles", row
             calls.add(row["policy_request_id"])
-            if row.get("action","").lower() == "iam:getrole":
-                role_calls.add(row["policy_request_id"])
-        baseline = os.getenv("ACLOUD_TEST_PROJECT_BATCH_BASELINE")
-        if len(role_calls) < (17 if baseline else 2)*30:
+        if len(calls) < 60:
             raise OSError("waiting for the last Policy log")
-        if baseline:
-            assert len(role_calls) == 17*30 and len(calls) > 30*40, (len(role_calls),len(calls))
-        else:
-            assert len(role_calls) == 60 and len(calls) <= 30*7, (len(role_calls),len(calls))
+        assert len(calls) <= 30*4, len(calls)
         assert len(calls) % 30 == 0, len(calls)
         return len(calls)//30
     count = wait(rpc_count)
@@ -146,4 +141,4 @@ def verify(backend, password, log, wait):
         burst = list(pool.map(timed_request, range(160)))
     print(f"IAM cross-project 16-worker burst: {len(burst)}/160 correct, "
           f"P50 {statistics.median(burst):.2f} ms, P95 {sorted(burst)[151]:.2f} ms.")
-    print("IAM cross-project cursor, selected role, exact GetProject/ListWorkspace/GetRole Deny, project-only isolation, and deep search: passed.")
+    print("IAM cross-project cursor, selected role, scope ListRoles/ListGroups Deny, independent GetProject/GetRole Deny, project-only isolation, and deep search: passed.")

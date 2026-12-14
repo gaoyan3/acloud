@@ -15,8 +15,8 @@ records were hidden or compute an exact authorized total for ordinary browsing.
   the option cursor cannot be reused for a different user. On grant/revoke
   the backend checks the displayed revision and the normal IAM write rules.
   The editor never replaces other bindings or edits inherited access.
-- Adding an existing personal user grants only the selected workspace’s reader
-  role after an `iam:SetMember` check. Retired invitations are not converted.
+- Adding an existing personal user only creates a membership after an
+  `iam:SetMember` check. Roles must be granted separately.
 - Kubernetes pages query the local cluster/inventory database with keyset
   windows and authorize the candidates through Policy. This is not an upstream
   Kubernetes API continuation token. Switching search/workspace/role resets
@@ -28,13 +28,13 @@ records were hidden or compute an exact authorized total for ordinary browsing.
 - Account administration fetches compact metadata separately from the account,
   person, ownership candidate and per-user access pages. Personal Users uses a
   login cursor; a stale revision resets this table to page one.
-- Home's negotiated session contains identity and product links only. IAM
+- Login and session return identity and product links only. They authorize
+  `iam:GetOwnSession` once and do not enumerate accounts, projects or roles. IAM
   overview and production IAM/Kubernetes account menus read the account
   directory by backend page. A menu's page never determines the authorization
   context of a selected workspace.
-- Old endpoints remain available while consumers migrate. A scoped login
-  directory, edit option list, or embedded detail is not considered migrated
-  merely because its main table has a new endpoint.
+- The loopback-only standalone Kubernetes review bridge still has its own
+  session catalogue. Deployed product routes do not use that bridge.
 
 Run `tests/default-console-local.py` against the IAM release binary with Policy
 and MySQL (see `docs/local.md`). Test at least: enough authorized rows for two

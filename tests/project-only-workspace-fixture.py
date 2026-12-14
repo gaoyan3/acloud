@@ -153,14 +153,14 @@ def verify(backend,password,log,*,navigation=False):
         for code,expected in [("get-only",False),("direct",False),("inherited-project",False),("account-meta",True)]:
             cookie=login(code)
             session=call("/api/session",None,cookie=cookie)[0]
-            scopes=session["scopes"]
-            assert session["default_scope"]==(ACCOUNT if expected else project),(code,session["default_scope"])
+            assert session["session_view"]=="home-v1" and "scopes" not in session
+            landing=ACCOUNT if expected else project
             acct=call(accounts,{"query":"project-view","limit":1},cookie=cookie)[0]["items"][0]
             mixed=call(choices,{"within":project,"include_ancestors":True,"limit":4},cookie=cookie)[0]["items"]
-            rows=[next(row for row in source if row["id"]==ACCOUNT) for source in [scopes,mixed]]
+            rows=[next(row for row in mixed if row["id"]==ACCOUNT)]
             for product in ("iam","kubernetes"):
                 implicit=call(context,{"product":product},cookie=cookie)[0]
-                assert implicit["selected"]["id"]==session["default_scope"],(code,product,implicit)
+                assert implicit["selected"]["id"]==landing,(code,product,implicit)
                 entry=call(context,{"product":product,"scope":project},cookie=cookie)[0]
                 assert entry["selected"]["id"]==project and entry["selected"]["access"]
                 rows.append(entry["account"])
@@ -193,7 +193,7 @@ def verify(backend,password,log,*,navigation=False):
         assert [(r["id"],r["account_name"]) for r in selected]==[(project,None)]
         assert call(projects,{**args,"query":display_name},cookie=cookie)[0]["items"]==[]
         print("Project picker: exact project reads preserved; account labels/search follow GetAccount, including with a selected role.",flush=True)
-        print("Parent navigation: full session, IAM/Kubernetes entry, and both workspace pickers agree; "
+        print("Parent navigation: IAM/Kubernetes entry and both workspace pickers agree; "
               "project-only and explicit account Deny get slug only, exact GetAccount restores fields and search.",flush=True)
 
         offset=log.stat().st_size
@@ -201,7 +201,7 @@ def verify(backend,password,log,*,navigation=False):
                           ("system-explicit-deny",None),("system-session-only",None)]:
             cookie=login(code)
             session=call("/api/session",None,cookie=cookie)[0]
-            assert session["default_scope"]==want,(code,session["default_scope"])
+            assert session["session_view"]=="home-v1" and "default_scope" not in session
             for product in ("iam","kubernetes"):
                 entry=call(context,{"product":product},cookie=cookie)[0]
                 assert (entry["selected"] or {}).get("id")==want,(code,product,entry)
@@ -219,9 +219,8 @@ def verify(backend,password,log,*,navigation=False):
             events=[json.loads(line) for line in stream if line.startswith("{") and line.rstrip().endswith("}")]
         self_events=[e for e in events if e.get("username")=="proof-system-session-only"]
         assert any(e.get("action")=="iam:GetOwnSession" for e in self_events)
-        # The full catalogue used for login still iterates its candidate list.
-        # Verify that compact entry itself needs no account/project decisions by
-        # inspecting the last request, which evaluated only its own-workspace grant.
+        # Only explicit workspace entry may check workspace access; identity
+        # never enumerates roles or scopes.
         last_id=max(e["policy_request_id"] for e in self_events if "policy_request_id" in e)
         assert {e.get("action") for e in self_events if e.get("policy_request_id")==last_id}=={"iam:ListOwnWorkspaces"}
         print("Exact system delegations: no ListWorkspace dependency, NotAction discovery, explicit Deny, "

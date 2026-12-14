@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
-"""Verify session directory failure handling against a real local Policy."""
+"""Verify identity-only sessions against a real local Policy."""
 import argparse
-from concurrent.futures import ThreadPoolExecutor
 from importlib.util import module_from_spec, spec_from_file_location
 import json
 from pathlib import Path
@@ -15,7 +14,7 @@ console, f, Relay = fixture.console, fixture.f, fixture.Relay
 request, expect, actor = fixture.request, fixture.expect, fixture.ACTOR
 
 
-def verify(ports, unavailable, pw, relay, *, baseline=False):
+def verify(ports, unavailable, pw, relay):
     iam = ports["iam"]
     login = "/api/login"
     session = "/api/session"
@@ -41,57 +40,60 @@ def verify(ports, unavailable, pw, relay, *, baseline=False):
     change({"kind":"account", "code":"session-policy-fixture", "name":"Session Policy fixture", "owner_user":"admin"})
     change({"kind":"project", "account":account, "code":"work", "name":"Work"})
     change({"kind":"user", "username":actor, "password":pw}, True)
-    change({"kind":"grant", "scope":"system", "role":"system/personal-self-service", "subject_kind":"user", "subject":actor})
+    own_policy = change({"kind":"policy","scope":"system","name":"Session fixture identity",
+                         "document_json":json.dumps({"Version":"2012-10-17","Statement":[{
+                             "Effect":"Allow","Action":["iam:GetOwnSession","iam:ListOwnWorkspaces"],
+                             "Resource":"arn:acloud:iam:::user/*",
+                         }]})})
+    own_role = change({"kind":"role","scope":"system","name":"Session fixture identity","policies":[own_policy]})
+    change({"kind":"grant","scope":"system","role":own_role,"subject_kind":"user","subject":actor})
     change({"kind":"add_member", "scope":account, "username":actor})
     policy = change({"kind":"policy", "scope":account, "name":"Session directory reader",
                      "document_json":json.dumps({"Version":"2012-10-17","Statement":[
                          {"Effect":"Allow","Action":["iam:GetAccount","iam:GetProject","iam:GetRole"],"Resource":"*"}]})})
     role = change({"kind":"role","scope":account,"name":"Session directory reader","policies":[policy]})
     change({"kind":"grant","scope":account,"subject_kind":"user","subject":actor,"role":role})
-    _, headers = expect(login_response(actor), {200}, "actor login")
+    collections = {"scopes", "roles_by_account", "default_scope"}
+
+    def session_only(call, description):
+        mark = len(relay.trace)
+        doc, headers = expect(call(), {200}, description)
+        assert doc["session_view"] == "home-v1" and not collections.intersection(doc), doc
+        actions = [a.lower() for _, batch, _, _ in relay.trace[mark:] for a in batch]
+        assert actions == ["iam:getownsession"], actions
+        return doc, headers
+
+    before, headers = session_only(lambda: login_response(actor), "identity-only login")
     cookie = headers["set-cookie"].split(";", 1)[0]
-    mark = len(relay.trace)
-    before = expect(request(iam, session, cookie=cookie), {200}, "complete session directory")[0]
-    assert any(row["id"] == project for row in before["scopes"]), before
-    assert any(row["id"] == role for row in before["roles_by_account"][account]), before
-    actions = [a.lower() for _, action_list, _, _ in relay.trace[mark:] for a in action_list]
-    account_checks = actions.count("iam:getaccount")
-    project_checks = actions.count("iam:getproject")
-    assert account_checks == (3 if baseline else 2), actions
-    assert project_checks == (5 if baseline else 3), actions
+    read, _ = session_only(lambda: request(iam, session, cookie=cookie), "identity-only session")
+    assert before == read
+    for retired_header in ("home-v1", "legacy"):
+        equivalent, _ = session_only(lambda: request(iam, session, cookie=cookie, session_view=retired_header),
+                                     "obsolete view header no longer selects a directory")
+        assert equivalent == before
 
-    def stop_during_role_read(call):
-        gate = relay.arm(skip=0)
-        with ThreadPoolExecutor(max_workers=1) as worker:
-            pending = worker.submit(call)
-            try:
-                assert gate["arrived"].wait(4), "session did not reach the late role check"
-                with unavailable("policy"):
-                    gate["release"].set()
-                    status, doc, headers = pending.result(timeout=5)
-                    if baseline:
-                        assert status == 200 and doc.get("scopes") and not doc.get("roles_by_account"), (status, doc)
-                    else:
-                        assert status == 503 and not {"scopes","roles_by_account","default_scope"}.intersection(doc), (status, doc)
-                        assert "set-cookie" not in headers, "a failed session read replaced the cookie"
-                    return status
-            finally:
-                gate["release"].set()
+    selected, _ = expect(request(iam, "/api/scoped/workspace-context", method="POST", cookie=cookie,
+                                 payload={"product":"iam","scope":project}), {200}, "separate explicit workspace")
+    assert selected["selected"]["id"] == project, selected
+    page, _ = expect(request(iam, "/api/scoped/workspace-roles-page", method="POST", cookie=cookie,
+                              payload={"account":account,"scope":project,"limit":10}), {200}, "separate role options")
+    assert role in {item["id"] for item in page["items"]}, page
 
-    read = stop_during_role_read(lambda: request(iam, session, cookie=cookie))
-    log = stop_during_role_read(lambda: login_response(actor, None if baseline else cookie))
-    restored = expect(request(iam, session, cookie=cookie), {200}, "same session after Policy restart")[0]
-    assert restored==before, (restored,before)
-    return {"baseline":baseline,"late_role_check_session_status":read,
-            "late_role_check_login_status":log,"account_checks":account_checks,
-            "project_checks":project_checks,"same_session_full_recovery":True}
+    with unavailable("policy"):
+        for call in (lambda: request(iam, session, cookie=cookie), lambda: login_response(actor, cookie)):
+            status, doc, headers = call()
+            assert status == 503 and not collections.intersection(doc), (status, doc)
+            assert "set-cookie" not in headers, "a failed session request replaced the cookie"
+    restored, _ = session_only(lambda: request(iam, session, cookie=cookie), "same session after Policy restart")
+    assert restored == before, (restored,before)
+    return {"login_checks":1,"session_checks":1,"action":"iam:GetOwnSession",
+            "separate_workspace_and_roles":True,"policy_outage":503,"same_session_recovered":True}
 
 
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bin-dir", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
-    parser.add_argument("--baseline", action="store_true")
     args=parser.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
     pw=secrets.token_urlsafe(24)
@@ -100,7 +102,7 @@ def main():
         users=f.bootstrap(nodes,admin_hash=f.fixture_argon2id(pw))
         with console.serve(args.bin_dir.resolve(),nodes,users,args.out,fixture_password=pw,
                            policy_proxy=relay.listen) as (ports,unavailable):
-            summary=verify(ports,unavailable,pw,relay,baseline=args.baseline)
+            summary=verify(ports,unavailable,pw,relay)
     (args.out/"result.json").write_text(json.dumps(summary,indent=2)+"\n")
     print(json.dumps(summary))
 

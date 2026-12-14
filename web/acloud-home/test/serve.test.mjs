@@ -67,9 +67,9 @@ test('built frontend serves static assets and performs same-origin API proxy', {
   assert.equal(observed.headers['x-acloud-session-view'],undefined);
   const homeView={'X-ACloud-Session-View':'home-v1'};
   await fetch(host+'/api/session',{headers:homeView});
-  assert.equal(observed.headers['x-acloud-session-view'],'home-v1');
+  assert.equal(observed.headers['x-acloud-session-view'],undefined);
   await fetch(host+'/api/login',{method:'POST',headers:homeView,body:'{}'});
-  assert.equal(observed.headers['x-acloud-session-view'],'home-v1');
+  assert.equal(observed.headers['x-acloud-session-view'],undefined);
   await fetch(host+'/api/session',{headers:{'X-ACloud-Session-View':'unknown'}});
   assert.equal(observed.headers['x-acloud-session-view'],undefined);
   const cookiesFor = hostHeader => new Promise((resolve,reject)=>{

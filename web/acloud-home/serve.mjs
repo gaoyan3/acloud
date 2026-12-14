@@ -87,12 +87,6 @@ function proxy(req, res) {
   for (const key of ['cookie', 'origin', 'content-type', 'content-length', 'accept', 'sec-fetch-site', 'x-acloud-intent']) {
     if (req.headers[key] !== undefined) forwarded[key] = req.headers[key];
   }
-  // Representation selection is not a trust signal. Forward only the one
-  // negotiated value, and only on the expected verb/path combinations.
-  if (((pathname==='/api/session'&&req.method==='GET')||(pathname==='/api/login'&&req.method==='POST'))
-      && req.headersDistinct['x-acloud-session-view']?.length===1
-      && req.headersDistinct['x-acloud-session-view'][0]==='home-v1')
-    forwarded['x-acloud-session-view']='home-v1';
   const target = httpRequest(targetOrigin, { method: req.method, path: req.url, headers: forwarded, timeout: 35_000 }, (upstream) => {
     const selected = {};
     for (const key of ['content-type', 'set-cookie', 'retry-after']) {

@@ -21,16 +21,15 @@ export const errorText = (e) => e?.message || '请求失败，请稍后再试。
 export function isHomeSession(value) {
   return value?.authenticated === true && value.mode === 'scoped-db' &&
     typeof value.user?.id === 'string' && value.user.id.length > 0 &&
-    (value.session_view === 'home-v1' || Array.isArray(value.scopes));
+    value.session_view === 'home-v1';
 }
 export async function api(path, { method = 'GET', body, signal } = {}) {
-  const compact = path === '/login' && method === 'POST' || path === '/session' && method === 'GET';
   const publication = method === 'POST' && /^\/(?:accounts\/[a-z0-9_-]+\/)?changes$/.test(path);
   let response;
   try {
     response = await fetch('/api' + path, {
       method, body, signal, credentials: 'same-origin',
-      headers: { Accept: 'application/json', ...(compact ? { 'X-ACloud-Session-View':'home-v1' } : {}),
+      headers: { Accept: 'application/json',
         ...(body === undefined ? {} : { 'Content-Type': 'application/json' }) },
     });
   } catch (e) {

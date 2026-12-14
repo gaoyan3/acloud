@@ -661,7 +661,8 @@ def workflows(ports, unavailable, nodes, password, *, policy_log, role_policy_de
             fixture.need(status == 403 or (status == 200 and data["items"] == []),
                          "membership alone exposed product resources")
     own_session, _ = expect(request(iam,"/api/session",cookie=member),{200},"custom role allowed own session")
-    fixture.need(own_session["user"]["id"]==member_id and not own_session["scopes"] and not own_session["roles_by_account"],
+    fixture.need(own_session["user"]["id"]==member_id and own_session["session_view"]=="home-v1"
+                 and not {"scopes","roles_by_account","default_scope"}.intersection(own_session),
                  "own session permission alone exposed workspace selection")
     member_page(member,scope,{403})
     change({"kind":"grant","scope":scope,"role":"system/personal-self-service",
@@ -684,22 +685,18 @@ def workflows(ports, unavailable, nodes, password, *, policy_log, role_policy_de
         change(dict(binding, kind="grant"))
         return binding
     list_allow = own_workspace_rule("Allow")
-    session, _ = expect(request(iam, "/api/session", cookie=member), {200}, "own workspace visibility")
-    fixture.need(session["default_scope"] in (project,peer,scope+"/default")
-                 and any(row["id"] == project for row in session["scopes"]),
-                 "default scope must be a readable project, not its navigation-only parent")
     default_entry, _ = expect(request(iam,"/api/scoped/workspace-context",method="POST",cookie=member,
                                       payload={"product":"kubernetes"}),{200},"default project selection")
-    fixture.need(default_entry["selected"]["id"] == session["default_scope"],
-                 "IAM session and Kubernetes entry disagree about the project landing")
-    parent = next(row for row in session["scopes"] if row["id"] == scope)
+    fixture.need(default_entry["selected"]["id"] in (project,peer,scope+"/default"),
+                 "default scope must be a readable project, not its navigation-only parent")
+    parent = default_entry["account"]
     fixture.need(parent["access"] is False and parent["name"] == "isolation-fixture"
                  and parent["public_id"] is None and parent["arn"] is None,
                  "project navigation exposed account detail without GetAccount")
     picked, _ = expect(request(iam,"/api/scoped/workspace-context",method="POST",cookie=member,
                                payload={"product":"iam","scope":project}),{200},"readable project entry")
     fixture.need(picked["selected"]["id"] == project and picked["account"] == parent,
-                 "project entry and full session returned different parent fields")
+                 "exact project entry and default entry returned different parent fields")
     private_match, _ = expect(request(iam,"/api/scoped/workspace-accounts-page",method="POST",cookie=member,
                                       payload={"query":"Isolation fixture","limit":1}),{200},"search visible account fields")
     fixture.need(private_match["items"] == [] and private_match["next_cursor"] is None,
@@ -723,9 +720,12 @@ def workflows(ports, unavailable, nodes, password, *, policy_log, role_policy_de
     change(dict(extra_binding,kind="revoke"))
     list_deny = own_workspace_rule("Deny")
     session, _ = expect(request(iam, "/api/session", cookie=member), {200}, "own identity with denied workspace discovery")
-    fixture.need(session["user"]["id"] == member_id and session["scopes"] == []
-                 and session["roles_by_account"] == {} and session["default_scope"] is None,
-                 "session leaked a default workspace under explicit denial")
+    fixture.need(session["user"]["id"] == member_id
+                 and not {"scopes","roles_by_account","default_scope"}.intersection(session),
+                 "session leaked workspace data")
+    denied_entry, _ = expect(request(iam,"/api/scoped/workspace-context",method="POST",cookie=member,
+                                     payload={"product":"iam"}),{200},"identity without workspace access")
+    fixture.need(denied_entry["selected"] is None, "entry leaked a default workspace under explicit denial")
     member_page(member,project,{200})
     for binding in (list_deny, list_allow):
         change(dict(binding, kind="revoke"))

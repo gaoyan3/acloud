@@ -2,7 +2,6 @@ const assert=require('node:assert/strict');
 const path=require('node:path');
 const {chromium}=require(process.env.PLAYWRIGHT_MODULE||'playwright-core');
 const origin=process.env.ACLOUD_IAM_TEST;
-const legacy=process.env.ACLOUD_TEST_HOME_COMPACT==='legacy';
 const host=service=>{
   const url=new URL(origin);
   url.hostname=service+'.acloud.example.test';
@@ -21,27 +20,22 @@ const host=service=>{
     };
     async function expectHomeResponse(response){
       assert.equal(response.status(),200);
-      assert.equal((await response.request().allHeaders())['x-acloud-session-view'],'home-v1');
+      assert.equal((await response.request().allHeaders())['x-acloud-session-view'],undefined);
       const body=await response.json();
       assert.equal(body.authenticated,true);
       assert.equal(body.mode,'scoped-db');
       assert.equal(body.user.username,'gaoyan');
-      if(legacy) {
-        assert.equal(body.session_view,undefined);
-        assert.ok(Array.isArray(body.scopes));
-      } else {
-        assert.equal(body.session_view,'home-v1');
-        for(const collection of ['scopes','roles_by_account','default_scope'])
-          assert.equal(Object.prototype.hasOwnProperty.call(body,collection),false,collection);
-      }
+      assert.equal(body.session_view,'home-v1');
+      for(const collection of ['scopes','roles_by_account','default_scope'])
+        assert.equal(Object.prototype.hasOwnProperty.call(body,collection),false,collection);
       return body;
     }
-    async function json(url,change){
+    async function json(url,change,status=change===undefined?200:201){
       const r=await page.evaluate(async ({url,change})=>{
         const res=await fetch(url,change===undefined?{}:{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(change)});
         return {status:res.status,body:await res.json()};
       },{url,change});
-      assert.equal(r.status,change===undefined?200:201,JSON.stringify(r.body));
+      assert.equal(r.status,status,JSON.stringify(r.body));
       return r.body;
     }
     await page.goto(origin);
@@ -49,8 +43,10 @@ const host=service=>{
     await page.getByLabel('密码',{exact:true}).fill(process.env.ACLOUD_CONSOLE_BROWSER_PASSWORD);
     const post=page.waitForResponse(match(origin,'login'));
     await page.getByTestId('login-submit').click();
-    await expectHomeResponse(await post);
-    await page.getByRole('heading',{name:'欢迎，高岩',exact:true}).waitFor();
+    const login=await expectHomeResponse(await post);
+    const name=login.user.display_name||login.user.id;
+    const welcome=page.getByRole('heading',{name:'欢迎，'+name,exact:true});
+    await welcome.waitFor();
 
     const session=(await page.context().cookies()).find(c=>c.name==='acloud_scope_review');
     assert.equal(session?.domain,'.acloud.example.test');
@@ -66,22 +62,22 @@ const host=service=>{
       kind:'account',owner_user:'gaoyan',code:'compact-test',name:'轻量首页测试',
     }});
     const scoped=await json('/api/session');
-    assert.ok(scoped.scopes.some(item=>item.id===accountId),JSON.stringify(scoped.scopes.map(item=>item.id)));
-    assert.ok(scoped.roles_by_account[accountId].length>0);
+    assert.equal(scoped.session_view,'home-v1');
+    assert.equal(scoped.scopes,undefined);
+    const newContext=await json('/api/scoped/workspace-context',{product:'iam',scope:accountId},200);
+    assert.equal(newContext.selected.id,accountId);
 
     const get=page.waitForResponse(match(origin,'session'));
     await page.goto(origin);
     const light=await expectHomeResponse(await get);
     assert.equal(light.revision,scoped.revision);
     assert.equal(light.user.id,scoped.user.id);
-    await page.getByRole('heading',{name:'欢迎，高岩',exact:true}).waitFor();
+    await welcome.waitFor();
     await page.screenshot({path:path.join(process.env.ACLOUD_CONSOLE_OUT,'01-首页轻量会话.png'),animations:'disabled'});
-    if(!legacy)console.log(`Home session body on the same revision: ${Buffer.byteLength(JSON.stringify(scoped))} → ${Buffer.byteLength(JSON.stringify(light))} bytes.`);
-
     const inspections=[
-      ['kubernetes','/api/session',body=>Array.isArray(body.scopes)&&body.authenticated],
+      ['kubernetes','/api/session',body=>body.authenticated&&body.session_view==='home-v1'&&!('scopes' in body)],
       ['dns','/api/dns/profile?'+new URLSearchParams({scope:accountId}),body=>body.current?.id===accountId&&!('scopes' in body)],
-      ['account','/api/account/profile',body=>body.scopes.some(item=>item.id===accountId)],
+      ['account','/api/account/summary',body=>body.authenticated&&body.user.id===login.user.id&&!('scopes' in body)],
     ];
     for(const [service,api,check] of inspections){
       await page.goto(origin);
@@ -91,12 +87,12 @@ const host=service=>{
       assert.equal(await page.getByLabel('密码',{exact:true}).count(),0,service);
     }
     await page.goto(origin);
-    await page.getByRole('heading',{name:'欢迎，高岩',exact:true}).waitFor();
-    await page.getByLabel('个人菜单：高岩').click();
+    await welcome.waitFor();
+    await page.getByLabel('个人菜单：'+name).click();
     await page.getByRole('button',{name:'退出登录',exact:true}).click();
     await page.getByLabel('密码',{exact:true}).waitFor();
     assert.equal((await json('/api/session')).authenticated,false);
     assert.deepEqual(errors,[]);
-    console.log(`Home negotiated login/session (${legacy?'legacy server fallback':'compact'}), IAM/Kubernetes/DNS/Account same-cookie hops and logout passed.`);
+    console.log(`Identity-only login/session, IAM/Kubernetes/DNS/Account same-cookie hops and logout passed.`);
   }finally{await browser.close();}
 })().catch(e=>{console.error(e);process.exitCode=1;});

@@ -136,9 +136,11 @@ try{
   }
   if(count<=400){
     for(let i=0;i<3;i++){
-      const old=await api(admin,'/api/session');
-      assert.ok(old.body.scopes.length>=2*count);
-      stats[i].before={ms:old.ms,bytes:old.bytes,rows:old.body.scopes.length};
+      const session=await api(admin,'/api/session');
+      assert.equal(session.body.session_view,'home-v1');
+      assert.equal(session.body.scopes,undefined);
+      assert.equal(session.body.roles_by_account,undefined);
+      stats[i].identity={ms:session.ms,bytes:session.bytes};
     }
     const change=await api(admin,'/api/scoped/changes',{expected_revision:adminInitial.body.revision,
       change:{kind:'revoke',subject_kind:'user',subject:'entry-fixture-reader',scope:project,role:reader}});
