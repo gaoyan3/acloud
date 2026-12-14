@@ -136,8 +136,28 @@ def verify(backend,password,log,wait):
 
     hidden,target=PROJECTS[2][0],PROJECTS[3][0]
     q={"scope":ACCOUNT,"tab":"role_policies","limit":15}
+    call(ROUTE,q|{"target":target+"/local-role"},cookie,400)
+    call(ROUTE,q|{"link_view":"","target":target+"/local-role"},cookie,400)
     call(ROUTE,q|{"link_view":hidden,"target":hidden+"/local-role"},cookie,403)
-    call(ROUTE,q|{"link_view":target,"target":target+"/local-role"},cookie,200)
+    call(ROUTE,q|{"link_view":hidden,"target":target+"/local-role"},cookie,403)
+    for size in (1,4):
+        time.sleep(.15)
+        offset=log.stat().st_size
+        linked=call(ROUTE,q|{"scope":target,"link_view":target,"target":target+"/local-role","limit":size},cookie)[0]
+        assert len(linked["items"])==size
+        def trace_role_links():
+            with log.open() as stream:
+                stream.seek(offset)
+                events=[json.loads(line) for line in stream if line.startswith("{") and line.rstrip().endswith("}")]
+            details=[r for r in events if r.get("event")=="policy_decision" and r.get("username")==USER]
+            if len(details)<3:
+                raise OSError("waiting for complete role-link collection decision")
+            assert len({r["policy_request_id"] for r in details})==1,details
+            assert sorted(r["action"].lower() for r in details)==[
+                "iam:getrole","iam:listpolicies","iam:viewentitlements"],details
+            return True
+        wait(trace_role_links)
+    print("Single-project Role → Policies: 1 or 4 results; same one Policy RPC, no subject or per-policy reads.",flush=True)
     call(ROUTE,role_args|{"scope":PROJECTS[1][0]},cookie,403)
     call(ROUTE,inverse_args|{"target":DENIED_POLICY},cookie,403)
     call(ROUTE,inverse_args|{"scope":LIST_DENIED},cookie,403)
