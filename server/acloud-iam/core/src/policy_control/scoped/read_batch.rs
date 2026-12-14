@@ -430,6 +430,36 @@ pub(super) fn project_owners<'a>(
     project_owners_with_list(g,actor,read_role,page_size,"iam:ListWorkspace",owners)
 }
 
+/// Authorize each structurally in-scope directory, never its individual rows.
+pub(super) fn collection_owners<'a>(
+    g: &'a Graph, actor: &'a str, active: Option<&'a ActiveRole>, page_size: usize,
+    action: &'static str, owners: impl Iterator<Item = (&'a str, Option<&'a Scope>)> + 'a,
+) -> impl Iterator<Item = R<&'a str>> + 'a {
+    let batch_size = page_size.saturating_add(1).clamp(16, 64);
+    let mut owners = owners.peekable();
+    let mut pending = Vec::new().into_iter();
+    std::iter::from_fn(move || loop {
+        if let Some(item) = pending.next() { return Some(Ok(item)); }
+        if owners.peek().is_some_and(|(_, child)| child.is_none()) {
+            return owners.next().map(|(id, _)| Ok(id));
+        }
+        let chunk: Vec<_> = owners.by_ref().take(batch_size).filter_map(|(id, p)| p.map(|p| (id, p))).collect();
+        if chunk.is_empty() { return None; }
+        let checks: Vec<_> = chunk.iter().map(|(_, p)| Check::workspace(g, p, action)).collect();
+        match visibility(g, actor, active, &checks.iter().collect::<Vec<_>>()).and_then(|decisions| {
+            if decisions.len()!=chunk.len(){return Err(Fault(StatusCode::SERVICE_UNAVAILABLE,"Policy 判定不完整"));}
+            chunk.into_iter().zip(decisions).filter_map(|((id, _), d)| match d {
+                Decision::Allow => Some(Ok(id)),
+                Decision::ExplicitDeny | Decision::ImplicitDeny => None,
+                _ => Some(Err(Fault(StatusCode::SERVICE_UNAVAILABLE,"Policy 未能完成权限判定"))),
+            }).collect::<R<Vec<_>>>()
+        }) {
+            Ok(items) => pending = items.into_iter(),
+            Err(error) => return Some(Err(error)),
+        }
+    })
+}
+
 pub(super) fn project_owners_with_list<'a>(
     g: &'a Graph, actor: &'a str, read_role: Option<&'a ActiveRole>, page_size: usize,
     action: &'static str, owners: impl Iterator<Item = (&'a str, Option<&'a Scope>)> + 'a,

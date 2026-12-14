@@ -902,15 +902,14 @@ fn account_users_page(g:&Graph,actor:&str,q:AccountUsersPage)->R<Value>{
     let mut users=Vec::with_capacity(q.limit);
     let mut last_visible=None;
     let mut next=None;
-    // Sorted across the entire directory by unique login name. A seek key
-    // never proves visibility; every row and the next-page probe need Policy.
+    // The exact ListPersonalUsers decision above covers this directory page.
+    // Single-user reads use the separate GetUser check.
     let candidates=g.login_ids.range::<str,_>((Excluded(after),Unbounded)).filter_map(|(login,id)|{
         let u=&g.users[id];
         if !query.is_empty()&&!login.to_lowercase().contains(&query)&&!u.name.to_lowercase().contains(&query){return None;}
-        Some(Ok(((login,id,u),read_batch::Check::one("system",IamKind::User,g.user_arn(id)))))
+        Some((login,id,u))
     });
-    for row in read_batch::collection_rows(g,actor,None,q.limit,candidates){
-        let (login,id,u)=row?;
+    for (login,id,u) in candidates{
         if users.len()==q.limit{next=last_visible;break;}
         users.push(account_person_row(g,id,u));
         last_visible=Some(login);

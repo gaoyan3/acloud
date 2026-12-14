@@ -101,7 +101,12 @@ fn page_with_parent(g:&Graph,actor:&str,q:Query,readable_parent:Option<&Scope>)-
             })();
             candidate.transpose()
         });
-        for row in read_batch::rows(g,actor,active,q.limit-items.len(),candidates){
+        let rows:Box<dyn Iterator<Item=R<_>>>=if readable_parent.is_some(){
+            // Account management already checked ListProjects on the parent.
+            // The independent workspace switcher has different discovery semantics.
+            Box::new(candidates.map(|row|row.map(|(entry,_)|entry)))
+        }else{Box::new(read_batch::rows(g,actor,active,q.limit-items.len(),candidates))};
+        for row in rows{
             let (id,s,arn)=row?;
             if items.len()==q.limit{
                 next=Some(URL_SAFE_NO_PAD.encode(serde_json::to_vec(&(&context,last.take().unwrap()))

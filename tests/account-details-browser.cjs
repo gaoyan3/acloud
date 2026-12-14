@@ -71,7 +71,7 @@ const tabs={users:'用户',projects:'项目',groups:'用户组',roles:'角色',p
     await policy('system','系统共享策略',undefined,true);
     for(let i=0;i<17;i++)await policy(project,'分页策略-'+String(i).padStart(2,'0'));
     const hiddenArn=(await api(actor,'/scoped/projects-page',{account,query:'hidden',limit:15})).items[0].arn;
-    const restriction=await policy(account,'范围保护',[{Effect:'Deny',Action:'iam:GetProject',Resource:hiddenArn}]);
+    const restriction=await policy(account,'范围保护',[{Effect:'Deny',Action:['iam:GetProject','iam:ListUsers','iam:ListGroups','iam:ListRoles','iam:ListPolicies'],Resource:hiddenArn}]);
     const role=await create({kind:'role',scope:account,name:'范围保护',policies:[restriction]});
     await create({kind:'grant',scope:account,subject_kind:'user',subject:'details-owner',role});
     await login(owner,'details-owner',password);
@@ -83,7 +83,7 @@ const tabs={users:'用户',projects:'项目',groups:'用户组',roles:'角色',p
       assert.equal(result.account.id,account);
       assert(!JSON.stringify(result).includes('外部'));
       assert(!JSON.stringify(result.items).includes('系统共享策略'));
-      assert(!JSON.stringify(result.items).includes('隐藏项目'));
+      if(tab!=='projects')assert(!JSON.stringify(result.items).includes('隐藏项目'));
       assert(!JSON.stringify(result.items).includes('隐藏用户组'));
       assert(!JSON.stringify(result.items).includes('隐藏读取'));
       if(tab==='users'){
@@ -92,7 +92,7 @@ const tabs={users:'用户',projects:'项目',groups:'用户组',roles:'角色',p
         assert(!result.items.some(x=>x.username==='details-hidden-only'));
       }else if(tab==='projects'){
         assert(result.items.some(x=>x.id===project));
-        assert(!result.items.some(x=>x.id===hidden));
+        assert(result.items.some(x=>x.id===hidden));
       }else{
         assert(result.items.some(x=>x.scope===account),label);
         assert(result.items.some(x=>x.scope===project),label);
@@ -117,15 +117,15 @@ const tabs={users:'用户',projects:'项目',groups:'用户组',roles:'角色',p
         const checks=events.filter(e=>e.action==='iam:GetAccount'&&e.resource===result.account.arn);
         assert.equal(checks.length,traceMode==='before'?2:1,JSON.stringify(events));
         const actions=events.map(e=>e.action);
-        assert(actions.includes('iam:ViewAccountConsole')&&actions.includes('iam:GetProject'));
+        assert(actions.includes('iam:ViewAccountConsole'));
+        assert.equal(actions.includes('iam:GetProject'),traceMode==='before');
         if(traceMode==='before'){
           assert(actions.includes('iam:ListWorkspace')&&actions.includes('iam:ListOwnWorkspaces'));
         }else{
           assert.equal(actions.filter(a=>a==='iam:ListProjects').length,1);
           assert(!actions.includes('iam:ListWorkspace')&&!actions.includes('iam:ListOwnWorkspaces'));
         }
-        assert(events.some(e=>e.action==='iam:GetProject'&&e.resource===hiddenArn&&e.decision==='explicit_deny')||
-          options.cursor,'hidden project is still evaluated');
+
         return {result,ms:duration,rpc:new Set(events.map(e=>e.policy_request_id)).size,decisions:events.length};
       };
       const measures=[];
@@ -137,16 +137,15 @@ const tabs={users:'用户',projects:'项目',groups:'用户组',roles:'角色',p
       assert.ok(first.next_cursor);
       const {result:second}=await trace({query:'研发账号',cursor:first.next_cursor});
       const ids=[...first.items,...second.items].map(x=>x.id);
-      assert.equal(ids.length,18);
+      assert.equal(ids.length,traceMode==='before'?18:19);
       assert.equal(new Set(ids).size,ids.length);
-      assert(!ids.includes(hidden));
+      assert.equal(ids.includes(hidden),traceMode!=='before');
       assert([...first.items,...second.items].every(x=>x.account_name==='研发账号'&&x.parent===account));
       const timings=measures.map(x=>x.ms).sort((a,b)=>a-b);
       console.log(JSON.stringify({case:'account-project-parent-label',mode:traceMode,rpc,decisions,
         rows:ids.length,bytes:Buffer.byteLength(JSON.stringify(first)),p95_ms:+timings[Math.ceil(timings.length*.95)-1].toFixed(2)}));
     }
-    // One ARN can be denied in project A and allowed in project B. Query
-    // remains in the same viewer session across removal and account promotion.
+    // A denied child ListUsers excludes only that child, independently of GetUser.
     const person='asymmetric-scope-member';
     await create({kind:'user',username:person,password});
     const firstChild=account+'/acl-asymmetric-a',secondChild=account+'/acl-asymmetric-b';
@@ -168,10 +167,15 @@ const tabs={users:'用户',projects:'项目',groups:'用户组',roles:'角色',p
     await create({kind:'grant',scope:account,subject_kind:'user',subject:'details-owner',role:asymmetric});
     assert.deepEqual((await userRow()).map(row=>[row.id,row.scope_kind]),[[original.id,'project']]);
     await create({kind:'remove_member',scope:secondChild,user:person});
+    assert.deepEqual((await userRow()).map(row=>[row.id,row.scope_kind]),[[original.id,'project']]);
+    const firstChildArn=(await api(actor,'/scoped/projects-page',{account,query:'acl-asymmetric-a',limit:15})).items[0].arn;
+    const blockedList=await policy(account,'拒绝项目 A 枚举用户',[{Effect:'Deny',Action:'iam:ListUsers',Resource:firstChildArn}]);
+    const blockedRole=await create({kind:'role',scope:account,name:'拒绝项目 A 枚举用户',policies:[blockedList]});
+    await create({kind:'grant',scope:account,subject_kind:'user',subject:'details-owner',role:blockedRole});
     assert.deepEqual(await userRow(),[]);
     await create({kind:'add_member',scope:account,username:person});
     assert.deepEqual((await userRow()).map(row=>[row.id,row.scope_kind]),[[original.id,'account']]);
-    console.log('Account user fallback: scoped Deny in A does not hide Allow in B; removal hides the row, direct membership restores one account row.');
+    console.log('Account Users: a GetUser denial does not hide a list row; the child ListUsers denial does. Direct account membership restores one account row.');
     const first=await api(owner,post,{...q,tab:'policies'});
     assert.ok(first.next_cursor);
     const second=await api(owner,post,{...q,tab:'policies',cursor:first.next_cursor});
@@ -369,10 +373,10 @@ const tabs={users:'用户',projects:'项目',groups:'用户组',roles:'角色',p
       await owner.goto(host('account')+'/accounts/detail/projects?account=detail-fixture');
       const projectsPanel=owner.getByRole('region',{name:'项目列表',exact:true});
       await projectsPanel.getByRole('row').filter({hasText:'共享项目'}).waitFor();
-      assert.equal(await projectsPanel.getByText('隐藏项目',{exact:true}).count(),0);
+      await projectsPanel.getByText('隐藏项目',{exact:true}).waitFor();
       const allowedProjects=await api(owner,post,{...q,tab:'projects'});
       assert(allowedProjects.items.some(row=>row.id===project));
-      assert(!allowedProjects.items.some(row=>row.id===hidden));
+      assert(allowedProjects.items.some(row=>row.id===hidden));
       for(const [tab,list,get,label] of [
         ['groups','iam:ListGroups','iam:GetGroup','用户组'],
         ['roles','iam:ListRoles','iam:GetRole','角色'],
@@ -386,7 +390,7 @@ const tabs={users:'用户',projects:'项目',groups:'用户组',roles:'角色',p
         const fromProject=initial.items.find(row=>row.scope===project);
         assert(fromProject&&initial.items.some(row=>row.scope===account));
         const singleDeny=await denyForOwner('拒绝读取单条'+label,get,fromProject.arn);
-        assert(!(await read()).items.some(row=>row.id===fromProject.id));
+        assert((await api(owner,post,{...q,tab,query:fromProject.name})).items.some(row=>row.id===fromProject.id));
         await create({kind:'revoke',...singleDeny});
         const childDeny=await denyForOwner('拒绝列出项目'+label,list,projectArn);
         const filtered=await read();
@@ -396,16 +400,16 @@ const tabs={users:'用户',projects:'项目',groups:'用户组',roles:'角色',p
         await api(owner,post,{...q,tab},403);
         await api(owner,post,{...q,tab:'users'});
         await create({kind:'revoke',...listDeny});
-        assert((await read()).items.some(row=>row.id===fromProject.id));
+        assert((await api(owner,post,{...q,tab,query:fromProject.name})).items.some(row=>row.id===fromProject.id));
       }
-      console.log('Account Groups, Roles and Policies: browser tabs under workspace Deny, exact account and child list Deny, individual object Deny and same-session recovery verified.');
+      console.log('Account Groups, Roles and Policies: browser tabs under workspace Deny, exact account and child list Deny, individual object Deny does not filter lists, and same-session recovery verified.');
       await owner.getByRole('tab',{name:'项目',exact:true}).click();
       const projectListDeny=await denyForOwner('拒绝账号项目列表','iam:ListProjects',accountArn);
       await api(owner,post,{...q,tab:'projects'},403);
       await api(owner,post,{...q,tab:'users'});
       await create({kind:'revoke',...projectListDeny});
       await api(owner,post,{...q,tab:'projects'});
-      console.log('Account Projects tab: exact ListProjects and GetProject are independent of both workspace list permissions.');
+      console.log('Account Projects tab: ListProjects alone authorizes project rows, independently of GetProject and workspace list permissions.');
       await denyForOwner('拒绝列出该账号成员','iam:ListUsers',accountArn);
       await api(owner,post,{...q,tab:'users'},403);
       console.log('Account Users tab: menu denial does not block exact reads; project ListUsers Deny removes only its rows, and account ListUsers Deny blocks the entire tab.');

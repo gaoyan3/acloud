@@ -57,7 +57,7 @@ fn objects(g:&Graph,actor:&str,q:&Query,action:&'static str,search:&str,after:Op
             let child=if owner==account{None}else{Some(g.scopes.get(owner).filter(|s|s.kind=="project"&&s.parent==account)?)};
             Some((owner,child))
         });
-    let scopes=read_batch::project_owners_with_list(g,actor,None,q.limit,action,scopes);
+    let scopes=read_batch::collection_owners(g,actor,None,q.limit,action,scopes);
     let candidates=scopes.flat_map(|owner|read_batch::expand(owner,move|owner|{
         let from=after.filter(|k|k.0==owner).map(|k|k.1.as_str()).unwrap_or("");
         ids_for(owner).into_iter().flat_map(move|ids|ids.range::<str,_>((Excluded(from),Unbounded)))
@@ -73,10 +73,10 @@ fn objects(g:&Graph,actor:&str,q:&Query,action:&'static str,search:&str,after:Op
                 let arn=g.entry_arn(kind,entry);
                 let code=g.group_codes.get(id).map(String::as_str).unwrap_or("");
                 if !matches(search,&[&entry.name,id,code,description,arn.as_deref().unwrap_or(""),&g.scopes[owner].name]){return None;}
-                Some(Ok(((owner,id,entry,description,arn),read_batch::Check::entry(g,owner,kind,entry))))
+                Some(Ok((owner,id,entry,description,arn)))
             })
     }));
-    for row in read_batch::collection_rows(g,actor,None,q.limit,candidates){
+    for row in candidates{
         let (owner,id,entry,description,arn)=row?;
         if items.len()==q.limit{return Ok(last);}
         let s=&g.scopes[owner];
@@ -111,11 +111,8 @@ fn users(g:&Graph,actor:&str,q:&Query,search:&str,after:Option<&Key>,items:&mut 
     loop {
         let chunk:Vec<_>=candidates.by_ref().take((q.limit-items.len()+1).min(64)).collect();
         if chunk.is_empty(){break;}
-        let direct_candidates=chunk.iter().filter_map(|&(id,_)|{
-            g.members.get(id).is_some_and(|m|m.contains_key(account)).then(||
-                Ok((id,read_batch::Check::one(account,IamKind::User,g.user_arn(id)))))
-        });
-        let direct=read_batch::rows(g,actor,None,chunk.len(),direct_candidates).collect::<R<BTreeSet<_>>>()?;
+        let direct:BTreeSet<_>=chunk.iter().filter_map(|&(id,_)|
+            g.members.get(id).is_some_and(|m|m.contains_key(account)).then_some(id)).collect();
         let mut project_candidates=chunk.iter().filter(|(id,_)|!direct.contains(id)).flat_map(|&(id,_)|{
             g.members.get(id).into_iter().flat_map(|m|m.range::<str,_>((Excluded(prefix.as_str()),Unbounded)))
                 .take_while(|(p,_)|p.starts_with(&prefix)).map(move |(p,_)|(id,p))
@@ -123,8 +120,7 @@ fn users(g:&Graph,actor:&str,q:&Query,search:&str,after:Option<&Key>,items:&mut 
         let mut project=BTreeSet::new();
         loop{
             // Membership edges can be much more numerous than the user page.
-            // Bound edge buffering, cache scope gates, but never dedup reads
-            // by user ARN before their individual project decisions.
+            // Bound edge buffering and cache one ListUsers decision per child scope.
             let edges:Vec<_>=project_candidates.by_ref().take(64).collect();
             if edges.is_empty(){break;}
             let missing:BTreeSet<_>=edges.iter().map(|(_,p)|p.as_str())
@@ -133,22 +129,18 @@ fn users(g:&Graph,actor:&str,q:&Query,search:&str,after:Option<&Key>,items:&mut 
                 let children=missing.iter().filter_map(|&id|{
                     g.scopes.get(id).filter(|s|s.kind=="project"&&s.parent==account&&g.access(actor,id))
                 }).collect::<Vec<_>>();
-                let checks=children.iter().flat_map(|project|[
-                    read_batch::Check::one(&project.id,IamKind::Project,g.scope_arn(project)),
-                    read_batch::Check::workspace(g,project,"iam:ListUsers"),
-                ]).collect::<Vec<_>>();
+                let checks=children.iter().map(|project|
+                    read_batch::Check::workspace(g,project,"iam:ListUsers")).collect::<Vec<_>>();
                 let decisions=read_batch::visibility(g,actor,None,&checks.iter().collect::<Vec<_>>())?;
                 if decisions.len()!=checks.len(){return Err(Fault(StatusCode::SERVICE_UNAVAILABLE,"Policy 判定不完整"));}
-                // Both decisions are bound to this child. A denied project
-                // cannot contribute users through its parent account.
+                // A denied child list cannot contribute users through its parent.
                 for id in missing{projects.insert(id,false);}
-                for (project,pair) in children.into_iter().zip(decisions.chunks_exact(2)){
-                    projects.insert(&project.id,default_roles::check_outcome(pair)?);
+                for (project,decision) in children.into_iter().zip(decisions){
+                    projects.insert(&project.id,default_roles::check_outcome(&[decision])?);
                 }
             }
-            let readable=edges.into_iter().filter(|(id,p)|projects.get(p.as_str())==Some(&true)&&!project.contains(id))
-                .map(|(id,p)|Ok((id,read_batch::Check::one(p,IamKind::User,g.user_arn(id)))));
-            project.extend(read_batch::rows(g,actor,None,63,readable).collect::<R<Vec<_>>>()?);
+            project.extend(edges.into_iter().filter_map(|(id,p)|
+                (projects.get(p.as_str())==Some(&true)).then_some(id)));
         }
         for (id,person) in chunk{
             if !direct.contains(id)&&!project.contains(id){continue;}
