@@ -1730,22 +1730,10 @@ fn identity_read(g:&Graph,actor:&str,q:IdentityRead)->R<Value>{
     };
     let entry=entry.filter(|e|e.owner==owner&&g.can_reference(e,view)).ok_or_else(denied)?;
     if !g.iam_entry_refs_read_checked(actor,view,active,action,entry)?{return Err(denied());}
-    let links=if action==IamKind::Role{
-        g.role_policies.get(&entry.id).map(|ids|->R<Vec<&String>>{
-            let mut visible=Vec::new();
-            for id in ids{
-                if let Some((policy,_))=g.policies.get(id){
-                    if g.can_reference(policy,view)
-                        &&g.iam_entry_refs_read_checked(actor,view,active,IamKind::Policy,policy)?{
-                        visible.push(id);
-                    }
-                }
-            }
-            Ok(visible)
-        }).transpose()?
-    }else{None};
+    // An exact identity read never expands a relationship collection.
+    // Role policy links have a separate bounded ListPolicies endpoint.
     Ok(json!({"arn":q.arn,"id":entry.id,"name":entry.name,"ownership":g.ownership(&entry.owner),
-        "policies":links,"document":document}))
+        "document":document}))
 }
 fn attachment_input(g:&Graph,actor:&str,action:&str,resource:&Resource,scopes:&[&str])->Value{
     let account=scoped_eval_account(&resource.id);

@@ -706,6 +706,46 @@ const mockRole={id:'preview-fixture-role',owner:account.id,owner_kind:'account',
           workspace:{scope,active_role:{account:scope,role:operator}},kind:'policy',limit:15,
           search:'Exact picker',...args,
         });
+        // A target read is invariant to how many policies are attached.
+        // Read access to linked summaries and full documents remains independent.
+        const fs=require('node:fs');
+        const log=process.env.ACLOUD_SCOPE_POLICY_LOG;
+        assert.ok(log);
+        const links=[permit,noRead];
+        for(let i=0;i<14;i++)links.push(await makePolicy('Lookup count '+String(i).padStart(2,'0'),placeholder));
+        const one=await write({kind:'role',scope,name:'Exact read one linked policy',policies:[permit]});
+        const many=await write({kind:'role',scope,name:'Exact read sixteen linked policies',policies:links});
+        for(const id of [one,many]){
+          const arn=await roleArn(id);
+          const offset=fs.statSync(log).size;
+          const exact=await send('/scoped/identity/read',{scope,arn});
+          assert.equal(exact.status(),200,await exact.text());
+          const row=await exact.json();
+          assert.equal(row.id,id);
+          assert.equal(Object.hasOwn(row,'policies'),false);
+          let entries;
+          for(let i=0;i<40;i++){
+            entries=fs.readFileSync(log).subarray(offset).toString('utf8').split('\n').flatMap(line=>{
+              try{return [JSON.parse(line)];}catch{return [];}
+            }).filter(e=>e.event==='policy_decision'&&e.username===username);
+            if(entries.length)break;
+            await new Promise(resolve=>setTimeout(resolve,25));
+          }
+          assert.deepEqual(entries.map(e=>e.action),['iam:GetRole']);
+        }
+        const related=await getPage({linked_role:many,search:'',limit:15});
+        assert.equal(related.status(),200,await related.text());
+        const firstPage=await related.json();
+        assert.equal(firstPage.items.length,15);
+        assert.ok(firstPage.next_cursor);
+        const last=await getPage({linked_role:many,search:'',limit:15,cursor:firstPage.next_cursor});
+        assert.equal(last.status(),200,await last.text());
+        const lastPage=await last.json();
+        assert.equal(lastPage.next_cursor,null);
+        assert.deepEqual(new Set([...firstPage.items,...lastPage.items].map(policy=>policy.id)),new Set(links));
+        const hidden=await send('/scoped/identity/read',{scope,arn:await policyArn(noRead)});
+        assert.equal(hidden.status(),403,await hidden.text());
+        console.log('Exact IAM role ARN: 1 or 16 linked policies, one GetRole only; relationship pages and exact policy document access stay separate.');
         const options={assignable:true,exclude_linked_role:target};
         const picked=await getPage(options);
         assert.equal(picked.status(),200,await picked.text());

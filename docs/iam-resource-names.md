@@ -62,3 +62,8 @@ arn:acloud:iam:::policy/DNSReadOnlyAccess
 arn:acloud:iam::100000000000:policy/DNSRecordWriteAccess
 arn:acloud:iam::100000000000:project/1000000000000000/policy/DNSRecordWrite-example.com
 ```
+
+### 角色关联策略
+
+按 ARN 读取一个角色只需要该角色的 `iam:GetRole`，不会展开关联策略。
+关联策略走分页目录（`POST /api/scoped/catalog-page`，传入 `linked_role`），在同一范围内鉴权 `iam:ListPolicies`。打开某条策略的正文仍单独检查 `iam:GetPolicy`。
