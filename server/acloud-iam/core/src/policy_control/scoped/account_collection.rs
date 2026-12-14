@@ -24,10 +24,23 @@ pub(super) struct Authority<'a>{
 
 impl<'a> Authority<'a>{
     pub(super) fn load(g:&'a Graph,actor:&'a str)->R<Self>{
+        Self::load_with_system_admission(g,actor,true)
+    }
+
+    // A standalone entry check already checked its exact system target.
+    // Compile only account-scope programs in its fallback, not that same
+    // exact request again, and do not submit individual candidate accounts.
+    pub(super) fn require_account_witness(g:&'a Graph,actor:&'a str)->R<()>{
+        if !account_paging::account_candidates(g,actor,"")
+            .any(|id|g.access(actor,id)){return Err(forbidden());}
+        Self::load_with_system_admission(g,actor,false)?.require_console()
+    }
+
+    fn load_with_system_admission(g:&'a Graph,actor:&'a str,check_system:bool)->R<Self>{
         let root=g.scopes.get("system").ok_or_else(unavailable)?;
         let system_target=target(root,"arn:acloud:iam:::workspace/system".into(),"iam-target");
         let global=g.resolve(actor,&system_target,None);
-        let admission=if global.is_empty()||!g.registry_action(CONSOLE){vec![]}
+        let admission=if !check_system||global.is_empty()||!g.registry_action(CONSOLE){vec![]}
             else{vec![attachment_input(g,actor,CONSOLE,&system_target,&global)]};
         let mut overrides=BTreeMap::new();
         let mut programs=BTreeMap::<BTreeSet<usize>,usize>::new();

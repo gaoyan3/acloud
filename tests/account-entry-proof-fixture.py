@@ -111,24 +111,25 @@ def verify(backend,account_backend,password,log):
             events=[json.loads(line) for line in stream if line.startswith("{") and line.rstrip().endswith("}")]
         return [e for e in events if e.get("event")=="policy_decision" and e.get("username")==user]
 
-    # Capture the actual policy action/target shape; a GetAccount rejection
-    # for B must not be rescued by evaluating B's otherwise granted console action.
+    def traffic_since(offset):
+        with log.open() as stream:
+            stream.seek(offset)
+            events=[json.loads(line) for line in stream if line.startswith("{") and line.rstrip().endswith("}")]
+        return sum(e.get("event")=="http_request" and e.get("route")=="/v1/scoped/evaluate" for e in events)
+
+    # The metadata Allow on account A and console Allow on B do not form
+    # a witness. Only one exact system verdict is logged; the fallback
+    # compiles matching account scope sets without evaluating account rows.
     time.sleep(.15)
     offset=log.stat().st_size
     call(summary,None,403,split)
     time.sleep(.15)
     trace=decisions(offset,"entry-split")
-    def arn(i):
-        number=TENANTS[i][1]
-        return f"arn:acloud:iam::{number}:account/{number}"
     observed={(e["action"].lower(),e["resource"],e["resource_type"],e["decision"]) for e in trace}
-    assert {
-        ("iam:viewaccountconsole","arn:acloud:iam:::workspace/system","iam-target","implicit_deny"),
-        ("iam:getaccount",arn(0),"account","allow"),
-        ("iam:viewaccountconsole",arn(0),"iam-target","implicit_deny"),
-        ("iam:getaccount",arn(1),"account","implicit_deny"),
-        ("iam:viewaccountconsole",arn(1),"iam-target","allow"),
-    } <= observed, observed
+    assert observed=={
+        ("iam:viewaccountconsole","arn:acloud:iam:::workspace/system","iam-target","implicit_deny")
+    },observed
+    assert traffic_since(offset)==2
     call(accounts,q,403,split)
     call(summary,None,403,project)
     call(accounts,q,403,project)
@@ -173,10 +174,7 @@ def verify(backend,account_backend,password,log):
         visible=call(accounts,{"query":query,"limit":15},cookie=system)[0]["accounts"]
         assert len(visible)==size
         time.sleep(.15)
-        with log.open() as stream:
-            stream.seek(offset)
-            traffic=[json.loads(line) for line in stream if line.startswith("{") and line.rstrip().endswith("}")]
-        assert sum(e.get("event")=="http_request" and e.get("route")=="/v1/scoped/evaluate" for e in traffic)==1,query
+        assert traffic_since(offset)==1,query
         assert not decisions(offset,"entry-system"),query
     print("Account collection: exactly one Policy RPC for 1 or 15 accounts, zero per-account raw verdicts.",flush=True)
 
@@ -196,15 +194,13 @@ def verify(backend,account_backend,password,log):
             time.sleep(.12)
             rows=decisions(offset,"entry-"+name)
             counts=Counter(e["action"].lower() for e in rows)
+            trips=traffic_since(offset)
             if args:
-                with log.open() as stream:
-                    stream.seek(offset)
-                    traffic=[json.loads(line) for line in stream if line.startswith("{") and line.rstrip().endswith("}")]
-                trips=sum(e.get("event")=="http_request" and e.get("route")=="/v1/scoped/evaluate" for e in traffic)
                 assert trips==8 and not rows,(name,path,counts,trips)
             else:
-                trips=len({e["policy_request_id"] for e in rows})
-                assert trips and trips%8==0 and all(v%8==0 for v in counts.values()),(name,path,counts,trips)
+                assert trips==(8 if name=="system" else 16),(name,path,counts,trips)
+                assert counts=={"iam:viewaccountconsole":8},(name,path,counts,trips)
+                assert all(e["resource"]=="arn:acloud:iam:::workspace/system" for e in rows)
             with ThreadPoolExecutor(max_workers=16) as pool:
                 burst=sorted(pool.map(once,range(128)))
             digest=hashlib.sha256(json.dumps(reference,sort_keys=True,separators=(",",":")).encode()).hexdigest()

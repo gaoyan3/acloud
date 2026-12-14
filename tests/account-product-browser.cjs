@@ -439,6 +439,25 @@ const one='a/engineering',two='a/delivery';
       const binding={scope:'system',subject_kind:'user',subject:delegateUser.id,role:role.id};
       await write({kind:'grant',...binding});return binding;
     };
+    // A scoped console fallback must not ask Policy for one verdict per
+    // account, even when the operator has platform visibility.
+    const summaryAfterSystemDeny=await directoryDeny('iam:ViewAccountConsole','arn:acloud:iam:::workspace/system');
+    const fallbackOffset=policyLog&&fs.statSync(policyLog).size;
+    const fallback=await api(delegate,'/account/summary');
+    assert.equal(fallback.status,200,JSON.stringify(fallback));
+    assert.equal(fallback.data.user.username,'directory-delegate');
+    if(policyLog){
+      await new Promise(resolve=>setTimeout(resolve,40));
+      const events=fs.readFileSync(policyLog).subarray(fallbackOffset).toString().split('\n')
+        .filter(line=>line.startsWith('{')).map(JSON.parse)
+        .filter(row=>row.event==='policy_decision'&&row.username==='directory-delegate');
+      assert.equal(events.filter(row=>row.action==='iam:GetAccount').length,0);
+      const admission=events.filter(row=>row.action==='iam:ViewAccountConsole');
+      assert.equal(admission.length,1);
+      assert.equal(admission[0].resource,'arn:acloud:iam:::workspace/system');
+    }
+    await write({kind:'revoke',...summaryAfterSystemDeny});
+    console.log('Account console admission: exact system check, grouped account fallback, no per-account policy requests.');
     const identity=async (id=one,expect=200)=>{
       const result=await api(delegate,'/account/account-identity',{account:id});
       assert.equal(result.status,expect,JSON.stringify(result));

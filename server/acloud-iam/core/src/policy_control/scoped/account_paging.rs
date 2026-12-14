@@ -62,32 +62,11 @@ pub(super) fn account_candidates<'a>(g:&'a Graph,actor:&str,after:&str)->impl It
         .chain(direct.into_iter().flatten().map(|(id,_)|id)
             .filter(move|id|g.account_catalog_ids.contains(*id)))
 }
-/// Pair each account's metadata and console admission decisions. Keep them
-/// distinct: an Allow on a different account is not an admission witness.
-fn account_console_proofs<'a>(g:&'a Graph,actor:&str,scopes:impl IntoIterator<Item=&'a Scope>)->R<Vec<Decision>>{
-    let checks:Vec<_>=scopes.into_iter().flat_map(|scope|[
-        read_batch::Check::one(&scope.id,IamKind::Account,g.scope_arn(scope)),
-        read_batch::Check::workspace(g,scope,"iam:ViewAccountConsole"),
-    ]).collect();
-    let decisions=read_batch::visibility(g,actor,None,&checks.iter().collect::<Vec<_>>())?;
-    if decisions.len()!=checks.len(){return Err(Fault(StatusCode::SERVICE_UNAVAILABLE,"Policy 判定不完整"));}
-    Ok(decisions.chunks_exact(2).map(|proof|{
-        if proof[0]==Decision::Allow{proof[1]}else{proof[0]}
-    }).collect())
-}
-
 fn require_console(g:&Graph,actor:&str)->R<()>{
+    // Keep the direct system admission fast path, including indeterminate
+    // outcomes, before falling back to a paired proof on a single account.
     if console_scope(g,actor,"system")?{return Ok(());}
-    let candidates=account_candidates(g,actor,"").filter(|id|g.access(actor,id)).map(|id|&g.scopes[id]);
-    // Entry is an existential proof over complete accounts, not over
-    // separately allowed action sets. Keep the first account scalar.
-    let allowed=read_batch::first_witness(candidates,|chunk|{
-        if let [scope]=chunk{
-            return Ok(vec![if can_view(g,actor,scope)?{Decision::Allow}else{Decision::ImplicitDeny}]);
-        }
-        account_console_proofs(g,actor,chunk.iter().copied())
-    })?;
-    if allowed{Ok(())}else{Err(forbidden())}
+    account_collection::Authority::require_account_witness(g,actor)
 }
 
 pub(super) fn summary(g:&Graph,actor:&str)->R<Value>{
