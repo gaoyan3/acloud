@@ -116,21 +116,33 @@ pub(super) fn accounts(g:&Graph,actor:&str,q:Page)->R<Value>{
         for (row,decision) in chunk.into_iter().zip(proofs){
             if default_roles::check_outcome(&[decision])?{console.push(row);}
         }
-        let owner_checks=console.iter().take(q.limit-rows.len()).filter_map(|&(id,_)| {
-            let owner=g.account_owners.get(id)?;
-            Some(Ok(((id,owner),read_batch::Check::one(id,IamKind::User,g.user_arn(owner)))))
-        });
-        let owners=read_batch::rows(g,actor,None,63,owner_checks).collect::<R<BTreeMap<_,_>>>()?;
         for (id,scope) in console{
             if rows.len()==q.limit{next=last;break 'pages;}
-            let owner=owners.get(id).and_then(|owner|g.users.get(*owner)
-                .map(|u|json!({"id":owner,"username":u.username,"name":u.name})));
             rows.push(json!({"id":id,"name":scope.name,"slug":scope.slug,"kind":scope.kind,"public_id":scope.public_id,
-                "description":scope.description,"arn":g.scope_arn(scope),"owner":owner}));
+                "description":scope.description,"arn":g.scope_arn(scope)}));
             last=Some(id);
         }
     }
     Ok(json!({"revision":g.revision,"accounts":rows,"next_after":next}))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Identity {
+    account: String,
+}
+
+pub(super) fn identity(g:&Graph,actor:&str,q:Identity)->R<Value>{
+    let scope=g.scopes.get(&q.account).filter(|s|s.kind=="account").ok_or_else(forbidden)?;
+    if !can_view(g,actor,scope)?{return Err(forbidden());}
+    let owner=if let Some(id)=g.account_owners.get(&scope.id) {
+        if g.iam_read_checked(actor,&scope.id,None,IamKind::User,g.user_arn(id).as_deref())?{
+            g.users.get(id).map(|user|json!({"id":id,"username":user.username,"name":user.name}))
+        }else{None}
+    }else{None};
+    let mut account=workspace_context::row(g,scope,true);
+    account["owner"]=json!(owner);
+    Ok(json!({"account":account,"revision":g.revision}))
 }
 
 pub(super) fn owners(g:&Graph,actor:&str,q:Page)->R<Value>{

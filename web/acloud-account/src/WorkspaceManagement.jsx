@@ -31,7 +31,6 @@ export function WorkspaceManagement({createOrEdit,detailHref}){
     {title:'账号英文名',width:154,render:(_,s)=><a className="ac-account-detail-name account-user-ellipsis" href={detailHref(s.slug)}>{s.slug}</a>},
     {title:'显示名称',dataIndex:'name',width:168,render:v=><span className="account-user-ellipsis" title={v}>{v||'—'}</span>},
     {title:'账号 ID',dataIndex:'public_id',render:id=><code>{id||'—'}</code>},
-    {title:'负责人',width:150,render:(_,s)=><span className="account-user-ellipsis" title={s.owner?.username}>{s.owner?s.owner.name+' · '+s.owner.username:'未指定'}</span>},
     {title:'说明',dataIndex:'description',render:v=><span className="account-user-ellipsis" title={v}>{v||'—'}</span>},
     {title:'资源名',dataIndex:'arn',width:210,render:arn=><ResourceName arn={arn}/>},
     {title:'操作',width:92,align:'center',fixed:'right',render:(_,s)=><div className="account-user-actions">
@@ -87,7 +86,7 @@ export function WorkspaceManagement({createOrEdit,detailHref}){
       {paging.error?<div role="alert"><Alert type="error" content={paging.error}/></div>:
         <Table columns={columns} data={listed} tableLayoutFixed size="small" rowKey="id" loading={paging.loading}
           noDataElement={<Empty description={paging.query.trim()?'没有符合条件的账号':'暂无账号'}/>}
-          border={false} pagination={false} scroll={{x:950}}/>}
+          border={false} pagination={false} scroll={{x:820}}/>}
       <ServerPager state={paging} label="账号列表分页" count={listed.length} testId="account-list-pagination"/>
     </section>
   </>;

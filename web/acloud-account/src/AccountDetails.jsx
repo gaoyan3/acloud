@@ -3,6 +3,7 @@ import {Alert,Button,Empty,Input,Table,Tabs,Tag} from '@arco-design/web-react';
 import '@arco-design/web-react/es/Tabs/style/css.js';
 import '@arco-design/web-react/es/Tag/style/css.js';
 import {ResourceName} from './ResourceName.jsx';
+import {api} from './api.mjs';
 import {ServerPager,useServerPage} from './ServerPage.jsx';
 import './AccountDetails.css';
 
@@ -41,7 +42,9 @@ function columns(tab){
 function DetailTab({slug,tab,onAccount}){
   const page=useServerPage('/account/details-page',{account:'a/'+slug,tab,initialLimit:30});
   const account=page.data?.account;
-  useEffect(()=>{if(account||page.error)onAccount(account??null);},[account,page.error,onAccount]);
+  const revision=page.data?.revision;
+  useEffect(()=>{if(account||page.error)onAccount({slug,account:account??null,revision});},
+    [account,page.error,onAccount,slug,revision]);
   const label=tabs[tab],rows=page.data?.items??[];
   return <section className="account-user-directory" aria-label={label+'列表'}>
     <div className="account-user-toolbar">
@@ -57,18 +60,37 @@ function DetailTab({slug,tab,onAccount}){
 }
 
 export function AccountDetails({accountPath,detail,navigate}){
-  const [account,setAccount]=useState(null);
+  const [tabInfo,setTabInfo]=useState(null);
   const {tab,slug}=detail;
+  const currentTab=tabInfo?.slug===slug?tabInfo:null;
+  const revision=currentTab?.revision;
+  const [identity,setIdentity]=useState(null);
+  const currentIdentity=identity?.slug===slug&&(!revision||identity.revision>=revision)?identity:null;
+  const owner=currentIdentity?.account?.owner;
+  useEffect(()=>{
+    if(!slug||currentIdentity)return;
+    const controller=new AbortController();
+    api('/account/account-identity',{method:'POST',headers:{
+      'Content-Type':'application/json','X-ACloud-Intent':'account-admin',
+    },body:JSON.stringify({account:'a/'+slug}),signal:controller.signal}).then(data=>{
+      if(!controller.signal.aborted)setIdentity({slug,account:data.account,revision:data.revision});
+    }).catch(()=>{
+      if(!controller.signal.aborted)setIdentity({slug,account:null,revision});
+    });
+    return()=>controller.abort();
+  },[slug,revision]);
+  const header=currentIdentity?.account??currentTab?.account;
   return <div className="ac-account-detail">
     <a className="ac-account-detail-back" href={accountPath}>← 返回账号列表</a>
-    <div className="scope-page"><div><h1>{account?.name??'账号详情'}</h1>
-      {account&&<p>{account.slug} · {account.public_id}</p>}
-      {account?.description&&<p>{account.description}</p>}
+    <div className="scope-page"><div><h1>{header?.name??'账号详情'}</h1>
+      {header&&<p>{header.slug} · {header.public_id}</p>}
+      {header?.description&&<p>{header.description}</p>}
+      {owner&&<p>负责人：{owner.name} · {owner.username}</p>}
     </div></div>
     {!slug?<Alert type="error" content="账号链接无效，请返回列表选择账号。"/>:
       <Tabs className="ac-account-detail-tabs" activeTab={tab} onChange={next=>navigate(accountDetailsHref(accountPath,slug,next))} lazyload destroyOnHide>
         {Object.entries(tabs).map(([key,name])=><Tabs.TabPane key={key} title={name}>
-          {tab===key&&<DetailTab slug={slug} tab={key} onAccount={setAccount}/>}
+          {tab===key&&<DetailTab slug={slug} tab={key} onAccount={setTabInfo}/>}
         </Tabs.TabPane>)}
       </Tabs>}
   </div>;

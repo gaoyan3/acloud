@@ -221,6 +221,7 @@ const tabs={users:'用户',projects:'项目',groups:'用户组',roles:'角色',p
     await owner.screenshot({path:path.join(out,'account-iam-visual-list.png'),animations:'disabled'});
     await owner.getByRole('link',{name:'detail-fixture',exact:true}).click();
     await owner.waitForURL('**/accounts/detail/users?account=detail-fixture');
+    await owner.getByText(/负责人：.*details-owner/).waitFor();
     await owner.getByRole('heading',{name:'研发账号',exact:true}).waitFor();
     for(const [tab,label] of Object.entries(tabs)){
       await owner.getByRole('tab',{name:label,exact:true}).click();

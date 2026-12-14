@@ -121,11 +121,14 @@ def verify(backend,account_backend,password,log):
     def arn(i):
         number=TENANTS[i][1]
         return f"arn:acloud:iam::{number}:account/{number}"
-    assert [(e["action"].lower(),e["resource"],e["resource_type"]) for e in trace]==[
-        ("iam:getaccount",arn(0),"account"),
-        ("iam:viewaccountconsole",arn(0),"iam-target"),
-        ("iam:getaccount",arn(1),"account"),
-    ], trace
+    observed={(e["action"].lower(),e["resource"],e["resource_type"],e["decision"]) for e in trace}
+    assert {
+        ("iam:viewaccountconsole","arn:acloud:iam:::workspace/system","iam-target","implicit_deny"),
+        ("iam:getaccount",arn(0),"account","allow"),
+        ("iam:viewaccountconsole",arn(0),"iam-target","implicit_deny"),
+        ("iam:getaccount",arn(1),"account","implicit_deny"),
+        ("iam:viewaccountconsole",arn(1),"iam-target","allow"),
+    } <= observed, observed
     call(accounts,q,403,split)
     call(summary,None,403,project)
     call(accounts,q,403,project)
@@ -142,11 +145,15 @@ def verify(backend,account_backend,password,log):
     admitted=call(summary,cookie=split)[0]
     assert admitted["authenticated"]
     rows=call(accounts,q,cookie=split)[0]["accounts"]
-    assert [(row["id"],row["owner"]) for row in rows]==[(B,None)]
+    assert [row["id"] for row in rows]==[B] and all("owner" not in row for row in rows)
+    identity=ROUTE+"account-identity"
+    exact=call(identity,{"account":B},cookie=split)[0]["account"]
+    assert exact["id"]==B and exact["owner"] is None
+    call(identity,{"account":A},403,split)
     hidden=call(accounts,q|{"query":"entry-proof-00"},cookie=split)[0]
     assert hidden["accounts"]==[]
     call(detail,{"account":A,"tab":"projects","limit":15},403,split)
-    assert call(detail,{"account":B,"tab":"projects","limit":15},cookie=split)[0]["account"]["id"]==B
+    call(detail,{"account":B,"tab":"projects","limit":15},403,split)  # No iam:ListProjects grant.
     call(owners,q,403,split)
     assert call(summary,cookie=system)[0]["authenticated"]
     assert call(accounts,q|{"query":"entry-proof-00"},cookie=system)[0]["accounts"]==[]

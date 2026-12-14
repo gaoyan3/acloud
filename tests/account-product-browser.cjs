@@ -418,7 +418,7 @@ const one='a/engineering',two='a/delivery';
     };
     const directoryOffset=policyLog&&fs.statSync(policyLog).size;
     const visibleDirectory=await directory('研发平台');
-    assert.deepEqual(visibleDirectory.map(row=>[row.id,row.owner?.username]),[[one,'portal-owner']]);
+    assert.deepEqual(visibleDirectory.map(row=>[row.id,row.owner]),[[one,undefined]]);
     if(policyLog){
       await new Promise(resolve=>setTimeout(resolve,40));
       const events=fs.readFileSync(policyLog).subarray(directoryOffset).toString().split('\n')
@@ -428,8 +428,8 @@ const one='a/engineering',two='a/delivery';
       assert.ok(metadata);
       assert.deepEqual(events.filter(row=>row.policy_request_id===metadata.policy_request_id).map(row=>row.action).sort(),
         ['iam:GetAccount','iam:ViewAccountConsole']);
-      assert(events.some(row=>row.action==='iam:GetUser'&&row.policy_request_id!==metadata.policy_request_id));
-      console.log('Account directory: metadata and named account admission in one batch; owner visibility is independent.');
+      assert(!events.some(row=>row.action==='iam:GetUser'));
+      console.log('Account directory: account metadata and console admission; zero per-owner GetUser checks.');
     }
     assert.deepEqual(await directory('交付平台'),[],'console permission cannot substitute for a denied GetAccount');
     const directoryDeny=async(action,arn)=>{
@@ -440,12 +440,22 @@ const one='a/engineering',two='a/delivery';
       const binding={scope:'system',subject_kind:'user',subject:delegateUser.id,role:role.id};
       await write({kind:'grant',...binding});return binding;
     };
+    const identity=async (id=one,expect=200)=>{
+      const result=await api(delegate,'/account/account-identity',{account:id});
+      assert.equal(result.status,expect,JSON.stringify(result));
+      return result.data?.account;
+    };
+    assert.equal((await identity()).owner.username,'portal-owner');
+    await identity(two,403);
     const oneMeta=info.data.scopes.find(row=>row.id===one);
     const denyOwner=await directoryDeny('iam:GetUser','arn:acloud:iam:::user/'+oneMeta.owner.id);
-    assert.deepEqual((await directory('研发平台')).map(row=>[row.id,row.owner]),[[one,null]]);
+    assert.deepEqual((await directory('研发平台')).map(row=>[row.id,row.owner]),[[one,undefined]]);
+    assert.equal((await identity()).owner,null);
     await write({kind:'revoke',...denyOwner});
+    assert.equal((await identity()).owner.username,'portal-owner');
     const denyEntry=await directoryDeny('iam:ViewAccountConsole',oneMeta.arn);
     assert.deepEqual(await directory('研发平台'),[],'GetAccount cannot substitute for denied account console admission');
+    await identity(one,403);
     await write({kind:'revoke',...denyEntry});
     assert.deepEqual((await directory('研发平台')).map(row=>row.id),[one]);
     console.log('Account user access panel: true account, project-only, disabled, removed, and denied delegated requests verified.');

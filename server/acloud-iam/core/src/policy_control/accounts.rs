@@ -27,6 +27,7 @@ async fn forward(State(s):State<Arc<App>>,req:Request)->Response{
         "/api/account/users-page"=>"api/scoped/account-admin/users-page",
         "/api/account/summary"=>"api/scoped/account-admin/summary",
         "/api/account/details-page"=>"api/scoped/account-admin/details-page",
+        "/api/account/account-identity"=>"api/scoped/account-admin/account-identity",
         "/api/account/accounts-page"=>"api/scoped/account-admin/accounts-page",
         "/api/account/owner-options-page"=>"api/scoped/account-admin/owner-options-page",
         "/api/account/user-role-revoke-preview"=>"api/scoped/account-admin/user-role-revoke-preview",
@@ -72,6 +73,7 @@ fn account_log_route(path: &str) -> Route {
         "/api/account/summary",
         "/api/account/accounts-page",
         "/api/account/details-page",
+        "/api/account/account-identity",
         "/api/account/owner-options-page",
         "/api/account/user-accounts-page",
         "/api/account/user-relations-page",
@@ -112,6 +114,7 @@ pub(crate) fn serve(addr:&str,iam:&str)->Result<(),String>{
         .route("/api/account/summary",get(forward))
         .route("/api/account/accounts-page",post(forward))
         .route("/api/account/details-page",post(forward))
+        .route("/api/account/account-identity",post(forward))
         .route("/api/account/owner-options-page",post(forward))
         .route("/api/account/user-accounts-page",post(forward))
         .route("/api/account/user-relations-page",post(forward))
