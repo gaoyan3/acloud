@@ -67,7 +67,7 @@ const pw=process.env.ACLOUD_CONSOLE_BROWSER_PASSWORD;
     await change(owner,account('after-revoke'),403);
     await owner.goto(host('account')+'/');
     await owner.getByRole('heading',{name:'没有账号管理权限'}).waitFor();
-    assert.equal((await api(owner,'/account/profile')).status,403);
+    assert.equal((await api(owner,'/account/summary')).status,403);
     await owner.screenshot({path:path.join(process.env.ACLOUD_CONSOLE_OUT,'01-admin撤销角色后无账号管理权限.png'),animations:'disabled'});
     console.log('Strict admin: username, stale flags, owner metadata and empty role do not Allow; real system/account role Allows; explicit Deny and revocation take effect in same session');
   }finally{await b.close();}

@@ -137,7 +137,8 @@ const one='a/engineering',two='a/delivery';
       await page.locator('form').getByRole('button',{name:'保存',exact:true}).click();
       await page.getByRole('row').filter({hasText:name}).waitFor();
     };
-    const before=(await api(admin,'/account/profile')).data;
+    const before=(await api(admin,'/account/summary')).data;
+    assert.equal((await api(admin,'/account/profile')).status,404);
     for(const change of [{kind:'account',code:'missing-owner'},{kind:'account',code:'unknown-owner',owner_user:'unknown-person'}]){
       assert.equal((await api(admin,'/account/changes',{expected_revision:before.revision,change})).status,400);
     }
@@ -145,11 +146,13 @@ const one='a/engineering',two='a/delivery';
     await create(admin,'账号','delivery','交付平台','gaoyan');
     await admin.screenshot({path:path.join(out,'01-独立账号管理.png'),animations:'disabled'});
     assert.equal(await admin.getByRole('navigation').getByRole('link',{name:'项目管理',exact:true}).count(),0);
-    const info=await api(admin,'/account/profile');
+    const info=await api(admin,'/account/accounts-page',{limit:15});
     assert.equal(info.status,200);
-    assert.match(info.data.scopes.find(s=>s.id===one).public_id,/^[1-9][0-9]{11}$/);
-    assert.equal(info.data.scopes.some(s=>s.kind==='project'),false);
-    assert.equal(info.data.scopes.find(s=>s.id===one).owner.username,'portal-owner');
+    assert.match(info.data.accounts.find(s=>s.id===one).public_id,/^[1-9][0-9]{11}$/);
+    assert.equal(info.data.accounts.some(s=>s.kind==='project'),false);
+    const exactOwner=await api(admin,'/account/account-identity',{account:one});
+    assert.equal(exactOwner.status,200);
+    assert.equal(exactOwner.data.account.owner.username,'portal-owner');
     await member.goto(host('iam')+'/?'+new URLSearchParams({scope:one}));
     await requireWorkspace(member,one,false);
     assert.equal((await memberPage(member,one)).status,403);
@@ -168,8 +171,8 @@ const one='a/engineering',two='a/delivery';
     await create(admin,'项目','observability','观测项目');
     await admin.reload();
     await admin.getByRole('row').filter({hasText:'观测项目'}).waitFor();
-    assert.equal((await api(admin,'/account/profile')).status,404);
-    assert.equal((await api(admin,'/scoped/account-admin/profile')).status,404);
+    assert.equal((await api(admin,'/account/summary')).status,404);
+    assert.equal((await api(admin,'/scoped/account-admin/summary')).status,404);
     const project=one+'/observability';
     assert.match((await requireWorkspace(admin,project,true)).selected.public_id,/^[1-9][0-9]{15}$/);
 
@@ -236,7 +239,7 @@ const one='a/engineering',two='a/delivery';
       await page.getByTestId('home-account').waitFor();
       await page.goto(host('account')+'/');
       await page.getByRole('heading',{name:'没有账号管理权限'}).waitFor();
-      assert.equal((await api(page,'/account/profile')).status,403);
+      assert.equal((await api(page,'/account/summary')).status,403);
       assert.equal((await api(page,'/account/changes',{expected_revision:rev,
         change:{kind:'edit_workspace',id:one+'/observability',name:'不允许的修改'}})).status,403);
     }
@@ -244,8 +247,8 @@ const one='a/engineering',two='a/delivery';
     await owner.goto(home);
     await owner.getByTestId('home-account').click();
     await owner.getByRole('heading',{name:'账号管理',exact:true}).waitFor();
-    const visible=(await api(owner,'/account/profile')).data;
-    assert.deepEqual(visible.scopes.map(s=>s.id),[one]);
+    const visible=(await api(owner,'/account/accounts-page',{limit:15})).data;
+    assert.deepEqual(visible.accounts.map(s=>s.id),[one]);
     assert.equal(visible.owner_candidates,undefined);
     assert.equal((await api(owner,'/account/users-page',{limit:15})).status,403);
     assert.equal((await api(owner,'/account/user-accounts-page',{user:'portal-member',page:{limit:15}})).status,403);
@@ -376,11 +379,11 @@ const one='a/engineering',two='a/delivery';
     assert.deepEqual(await requested('portal-member'),[[two,'account']]);
     // Delegated personnel readers still need permission to see each account
     // and individual user; never leak hidden rows or their names.
-    rev=(await api(admin,'/account/profile')).data.revision;
+    rev=(await api(admin,'/account/summary')).data.revision;
     await admin.goto(host('iam')+'/');
     const delegateUser=await write({kind:'user',username:'directory-delegate',password:pw});
     await write({kind:'grant',scope:'system',subject_kind:'user',subject:delegateUser.id,role:'system/personal-self-service'});
-    const twoArn=info.data.scopes.find(s=>s.id===two).arn;
+    const twoArn=info.data.accounts.find(s=>s.id===two).arn;
     assert.ok(twoArn);
     const delegatedPolicy=await write({kind:'policy',scope:'system',name:'委派个人目录读取',document_json:JSON.stringify({
       Version:'2012-10-17',Statement:[
@@ -401,7 +404,7 @@ const one='a/engineering',two='a/delivery';
     const canInspectOne=await write({kind:'policy',scope:'system',name:'仅研发账号的人员关系读取',
       document_json:JSON.stringify({Version:'2012-10-17',Statement:[
         {Effect:'Allow',Action:'iam:ViewMemberPermissions',Resource:'*',
-          Condition:{StringEquals:{'acloud:workspaceaccount':info.data.scopes.find(s=>s.id===one).public_id}}}
+          Condition:{StringEquals:{'acloud:workspaceaccount':info.data.accounts.find(s=>s.id===one).public_id}}}
       ]})});
     const relationshipRole=await write({kind:'role',scope:'system',name:'研发人员账号关系读取',policies:[canInspectOne.id]});
     const relationshipBinding={scope:'system',subject_kind:'user',subject:delegateUser.id,role:relationshipRole.id};
@@ -443,8 +446,8 @@ const one='a/engineering',two='a/delivery';
     };
     assert.equal((await identity()).owner.username,'portal-owner');
     await identity(two,403);
-    const oneMeta=info.data.scopes.find(row=>row.id===one);
-    const denyOwner=await directoryDeny('iam:GetUser','arn:acloud:iam:::user/'+oneMeta.owner.id);
+    const oneMeta=info.data.accounts.find(row=>row.id===one);
+    const denyOwner=await directoryDeny('iam:GetUser','arn:acloud:iam:::user/'+exactOwner.data.account.owner.id);
     assert.deepEqual((await directory('研发平台')).map(row=>[row.id,row.owner]),[[one,undefined]]);
     assert.equal((await identity()).owner,null);
     await write({kind:'revoke',...denyOwner});
@@ -461,10 +464,10 @@ const one='a/engineering',two='a/delivery';
         const username='paging-user-'+String(i).padStart(2,'0');
         fixture.push(await write({kind:'user',username,name:'分页样本 '+String(i).padStart(2,'0'),password:pw}));
       }
-      const hide=await write({kind:'policy',scope:'system',name:'隐藏一个列表用户',document_json:JSON.stringify({
+      const hide=await write({kind:'policy',scope:'system',name:'拒绝读取一个用户的详情',document_json:JSON.stringify({
         Version:'2012-10-17',Statement:[{Effect:'Deny',Action:'iam:GetUser',Resource:'arn:acloud:iam:::user/'+fixture[4].id}],
       })});
-      const guard=await write({kind:'role',scope:'system',name:'列表授权过滤',policies:[hide.id]});
+      const guard=await write({kind:'role',scope:'system',name:'用户详情授权过滤',policies:[hide.id]});
       await write({kind:'grant',scope:'system',subject_kind:'user',subject:'directory-delegate',role:guard.id});
       await admin.goto(host('account')+'/users');
       const pager=admin.getByTestId('account-users-pagination');
@@ -486,10 +489,10 @@ const one='a/engineering',two='a/delivery';
       const second=(await api(admin,'/account/users-page',{query:'paging-user-',limit:15,after:first.next_after,revision:first.revision})).data;
       assert.equal(second.next_after,null);
       assert.deepEqual([...first.users,...second.users].map(u=>u.username),Array.from({length:17},(_,i)=>'paging-user-'+String(i).padStart(2,'0')));
-      const noPage=(await api(delegate,'/account/users-page',{query:'paging-user-04',limit:15}));
-      assert.equal(noPage.status,200);
-      assert.deepEqual(noPage.data.users,[]);
-      assert.equal(noPage.data.next_after,null);
+      const detailDeniedList=(await api(delegate,'/account/users-page',{query:'paging-user-04',limit:15}));
+      assert.equal(detailDeniedList.status,200);
+      assert.deepEqual(detailDeniedList.data.users.map(user=>user.username),['paging-user-04']);
+      assert.equal(detailDeniedList.data.next_after,null);
       assert.equal((await api(delegate,'/account/users-page',{user:fixture[4].id,limit:15})).status,403);
       assert.equal((await api(admin,'/account/users-page',{query:'paging-user-',limit:999})).status,400);
       const editor=await browser.newPage();
@@ -505,7 +508,7 @@ const one='a/engineering',two='a/delivery';
       await search.fill('样本 16');
       await admin.getByText('paging-user-16',{exact:true}).waitFor();
       await pager.getByText('第 1 页 · 本页 1 人',{exact:true}).waitFor();
-      console.log('Authorized backend personal user pagination: real second page, global search, inaccessible rows, revision conflict and retry from first page verified.');
+      console.log('Authorized backend personal user pagination: real second page, global search, separate GetUser denial, revision conflict and retry from first page verified.');
     }
 
     if(process.env.ACLOUD_TEST_ACCOUNT_ALL_PAGING==='1'){
@@ -601,14 +604,13 @@ const one='a/engineering',two='a/delivery';
         }
         const results=[];
         for(let i=0;i<5;i++){
-          const legacy=await request('/api/account/profile');
           const compact=await request('/api/account/summary');
           const page=await request('/api/account/accounts-page',{limit:15});
-          results.push({legacy,active:{ms:compact.ms+page.ms,bytes:compact.bytes+page.bytes}});
+          results.push({ms:compact.ms+page.ms,bytes:compact.bytes+page.bytes});
         }
         return results;
       });
-      console.log('Five measurements in real MySQL workspace with 19+ accounts and 20+ users (legacy profile vs sequential summary + first page): '+JSON.stringify(costs));
+      console.log('Five measurements in real MySQL workspace with 19+ accounts and 20+ users (summary + first page): '+JSON.stringify(costs));
 
       console.log('Account directory and access links: actual second pages, global search, missing hidden rows, stale cursor, owner options, and no legacy full-account fetch.');
       await owner.goto(host('iam')+'/');

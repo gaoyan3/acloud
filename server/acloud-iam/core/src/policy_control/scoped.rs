@@ -831,86 +831,12 @@ fn require_account_admin(g:&Graph,actor:&str)->R<()>{
         g.account_catalog_ids.iter().filter_map(|id|g.scopes.get(id)));
     account_console_witness(eligible.map(|s|default_roles::require(g,actor,&s.id,"iam:ViewAccountConsole",None,None)))
 }
-fn account_profile_bit(decisions:&[Decision],index:usize)->R<bool>{
-    match decisions.get(index){
-        Some(Decision::Allow)=>Ok(true),
-        Some(Decision::ExplicitDeny|Decision::ImplicitDeny)=>Ok(false),
-        _=>Err(Fault(StatusCode::SERVICE_UNAVAILABLE,"Policy 未能完成权限判定")),
-    }
-}
-fn account_profile_batch(g:&Graph,actor:&str,checks:&[read_batch::Check<'_>])->R<Vec<Decision>>{
-    let mut output=Vec::with_capacity(checks.len());
-    // Each profile check has exactly one ARN. Keep below the Policy envelope's
-    // check-count maximum; read_batch also caps bytes for large attachments.
-    for chunk in checks.chunks(128){
-        let chunk=chunk.iter().collect::<Vec<_>>();
-        let answers=read_batch::visibility(g,actor,None,&chunk)?;
-        if answers.len()!=chunk.len(){return Err(Fault(StatusCode::SERVICE_UNAVAILABLE,"Policy 判定不完整"));}
-        output.extend(answers);
-    }
-    Ok(output)
-}
-fn account_admin_profile(g:&Graph,actor:&str)->R<Value>{
-    let user=g.users.get(actor).ok_or_else(forbidden)?;
-    let mut checks=Vec::new();
-    struct Row<'a>{
-        scope:&'a Scope, arn:Option<String>, get:Option<usize>, enter:usize,
-        owner:Option<(&'a String,usize)>,
-    }
-    let mut rows=Vec::new();
-    for scope in g.scopes.values().filter(|s|matches!(s.kind.as_str(),"system"|"account")&&g.access(actor,&s.id)){
-        let arn=g.scope_arn(scope);
-        let get=(scope.kind=="account").then(||{
-            let i=checks.len();
-            checks.push(read_batch::Check::one(&scope.id,IamKind::Account,arn.clone()));
-            i
-        });
-        let enter=checks.len();
-        checks.push(read_batch::Check::workspace(g,scope,"iam:ViewAccountConsole"));
-        let owner=g.account_owners.get(&scope.id).map(|id|{
-            let i=checks.len();
-            checks.push(read_batch::Check::one(&scope.id,IamKind::User,g.user_arn(id)));
-            (id,i)
-        });
-        rows.push(Row{scope,arn,get,enter,owner});
-    }
-    if rows.is_empty(){return Err(forbidden());}
-    let decisions=account_profile_batch(g,actor,&checks)?;
-    let mut scopes=Vec::new();
-    for Row{scope,arn,get,enter,owner} in rows{
-        // No decision for another account can authorize this row. Only fields
-        // of an admitted row use its own independently authorized metadata.
-        if let Some(get)=get{
-            if !account_profile_bit(&decisions,get)?{continue;}
-        }
-        if !account_profile_bit(&decisions,enter)?{continue;}
-        let owner=match owner{
-            Some((id,i)) if account_profile_bit(&decisions,i)?=>
-                g.users.get(id).map(|u|json!({"id":id,"username":u.username,"name":u.name})),
-            _=>None,
-        };
-        scopes.push(json!({"id":scope.id,"name":scope.name,"parent":scope.parent,"kind":scope.kind,"slug":scope.slug,
-            "description":scope.description,"public_id":scope.public_id,"arn":arn,"is_default":scope.is_default_project(),
-            "access":true,"owner":owner}));
-    }
-    if scopes.is_empty(){return Err(forbidden());}
-    let default_scope=scopes.iter().find(|s|s["id"]=="system").or_else(||scopes.first())
-        .and_then(|s|s["id"].as_str());
-    Ok(json!({"authenticated":true,"mode":"scoped-db","user":{"id":actor,"arn":g.user_arn(actor),
-        "username":user.username,"display_name":user.name},
-        "revision":g.revision,"scopes":scopes,"default_scope":default_scope}))
-}
-
 #[test]
 fn account_console_admission_distinguishes_denial_and_incomplete_policy(){
     let stale=||Fault(StatusCode::SERVICE_UNAVAILABLE,"Policy 边缘未确认当前权限版本");
     assert!(account_console_witness([Err(forbidden()),Err(stale()),Ok(())]).is_ok());
     assert_eq!(account_console_witness([Err(forbidden()),Err(stale())]).unwrap_err().0,StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(account_console_witness([Err(forbidden()),Err(forbidden())]).unwrap_err().0,StatusCode::FORBIDDEN);
-    assert!(matches!(account_profile_bit(&[Decision::Indeterminate],0),Err(Fault(StatusCode::SERVICE_UNAVAILABLE,_))));
-    assert!(matches!(account_profile_bit(&[],0),Err(Fault(StatusCode::SERVICE_UNAVAILABLE,_))));
-    assert!(account_profile_bit(&[Decision::Allow],0).unwrap());
-    assert!(!account_profile_bit(&[Decision::ExplicitDeny],0).unwrap());
 }
 fn account_person_row(g:&Graph,id:&str,u:&User)->Value{
     json!({"id":id,"username":u.username,"name":u.name,
@@ -2373,9 +2299,6 @@ async fn core(s:&Arc<App>,req:Request)->R<Response>{
         let q:AccountUsersPage=body(req).await?;
         return account_paging::read(s.live.load_full(),actor,move|g,actor|account_users_page(g,actor,q)).await;
     }
-    if s.dev_console&&method==Method::GET&&path=="/api/scoped/account-admin/profile"{
-        return account_paging::read(s.live.load_full(),actor,account_admin_profile).await;
-    }
     if method==Method::POST&&path=="/api/scoped/group-members-page"{
         let q=body(req).await?;
         let g=s.live.load_full();
@@ -2662,7 +2585,6 @@ fn scoped_log_route(path: &str) -> Route {
         "/api/scoped/account-admin/system-role-options-page",
         "/api/scoped/account-admin/system-role-members-page",
         "/api/scoped/account-admin/system-role-directory-page",
-        "/api/scoped/account-admin/profile",
         "/api/scoped/catalog-page",
         "/api/scoped/catalog-item",
         "/api/scoped/catalog-relations-page",

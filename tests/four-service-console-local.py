@@ -476,16 +476,16 @@ def workflows(ports, unavailable, nodes, password, *, policy_log, role_policy_de
            {401}, "invalid password")
     expect(request(account, "/internal/account/verify-password", method="POST",
                    payload={"username": "admin", "password": password}), {401, 403}, "Account private authentication")
-    profile, _ = expect(request(account, "/api/account/profile", cookie=admin), {200}, "shared Account session")
+    profile, _ = expect(request(account, "/api/account/summary", cookie=admin), {200}, "shared Account session")
     fixture.need("platform_admin" not in profile["user"] and "owner_candidates" not in profile
-                 and all("can_manage" not in scope for scope in profile["scopes"]),
-                 "Account profile cannot classify people or grant operations with broad admin flags")
+                 and "scopes" not in profile,
+                 "Account summary cannot classify people or return the account directory")
     def account_read(path, payload, cookie=admin):
         return request(account, "/api/account"+path, method="POST", cookie=cookie,
                        intent="account-admin", payload=payload)
 
     for service, prefix in ((account, "/api/account"), (iam, "/api/scoped/account-admin")):
-        for path, method, body in (("/users","GET",None),("/user-accounts","POST",{"user":"admin"})):
+        for path, method, body in (("/profile","GET",None),("/users","GET",None),("/user-accounts","POST",{"user":"admin"})):
             expect(request(service, prefix+path, method=method, cookie=admin, intent="account-admin", payload=body),
                    {404}, "retired unpaged personal directory")
 
@@ -869,8 +869,8 @@ def workflows(ports, unavailable, nodes, password, *, policy_log, role_policy_de
     grant_fixture_session(reader_name)
     reader = login(reader_name, reader_password)
     member_page(reader, project, {403})
-    expect(request(account, "/api/account/profile", cookie=reader), {403},
-           "a project-only reader cannot open the account profile")
+    expect(request(account, "/api/account/summary", cookie=reader), {403},
+           "a project-only reader cannot open Account Management")
     probe_arn = "arn:jaco:docs:::bucket/policy-metadata-fixture/report"
     change({"kind": "resource", "scope": project, "id": probe_arn,
             "name": "Policy metadata fixture", "resource_type": "object"})
@@ -1201,7 +1201,7 @@ def workflows(ports, unavailable, nodes, password, *, policy_log, role_policy_de
                                     payload={"username": reader_name, "password": reader_password}),
                             {503}, "Policy outage prevents session replacement")
         fixture.need("set-cookie" not in headers, "failed login emitted a new session cookie")
-        expect(request(account, "/api/account/profile", cookie=admin), {503},
+        expect(request(account, "/api/account/summary", cookie=admin), {503},
                "unavailable Policy must not look like an account permission denial")
         for path, body in account_reads:
             data, _ = expect(account_read(path, body), {503}, "unavailable Policy cannot return a partial account directory")

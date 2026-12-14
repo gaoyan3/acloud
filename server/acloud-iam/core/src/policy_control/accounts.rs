@@ -36,7 +36,6 @@ async fn forward(State(s):State<Arc<App>>,req:Request)->Response{
         "/api/account/system-role-members-page"=>"api/scoped/account-admin/system-role-members-page",
         "/api/account/system-role-directory-page"=>"api/scoped/account-admin/system-role-directory-page",
         "/api/account/user-accounts-page"=>"api/scoped/account-admin/user-accounts-page",
-        "/api/account/profile"=>"api/scoped/account-admin/profile",
         "/api/account/changes"=>"api/scoped/account-admin/changes",
         _=>return error(StatusCode::NOT_FOUND,"接口不存在"),
     };
@@ -81,7 +80,6 @@ fn account_log_route(path: &str) -> Route {
         "/api/account/system-role-options-page",
         "/api/account/system-role-members-page",
         "/api/account/system-role-directory-page",
-        "/api/account/profile",
         "/api/account/users-page",
         "/api/account/changes",
         "/internal/account/verify-password",
@@ -122,7 +120,6 @@ pub(crate) fn serve(addr:&str,iam:&str)->Result<(),String>{
         .route("/api/account/system-role-options-page",post(forward))
         .route("/api/account/system-role-members-page",post(forward))
         .route("/api/account/system-role-directory-page",post(forward))
-        .route("/api/account/profile",get(forward))
         .route("/api/account/users-page",post(forward))
         .route("/api/account/changes",post(forward))
         .layer(axum::middleware::from_fn_with_state(AccessLog::new("acloud-account-server", account_log_route), access))
