@@ -184,6 +184,17 @@ impl Graph {
             },
         }
     }
+    fn group_source_plans(&self,checks:Vec<Value>,log:DecisionLogContext<'_>)
+        ->R<Vec<Option<crate::iam_runtime::group_source_projection::DecisionNode>>>{
+        match &self.evaluator{
+            Evaluator::Remote{client,hash,..}=>client.group_sources(self.revision,hash,checks,log)
+                .map_err(|error|Fault(StatusCode::SERVICE_UNAVAILABLE,match error{
+                    RemoteError::Unavailable=>POLICY_UNAVAILABLE,
+                    RemoteError::EdgeAdvanced=>POLICY_EDGE_ADVANCED,
+                })),
+            Evaluator::Review(_)=>Err(Fault(StatusCode::SERVICE_UNAVAILABLE,POLICY_UNAVAILABLE)),
+        }
+    }
     fn account_collection_plans(&self,checks:Vec<Value>,admission:Vec<Value>,log:DecisionLogContext<'_>)
         ->R<(Vec<Option<crate::iam_runtime::account_collection_projection::AccountProof>>,Vec<Decision>)>{
         match &self.evaluator{

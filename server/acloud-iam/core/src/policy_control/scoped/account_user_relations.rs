@@ -1,5 +1,6 @@
 //! Read stored personal-user relations. A visible directory row never authorizes a relation.
 use super::*;
+use crate::iam_runtime::group_source_projection::{self as group_source,DecisionNode};
 use std::ops::Bound::{Excluded,Included,Unbounded};
 
 #[derive(Deserialize,Serialize,Clone,Copy)]
@@ -24,6 +25,47 @@ fn permitted(result:R<()>)->R<bool>{
     match result{
         Ok(())=>Ok(true),Err(Fault(StatusCode::FORBIDDEN|StatusCode::NOT_FOUND,_))=>Ok(false),Err(e)=>Err(e),
     }
+}
+
+fn sources_unavailable()->Fault{Fault(StatusCode::SERVICE_UNAVAILABLE,"无法确认继承来源组权限")}
+
+struct GroupSourcePlan {
+    primary:Option<DecisionNode>,
+    // Presence means the original grants may authorize through a complement.
+    // The extra proof excludes those policies, matching the named read.
+    positive_only:Option<Option<DecisionNode>>,
+}
+
+fn group_source_plans(g:&Graph,viewer:&str,owners:BTreeSet<&str>)->R<BTreeMap<String,GroupSourcePlan>>{
+    let mut requests=Vec::new();
+    let mut slots=BTreeMap::new();
+    for owner in owners {
+        let resource=Resource{id:IamName{
+            account:g.account_of(owner).and_then(|id|g.scopes[id].public_id.as_deref()),
+            project:g.scopes.get(owner).filter(|s|s.kind=="project").and_then(|s|s.public_id.as_deref()),
+            kind:IamKind::Group,id:"projection"
+        }.render().ok_or_else(sources_unavailable)?,owner:owner.into(),name:String::new(),resource_type:"group".into()};
+        let attached=g.resolve(viewer,&resource,None);
+        if attached.is_empty()||!g.registry_action("iam:GetGroup"){continue;}
+        let primary=requests.len();
+        requests.push(attachment_input(g,viewer,"iam:GetGroup",&resource,&attached));
+        let positive=attached.iter().any(|id|g.not_resource_allows.contains(*id)).then(||{
+            let pos=requests.len();
+            let complement_free:Vec<_>=attached.iter().copied().filter(|id|!g.not_resource_allows.contains(*id)).collect();
+            requests.push(attachment_input(g,viewer,"iam:GetGroup",&resource,&complement_free));
+            pos
+        });
+        slots.insert(owner.to_owned(),(primary,positive));
+        if requests.len()>group_source::MAX_CHECKS{return Err(sources_unavailable());}
+    }
+    if requests.is_empty(){return Ok(BTreeMap::new());}
+    let bases="a".repeat(requests.len());
+    let mut plans=g.group_source_plans(requests,g.decision_log(viewer,None,&bases))?;
+    slots.into_iter().map(|(owner,(primary,positive))|{
+        let original=plans.get_mut(primary).ok_or_else(sources_unavailable)?.take();
+        let alternate=positive.map(|slot|plans.get_mut(slot).ok_or_else(sources_unavailable).map(Option::take)).transpose()?;
+        Ok((owner,GroupSourcePlan{primary:original,positive_only:alternate}))
+    }).collect()
 }
 
 impl View<'_>{
@@ -60,8 +102,26 @@ impl View<'_>{
         self.checked.insert(key,allowed);
         Ok(allowed)
     }
-    fn group_visible(&mut self,group:&Entry)->R<bool>{
-        Ok(self.scope_visible(&group.owner,None)?&&self.g.iam_entry_refs_read_checked(self.viewer,&group.owner,None,IamKind::Group,group)?)
+    fn group_visible(&mut self,group:&Entry,plans:&BTreeMap<String,GroupSourcePlan>)->R<bool>{
+        if !self.scope_visible(&group.owner,None)?{return Ok(false);}
+        let Some(plan)=plans.get(&group.owner) else{return Ok(false);};
+        let Some(primary)=self.g.entry_arn(IamKind::Group,group)else{return Ok(false);};
+        let alias=if self.g.group_codes.contains_key(&group.id){
+            self.g.entry_arn_leaf(IamKind::Group,group,None).filter(|v|v!=&primary)
+        }else{None};
+        fn leaf(arn:&str)->Option<&str>{IamName::parse(arn).filter(|name|name.kind==IamKind::Group).map(|name|name.id)}
+        let id=leaf(&primary).ok_or_else(sources_unavailable)?;
+        let alias=alias.as_deref().map(|arn|leaf(arn).ok_or_else(sources_unavailable)).transpose()?;
+        let original=plan.primary.as_ref().ok_or_else(sources_unavailable)?;
+        // Explicit Deny short-circuits here, even if the optional
+        // complement-free program could not be projected.
+        if !group_source::visible_source(original,None,id,alias).map_err(|_|sources_unavailable())?{
+            return Ok(false);
+        }
+        let positive=if alias.is_some(){
+            plan.positive_only.as_ref().map(|p|p.as_ref().ok_or_else(sources_unavailable)).transpose()?
+        }else{None};
+        group_source::visible_source(original,positive,id,alias).map_err(|_|sources_unavailable())
     }
     fn groups(&mut self,after:Option<Position>)->R<(Vec<Value>,Option<Position>)>{
         let after=match after{None=>None,Some(Position::Group(id))=>Some(id),_=>return Err(bad("分页位置无效"))};
@@ -93,6 +153,16 @@ impl View<'_>{
         let g=self.g;
         let groups=g.user_groups.get(self.subject).into_iter().flat_map(|set|
             set.range::<str,_>((after.as_ref().filter(|x|x.0).map_or(Unbounded,|x|Included(x.1.as_str())),Unbounded)));
+        let viewer=self.viewer;
+        let mut source_owners=groups.clone().filter_map(|id|{
+            let group=g.groups.get(id)?;
+            let key=("group".to_owned(),id.clone());
+            let contributes=g.grants.get(&key).is_some_and(|rows|!rows.is_empty())
+                ||g.project_wildcards.get(&key).is_some_and(|rows|!rows.is_empty());
+            (contributes&&g.access(viewer,&group.owner)).then_some(group.owner.as_str())
+        });
+        let mut source_plans=BTreeMap::new();
+        let mut loaded_owners=BTreeSet::new();
         let sources=std::iter::once((false,self.subject)).chain(groups.map(|id|(true,id.as_str())));
         let mut rows=Vec::with_capacity(self.limit);
         let mut last=None;
@@ -111,9 +181,22 @@ impl View<'_>{
                 Some(group)
             }else{None};
             // A role list is not permission to disclose a separate group
-            // name or membership. Check the exact source once, not per role.
+            // name or membership. Consult its precompiled owner-scope set.
             if let Some(group)=group{
-                if !self.group_visible(group)?{continue 'source;}
+                if !g.access(self.viewer,&group.owner){continue 'source;}
+                if !loaded_owners.contains(group.owner.as_str()){
+                    // Compile owner scopes in bounded windows. The first
+                    // page must not depend on the user's total group or
+                    // project count. Cache empty/denied scopes too.
+                    let mut batch=BTreeSet::from([group.owner.as_str()]);
+                    while batch.len()<group_source::MAX_CHECKS/2{
+                        let Some(owner)=source_owners.next()else{break;};
+                        if !loaded_owners.contains(owner){batch.insert(owner);}
+                    }
+                    source_plans.extend(group_source_plans(g,self.viewer,batch.clone())?);
+                    loaded_owners.extend(batch);
+                }
+                if !self.group_visible(group,&source_plans)?{continue 'source;}
             }
             let subject=self.subject;
             let limit=self.limit;

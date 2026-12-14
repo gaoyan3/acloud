@@ -1,4 +1,5 @@
 const assert=require('node:assert/strict');
+const fs=require('node:fs');
 const {chromium}=require(process.env.PLAYWRIGHT_MODULE||'playwright-core');
 const origin=process.env.ACLOUD_SCOPE_UI;
 const password=process.env.ACLOUD_CONSOLE_BROWSER_PASSWORD;
@@ -213,6 +214,40 @@ const password=process.env.ACLOUD_CONSOLE_BROWSER_PASSWORD;
     assert.deepEqual((await personRoles()).items,[],'explicit ListRoles Deny must hide the relation');
     await editReader(readerStatements);
     assert.ok((await personRoles()).items.some(row=>row.id===second));
+    const groupProofRole=(await change({kind:'role',scope:project,name:'继承来源集合验收',policies:[]})).id;
+    const groupBindings=groupIds.map(id=>({kind:'grant',scope:project,subject_kind:'group',subject:id,role:groupProofRole}));
+    await change(groupBindings[0]);
+    const log=process.env.ACLOUD_SCOPE_POLICY_LOG;
+    async function inheritedRows(expected){
+      if(log)await new Promise(resolve=>setTimeout(resolve,100));
+      const off=log&&fs.statSync(log).size;
+      const result=(await personRoles()).items.filter(row=>row.id===groupProofRole);
+      assert.equal(result.length,expected);
+      if(!log)return {count:null,rows:result};
+      await new Promise(resolve=>setTimeout(resolve,100));
+      const events=fs.readFileSync(log).subarray(off).toString().split('\n')
+        .filter(line=>line.startsWith('{')).map(JSON.parse);
+      const exact=events.filter(e=>e.event==='policy_decision'&&e.username==='system-role-fixture-bob');
+      const projected=events.filter(e=>e.event==='group_source_projection'&&e.username==='system-role-fixture-bob');
+      assert(!exact.some(e=>e.action.toLowerCase()==='iam:getgroup'),'inherited rows must not be checked by name');
+      assert.equal(projected.length,1);
+      assert.equal(projected[0].evaluation_programs,1);
+      return {count:new Set([...exact,...projected].map(e=>e.policy_request_id)).size,rows:result};
+    }
+    const singleSource=await inheritedRows(1);
+    await change(groupBindings[1]);
+    await change(groupBindings[2]);
+    const threeSources=await inheritedRows(3);
+    assert.deepEqual(threeSources.rows.map(row=>row.source_id).sort(),groupIds);
+    if(log)assert.equal(threeSources.count,singleSource.count);
+    const groupRows=await post('/account/user-relations-page',{user:alice,tab:'groups',page:{limit:30}},reader);
+    const deniedSource=(await groupRows.json()).items.find(row=>row.id===groupIds[1]);
+    await editReader([...readerStatements,{Effect:'Deny',Action:'iam:GetGroup',Resource:deniedSource.arn}]);
+    assert(!(await inheritedRows(2)).rows.some(row=>row.source_id===deniedSource.id));
+    await editReader(readerStatements);
+    assert.equal((await inheritedRows(3)).rows.length,3);
+    for(const binding of groupBindings)await change({...binding,kind:'revoke'});
+    console.log('Inherited role sources: fixed Policy request count, explicit GetGroup denial, no individual evaluation.');
     await readerRoles.getByRole('tab',{name:'角色',exact:true}).click();
 
 

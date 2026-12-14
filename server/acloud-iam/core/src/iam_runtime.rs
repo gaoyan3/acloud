@@ -2386,6 +2386,8 @@ pub struct Snapshot {
     kube_collection_rules: Option<HashMap<String,Vec<Id>>>,
     #[cfg(feature="scoped-policy")]
     account_collection_rules: Option<HashMap<String,Vec<Id>>>,
+    #[cfg(feature="scoped-policy")]
+    group_source_projection_rules: Option<HashMap<String,Vec<Id>>>,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -2885,6 +2887,8 @@ impl Snapshot {
         #[cfg(feature="scoped-policy")]
         let mut account_group_rules = matches!(&source, BindingInput::Scoped { .. })
             .then(HashMap::<usize,Vec<Id>>::new);
+        #[cfg(feature="scoped-policy")]
+        let mut group_source_rules=matches!(&source,BindingInput::Scoped{..}).then(HashMap::<usize,Vec<Id>>::new);
 
         let mut scoped_spans = matches!(&source, BindingInput::Scoped { keep_spans: true, .. })
             .then(HashMap::new);
@@ -3003,6 +3007,12 @@ impl Snapshot {
             #[cfg(feature="scoped-policy")]
             if let Some(groups)=account_group_rules.as_mut() {
                 if identity_groups[g]&&account_collection_projection::relevant_rule(r){
+                    groups.entry(g).or_default().push(i);
+                }
+            }
+            #[cfg(feature="scoped-policy")]
+            if let Some(groups)=group_source_rules.as_mut(){
+                if identity_groups[g]&&r.action.matches("iam:getgroup",&Attributes::new())==Some(true){
                     groups.entry(g).or_default().push(i);
                 }
             }
@@ -3180,6 +3190,8 @@ impl Snapshot {
         let mut kube_collection_rules = kube_group_rules.as_ref().map(|_|HashMap::new());
         #[cfg(feature="scoped-policy")]
         let mut account_collection_rules=account_group_rules.as_ref().map(|_|HashMap::new());
+        #[cfg(feature="scoped-policy")]
+        let mut group_source_projection_rules=group_source_rules.as_ref().map(|_|HashMap::new());
         for ((kind, name), i) in scope_ids {
             #[cfg(feature="scoped-policy")]
             if let Some((rows,denies))=dns_group_rules.as_mut().zip(dns_collection_rules.as_mut()) {
@@ -3191,6 +3203,10 @@ impl Snapshot {
             }
             #[cfg(feature="scoped-policy")]
             if let Some((rows,index))=account_group_rules.as_mut().zip(account_collection_rules.as_mut()){
+                if let Some(ids)=rows.remove(&i){index.insert(name.clone(),ids);}
+            }
+            #[cfg(feature="scoped-policy")]
+            if let Some((rows,index))=group_source_rules.as_mut().zip(group_source_projection_rules.as_mut()){
                 if let Some(ids)=rows.remove(&i){index.insert(name.clone(),ids);}
             }
             groups
@@ -3227,6 +3243,8 @@ impl Snapshot {
             kube_collection_rules,
             #[cfg(feature="scoped-policy")]
             account_collection_rules,
+            #[cfg(feature="scoped-policy")]
+            group_source_projection_rules,
         })
     }
     fn rule_applies(&self, id: Id, subject: &Subject<'_>, t: &TuplePlan<'_>, memo: &mut EvalMemo, work: &mut WorkStats) -> (Option<bool>,Match) {
@@ -5028,3 +5046,6 @@ mod tests {
 pub(crate) fn test_resource_glob(pattern: &str, arn: &str) -> Option<bool> {
     Pattern::compile(pattern, false, true, true).ok()?.matches(arn, &Attributes::new())
 }
+
+#[cfg(feature="scoped-policy")]
+pub(crate) mod group_source_projection;

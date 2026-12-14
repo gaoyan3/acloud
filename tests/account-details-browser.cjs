@@ -338,6 +338,74 @@ const tabs={users:'用户',projects:'项目',groups:'用户组',roles:'角色',p
     assert.equal(await observer.getByText('受限项目成员组',{exact:true}).count(),0);
     await observer.getByRole('link',{name:'返回个人用户列表'}).click();
     await observer.getByRole('heading',{name:'个人用户',exact:true}).waitFor();
+    const sourcePolicyLog=process.env.ACLOUD_CONSOLE_POLICY_LOG;
+    assert.ok(sourcePolicyLog,"this regression requires the real Policy request log");
+    const scaleSubject='details-group-scale';
+    await create({kind:'user',username:scaleSubject,password});
+    await create({kind:'add_member',scope:project,username:scaleSubject});
+    const fixtures=[];
+    async function addScaleGroup(i) {
+      const code='scale-source-'+String(i).padStart(2,'0');
+      const id=await create({kind:'group',scope:project,code,name:'规模来源 '+code});
+      await create({kind:'group_member',group:id,user:scaleSubject});
+      await create({kind:'grant',scope:project,subject_kind:'group',subject:id,role:inherited});
+      fixtures.push({id,code});
+    }
+    const readScale=extra=>api(observer,relations,{user:scaleSubject,tab:'roles',page:{limit:15,...extra}});
+    async function measureScale(expected) {
+      if(sourcePolicyLog)await new Promise(r=>setTimeout(r,100));
+      const offset=sourcePolicyLog&&fs.statSync(sourcePolicyLog).size;
+      const result=await readScale();
+      assert.equal(result.items.length,expected);
+      let requests=null;
+      if(sourcePolicyLog){
+        await new Promise(r=>setTimeout(r,100));
+        const events=fs.readFileSync(sourcePolicyLog).subarray(offset).toString().split('\n')
+          .filter(line=>line.startsWith('{')).map(JSON.parse);
+        const rowDecisions=events.filter(event=>event.event==='policy_decision'&&event.username===delegateUser);
+        assert.equal(rowDecisions.filter(event=>event.action.toLowerCase()==='iam:getgroup').length,0,
+          'a projected source set must not evaluate individual output groups');
+        const projections=events.filter(event=>event.event==='group_source_projection'&&event.username===delegateUser);
+        assert.equal(projections.length,1);
+        assert.equal(projections[0].status,200);
+        assert.equal(projections[0].evaluation_programs,1);
+        requests=new Set([...rowDecisions,...projections].map(e=>e.policy_request_id)).size;
+        assert(requests>0);
+      }
+      return {result,requests};
+    }
+    await addScaleGroup(0);
+    const oneSource=await measureScale(1);
+    assert.equal(oneSource.result.items[0].source_id,fixtures[0].id);
+    assert.equal(oneSource.result.next_cursor,null);
+    for(let i=1;i<16;i++)await addScaleGroup(i);
+    const sixteenSources=await measureScale(15);
+    assert.ok(sixteenSources.result.next_cursor);
+    const remaining=await readScale({cursor:sixteenSources.result.next_cursor});
+    const actual=[...sixteenSources.result.items,...remaining.items];
+    assert.deepEqual(actual.map(x=>x.source_id).sort(),fixtures.map(x=>x.id).sort());
+    if(sourcePolicyLog)assert.equal(sixteenSources.requests,oneSource.requests);
+    const byId=new Map(fixtures.map(f=>[f.id,f]));
+    const denyId=actual[3].source_id;
+    const denyFixture=byId.get(denyId);
+    const grouped=(await api(observer,relations,{user:scaleSubject,tab:'groups',page:{limit:30}})).items;
+    const deniedGroup=grouped.find(r=>r.id===denyId);
+    assert.ok(deniedGroup);
+    const perSourceDeny=await policy('system','来源规模测试明确拒绝',[
+      {Effect:'Deny',Action:'iam:GetGroup',Resource:deniedGroup.arn}
+    ]);
+    const perSourceRole=await create({kind:'role',scope:'system',name:'来源规模测试拒绝',policies:[perSourceDeny]});
+    const perSourceGrant={role:perSourceRole,scope:'system',subject_kind:'user',subject:delegateUser};
+    await create({kind:'grant',...perSourceGrant});
+    const filtered=await readScale();
+    assert.equal(filtered.items.length,15);
+    assert.equal(filtered.next_cursor,null);
+    assert(!filtered.items.some(r=>r.source_id===denyId));
+    assert.deepEqual((await readScale({query:denyFixture.code})).items,[]);
+    await create({kind:'revoke',...perSourceGrant});
+    assert.equal((await readScale({query:denyFixture.code})).items[0].source_id,denyId);
+    console.log('Group source collection: 1 vs 16 inherited groups, '+oneSource.requests+' vs '+sixteenSources.requests+
+      ' Policy RPCs, no named GetGroup checks; exact deny hides the row before pagination and revoke restores it.');
     console.log('Personal details: account, direct and inherited roles and groups; paged, refreshable, scope-hidden and denied cases verified.');
     if(traceMode){
       const accountArn=(await api(owner,post,{...q,tab:'projects'})).account.arn;
