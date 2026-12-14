@@ -317,8 +317,7 @@ const [route,object]=['/scoped/catalog-page','/scoped/catalog-item'];
           .filter(line=>line.startsWith('{')).map(JSON.parse)
           .filter(event=>event.event==='policy_decision'&&event.username===username);
         const actions=events.map(event=>event.action).sort();
-        assert(actions.includes('iam:ListRoles')&&actions.includes('iam:GetPolicy'));
-        assert(!actions.includes('iam:GetRole')&&!actions.includes('iam:ListWorkspace'));
+        assert.deepEqual(actions,['iam:GetPolicy','iam:ListRoles']);
         return {actions,rpc:new Set(events.map(event=>event.policy_request_id)).size};
       };
       const inverseOne=await measure(1), inverseTwo=await measure(2);
@@ -381,6 +380,15 @@ const [route,object]=['/scoped/catalog-page','/scoped/catalog-item'];
     await write({kind:'revoke',...linkedListDeny});
     await write({kind:'revoke',...linkedGetDeny});
     assert.equal((await call(reader,route,linkedQuery)).status,200);
+    const navigationDeny=await restrictReader('禁止读取导航范围元数据',[
+      {Effect:'Deny',Action:['iam:GetAccount','iam:GetProject'],Resource:'*'},
+    ]);
+    assert.equal((await call(reader,object,roleItem)).status,200);
+    assert.equal((await call(reader,object,childItem)).status,200);
+    assert.equal((await call(reader,object,{...childItem,view:b})).status,403);
+    assert.equal((await call(reader,object,{...childItem,workspace:{scope:b}})).status,403);
+    assert.equal((await call(reader,route,linkedQuery)).status,200);
+    await write({kind:'revoke',...navigationDeny});
     const policyLog=process.env.ACLOUD_CONSOLE_POLICY_LOG;
     if(policyLog){
       const measure=async(limit)=>{
@@ -392,8 +400,7 @@ const [route,object]=['/scoped/catalog-page','/scoped/catalog-item'];
           .filter(line=>line.startsWith('{')).map(JSON.parse)
           .filter(event=>event.event==='policy_decision'&&event.username==='catalogue-reader');
         const actions=observed.map(event=>event.action).sort();
-        assert(actions.includes('iam:ListPolicies')&&actions.includes('iam:GetRole'));
-        assert(!actions.includes('iam:GetPolicy')&&!actions.includes('iam:ListWorkspace'));
+        assert.deepEqual(new Set(actions),new Set(['iam:GetRole','iam:ListPolicies']));
         return {actions,rpc:new Set(observed.map(event=>event.policy_request_id)).size};
       };
       const short=await measure(1), long=await measure(15);

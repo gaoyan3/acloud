@@ -262,12 +262,16 @@ pub(super) fn page(g:&Graph,actor:&str,q:Query)->R<Value>{
 /// documents still require GetPolicy at the separate detail endpoint.
 fn linked_policies(g:&Graph,actor:&str,q:&Query,search:&str,context:&str,key:Option<&Key>,role_id:&str)->R<Value>{
     let role=g.roles.get(role_id).ok_or_else(forbidden)?;
-    let view=authorized_detail_view(g,actor,&q.workspace,q.view.as_deref(),role,Kind::Role)?;
-    let scope=g.scopes.get(view).ok_or_else(forbidden)?;
+    let view=detail_scope(g,actor,&q.workspace,q.view.as_deref(),role)?;
+    let scope=&g.scopes[view];
     let active=q.workspace.active_role.as_ref();
-    if !read_batch::collection_scope(g,actor,active,scope,Kind::Policy.list())?{
-        return Err(forbidden());
-    }
+    let checks=[
+        read_batch::Check::entry(g,view,IamKind::Role,role),
+        read_batch::Check::workspace(g,scope,Kind::Policy.list()),
+    ];
+    let decisions=read_batch::visibility(g,actor,active,&checks.iter().collect::<Vec<_>>())?;
+    if decisions.len()!=checks.len(){return Err(Fault(StatusCode::SERVICE_UNAVAILABLE,"Policy 判定不完整"));}
+    if !default_roles::check_outcome(&decisions)?{return Err(forbidden());}
     let scan=Scan{g,kind:Kind::Policy,term:search,assignable:false,excluded:None};
     let after=key.map_or("",|key|key.2.as_str());
     let mut visible=g.role_policies.get(role_id).into_iter()
@@ -302,34 +306,29 @@ fn authorized_item_view<'a>(g:&Graph,actor:&str,q:&'a Workspace,local:bool,view:
     Ok(view)
 }
 
-fn authorized_detail_view<'a>(g:&Graph,actor:&str,ws:&'a Workspace,requested:Option<&'a str>,
-                              entry:&'a Entry,kind:Kind)->R<&'a str>{
+// Navigating through an account or project is not reading its record.
+fn detail_scope<'a>(g:&Graph,actor:&str,ws:&'a Workspace,requested:Option<&'a str>,entry:&'a Entry)->R<&'a str>{
     let base=g.scopes.get(&ws.scope).ok_or_else(forbidden)?;
     if ws.all_projects&&base.kind!="account"{return Err(bad("全部项目筛选仅适用于账号"));}
     let active=ws.active_role.as_ref();
     if let Some(role)=active{g.selected_at(actor,role,&base.id)?;}
     let view=requested_item_view(g,ws,requested,entry);
-    if !g.can_reference(entry,view){return Err(forbidden());}
-
-    // Retain the workspace identity boundary, but never require permission
-    // to enumerate a workspace or unrelated projects to read a known item.
-    if g.access(actor,&base.id){
-        let metadata=match base.kind.as_str(){
-            "account"=>Some(IamKind::Account),"project"=>Some(IamKind::Project),_=>None,
-        };
-        if let Some(kind)=metadata{
-            if !g.iam_read_checked(actor,&base.id,None,kind,g.scope_arn(base).as_deref())?{return Err(forbidden());}
-        }
-    }else if view==base.id||!ws.all_projects||!g.account_visible(actor,&base.id){
+    if view!=base.id&&(!ws.all_projects
+        ||!g.scopes.get(view).is_some_and(|p|p.kind=="project"&&p.parent==base.id)
+        ||!(g.access(actor,&base.id)||g.account_visible(actor,&base.id))){
         return Err(forbidden());
     }
+    if !g.access(actor,view)||!g.can_reference(entry,view){return Err(forbidden());}
     if view!=base.id{
-        let child=g.scopes.get(view).filter(|p|ws.all_projects&&p.kind=="project"&&p.parent==base.id)
-            .ok_or_else(forbidden)?;
         if let Some(role)=active{g.selected_at(actor,role,view)?;}
-        if !g.iam_read_checked(actor,view,active,IamKind::Project,g.scope_arn(child).as_deref())?{return Err(forbidden());}
     }
-    if !g.iam_entry_refs_read_checked(actor,view,active,kind.iam(),entry)?{return Err(forbidden());}
+    Ok(view)
+}
+
+fn authorized_detail_view<'a>(g:&Graph,actor:&str,ws:&'a Workspace,requested:Option<&'a str>,
+                              entry:&'a Entry,kind:Kind)->R<&'a str>{
+    let view=detail_scope(g,actor,ws,requested,entry)?;
+    if !g.iam_entry_refs_read_checked(actor,view,ws.active_role.as_ref(),kind.iam(),entry)?{return Err(forbidden());}
     Ok(view)
 }
 
