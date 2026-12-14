@@ -35,7 +35,7 @@ export function ProjectManagement({scopes,activeAccount,activeRole,removeProject
   },[search,query]);
   useEffect(()=>{
     const abort=new AbortController();
-    api('/scoped/projects-page',{method:'POST',signal:abort.signal,body:JSON.stringify({
+    api('/scoped/project-directory-page',{method:'POST',signal:abort.signal,body:JSON.stringify({
       account:filter||null,query,cursor,limit,active_role:activeRole,
     })}).then(data=>{if(!abort.signal.aborted)setPage({key,data});})
       .catch(e=>{if(!abort.signal.aborted)setLoadError({key,message:errorText(e)});});

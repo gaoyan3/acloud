@@ -2,6 +2,7 @@ const {urlScope}=require('./workspace-url-fixture.cjs');
 const assert=require('node:assert/strict');
 const {chromium}=require(process.env.PLAYWRIGHT_MODULE||'playwright-core');
 const path=require('node:path');
+const fs=require('node:fs');
 const home=new URL(process.env.ACLOUD_IAM_TEST);
 const loginName=process.env.ACLOUD_TEST_ACCESS_BOOTSTRAP==='1'?'admin':'gaoyan';
 const host=product=>{const u=new URL(home);u.hostname=product+'.acloud.example.test';return u;};
@@ -164,6 +165,65 @@ const showName=n=>'分页项目 '+String(n).padStart(2,'0');
     await page.screenshot({path:path.join(process.env.ACLOUD_CONSOLE_OUT,'workspace-selector-revoked.png'),animations:'disabled'});
     await page.getByRole('option',{name:'全部角色（默认）',exact:true}).click();
     await page.waitForURL(url=>!url.searchParams.get('role'));
+    const projectDirectory='/api/scoped/project-directory-page';
+    await admin.goto(host('iam').href);
+    const listing=await request(admin,projectDirectory,pq);
+    assert.deepEqual(listing.items.map(row=>row.id),pp.items.map(row=>row.id));
+    assert.deepEqual((await request(admin,projectDirectory,{...pq,cursor:listing.next_cursor})).items.map(row=>row.id),
+      moreProjects.items.map(row=>row.id));
+    await request(admin,projectDirectory,{...pq,cursor:pp.next_cursor},400);
+    await request(admin,projects,{...pq,cursor:listing.next_cursor},400);
+    const listOnlyDoc=JSON.stringify({Version:'2012-10-17',Statement:[
+      {Effect:'Allow',Action:'iam:ListProjects',Resource:'*'},
+    ]});
+    const listOnlyPolicy=await edit({kind:'policy',scope:account,name:'仅项目目录',document_json:listOnlyDoc});
+    const listOnlyRole=await edit({kind:'role',scope:account,name:'仅项目目录',policies:[listOnlyPolicy]});
+    await edit({kind:'grant',scope:account,subject_kind:'user',subject:loginName,role:listOnlyRole});
+    const activeProjectList={...pq,active_role:{account,role:listOnlyRole}};
+    assert.deepEqual((await request(admin,projectDirectory,activeProjectList)).items.map(row=>row.id),
+      listing.items.map(row=>row.id));
+    assert.deepEqual((await request(admin,projects,activeProjectList)).items,[]);
+    const policyLog=process.env.ACLOUD_CONSOLE_POLICY_LOG;
+    if(policyLog){
+      const trace=async(limit)=>{
+        const offset=fs.statSync(policyLog).size;
+        const result=await request(admin,projectDirectory,{...pq,limit});
+        assert.equal(result.items.length,limit);
+        await new Promise(resolve=>setTimeout(resolve,30));
+        const events=fs.readFileSync(policyLog).subarray(offset).toString().split('\n')
+          .filter(line=>line.startsWith('{')&&line.endsWith('}')).map(JSON.parse)
+          .filter(event=>event.event==='policy_decision'&&event.username===loginName);
+        const actions=events.map(event=>event.action).sort();
+        assert.deepEqual(actions,['iam:GetAccount','iam:ListProjects']);
+        return {actions,rpc:new Set(events.map(event=>event.policy_request_id)).size};
+      };
+      const one=await trace(1), ten=await trace(10);
+      assert.deepEqual(one,ten);
+      console.log(JSON.stringify({project_directory_rows:[1,10],...ten}));
+    }
+    const permissionRole=async(name,action,resource)=>{
+      const document_json=JSON.stringify({Version:'2012-10-17',Statement:[{Effect:'Deny',Action:action,Resource:resource}]});
+      const policy=await edit({kind:'policy',scope:account,name,document_json});
+      const role=await edit({kind:'role',scope:account,name,policies:[policy]});
+      const grant={scope:account,subject_kind:'user',subject:loginName,role};
+      await edit({kind:'grant',...grant});return grant;
+    };
+    const detailDeny=await permissionRole('禁止单个项目详情','iam:GetProject',lastProject.arn);
+    const keyQuery={...pq,query:lastProject.slug};
+    assert.deepEqual((await request(admin,projects,keyQuery)).items,[]);
+    assert.deepEqual((await request(admin,projectDirectory,keyQuery)).items.map(row=>row.id),[lastProject.id]);
+    const ui=host('iam');ui.pathname='/projects';ui.search=new URLSearchParams({account:'switch-fixture',project:'',role:''});
+    const tableRead=page.waitForResponse(r=>new URL(r.url()).pathname===projectDirectory);
+    await page.goto(ui.href);
+    assert.equal((await tableRead).status(),200);
+    await page.getByRole('table').getByText(showName(12),{exact:true}).waitFor();
+    const listDeny=await permissionRole('禁止账号项目管理列表','iam:ListProjects','*');
+    await request(admin,projectDirectory,pq,403);
+    assert((await request(admin,projects,pq)).items.length>0);
+    await edit({kind:'revoke',...listDeny});
+    await edit({kind:'revoke',...detailDeny});
+    assert.deepEqual((await request(admin,projectDirectory,keyQuery)).items.map(row=>row.id),[lastProject.id]);
+    console.log('IAM Project Management: distinct account ListProjects, no per-project detail decision, independent switcher permission and cursor, exact denial and same-session restore.');
     assert.deepEqual(faults,[]);
     console.log('IAM and deployed Kubernetes: remote virtual scroll over project and role pages, complete server search, selected labels, project eligibility, cursor binding, revocation and explicit reset verified.');
   }finally{await browser.close();}

@@ -23,7 +23,7 @@ python3 tools/build_fresh_bootstrap.py
 
 授权变更记录按操作者精确筛选，区分大小写。空库初始化会建立对应索引；已建表的环境无需重跑初始化，也不会在服务启动时自动新增索引。旧库上的查询行为不变。
 
-已有环境不重跑初始化。新版 IAM 主目录分别要求 `iam:ListGroups`、`iam:ListRoles`、`iam:ListPolicies`；如有旧的只读策略需要保留相应列表入口，由管理员在对应范围明确授权，详情仍由 `Get*` 控制。
+已有环境不重跑初始化。新版 IAM 主目录分别要求 `iam:ListGroups`、`iam:ListRoles`、`iam:ListPolicies`；如有旧的只读策略需要保留相应列表入口，由管理员在对应范围明确授权，IAM 项目管理另需账号范围的 `iam:ListProjects`，不改变项目切换器的发现权限；详情仍由 `Get*` 控制。
 
 ## 已建表但 IAM 提示 `missing scoped revision`
 

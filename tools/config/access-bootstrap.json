@@ -168,6 +168,7 @@
         "iam:ListGroups",
         "iam:ListRoles",
         "iam:ListPolicies",
+        "iam:ListProjects",
         "iam:ListUsers"
       ],
       "roles": [
@@ -189,6 +190,7 @@
                   "iam:ListGroups",
                   "iam:ListRoles",
                   "iam:ListPolicies",
+                  "iam:ListProjects",
                   "iam:ListUsers"
                 ],
                 "Resource": "*"

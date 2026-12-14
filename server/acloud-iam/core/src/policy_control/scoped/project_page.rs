@@ -12,21 +12,30 @@ pub(super) struct Query{
     active_role:Option<ActiveRole>,
 }
 type Key=(bool,String);
+#[derive(Clone,Copy)]
+enum Purpose<'a>{WorkspacePicker,Management,AccountDetails(&'a Scope)}
 
 pub(super) fn account_page(view:account_detail::AccountProjectView<'_>,query:String,limit:usize,cursor:Option<String>)->R<Value>{
     let (g,actor,scope)=view.parts();
-    page_with_parent(g,actor,Query{account:Some(scope.id.clone()),query,limit,cursor,active_role:None},Some(scope))
+    page_with_parent(g,actor,Query{account:Some(scope.id.clone()),query,limit,cursor,active_role:None},Purpose::AccountDetails(scope))
 }
 
 pub(super) fn page(g:&Graph,actor:&str,q:Query)->R<Value>{
-    page_with_parent(g,actor,q,None)
+    page_with_parent(g,actor,q,Purpose::WorkspacePicker)
 }
 
-fn page_with_parent(g:&Graph,actor:&str,q:Query,readable_parent:Option<&Scope>)->R<Value>{
+pub(super) fn management(g:&Graph,actor:&str,q:Query)->R<Value>{
+    page_with_parent(g,actor,q,Purpose::Management)
+}
+
+fn page_with_parent(g:&Graph,actor:&str,q:Query,purpose:Purpose<'_>)->R<Value>{
     if !(1..=100).contains(&q.limit)||q.query.len()>256{return Err(bad("分页或搜索参数无效"));}
     // Account Details already proved ListProjects on this parent. The
     // standalone workspace switcher still needs its own-session permission.
-    if readable_parent.is_none(){default_roles::require_self(g,actor,"iam:ListOwnWorkspaces")?;}
+    let picker=matches!(purpose,Purpose::WorkspacePicker);
+    let management=matches!(purpose,Purpose::Management);
+    let readable_parent=if let Purpose::AccountDetails(parent)=purpose{Some(parent)}else{None};
+    if picker{default_roles::require_self(g,actor,"iam:ListOwnWorkspaces")?;}
     let active=q.active_role.as_ref();
     let all=active.is_some_and(|role|project_wildcard::roles_for_account(g,actor,&role.account).any(|id|id==role.role));
     let active_scopes=if let Some(role)=active{
@@ -37,8 +46,22 @@ fn page_with_parent(g:&Graph,actor:&str,q:Query,readable_parent:Option<&Scope>)-
         if active.is_some_and(|r|r.account!=account)||!g.account_visible(actor,account){return Err(forbidden());}
     }
     let query=q.query.trim().to_lowercase();
-    let context=crate::scoped_policy::fingerprint(&serde_json::to_vec(&json!([actor,account,query,active.map(|r|[&r.account,&r.role])]))
-        .map_err(|_|bad("分页参数无效"))?);
+    let mut params=vec![json!(actor),json!(account),json!(query),json!(active.map(|r|[&r.account,&r.role]))];
+    if management{params.push(json!("project_management"));}
+    let context=crate::scoped_policy::fingerprint(&serde_json::to_vec(&params).map_err(|_|bad("分页参数无效"))?);
+    // The collection grant belongs to a real account; it cannot authorize
+    // a different account or a child the selected role cannot structurally use.
+    let list_coverage=std::cell::RefCell::new(BTreeMap::<&str,bool>::new());
+    let can_list=|id:&str|->R<bool>{
+        let scope=g.scopes.get(id).filter(|p|p.kind=="account").ok_or_else(forbidden)?;
+        match list_coverage.borrow_mut().entry(&scope.id){
+            std::collections::btree_map::Entry::Occupied(entry)=>Ok(*entry.get()),
+            std::collections::btree_map::Entry::Vacant(entry)=>Ok(*entry.insert(
+                read_batch::collection_scope(g,actor,active,scope,"iam:ListProjects")?)),
+        }
+    };
+    if management&&account.is_some_and(|id|!g.access(actor,id)){return Err(forbidden());}
+    if let Some(id)=account.filter(|_|management){if !can_list(id)?{return Err(forbidden());}}
     let after:Option<Key>=q.cursor.as_ref().map(|raw|->R<Key>{
         if raw.len()>2048{return Err(bad("分页位置无效"));}
         let bytes=URL_SAFE_NO_PAD.decode(raw).map_err(|_|bad("分页位置无效"))?;
@@ -87,6 +110,7 @@ fn page_with_parent(g:&Graph,actor:&str,q:Query,readable_parent:Option<&Scope>)-
             if s.kind!="project" || s.is_default_project()==ordinary || !g.access(actor,id){return Ok(None);}
             if active_scopes.as_ref().is_some_and(|bindings|!bindings.contains(id.as_str())
                 &&!bindings.contains(s.parent.as_str())){return Ok(None);}
+            if management&&!can_list(&s.parent)?{return Ok(None);}
             let own_match=query.is_empty()||[Some(s.slug.as_str()),Some(s.name.as_str()),s.public_id.as_deref(),Some(s.description.as_str())]
                 .into_iter().flatten().any(|v|v.to_lowercase().contains(&query));
             if !own_match{
@@ -97,15 +121,17 @@ fn page_with_parent(g:&Graph,actor:&str,q:Query,readable_parent:Option<&Scope>)-
                     &&(!p.name.to_lowercase().contains(&query)||!read_parent(&p.id)?){return Ok(None);}
             }
             let arn=g.scope_arn(s);
-            Ok(Some(((id,s,arn.clone()),read_batch::Check::one(id,IamKind::Project,arn))))
+            Ok(Some((id,s,arn)))
             })();
             candidate.transpose()
         });
-        let rows:Box<dyn Iterator<Item=R<_>>>=if readable_parent.is_some(){
-            // Account management already checked ListProjects on the parent.
-            // The independent workspace switcher has different discovery semantics.
-            Box::new(candidates.map(|row|row.map(|(entry,_)|entry)))
-        }else{Box::new(read_batch::rows(g,actor,active,q.limit-items.len(),candidates))};
+        let rows:Box<dyn Iterator<Item=R<_>>>=if picker{
+            let checks=candidates.map(|row|row.map(|(id,s,arn)|{
+                let check=read_batch::Check::one(id,IamKind::Project,arn.clone());
+                ((id,s,arn),check)
+            }));
+            Box::new(read_batch::rows(g,actor,active,q.limit-items.len(),checks))
+        }else{Box::new(candidates)};
         for row in rows{
             let (id,s,arn)=row?;
             if items.len()==q.limit{
