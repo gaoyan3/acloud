@@ -3,6 +3,7 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
+import os
 import statistics
 import time
 from urllib.error import HTTPError
@@ -93,6 +94,8 @@ def seed(cur):
     user("first",role("first",[rule(["iam:GetProject","iam:ListWorkspace"],projects=(0,))]),scopes)
     user("last",role("last",[rule(["iam:GetProject","iam:ListWorkspace"],projects=(35,))]),scopes)
     user("none",role("none",[rule(["iam:GetProject","iam:ListWorkspace"],"Deny")]),scopes)
+    user("mixed-wide",role("mixed-wide",[rule("iam:GetProject"),rule("iam:GetAccount","Deny"),
+        rule("iam:GetProject","Deny",projects=(7,))]),[],account_member=True)
     user("legacy",role("legacy",[rule(["iam:GetProject","iam:ListWorkspace"])]),[old_id])
     acct_arn=f"arn:acloud:iam::{NUMBER}:account/{NUMBER}"
     user("direct",role("direct",[
@@ -186,6 +189,48 @@ def verify(backend,password,log,*,navigation=False):
                 results=call(projects,{"account":ACCOUNT,"query":query,"limit":4},cookie=cookie)[0]["items"]
                 assert [row["id"] for row in results]==([project] if match else [])
                 assert all(r["account_name"]==(display_name if expected else None) for r in results)
+        wide_cookie=login("mixed-wide")
+        baseline=os.environ.get("ACLOUD_TEST_MIXED_PICKER_BASELINE")=="1"
+        pages=[]
+        cursor=None
+        for case,args,count in [
+            ("one",{"within":ACCOUNT,"limit":1},1),
+            ("first",{"within":ACCOUNT,"limit":15},15),
+            ("second",{"within":ACCOUNT,"limit":15},15),
+            ("slug",{"query":"project-view","limit":15},15),
+            ("hidden-label",{"within":ACCOUNT,"query":display_name,"limit":15},0),
+            ("denied-child",{"within":ACCOUNT,"query":"Proof project 07","limit":15},0),
+        ]:
+            if case=="second": args["cursor"]=cursor
+            time.sleep(.15)
+            offset=log.stat().st_size
+            result=call(choices,args,cookie=wide_cookie)[0]
+            time.sleep(.15)
+            with log.open() as stream:
+                stream.seek(offset)
+                events=[json.loads(line) for line in stream if line.startswith("{") and line.rstrip().endswith("}")]
+            events=[e for e in events if e.get("username")=="proof-mixed-wide"]
+            exact=Counter(e["action"] for e in events if e.get("event")=="policy_decision")
+            projs=Counter(e["event"] for e in events if e.get("event") in
+                {"account_collection_projection","workspace_project_projection"})
+            calls=len({e["policy_request_id"] for e in events if e.get("event")=="policy_decision"})+sum(projs.values())
+            assert len(result["items"])==count,(case,result)
+            assert all(r["id"]!=PROJECTS[7][0] for r in result["items"])
+            assert all(r["parent_name"]=="project-view" for r in result["items"] if r["kind"]=="project")
+            if case in ("one","first","slug"):
+                account_row=result["items"][0]
+                assert account_row["id"]==ACCOUNT and account_row["name"]=="project-view" and not account_row["access"]
+                assert not account_row["public_id"] and not account_row["arn"]
+            if case=="first": cursor=result["next_cursor"];assert cursor
+            if case=="second": assert not {r["id"] for r in result["items"]}&set(pages)
+            if case=="first": pages=[r["id"] for r in result["items"]]
+            if not baseline:
+                assert not exact["iam:GetProject"] and not exact["iam:GetAccount"],(case,exact,projs)
+                if case in ("one","first","second","slug"): assert calls==3,(case,exact,projs)
+                if case=="denied-child":
+                    assert calls==2 and not projs["account_collection_projection"],(case,exact,projs)
+            digest=hashlib.sha256(json.dumps(result,sort_keys=True,separators=(",",":")).encode()).hexdigest()
+            print(f"Mixed chooser {case}: {count} rows, {calls} RPCs, exact {dict(exact)}, proofs {dict(projs)}, SHA256 {digest}",flush=True)
         cookie=login("account-meta")
         active={"account":ACCOUNT,"role":ACCOUNT+"/inherited-project"}
         args={"account":ACCOUNT,"query":"Proof project 00","active_role":active,"limit":4}
@@ -276,6 +321,9 @@ def verify(backend,password,log,*,navigation=False):
         account_cookie=login("system-exact-account")
         cookie=login("get-only")
         def navigation_outage(expected):
+            mixed=call(choices,{"within":ACCOUNT,"limit":15},expected,wide_cookie)[0]
+            if expected==200: assert len(mixed["items"])==15,mixed
+            else: assert "items" not in mixed,mixed
             call(context,{"product":"kubernetes"},expected,account_cookie)
             call(accounts,{"query":"project-view","limit":1},expected,cookie)
             call(context,{"product":"iam","scope":project},expected,cookie)
