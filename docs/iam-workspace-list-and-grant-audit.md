@@ -58,6 +58,6 @@ IAM 用户目录以当前登录用户和账号或项目为范围，使用 `iam:L
 
 ### DNS 产品内的角色选择
 
-DNS 的角色下拉使用同一个 IAM 自助角色入口，显式带上 `product: "dns"`。IAM Policy 先检查当前用户的 `iam:ListOwnWorkspaces` 和当前账号或项目的 `dns:ListZones`。只返回在当前范围可选择的本人角色 ID 和显示名，包括用户组继承的授权。不返回角色 ARN、策略文档或其他项目的目录信息。DNS 角色不需要额外授予 IAM 的 `GetProject` 或 `GetRole`；IAM 管理页面仍按原规则鉴权。
+DNS 的角色下拉使用同一个 IAM 自助角色入口，显式带上 `product: "dns"`。IAM Policy 先检查当前用户的 `iam:ListOwnWorkspaces` 和当前账号或项目的 `dns:ListZones`。只返回本人在该范围实际绑定的角色 ID 和显示名，包括用户组继承的授权，不逐个试算角色的 DNS 权限。选中角色后，读取域名和具体操作仍由 IAM Policy 按所选角色授权；没有 DNS 权限时可以切换回其他角色。不返回角色 ARN、策略文档或其他项目的目录信息。IAM 管理页面仍单独鉴权。
 
 下拉选项不等于写权限。保存 DNS 操作时服务端仍用当前范围和实际选中的角色作判定，同时保留显式拒绝优先和撤销检查。发布时先更新 IAM Server，再更新 DNS Web；不需要改 SQL、重启 Policy 或修改 DNS Server。

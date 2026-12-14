@@ -152,7 +152,8 @@ def run():
             credentials = fixture.bootstrap(nodes, admin_hash=fixture.fixture_argon2id(password))
             with console.serve(binaries, nodes, credentials, out, fixture_password=password) as (ports, _):
                 with browser_origin(dist, ports, dns_dist, account_dist) as origin:
-                    environment.update(ACLOUD_SCOPE_UI=origin, ACLOUD_CONSOLE_BROWSER_PASSWORD=password)
+                    environment.update(ACLOUD_SCOPE_UI=origin, ACLOUD_CONSOLE_BROWSER_PASSWORD=password,
+                                       ACLOUD_SCOPE_POLICY_LOG=str(out / "policy.log"))
                     environment["ACLOUD_TEST_ACCOUNT_WEB"] = "1" if account_dist else "0"
                     cases = CASES + ("inline-resource-names-browser.cjs",)
                     cases += (("dns-self-roles-browser.cjs",) if dns_dist else ())

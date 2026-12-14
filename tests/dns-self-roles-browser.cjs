@@ -1,10 +1,11 @@
 // Real DNS buttons and real IAM Policy against isolated MySQL.
 const assert=require('node:assert/strict');
+const fs=require('node:fs');
 const {chromium}=require(process.env.PLAYWRIGHT_MODULE||'playwright-core');
 const origin=process.env.ACLOUD_SCOPE_UI;
 const account='a/default';
 const scope=account+'/dns-role-choice';
-const reader='system/dns-reader', operator='system/dns-record-operator';
+const reader='system/dns-reader', operator='system/dns-record-operator', personal='system/personal-self-service';
 const username='dns-self-role-click';
 const roles='/api/scoped/workspace-roles-page';
 
@@ -45,9 +46,11 @@ const roles='/api/scoped/workspace-roles-page';
     const first=await expect(person,roles,200,{...q,product:'dns'});
     assert.ok(first.next_cursor);
     const second=await expect(person,roles,200,{...q,product:'dns',cursor:first.next_cursor});
-    assert.equal(second.next_cursor,null);
-    const options=[...first.items,...second.items];
-    assert.deepEqual(options.map(r=>r.id).sort(),[reader,operator].sort());
+    assert.ok(second.next_cursor);
+    const third=await expect(person,roles,200,{...q,product:'dns',cursor:second.next_cursor});
+    assert.equal(third.next_cursor,null);
+    const options=[...first.items,...second.items,...third.items];
+    assert.deepEqual(options.map(r=>r.id).sort(),[reader,operator,personal].sort());
     assert.ok(options.every(r=>Object.keys(r).sort().join(',')==='id,name'));
     await expect(person,roles,403,{...q,product:'dns',scope:account+'/dns-role-sibling'});
     await expect(person,roles,400,{...q,product:'dns',query:'different',cursor:first.next_cursor});
@@ -57,9 +60,9 @@ const roles='/api/scoped/workspace-roles-page';
     await change({kind:'add_member',scope:sibling,username});
     await change({kind:'grant',scope:sibling,subject_kind:'user',subject:username,role:'system/dns-admin'});
     const siblingBindings=await expect(person,roles,200,{...q,product:'dns',scope:sibling,limit:10});
-    assert.deepEqual(siblingBindings.items.map(r=>r.id),['system/dns-admin']);
+    assert.deepEqual(siblingBindings.items.map(r=>r.id).sort(),['system/dns-admin',personal].sort());
     const targetBindings=await expect(person,roles,200,{...q,product:'dns',limit:10,selected_role:'system/dns-admin'});
-    assert.deepEqual(targetBindings.items.map(r=>r.id).sort(),[reader,operator].sort());
+    assert.deepEqual(targetBindings.items.map(r=>r.id).sort(),[reader,operator,personal].sort());
     assert.equal(targetBindings.selected_role,null);
 
     const params=new URLSearchParams({account:'default',project:'dns-role-choice',role:''});
@@ -92,6 +95,9 @@ const roles='/api/scoped/workspace-roles-page';
       assert.equal(response.status(),status,await response.text());
       if(status===403)await person.keyboard.press('Escape');
     }
+    await select(options.find(role=>role.id===personal).name,personal);
+    await person.getByText('当前账号或项目没有 DNS 管理权限',{exact:true}).waitFor();
+    await expect(person,zones+'&'+new URLSearchParams({role:personal}),403);
     await select('DNS 只读',reader);
     await records();
     await addRecord(403);
@@ -103,12 +109,39 @@ const roles='/api/scoped/workspace-roles-page';
     await person.getByText('192.0.2.123',{exact:true}).waitFor();
 
     await change({kind:'revoke',scope,subject_kind:'group',subject:group,role:operator});
-    const updated=await expect(person,roles,200,{...q,product:'dns',selected_role:operator});
+    const updated=await expect(person,roles,200,{...q,product:'dns',limit:10,selected_role:operator});
     assert.equal(updated.selected_role,null);
-    assert.deepEqual(updated.items.map(r=>r.id),[reader]);
+    assert.deepEqual(updated.items.map(r=>r.id).sort(),[reader,personal].sort());
     await select('DNS 只读',reader);
     await person.getByText('192.0.2.123',{exact:true}).waitFor();
     await expect(person,roles,403,q);
+
+    // Count both real Policy requests and their checks, not only HTTP round trips.
+    for(let i=0;i<16;i++){
+      const role=await change({kind:'role',scope,name:'目录计数 '+String(i).padStart(2,'0')});
+      await change({kind:'grant',scope,subject_kind:'user',subject:username,role});
+    }
+    await person.goto('about:blank'); // No live page may emit checks for this principal.
+    const log=process.env.ACLOUD_SCOPE_POLICY_LOG;
+    assert.ok(log);
+    async function measure(query,count){
+      const start=fs.statSync(log).size;
+      const page=await expect(person,roles,200,{...q,product:'dns',limit:30,query});
+      assert.equal(page.items.length,count);
+      let events;
+      for(let i=0;i<40;i++){
+        events=fs.readFileSync(log).subarray(start).toString('utf8').split('\n').flatMap(line=>{
+          try{return [JSON.parse(line)];}catch{return [];}
+        }).filter(row=>row.event==='policy_decision'&&row.username===username);
+        if(events.length>=2)break;
+        await new Promise(resolve=>setTimeout(resolve,25));
+      }
+      assert.deepEqual(events.map(e=>e.action).sort(),['dns:ListZones','iam:ListOwnWorkspaces']);
+      assert.equal(new Set(events.map(e=>e.policy_request_id)).size,2);
+    }
+    await measure('目录计数 00',1);
+    await measure('目录计数',16);
+    console.log('DNS own role options: 1 or 16 results, exactly one collection check and one workspace entry check, zero per-role checks.');
 
     const denyPolicy=await change({kind:'policy',scope,name:'DNS project list deny',document_json:JSON.stringify({
       Version:'2012-10-17',Statement:[{Effect:'Deny',Action:'dns:ListZones',Resource:'*'}]
