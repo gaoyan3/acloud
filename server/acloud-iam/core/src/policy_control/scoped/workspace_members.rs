@@ -46,63 +46,59 @@ fn workspace_target(g:&Graph,scope:&Scope)->Option<Resource>{
     Some(Resource{id:g.scope_arn(scope)?,owner:scope.id.clone(),name:String::new(),resource_type:"iam-target".into()})
 }
 
-/// The collection is authorized once. Row actions are evaluated only for the
-/// returned page; they never filter the page or substitute for the write check.
+/// List permission controls the collection, not individual writes.
 fn authorize(g:&Graph,actor:&str,scope:&Scope,active:Option<&ActiveRole>)->R<()>{
     default_roles::require(g,actor,&scope.id,"iam:ListUsers",Some(workspace_target(g,scope).ok_or_else(forbidden)?.id),active)
 }
 
-pub(super) fn append_capabilities(g:&Graph,actor:&str,scope:&Scope,active:Option<&ActiveRole>,
-    ids:&[&str],items:&mut [Value])->R<()>{
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ActionQuery{
+    scope:String,
+    user:String,
+    active_role:Option<ActiveRole>,
+}
+
+pub(super) fn action_capabilities(g:&Graph,actor:&str,q:ActionQuery)->R<Value>{
+    let scope=g.scopes.get(&q.scope).ok_or_else(forbidden)?;
     let is_account=scope.kind=="account";
-    let mut plans=Vec::new();
-    let mut checks=Vec::new();
-    for (id,row) in ids.iter().zip(items.iter()){
-        let arn=g.user_arn(id);
-        let mut plan=Vec::new();
-        let eligible=|view:&str|g.scopes.get(view).filter(|v|g.access(actor,&v.id)
-            &&active.is_none_or(|r|g.selected_at(actor,r,&v.id).is_ok()));
-        let mut add=|view:&str,action, field:&str| {
-            let Some(view)=eligible(view) else{return;};
-            let target=arn.clone().or_else(||g.scope_arn(view))
-                .or_else(||(view.id=="system").then(||"arn:acloud:iam:::workspace/system".into()));
-            checks.push(read_batch::Check::target(&view.id,action,target));
-            plan.push(field.to_owned());
-        };
-        if is_account {
-            add(&scope.id,"iam:SetAccountMemberAccess","can_set_account_access");
-            if !g.account_owners.get(&scope.id).is_some_and(|owner|owner.as_str()==*id){
-                add(&scope.id,"iam:RemoveAccountMember","can_remove_account_member");
-            }
-        }else if row["direct_membership"]==true {
-            match default_roles::member_removal_checks(g,actor,id,&scope.id,active){
-                Ok(removals)=>{
-                    plan.extend(removals.iter().map(|_|"can_remove_project_member".to_owned()));
-                    checks.extend(removals);
-                }
-                Err(Fault(StatusCode::FORBIDDEN|StatusCode::NOT_FOUND,_))=>{},
-                Err(error)=>return Err(error),
-            }
-        }
-        plans.push(plan);
+    if !is_account&&scope.kind!="project"{return Err(bad("请选择账号或项目"));}
+    let active=q.active_role.as_ref();
+    if let Some(role)=active{g.selected_at(actor,role,&scope.id)?;}
+    if !g.access(actor,&scope.id){return Err(forbidden());}
+    authorize(g,actor,scope,active)?;
+    let (direct,inherited)=g.scoped_membership(&q.user,&scope.id);
+    if !g.users.contains_key(&q.user)||!(direct||inherited||is_account&&(
+        g.has_account_membership(&q.user,&scope.id)||g.account_disabled(&q.user,&scope.id))){
+        return Err(not_found());
     }
-    let refs=checks.iter().collect::<Vec<_>>();
-    let results=read_batch::visibility(g,actor,active,&refs)?;
-    if results.len()!=checks.len(){return Err(Fault(StatusCode::SERVICE_UNAVAILABLE,"Policy 判定不完整"));}
-    let mut results=results.into_iter();
-    for (row,plan) in items.iter_mut().zip(plans){
-        let mut capabilities=BTreeMap::new();
-        for field in plan{
-            let decision=results.next().ok_or_else(||Fault(StatusCode::SERVICE_UNAVAILABLE,"Policy 判定不完整"))?;
-            let allowed=default_roles::check_outcome(&[decision])?;
-            capabilities.entry(field).and_modify(|value|*value &= allowed).or_insert(allowed);
+    let mut toggle=false;
+    let mut remove_account=false;
+    let mut remove_project=false;
+    if is_account{
+        let target=g.user_arn(&q.user).or_else(||g.scope_arn(scope));
+        let mut checks=vec![read_batch::Check::target(&scope.id,"iam:SetAccountMemberAccess",target.clone())];
+        if g.account_owners.get(&scope.id)!=Some(&q.user){
+            checks.push(read_batch::Check::target(&scope.id,"iam:RemoveAccountMember",target));
         }
-        for field in ["can_set_account_access","can_remove_account_member","can_remove_project_member"]{
-            row[field]=json!(capabilities.get(field).copied().unwrap_or(false));
+        let decisions=action_decisions(g,actor,active,&checks)?;
+        toggle=default_roles::check_outcome(&decisions[..1])?;
+        remove_account=default_roles::check_outcome(&decisions[1..])?;
+    }else if direct{
+        match default_roles::member_removal_checks(g,actor,&q.user,&scope.id,active){
+            Ok(checks)=>remove_project=default_roles::check_outcome(&action_decisions(g,actor,active,&checks)?)?,
+            Err(Fault(StatusCode::FORBIDDEN|StatusCode::NOT_FOUND,_))=>{},
+            Err(error)=>return Err(error),
         }
-        row["can_manage_account_access"]=json!(row["can_set_account_access"]==true||row["can_remove_account_member"]==true);
     }
-    Ok(())
+    Ok(json!({"can_set_account_access":toggle,"can_remove_account_member":remove_account,
+        "can_remove_project_member":remove_project}))
+}
+
+fn action_decisions(g:&Graph,actor:&str,active:Option<&ActiveRole>,checks:&[read_batch::Check<'_>])->R<Vec<Decision>>{
+    let decisions=read_batch::visibility(g,actor,active,&checks.iter().collect::<Vec<_>>())?;
+    if decisions.len()!=checks.len(){return Err(Fault(StatusCode::SERVICE_UNAVAILABLE,"Policy 判定不完整"));}
+    Ok(decisions)
 }
 
 pub(super) fn page(g:&Graph,actor:&str,q:Query)->R<Value>{
@@ -144,7 +140,6 @@ pub(super) fn page(g:&Graph,actor:&str,q:Query)->R<Value>{
     let extra=if is_account{index.account_extra.get(scope)}else{index.direct.get(&obj.parent)};
     let mut extra=extra.into_iter().flat_map(|set|set.range::<str,_>((Excluded(from),Unbounded))).peekable();
     let mut items=Vec::with_capacity(q.limit);
-    let mut ids=Vec::with_capacity(q.limit);
     let mut last=None;
     let mut next_cursor=None;
     let candidates=std::iter::from_fn(move || match (direct.peek(),extra.peek()){
@@ -178,7 +173,6 @@ pub(super) fn page(g:&Graph,actor:&str,q:Query)->R<Value>{
             items.push(json!({"id":id,"username":u.username,"name":u.name,"description":details.map(|d|d.description.as_str())}));
             last=Some(id);continue;
         }
-        ids.push(id);
         let owner_scope=if is_account{scope}else{&obj.parent};
         items.push(json!({"id":id,"arn":g.user_arn(id),"username":u.username,"name":u.name,
             "project_only":project_only,"disabled":disabled,
@@ -186,6 +180,5 @@ pub(super) fn page(g:&Graph,actor:&str,q:Query)->R<Value>{
             "is_account_owner":g.account_owners.get(owner_scope)==Some(id)}));
         last=Some(id);
     }
-    if q.for_group.is_none(){append_capabilities(g,actor,obj,active,&ids.iter().map(|id|id.as_str()).collect::<Vec<_>>(),&mut items)?;}
     Ok(json!({"revision":g.revision,"items":items,"next_cursor":next_cursor}))
 }

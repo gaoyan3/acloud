@@ -2395,6 +2395,13 @@ async fn core(s:&Arc<App>,req:Request)->R<Response>{
         value["group_role_batch_supported"]=json!(group_role_batch);
         return Ok(Json(value).into_response());
     }
+    if method==Method::POST&&path=="/api/scoped/workspace-member-actions"{
+        let q=body(req).await?;
+        let g=s.live.load_full();
+        let response=blocking_with_policy_entry(move||workspace_members::action_capabilities(&g,&actor,q)).await
+            .map_err(|_|Fault(StatusCode::SERVICE_UNAVAILABLE,"用户操作权限暂不可用"))??;
+        return Ok(Json(response).into_response());
+    }
     if method==Method::POST&&path=="/api/scoped/workspace-members-page"{
         let q=body(req).await?;
         let g=s.live.load_full();
@@ -2542,6 +2549,7 @@ fn scoped_log_route(path: &str) -> Route {
         "/api/scoped/entitlements-page",
         "/api/scoped/user-permissions-page",
         "/api/scoped/workspace-members-page",
+        "/api/scoped/workspace-member-actions",
         "/api/scoped/grant-revoke-capability",
         "/api/scoped/grants-page",
         "/api/scoped/grant-audit-page",

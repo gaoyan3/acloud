@@ -6,6 +6,7 @@ const home=new URL(process.env.ACLOUD_IAM_TEST);
 const iam=new URL(home);iam.hostname='iam.acloud.example.test';
 const accountHost=new URL(home);accountHost.hostname='account.acloud.example.test';
 const account='a/members-fixture', project=account+'/reporting', other='a/members-other';
+const actionsRoute="/api/scoped/workspace-member-actions";
 const route='/api/scoped/workspace-members-page';
 (async()=>{
   const browser=await chromium.launch({executablePath:process.env.CHROMIUM_EXECUTABLE||undefined,
@@ -102,10 +103,14 @@ const route='/api/scoped/workspace-members-page';
     }else{
       assert.deepEqual(filtered,baseline,'GetUser is not an ordinary list permission');
       assert.deepEqual((await request(reader,route,{scope:account,limit:15,query:denyAccountUser.username})).items.map(u=>u.id),[denyAccountUser.id]);
-      assert.deepEqual(Object.keys(filtered[0]).sort(),['arn','can_manage_account_access',
-        'can_set_account_access','can_remove_account_member',
-        'can_remove_project_member','direct_membership','disabled','id','inherited_from_account',
+      assert.deepEqual(Object.keys(filtered[0]).sort(),['arn','direct_membership','disabled','id','inherited_from_account',
         'is_account_owner','name','project_only','username'].sort());
+      const actionQuery={scope:account,user:denyAccountUser.id};
+      assert.deepEqual(await request(reader,actionsRoute,actionQuery),{
+        can_set_account_access:false,can_remove_account_member:false,can_remove_project_member:false,
+      });
+      await request(guest,actionsRoute,{...actionQuery,scope:other},403);
+      await request(owner,actionsRoute,{...actionQuery,scope:other},404);
       const detailBase={scope:account,collection:'roles',limit:15};
       const detail='/api/scoped/user-permissions-page';
       const detailPolicy=await change({kind:'policy',scope:account,name:'详情验证权限',document_json:JSON.stringify({
@@ -148,7 +153,10 @@ const route='/api/scoped/workspace-members-page';
       const selected={account,role:listOnly};
       const list=(await request(reader,route,{scope:account,limit:50,active_role:selected})).items;
       assert.deepEqual(ids(list),ids(baseline));
-      assert.ok(list.every(row=>!row.can_manage_account_access));
+      assert.ok(list.every(row=>!Object.hasOwn(row,'can_set_account_access')));
+      const selectedActions=await request(reader,actionsRoute,{scope:account,user:denyAccountUser.id,active_role:selected});
+      assert.equal(selectedActions.can_set_account_access,false);
+      assert.equal(selectedActions.can_remove_account_member,false);
       await request(reader,'/api/scoped/user-permissions-page',{
         scope:account,user:denyAccountUser.id,collection:'roles',limit:15,active_role:selected
       },403);
@@ -174,9 +182,12 @@ const route='/api/scoped/workspace-members-page';
       await request(reader,route,{scope:workspaceScope,limit:30,active_role,query:identities[3].username},403);
     }
     await request(reader,'/api/scoped/group-members-page',{scope:account,group:fixtureGroup,limit:15,active_role},403);
-    await request(reader,'/api/scoped/catalog-relations-page',{
+    const roleSubjects=await request(reader,'/api/scoped/catalog-relations-page',{
       workspace:{scope:account,active_role},kind:'role',id:limited,relation:'users',limit:15
-    },403);
+    });
+    assert.ok(roleSubjects.items.some(row=>row.id===identities[1].id),
+      'ListRoleSubjects is separate from the workspace ListUsers permission');
+    await request(reader,actionsRoute,{scope:account,user:denyAccountUser.id,active_role},403);
     await reader.goto(iam.origin+'/users?'+new URLSearchParams({scope:account,role:limited}));
     await reader.getByText('当前角色没有查看此范围用户列表的权限。',{exact:true}).waitFor();
     assert.equal(await reader.locator('.iam-members-name a').count(),0);
@@ -201,22 +212,25 @@ const route='/api/scoped/workspace-members-page';
     assert.deepEqual(foreignProjects.items,[]);
     assert.equal(foreignProjects.next_cursor,null);
     const collections=[
-      ['/api/scoped/groups-page',{scope:account,limit:15}],
-      ['/api/scoped/catalog-page',{workspace:{scope:account},kind:'role',limit:15}],
-      ['/api/scoped/catalog-page',{workspace:{scope:account},kind:'policy',limit:15}],
-      ['/api/scoped/projects-page',{account,limit:15}],
-      ['/api/scoped/grants-page',{scope:account,limit:15}]
+      ['/api/scoped/groups-page',{scope:account,limit:15},403],
+      ['/api/scoped/catalog-page',{workspace:{scope:account},kind:'role',limit:15},403],
+      ['/api/scoped/catalog-page',{workspace:{scope:account},kind:'policy',limit:15},403],
+      ['/api/scoped/project-directory-page',{account,limit:15},403],
+      ['/api/scoped/grants-page',{scope:account,limit:15},200]
     ];
     for(const [url,payload] of collections)assert.ok((await request(reader,url,payload)).items.length>0,url);
-    const collectionPolicy=await rolePolicy('拒绝列表所需的资源读取',[{Effect:'Deny',Action:[
-      'iam:GetGroup','iam:GetRole','iam:GetPolicy','iam:GetProject','iam:ListRoleGrants'
+    const collectionPolicy=await rolePolicy('明确拒绝列表操作',[{Effect:'Deny',Action:[
+      'iam:ListGroups','iam:ListRoles','iam:ListPolicies','iam:ListProjects',
+      'iam:ListRoleGrants','iam:ListScopeRoleGrants'
     ],Resource:'*'}]);
     const collectionRole=await change({kind:'role',scope:account,name:'限制其他目录',policies:[collectionPolicy]});
     await change({kind:'grant',scope:account,subject_kind:'user',subject:identities[1].id,role:collectionRole});
-    for(const [url,payload] of collections){
-      const denied=await request(reader,url,payload);
-      assert.deepEqual(denied.items,[],url);
-      assert.equal(denied.next_cursor,null,url);
+    for(const [url,payload,status] of collections){
+      const denied=await request(reader,url,payload,status);
+      if(status===200){
+        assert.deepEqual(denied.items,[],url);
+        assert.equal(denied.next_cursor,null,url);
+      }
     }
     await change({kind:'revoke',scope:account,subject_kind:'user',subject:identities[1].id,role:collectionRole});
     console.log('List Policy checks: GetUser alone cannot list; explicit list deny survives role selection; HTTP, browser, group membership and role relation guards; same-account specific Policy denies and cross-account scope denial for groups, roles, policies, projects and grants.');
@@ -245,9 +259,13 @@ const route='/api/scoped/workspace-members-page';
     const summary=toolbar.getByText('第 2 页',{exact:false});
     assert.ok((await summary.boundingBox()).x<(await next.boundingBox()).x);
     await owner.screenshot({path:path.join(process.env.ACLOUD_CONSOLE_OUT,'iam-users-arco.png'),animations:'disabled'});
+    let openedActions=0;
+    owner.on('request',r=>{if(new URL(r.url()).pathname===actionsRoute)openedActions++;});
     const more=owner.getByRole('button',{name:'更多操作 '+deep.username,exact:true});
+    assert.equal(openedActions,0);
     await more.focus();await owner.keyboard.press('Enter');
     await owner.getByText('禁用账号访问',{exact:true}).waitFor();
+    assert.equal(openedActions,1,'opening one row requests only that row’s actions');
     assert.equal(await owner.getByRole('menuitem',{name:/查看权限|查看资源名/}).count(),0);
     await owner.screenshot({path:path.join(process.env.ACLOUD_CONSOLE_OUT,'iam-users-menu.png'),animations:'disabled'});
     await owner.keyboard.press('Escape');
@@ -299,7 +317,7 @@ const route='/api/scoped/workspace-members-page';
     for(const [routePath,name] of [['users','用户'],['groups','用户组'],['roles','角色'],['policies','策略'],['projects','项目管理'],['grants','授权绑定']]){
       const visit=()=>owner.goto(iam.origin+'/'+routePath+'?'+new URLSearchParams({scope:account}));
       const routes={users:'workspace-members-page',groups:'groups-page',roles:'catalog-page',policies:'catalog-page',
-        projects:'projects-page',grants:'grants-page'};
+        projects:'project-directory-page',grants:'grants-page'};
       const firstRequest=owner.waitForRequest(r=>new URL(r.url()).pathname==='/api/scoped/'+routes[routePath]);
       await visit();
       assert.equal((await firstRequest).postDataJSON().limit,30,routePath+' default page size');
