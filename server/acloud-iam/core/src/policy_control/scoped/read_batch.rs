@@ -316,37 +316,6 @@ fn page_rows<'a,T:'a>(g:&'a Graph,actor:&'a str,active:Option<&'a ActiveRole>,pa
     })
 }
 
-/// A mutation candidate must pass both object checks. Do not treat an
-/// incomplete verdict batch as a denied row or return a partial page.
-pub(super) fn paired_rows<'a,T:'a>(g:&'a Graph,actor:&'a str,active:Option<&'a ActiveRole>,page_size:usize,
-    mut candidates:impl Iterator<Item=R<(T,[Check<'a>;2])>>+'a)->impl Iterator<Item=R<T>>+'a{
-    let width=page_size.saturating_add(1).clamp(16,64);
-    let mut pending=Vec::new().into_iter();
-    let mut stopped=false;
-    std::iter::from_fn(move||{
-        while !stopped{
-            if let Some(row)=pending.next(){return Some(Ok(row));}
-            let checked=(||->R<Vec<T>>{
-                let chunk=candidates.by_ref().take(width).collect::<R<Vec<_>>>()?;
-                if chunk.is_empty(){stopped=true;return Ok(Vec::new());}
-                let refs=chunk.iter().flat_map(|(_,checks)|checks).collect::<Vec<_>>();
-                let verdicts=visibility(g,actor,active,&refs)?;
-                if verdicts.len()!=refs.len(){return Err(Fault(StatusCode::SERVICE_UNAVAILABLE,"Policy 判定不完整"));}
-                let mut allowed=Vec::new();
-                for ((row,_),pair) in chunk.into_iter().zip(verdicts.chunks_exact(2)){
-                    if default_roles::check_outcome(pair)?{allowed.push(row);}
-                }
-                Ok(allowed)
-            })();
-            match checked{
-                Ok(rows)=>pending=rows.into_iter(),
-                Err(error)=>{stopped=true;return Some(Err(error));}
-            }
-        }
-        None
-    })
-}
-
 /// Keep the common first witness a single check, then grow bounded batches.
 pub(super) fn first_witness<T>(
     mut options:impl Iterator<Item=T>,mut evaluate:impl FnMut(&[T])->R<Vec<Decision>>,

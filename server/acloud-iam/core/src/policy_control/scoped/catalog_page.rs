@@ -82,28 +82,26 @@ pub(super) struct ItemQuery {
     view: Option<String>,
 }
 
-fn attachment_picker(g:&Graph,actor:&str,q:&Query)->R<()>{
+/// The picker lists policy metadata. A selected role's read permission
+/// controls duplicate suppression only; object rights belong to preview/write.
+fn attachment_exclusions<'a>(g:&'a Graph,actor:&str,q:&Query)->R<Option<&'a BTreeSet<String>>>{
     let scope=&q.workspace.scope;
     let workspace=g.scopes.get(scope).ok_or_else(forbidden)?;
     if !g.access(actor,scope){return Err(forbidden());}
     let active=q.workspace.active_role.as_ref();
     if let Some(role)=active{g.selected_at(actor,role,scope)?;}
-    let checks=if let Some(id)=q.exclude_linked_role.as_ref(){
-        let role=g.roles.get(id).filter(|r|r.owner==*scope).ok_or_else(forbidden)?;
-        [
-            read_batch::Check::entry(g,scope,IamKind::Role,role),
-            read_batch::Check::target(scope,"iam:AttachRolePolicy",g.entry_arn(IamKind::Role,role)),
-        ]
-    }else{
-        [
-            read_batch::Check::workspace(g,workspace,"iam:CreateRole"),
-            read_batch::Check::workspace(g,workspace,"iam:AttachRolePolicy"),
-        ]
-    };
+    // Unknown, foreign, and unreadable parents all mean "no exclusions".
+    // Do not let this optional hint reveal that a hidden role exists.
+    let role=q.exclude_linked_role.as_deref().and_then(|id|g.roles.get(id))
+        .filter(|r|r.owner==*scope);
+    let mut checks=vec![read_batch::Check::workspace(g,workspace,Kind::Policy.list())];
+    if let Some(role)=role{checks.push(read_batch::Check::entry(g,scope,IamKind::Role,role));}
     let decisions=read_batch::visibility(g,actor,active,&checks.iter().collect::<Vec<_>>())?;
     if decisions.len()!=checks.len(){return Err(Fault(StatusCode::SERVICE_UNAVAILABLE,"Policy 判定不完整"));}
-    if !default_roles::check_outcome(&decisions)?{return Err(forbidden());}
-    Ok(())
+    if !default_roles::check_outcome(&decisions[..1])?{return Err(forbidden());}
+    Ok(if role.is_some()&&default_roles::check_outcome(&decisions[1..])?{
+        role.and_then(|r|g.role_policies.get(&r.id))
+    }else{None})
 }
 
 fn summary(g:&Graph,kind:Kind,e:&Entry,view:&str)->Value{
@@ -139,14 +137,14 @@ fn encode(context:&str,key:&Key)->R<String>{
 
 #[derive(Clone,Copy)]
 struct Scan<'a>{
-    g:&'a Graph, kind:Kind, term:&'a str, assignable:bool, excluded:Option<&'a BTreeSet<String>>,
+    g:&'a Graph, kind:Kind, term:&'a str, excluded:Option<&'a BTreeSet<String>>,
 }
 type Candidate<'a>=(&'a str,&'a str,&'a String,&'a Entry);
 impl<'a> Scan<'a>{
     fn candidates(self,view:&'a str,owner:&'a str,ids:&'a BTreeSet<String>,after:&str)->impl Iterator<Item=R<Candidate<'a>>>+'a + use<'a>{
         ids.range::<str,_>((Excluded(after),Unbounded)).filter_map(move|id|{
             let e=self.kind.find(self.g,id)?;
-            if self.assignable&&(self.excluded.is_some_and(|links|links.contains(id))){return None;}
+            if self.excluded.is_some_and(|links|links.contains(id)){return None;}
             if !matches(self.term,e)||!self.g.can_reference(e,view){return None;}
             Some(Ok((view,owner,id,e)))
         })
@@ -169,8 +167,7 @@ pub(super) fn page(g:&Graph,actor:&str,q:Query)->R<Value>{
     if let Some(role_id)=q.linked_role.as_deref(){
         return linked_policies(g,actor,&q,&search,&context,key.as_ref(),role_id);
     }
-    let listing=!q.assignable;
-    let local=if listing{
+    let (local,excluded)=if !q.assignable{
         let base=g.scopes.get(scope).ok_or_else(forbidden)?;
         if q.workspace.all_projects&&base.kind!="account"{return Err(bad("全部项目筛选仅适用于账号"));}
         if q.project_only&&base.kind!="project"{return Err(bad("仅项目自有对象筛选需要项目范围"));}
@@ -178,12 +175,10 @@ pub(super) fn page(g:&Graph,actor:&str,q:Query)->R<Value>{
         if let Some(role)=active{g.selected_at(actor,role,scope)?;}
         let local=read_batch::collection_scope(g,actor,active,base,q.kind.list())?;
         if !local&&(!q.workspace.all_projects||!g.account_visible(actor,scope)){return Err(forbidden());}
-        local
+        (local,None)
     }else{
-        attachment_picker(g,actor,&q)?;
-        true
+        (true,attachment_exclusions(g,actor,&q)?)
     };
-    let excluded=q.exclude_linked_role.as_ref().and_then(|id|g.role_policies.get(id));
     let mut items=Vec::with_capacity(q.limit);
     let mut last=None;
     let mut more=false;
@@ -191,7 +186,7 @@ pub(super) fn page(g:&Graph,actor:&str,q:Query)->R<Value>{
     let bounds=key.as_ref();
     let kind=q.kind;
     let active=q.workspace.active_role.as_ref();
-    let scan=Scan{g,kind,term:&search,assignable:q.assignable,excluded};
+    let scan=Scan{g,kind,term:&search,excluded};
     let project_only=q.project_only;
     let list:Box<dyn Iterator<Item=R<_>>+'_>={
         let local_view=local.then_some(scope).filter(|v|bounds.is_none_or(|key|*v>=key.0.as_str()));
@@ -221,16 +216,7 @@ pub(super) fn page(g:&Graph,actor:&str,q:Query)->R<Value>{
             }).flat_map(move|(view,owner,ids,after)|scan.candidates(view,owner,ids,after))
         })))
     };
-    // A mutation picker is not a ListPolicies table: require exact read
-    // and attachment permissions for each candidate, in bounded batches.
-    let admitted:Box<dyn Iterator<Item=R<_>>+'_>=if listing{
-        list
-    }else{Box::new(read_batch::paired_rows(g,actor,active,q.limit,list.map(|row|row.map(|entry|
-        (entry,[
-            read_batch::Check::entry(g,entry.0,IamKind::Policy,entry.3),
-            read_batch::Check::target(entry.0,"iam:AttachPolicy",g.entry_arn(IamKind::Policy,entry.3)),
-        ])))))};
-    for row in admitted{
+    for row in list{
         let (view,owner,id,e)=row?;
         if items.len()==q.limit{more=true;break;}
         items.push(summary(g,kind,e,view));
@@ -255,7 +241,7 @@ fn linked_policies(g:&Graph,actor:&str,q:&Query,search:&str,context:&str,key:Opt
     let decisions=read_batch::visibility(g,actor,active,&checks.iter().collect::<Vec<_>>())?;
     if decisions.len()!=checks.len(){return Err(Fault(StatusCode::SERVICE_UNAVAILABLE,"Policy 判定不完整"));}
     if !default_roles::check_outcome(&decisions)?{return Err(forbidden());}
-    let scan=Scan{g,kind:Kind::Policy,term:search,assignable:false,excluded:None};
+    let scan=Scan{g,kind:Kind::Policy,term:search,excluded:None};
     let after=key.map_or("",|key|key.2.as_str());
     let mut visible=g.role_policies.get(role_id).into_iter()
         .flat_map(|links|scan.candidates(view,"",links,after));

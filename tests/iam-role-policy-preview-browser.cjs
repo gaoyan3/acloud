@@ -705,22 +705,43 @@ const mockRole={id:'preview-fixture-role',owner:account.id,owner_kind:'account',
         const options={assignable:true,exclude_linked_role:target};
         const picked=await getPage(options);
         assert.equal(picked.status(),200,await picked.text());
-        assert.deepEqual((await picked.json()).items.map(r=>r.id),[permit]);
+        assert.deepEqual(new Set((await picked.json()).items.map(r=>r.id)),new Set([permit,noAttach,noRead]));
         const drafting=await getPage({assignable:true});
         assert.equal(drafting.status(),200,await drafting.text());
-        assert.deepEqual((await drafting.json()).items.map(r=>r.id),[permit]);
+        assert.deepEqual(new Set((await drafting.json()).items.map(r=>r.id)),new Set([permit,noAttach,noRead]));
         const ordinary=await getPage();
         assert.equal(ordinary.status(),200,await ordinary.text());
         assert.deepEqual(new Set((await ordinary.json()).items.map(r=>r.id)),new Set([permit,noAttach,noRead]));
-        assert.equal((await getPage({...options,workspace:{scope,active_role:{account:scope,role:reader}}})).status(),403);
+        const asReader=await getPage({...options,workspace:{scope,active_role:{account:scope,role:reader}}});
+        assert.equal(asReader.status(),200,await asReader.text());
+        assert.deepEqual(new Set((await asReader.json()).items.map(r=>r.id)),new Set([permit,noAttach,noRead]));
         assert.equal((await getPage({...options,workspace:{scope:account.id}})).status(),403);
         assert.equal((await getPage({assignable:true,workspace:{scope,all_projects:true}})).status(),400);
         const unrelated=await write({kind:'role',scope,name:'Exact picker other role',policies:[]});
+        await write({kind:'role_policy_delta',role:unrelated,attach:[noRead],detach:[]});
         const explicitRoleDeny=await makePolicy('Unrelated role attachment denied',[
-          {Effect:'Deny',Action:'iam:AttachRolePolicy',Resource:await roleArn(unrelated)},
+          {Effect:'Deny',Action:['iam:GetRole','iam:AttachRolePolicy'],Resource:await roleArn(unrelated)},
         ]);
         await write({kind:'role_policy_delta',role:reader,attach:[explicitRoleDeny],detach:[]});
-        assert.equal((await getPage({...options,exclude_linked_role:unrelated})).status(),403);
+        const unreadableParent=await getPage({...options,exclude_linked_role:unrelated});
+        assert.equal(unreadableParent.status(),200,await unreadableParent.text());
+        assert.deepEqual(new Set((await unreadableParent.json()).items.map(r=>r.id)),new Set([permit,noAttach,noRead]),
+          'do not disclose a hidden role association by omitting a candidate');
+        const missingParent=await getPage({...options,exclude_linked_role:'a/default/nonexistent-picker-parent'});
+        assert.equal(missingParent.status(),200,await missingParent.text());
+        assert.deepEqual(new Set((await missingParent.json()).items.map(r=>r.id)),new Set([permit,noAttach,noRead]),
+          'unreadable and absent role hints must have the same collection result');
+        const active_role={account:scope,role:operator};
+        const hiddenPolicy=await send('/scoped/catalog-item',{workspace:{scope,active_role},kind:'policy',id:noRead});
+        assert.equal(hiddenPolicy.status(),403,await hiddenPolicy.text());
+        for(const [role,attach] of [[target,noAttach],[target,noRead],[unrelated,permit]]){
+          const payload={expected_revision:revision,active_role,change:{kind:'role_policy_delta',role,attach:[attach],detach:[]}};
+          for(const endpoint of ['/scoped/role-policy-preview','/scoped/changes']){
+            const denied=await send(endpoint,payload);
+            assert.equal(denied.status(),403,await denied.text());
+          }
+        }
+        assert.equal((await (await page.request.get(origin+'/api/session')).json()).revision,revision);
         await delegate.goto(origin+'/iam/roles?account=policy-picker-exact&project=&role=');
         await delegate.getByRole('button',{name:'新增授权 Exact picker target',exact:true}).click();
         const delegatedDialog=delegate.getByRole('dialog',{name:'新增授权',exact:true});
@@ -733,12 +754,19 @@ const mockRole={id:'preview-fixture-role',owner:account.id,owner_kind:'account',
         await delegatedDialog.getByRole('heading',{name:'将关联以下策略',exact:true}).waitFor();
         const linkedReply=delegate.waitForResponse(r=>new URL(r.url()).pathname==='/api/scoped/changes');
         await delegatedDialog.getByRole('button',{name:'确认授权',exact:true}).click();
-        assert.equal((await linkedReply).status(),201);
+        const committedLink=await linkedReply;
+        assert.equal(committedLink.status(),201);
+        revision=(await committedLink.json()).revision;
         const afterAttach=await getPage(options);
         assert.equal(afterAttach.status(),200,await afterAttach.text());
-        assert.deepEqual((await afterAttach.json()).items,[]);
+        assert.deepEqual(new Set((await afterAttach.json()).items.map(r=>r.id)),new Set([noAttach,noRead]));
+        const policiesListDeny=await makePolicy('Attachment collection denial',[
+          {Effect:'Deny',Action:'iam:ListPolicies',Resource:'*'},
+        ]);
+        await write({kind:'role_policy_delta',role:reader,attach:[policiesListDeny],detach:[]});
+        assert.equal((await getPage(options)).status(),403);
         await delegate.close();
-        console.log('Exact policy picker: explicit workspace deny, object allow/deny, selected role, ordinary list and confirmed delegate attachment.');
+        console.log('Policy picker: ListPolicies controls candidates; no row authorization, hidden role edges stay hidden, exact preview and writes deny separately.');
       }
 
       {

@@ -323,6 +323,39 @@ def role_policy_operation_batches(ports, password, policy_log):
         {"Effect": "Allow", "Action": "docs:Get", "Resource": "*"}]})
     ids = [write({"kind": "policy", "scope": scope, "name": f"Batched change {n:02}",
                   "document_json": doc})["id"] for n in range(16)]
+    def picker_rpc(search, expected, parent):
+        offset = policy_log.stat().st_size
+        data = expect(request(iam, "/api/scoped/catalog-page", method="POST", cookie=admin,
+                              payload={"workspace": {"scope": scope}, "kind": "policy", "assignable": True,
+                                       "search": search, "limit": 30,
+                                       **({"exclude_linked_role": role} if parent else {})}),
+                      {200}, "collection-only policy picker")[0]
+        fixture.need({row["id"] for row in data["items"]} == set(expected), "picker lost collection rows")
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            with policy_log.open() as log:
+                log.seek(offset)
+                events = [json.loads(line) for line in log
+                          if line.startswith("{") and line.rstrip().endswith("}")]
+            actions = ("iam:ListPolicies", "iam:GetRole", "iam:GetPolicy", "iam:AttachPolicy", "iam:AttachRolePolicy", "iam:CreateRole")
+            rows = [r for r in events if r.get("event") == "policy_decision"
+                    and r.get("username") == "admin" and r.get("action") in actions]
+            expected_counts = {"iam:ListPolicies": 1}
+            if parent:
+                expected_counts["iam:GetRole"] = 1
+            counted = {action: sum(r["action"] == action for r in rows) for action in {r["action"] for r in rows}}
+            if any(counted.get(action, 0) < count for action, count in expected_counts.items()):
+                time.sleep(.05)
+                continue
+            batches = {r["policy_request_id"] for r in rows}
+            fixture.need(counted == expected_counts and len(batches) == 1,
+                         f"picker must not authorize candidate rows: {counted}, {batches}")
+            return len(batches)
+        raise AssertionError("collection-only picker decisions missing from Policy log")
+
+    picker = {str(len(expected)): {"draft_rpc": picker_rpc(search, expected, False),
+                                 "selected_role_target_rpc": picker_rpc(search, expected, True)}
+              for search, expected in (("Batched change 00", ids[:1]), ("Batched change", ids))}
     role_arn = expect(request(iam, "/api/scoped/catalog-item", method="POST", cookie=admin,
                               payload={"workspace": {"scope": scope}, "kind": "role", "id": role}),
                       {200}, "role batch fixture ARN")[0]["item"]["arn"]
@@ -362,7 +395,7 @@ def role_policy_operation_batches(ports, password, policy_log):
         before = policy_log.stat().st_size
         write(change)
         observed[str(width)] = {"preview_rpc": preview_count, "write_rpc": verify(before, width)}
-    return observed
+    return observed | {"picker": picker}
 
 
 def workflows(ports, unavailable, nodes, password, *, policy_log, role_policy_details=True):
