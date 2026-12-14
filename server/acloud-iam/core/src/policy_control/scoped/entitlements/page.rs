@@ -182,6 +182,7 @@ struct Viewer<'a> {
     base:&'a str,
     covered:BTreeMap<&'a str,bool>,
     project_role_list:bool,
+    policy_role_collections:BTreeMap<(&'a str,&'a str),bool>,
     chosen_roles:BTreeMap<&'a str,Option<&'a str>>,
     readable_objects:BTreeMap<(u8,&'a str,&'a str),bool>,
 }
@@ -391,24 +392,66 @@ impl<'a> Viewer<'a> {
         (out,candidates.next().is_some())
     }
 
+    // Check the selected policy and the role collection once per view.
+    // Related roles are structural results, not individual GetRole requests.
+    fn allow_policy_role_collections(&mut self,policy:&'a Entry,views:impl Iterator<Item=&'a str>)->R<()>{
+        let g=self.g;
+        let policy_id=policy.id.as_str();
+        let missing=views.filter(|&view|!self.policy_role_collections.contains_key(&(policy_id,view)))
+            .collect::<BTreeSet<_>>().into_iter().collect::<Vec<_>>();
+        for chunk in missing.chunks(32){
+            let mut checks=Vec::with_capacity(chunk.len()*2);
+            let mut indexes=Vec::with_capacity(chunk.len());
+            for &view in chunk{
+                if !g.can_reference(policy,view){continue;}
+                let key=entry_key(IamKind::Policy,view,policy);
+                let policy_check=match self.readable_objects.get(&key){
+                    Some(false)=>continue,
+                    Some(true)=>None,
+                    None=>{
+                        let index=checks.len();
+                        checks.push(read_batch::Check::entry(g,view,IamKind::Policy,policy));
+                        Some(index)
+                    }
+                };
+                let list_check=checks.len();
+                checks.push(read_batch::Check::workspace(g,&g.scopes[view],"iam:ListRoles"));
+                indexes.push((view,policy_check,list_check));
+            }
+            let decisions=read_batch::visibility(g,self.actor,self.active,&checks.iter().collect::<Vec<_>>())?;
+            if decisions.len()!=checks.len(){return Err(Fault(StatusCode::SERVICE_UNAVAILABLE,"Policy 判定不完整"));}
+            for &view in chunk{self.policy_role_collections.insert((policy_id,view),false);}
+            for (view,policy_check,list_check) in indexes{
+                let can_read=if let Some(i)=policy_check{
+                    let allow=default_roles::check_outcome(&decisions[i..=i])?;
+                    self.readable_objects.insert(entry_key(IamKind::Policy,view,policy),allow);
+                    allow
+                }else{true};
+                let can_list=default_roles::check_outcome(&decisions[list_check..=list_check])?;
+                self.policy_role_collections.insert((policy_id,view),can_read&&can_list);
+            }
+        }
+        Ok(())
+    }
+
     fn policy_roles(&mut self,policy:&'a Entry,after:&str,term:&str,limit:usize)->R<(Vec<NamedEntry<'a>>,bool)>{
         let mut out=Vec::with_capacity(limit);
         let g=self.g;
-        let Some(links)=g.entitlements_index.policy_roles.get(&policy.id)else{return Ok((out,false));};
+        let Some(links)=g.entitlements_index.roles_of(&policy.id)else{return Ok((out,false));};
         let mut candidates=links.range::<str,_>((Excluded(after),Unbounded)).filter_map(|id|{
             let role=g.roles.get(id)?;
-            let data=named_entry(g,IamKind::Role,role)?;
-            matches_entry(&data,term).then_some((role,data))
+            g.can_reference(policy,&role.owner).then_some(role)
         });
         loop{
-            let chunk:Vec<_>=candidates.by_ref().take((limit-out.len()+1).clamp(16,64)).collect();
+            let chunk:Vec<_>=candidates.by_ref().take((limit-out.len()+1).clamp(32,64)).collect();
             if chunk.is_empty(){return Ok((out,false));}
-            self.role_views(&chunk.iter().map(|(role,_)|*role).collect::<Vec<_>>())?;
-            let chosen:Vec<_>=chunk.into_iter().filter_map(|(role,data)|
-                self.chosen_roles[role.id.as_str()].map(|view|(view,data))).collect();
-            self.entries_allow_many(IamKind::Policy,chosen.iter().map(|(view,_)|(*view,policy)))?;
-            for (view,data) in chosen{
-                if !self.entry_is_allowed(IamKind::Policy,view,policy){continue;}
+            let chosen=self.role_collection_views(&chunk)?;
+            self.allow_policy_role_collections(policy,chosen.values().copied())?;
+            for role in chunk{
+                let Some(&view)=chosen.get(role.id.as_str())else{continue;};
+                if !self.policy_role_collections[&(policy.id.as_str(),view)]{continue;}
+                let Some(data)=named_entry(g,IamKind::Role,role)else{continue;};
+                if !matches_entry(&data,term){continue;}
                 if out.len()==limit{return Ok((out,true));}
                 out.push(data);
             }
@@ -686,7 +729,7 @@ pub(in crate::policy_control::scoped) fn load_page(g:&Graph,actor:&str,q:Query)-
     let scope=scope_view(g,&q.scope).ok_or_else(forbidden)?;
     let active=q.active_role.as_ref();
     if let Some(role)=active{g.selected_at(actor,role,scope.id)?;}
-    let mut viewer=Viewer{g,actor,active,base:scope.id,covered:BTreeMap::new(),project_role_list:false,chosen_roles:BTreeMap::new(),readable_objects:BTreeMap::new()};
+    let mut viewer=Viewer{g,actor,active,base:scope.id,covered:BTreeMap::new(),project_role_list:false,policy_role_collections:BTreeMap::new(),chosen_roles:BTreeMap::new(),readable_objects:BTreeMap::new()};
     let project_inverse=matches!(q.tab,Tab::PolicyRoles)&&scope.kind=="project";
     let explicit=matches!(q.tab,Tab::RolePolicies)&&q.link_view.is_some()||project_inverse;
     if matches!(q.tab,Tab::PolicyRoles)&&q.link_view.as_ref().is_some_and(|view|!project_inverse||view!=scope.id){
