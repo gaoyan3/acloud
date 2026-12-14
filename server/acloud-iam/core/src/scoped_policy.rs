@@ -1,6 +1,6 @@
 //! Trusted console-to-PDP protocol. The console resolves identity and ownership;
 //! only the Policy process evaluates the supplied, version-bound policy inputs.
-use crate::{http_access::{AccessLog,DecisionCounts,PolicyFailure,PolicyFailureReason,PolicyLogDetails,PolicyLogRow,Route,access},iam_http::decision_counts,iam_runtime::{Decision,Request as EvalRequest,Snapshot}};
+use crate::{http_access::{AccessLog,DecisionCounts,PolicyFailure,PolicyFailureReason,PolicyLogDetails,PolicyLogRow,Route,access},iam_http::decision_counts,iam_runtime::{Decision,Request as EvalRequest,Snapshot,dns_collection_projection::{self,Coverage}}};
 use arc_swap::ArcSwapOption;
 use axum::{body::to_bytes,extract::{Request,State},http::{HeaderMap,Method,StatusCode,header},response::{Response,IntoResponse},Json,Router};
 use serde::{Deserialize,Serialize};
@@ -154,6 +154,10 @@ impl Remote {
         Ok(Self{http:client(Duration::from_secs(3))?,url,key})
     }
     pub fn decide(&self,revision:u64,hash:&str,requests:Vec<Value>, log:DecisionLogContext<'_>)->Result<Vec<Decision>,RemoteError>{
+        self.decide_dns(revision,hash,requests,&[],log).map(|(decisions,_)|decisions)
+    }
+    pub(crate) fn decide_dns(&self,revision:u64,hash:&str,requests:Vec<Value>, project:&[usize],
+                           log:DecisionLogContext<'_>)->Result<(Vec<Decision>,BTreeMap<usize,Coverage>),RemoteError>{
         let count=requests.len();
         // Scoped read helpers are synchronous; park their worker while the
         // asynchronous transport runs on the multi-threaded server runtime.
@@ -166,28 +170,42 @@ impl Remote {
                 (SELECTED_ROLE,log.selected_role,200),(POLICY_BASES,log.bases,256)]{
                 if let Some(value)=value.and_then(|v|safe_label(v,max)){request=request.header(name,value);}
             }
-            let response=request.json(&json!({"revision":revision,"fingerprint":hash,"checks":requests}))
-                .send().await.map_err(|_|RemoteError::Unavailable)?;
+            let mut input=json!({"revision":revision,"fingerprint":hash,"checks":requests});
+            if !project.is_empty(){input["dns_children"]=json!(project);}
+            let response=request.json(&input).send().await.map_err(|_|RemoteError::Unavailable)?;
             if response.status()!=StatusCode::OK{
                 return Err(if edge_advanced(response.status(), response.headers(), revision){
                     RemoteError::EdgeAdvanced
                 }else{RemoteError::Unavailable});
             }
             let data=response.json::<Verdicts>().await.map_err(|_|RemoteError::Unavailable)?;
-            if data.revision!=revision||data.fingerprint!=hash||data.decisions.len()!=count {
+            if data.revision!=revision||data.fingerprint!=hash||data.decisions.len()!=count
+                ||!data.dns_children.keys().copied().eq(project.iter().copied()) {
                 return Err(RemoteError::Unavailable);
             }
-            Ok(data.decisions)
+            Ok((data.decisions,data.dns_children))
         }))
     }
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Checks {revision:u64,fingerprint:String,checks:Vec<EvalRequest>}
+struct Checks {
+    revision:u64,
+    fingerprint:String,
+    checks:Vec<EvalRequest>,
+    #[serde(default)]
+    dns_children:Vec<usize>,
+}
 #[derive(Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Verdicts{revision:u64,fingerprint:String,decisions:Vec<Decision>}
+struct Verdicts {
+    revision:u64,
+    fingerprint:String,
+    decisions:Vec<Decision>,
+    #[serde(default,skip_serializing_if="BTreeMap::is_empty")]
+    dns_children:BTreeMap<usize,Coverage>,
+}
 struct Installed{revision:u64,fingerprint:String,snapshot:Arc<Snapshot>}
 
 // This limits reuse metadata, not the supported bundle size. Stored only by
@@ -264,7 +282,11 @@ async fn handler(State(s):State<Arc<Edge>>,req:Request)->Response {
     let (parts,body)=req.into_parts();
     let Ok(raw)=to_bytes(body,512*1024).await else{return StatusCode::BAD_REQUEST.into_response()};
     let Ok(mut q)=serde_json::from_slice::<Checks>(&raw) else{return StatusCode::BAD_REQUEST.into_response()};
-    if q.revision==0||q.fingerprint.len()!=64||q.checks.len()>256{return StatusCode::BAD_REQUEST.into_response();}
+    if q.revision==0||q.fingerprint.len()!=64||q.checks.len()>256
+        ||q.dns_children.len()>2||q.dns_children.windows(2).any(|pair|pair[0]>=pair[1])
+        ||q.dns_children.last().is_some_and(|index|*index>=q.checks.len()){
+        return StatusCode::BAD_REQUEST.into_response();
+    }
     let mut details=s.detail_log.then(||{
         let mut details=PolicyLogDetails::bind(&parts.headers,q.revision);
         details.capture(&q.checks,log_hint(&parts.headers,POLICY_BASES,256));
@@ -300,7 +322,8 @@ async fn handler(State(s):State<Arc<Edge>>,req:Request)->Response {
         return response;
     };
     let mut decisions=Vec::with_capacity(q.checks.len());
-    for check in &mut q.checks{
+    let mut dns_children=BTreeMap::new();
+    for (index,check) in q.checks.iter_mut().enumerate(){
         if check.revision_floor.is_some_and(|n|n>v.revision){
             let mut response=StatusCode::SERVICE_UNAVAILABLE.into_response();
             response.extensions_mut().insert(unavailability_counts(Some(v.revision),q.revision,PolicyFailureReason::RevisionFloorAhead));
@@ -309,10 +332,13 @@ async fn handler(State(s):State<Arc<Edge>>,req:Request)->Response {
         }
         let Ok(check)=v.snapshot.prepare_scoped_at(check,v.revision) else{return StatusCode::BAD_REQUEST.into_response()};
         decisions.push(check.evaluate().decision);
+        if q.dns_children.contains(&index) {
+            dns_children.insert(index,dns_collection_projection::deny_plan(&check));
+        }
     }
     if let Some(ref mut details)=details{details.finish(&decisions);}
     let counts=decision_counts(v.revision,decisions.iter().copied());
-    let mut response=Json(Verdicts{revision:v.revision,fingerprint:v.fingerprint.clone(),decisions}).into_response();
+    let mut response=Json(Verdicts{revision:v.revision,fingerprint:v.fingerprint.clone(),decisions,dns_children}).into_response();
     response.extensions_mut().insert(counts);
     if let Some(details)=details{response.extensions_mut().insert(details);}
     response
@@ -481,6 +507,63 @@ mod reuse_tests{
         assert!(traced>0);
         (result.revision,result.decision)
     }
+    #[tokio::test]
+    async fn dns_projection_is_optional_typed_and_pinned_to_the_evaluated_snapshot() {
+        let root="arn:acloud:dns::123456789012:scope/project/1234567890123456";
+        let id="01111111111111111111111111111111";
+        let child=format!("{root}/zone/{id}");
+        let document=json!({"Version":"2012-10-17","Statement":[
+            {"Effect":"Allow","Action":"dns:ListZones","Resource":"*"},
+            {"Effect":"Deny","Action":"dns:ListZones","Resource":child}
+        ]}).to_string();
+        let (installed,_)=built(Bundle {revision:42,
+            registry:json!({"actions":{"dns:ListZones":{"resource_types":{"dns-scope":"arn:acloud:dns::*:scope/*"},"required_types":["dns-scope"]}}}),
+            policies:BTreeMap::from([("demo/dns".into(),document)])},None);
+        let fp=installed.fingerprint.clone();
+        let dir=std::env::temp_dir().join(format!("acloud-scoped-dns-proof-unit-{}",std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (signal,_)=tokio::sync::watch::channel(42);
+        let edge=Arc::new(Edge{
+            active:ArcSwapOption::new(Some(Arc::new(installed))),
+            key:"test-only-credential".into(),signal,
+            cache:Mutex::new(crate::sqlite_store::ScopedReviewCache::open_console_policy(&dir.join("policy.sqlite")).unwrap()),
+            detail_log:false,
+        });
+        let evaluate=|projection:Option<Value>, token:&str, revision:u64|{
+            let mut body=json!({"revision":revision,"fingerprint":fp,"checks":[{
+                "action":"dns:ListZones",
+                "caller":{"kind":"user","id":"arn:aws:iam::123456789012:user/dns-fixture",
+                    "account":"123456789012","identity_scopes":["demo/dns"]},
+                "checks":[{"action":"dns:ListZones","resource":root,"resource_type":"dns-scope",
+                    "resource_account":"123456789012","attributes":{"acloud:resourcearn":root}}]
+            }]});
+            if let Some(indexes)=projection{body["dns_children"]=indexes;}
+            let req=Request::builder().method(Method::POST).uri("/v1/scoped/evaluate")
+                .header(header::AUTHORIZATION,format!("Bearer {token}"))
+                .body(axum::body::Body::from(body.to_string())).unwrap();
+            handler(State(edge.clone()),req)
+        };
+        let plain=evaluate(None,"test-only-credential",42).await;
+        assert_eq!(plain.status(),StatusCode::OK);
+        let plain:Value=serde_json::from_slice(&to_bytes(plain.into_body(),4096).await.unwrap()).unwrap();
+        assert_eq!(plain["decisions"],json!(["allow"]));
+        assert!(plain.get("dns_children").is_none());
+        let projected=evaluate(Some(json!([0])),"test-only-credential",42).await;
+        assert_eq!(projected.status(),StatusCode::OK);
+        let projected:Value=serde_json::from_slice(&to_bytes(projected.into_body(),4096).await.unwrap()).unwrap();
+        assert_eq!(projected["revision"],42);
+        assert_eq!(projected["fingerprint"],fp);
+        assert_eq!(projected["decisions"],json!(["allow"]));
+        assert_eq!(projected["dns_children"],json!({"0":{"kind":"finite","ids":[id]}}));
+        for invalid in [json!([1]),json!([0,0]),json!([0,1,2])] {
+            assert_eq!(evaluate(Some(invalid),"test-only-credential",42).await.status(),StatusCode::BAD_REQUEST);
+        }
+        assert_eq!(evaluate(Some(json!([0])),"bad-key",42).await.status(),StatusCode::UNAUTHORIZED);
+        assert_eq!(evaluate(Some(json!([0])),"test-only-credential",41).await.status(),StatusCode::SERVICE_UNAVAILABLE);
+        drop(edge);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[tokio::test]
     async fn unavailable_checks_log_bounded_reasons_without_changing_wire_response() {
         let (installed,_)=built(bundle(40,ALLOW,PATTERN),None);

@@ -24,6 +24,11 @@ pub enum Mode {
 }
 
 impl Template {
+    #[cfg(feature="scoped-policy")]
+    pub(crate) fn reads_key(&self, key: &str) -> bool {
+        self.parts.iter().any(|p|matches!(p, Part::Var(name, _) if name == key))
+    }
+
     pub fn parse(s: &str, mode: Mode, modern: bool) -> Result<Self, String> {
         if s.len() > 4096 {
             return Err("template exceeds 4 KiB local limit".into());

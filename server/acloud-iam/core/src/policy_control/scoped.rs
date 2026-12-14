@@ -151,6 +151,7 @@ fn blocking_with_policy_entry<R:Send+'static>(run:impl FnOnce()->R+Send+'static)
     })
 }
 
+use crate::iam_runtime::dns_collection_projection::{self,Coverage as DnsCoverage};
 enum Evaluator{
     Remote{client:Remote, hash:String,bundle:axum::body::Bytes,actions:BTreeSet<String>},
     Review(PolicySnapshot),
@@ -158,6 +159,29 @@ enum Evaluator{
 impl Graph {
     fn evaluate_batch(&self,checks:Vec<Value>)->R<Vec<Decision>>{
         self.evaluate_logged(checks,DecisionLogContext::default())
+    }
+    fn dns_collection_decisions(&self,checks:Vec<Value>,projects:&[usize],log:DecisionLogContext<'_>)
+        ->R<(Vec<Decision>,BTreeMap<usize,DnsCoverage>)>{
+        match &self.evaluator{
+            Evaluator::Remote{client,hash,..}=>{
+                client.decide_dns(self.revision,hash,checks,projects,log)
+                    .map_err(|error|Fault(StatusCode::SERVICE_UNAVAILABLE,match error{
+                        RemoteError::Unavailable=>POLICY_UNAVAILABLE,
+                        RemoteError::EdgeAdvanced=>POLICY_EDGE_ADVANCED,
+                    }))
+            },
+            Evaluator::Review(snapshot)=>{
+                let mut decisions=Vec::with_capacity(checks.len());
+                let mut projections=BTreeMap::new();
+                for (i,check) in checks.into_iter().enumerate(){
+                    let mut req:EvalRequest=serde_json::from_value(check).map_err(|_|bad("鉴权输入无效"))?;
+                    let plan=snapshot.prepare(&mut req).map_err(|_|bad("资源不符合该动作的资源类型"))?;
+                    decisions.push(plan.evaluate().decision);
+                    if projects.contains(&i){projections.insert(i,dns_collection_projection::deny_plan(&plan));}
+                }
+                Ok((decisions,projections))
+            },
+        }
     }
     fn decision_log<'a>(&'a self, requester:&'a str, selected:Option<&'a ActiveRole>, bases:&'a str)->DecisionLogContext<'a>{
         DecisionLogContext{entry_service:POLICY_ENTRY_SERVICE.try_with(|service|*service).ok(),
@@ -1843,7 +1867,7 @@ fn register_dns_actions(registry:&mut Value)->Result<(),String>{
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct DnsCheck { protocol:String, role:Option<String>, scope:Option<String>, action:Option<String>,
-    target:Option<DnsTarget>, targets:Option<Vec<DnsTarget>>, directory:Option<dns_management_page::Request> }
+    target:Option<DnsTarget>, #[serde(default)] collection:bool, directory:Option<dns_management_page::Request> }
 #[derive(Deserialize)]
 #[serde(tag="kind",rename_all="snake_case",deny_unknown_fields)]
 enum DnsTarget { Zone { id:String }, ZoneName { name:String }, Record { zone:String,id:String } }
@@ -1914,6 +1938,83 @@ fn scoped_dns_targets(g:&Graph,actor:&str,scope:&Scope,selection:Option<&ActiveR
     Ok(results)
 }
 
+fn combine_dns_allow(decisions:impl IntoIterator<Item=Decision>)->Decision{
+    let mut allow=false;
+    let mut uncertain=false;
+    for d in decisions{
+        match d{
+            Decision::ExplicitDeny=>return Decision::ExplicitDeny,
+            Decision::Allow=>allow=true,
+            Decision::ImplicitDeny=>{},
+            _=>uncertain=true,
+        }
+    }
+    if uncertain {Decision::Indeterminate} else if allow {Decision::Allow} else {Decision::ImplicitDeny}
+}
+
+fn dns_list_collection(g:&Graph,actor:&str,scope:&Scope,selection:Option<&ActiveRole>,action:&str,target:Option<DnsTarget>)->R<Value>{
+    let base=dns_resource(g,actor,scope,selection).ok_or_else(forbidden)?;
+    let zone=match (action,target){
+        ("dns:ListZones",None)=>None,
+        ("dns:ListRecords",Some(target @ DnsTarget::Zone{..}))=>
+            Some(Resource{id:format!("{}/{}",base.id,target.path(action)?),..base.clone()}),
+        _=>return Err(bad("无效的 DNS 列表归属")),
+    };
+    let mut gates=vec![(action,&base)];
+    let project=if let Some(zone)=&zone{
+        gates.push((action,zone));
+        gates.extend([("dns:ListZones",&base),("dns:ListZones",zone)]);
+        1
+    }else{0};
+    let mut checks=vec![];
+    let mut bases=String::new();
+    let mut indexes=vec![];
+    for (action,resource) in gates {
+        let all=g.resolve(actor,resource,None);
+        let i=checks.len();
+        checks.push(attachment_input(g,actor,action,resource,&all));bases.push('a');
+        let narrower=selection.map(|role|g.resolve(actor,resource,Some(role))).filter(|ids|ids!=&all)
+            .map(|ids|{
+                let i=checks.len();
+                checks.push(attachment_input(g,actor,action,resource,&ids));bases.push('s');
+                i
+            });
+        indexes.push((i,narrower));
+    }
+    // Project both policy bases. Although selected attachments are a subset,
+    // an Allow may be indeterminate under the selected role and determinate
+    // when another role's definite Allow is present.
+    let (all,selected)=indexes[project];
+    let project_checks=std::iter::once(all).chain(selected).collect::<Vec<_>>();
+    let (decisions,projections)=g.dns_collection_decisions(checks,&project_checks,g.decision_log(actor,selection,&bases))?;
+    let get=|(i,narrower):(usize,Option<usize>)|{
+        let all=decisions[i];
+        if all==Decision::Allow{narrower.map_or(all,|i|decisions[i])}else{all}
+    };
+    let admission=combine_dns_allow(indexes.iter().take(project+1).copied().map(get));
+    if !default_roles::check_outcome(&[admission])?{return Err(forbidden());}
+    let permitted_zone=if zone.is_some(){
+        default_roles::check_outcome(&[get(indexes[2])])?
+            &&default_roles::check_outcome(&[combine_dns_allow([get(indexes[2]),get(indexes[3])])])?
+    }else{false};
+    let mut heads=BTreeSet::new();
+    let mut unsupported=false;
+    let mut whole=false;
+    for i in project_checks {
+        match projections.get(&i).ok_or(Fault(StatusCode::SERVICE_UNAVAILABLE,POLICY_UNAVAILABLE))?{
+            DnsCoverage::Whole=>whole=true,
+            DnsCoverage::Unsupported=>unsupported=true,
+            DnsCoverage::Finite(ids)=>heads.extend(ids.iter().cloned()),
+            DnsCoverage::Disjoint=>{},
+        }
+    }
+    let projection=if whole{DnsCoverage::Whole}
+        else if unsupported||heads.len()>1024{return Err(Fault(StatusCode::UNPROCESSABLE_ENTITY,"当前 DNS 列表策略不能安全生成过滤范围"));}
+        else if heads.is_empty(){DnsCoverage::Disjoint}else{DnsCoverage::Finite(heads)};
+    Ok(json!({"revision":g.revision,"owner":scope.public_id,
+        "root":zone.as_ref().map_or(&base.id,|r|&r.id),"denied":projection,"zone_name_allowed":permitted_zone}))
+}
+
 fn dns_check(g:&Graph,actor:&str,q:DnsCheck)->R<Value>{
     if q.protocol!="dns-target-v1"{return Err(bad("不兼容的 DNS 鉴权协议"));}
     match (&q.scope,&q.action){
@@ -1922,22 +2023,8 @@ fn dns_check(g:&Graph,actor:&str,q:DnsCheck)->R<Value>{
             let view=g.scopes.get(scope).ok_or_else(forbidden)?;
             let account=g.account_of(scope).ok_or_else(forbidden)?;
             let active=q.role.map(|role|ActiveRole{account:account.to_owned(),role});
-            if let Some(mut targets)=q.targets{
-                if targets.len()>128||!matches!(a.as_str(),"dns:ListZones"|"dns:ListRecords"){
-                    return Err(bad("无效的 DNS 策略批次"));
-                }
-                let collection=match (a.as_str(),q.target){
-                    ("dns:ListZones",None)=>0,
-                    ("dns:ListRecords",Some(DnsTarget::Zone{id})) if targets.iter().all(|t|
-                        matches!(t,DnsTarget::Record{zone,..} if zone==&id))=>{
-                        targets.insert(0,DnsTarget::Zone{id});1
-                    }
-                    _=>return Err(bad("无效的 DNS 列表归属")),
-                };
-                let decision=scoped_dns_targets(g,actor,view,active.as_ref(),a,&targets)?;
-                if decision[collection].1!=Decision::Allow{return Err(forbidden());}
-                Ok(json!({"revision":g.revision,"owner":view.public_id,"items":decision.into_iter().skip(collection+1)
-                    .map(|(arn,d)|json!({"arn":arn,"allow":d==Decision::Allow})).collect::<Vec<_>>() }))
+            if q.collection{
+                dns_list_collection(g,actor,view,active.as_ref(),a,q.target)
             }else if let Some(target)=q.target{
                 let decisions=scoped_dns_targets(g,actor,view,active.as_ref(),a,&[target])?;
                 if decisions[1].1!=Decision::Allow{return Err(forbidden());}
@@ -2176,7 +2263,7 @@ async fn core(s:&Arc<App>,req:Request)->R<Response>{
         kube_product::require_service(req.headers(),&s.dns_iam_token)?;
         let mut q:DnsCheck=body(req).await?;
         if let Some(directory)=q.directory.take(){
-            if q.protocol!="dns-target-v1"||q.action.is_some()||q.target.is_some()||q.targets.is_some(){
+            if q.protocol!="dns-target-v1"||q.action.is_some()||q.target.is_some()||q.collection{
                 return Err(bad("无效的 DNS 范围目录请求"));
             }
             let graph=s.live.load_full();

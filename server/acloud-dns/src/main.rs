@@ -42,11 +42,14 @@ async fn iam_check(app:&App,headers:&HeaderMap,mut check:Value)->R<Value>{
     let cookie=cookies.next().ok_or_else(unauth)?;
     if cookies.next().is_some(){return Err(unauth());}
     let directory=check["directory"].is_object();
+    let collection=check["collection"]==true;
     let response=app.http.post(app.iam.clone()).bearer_auth(&app.iam_token).header(header::COOKIE,cookie.clone())
         .json(&check).send().await.map_err(|e|e.to_string())?;
     match response.status(){
         StatusCode::UNAUTHORIZED=>return Err(unauth()),
         StatusCode::FORBIDDEN=>return Err(no_access()),
+        StatusCode::UNPROCESSABLE_ENTITY if collection=>
+            return Err(Fault(StatusCode::FORBIDDEN,"当前 DNS 列表策略含无法安全分页的资源条件，请检查授权规则")),
         StatusCode::BAD_REQUEST if directory=>return Err(bad("DNS 范围目录参数无效")),
         code if code.is_success()=>{},
         _=>return Err("IAM DNS authorization unavailable".to_owned().into()),
@@ -205,9 +208,6 @@ impl Collection {
     fn key(&self)->&'static str{
         match self { Self::Zones=>"name", Self::Records(_)=>"id" }
     }
-    fn target(&self,id:&str)->Value{
-        match self { Self::Zones=>zone_target(id), Self::Records(zone)=>record_target(zone,id) }
-    }
     fn valid_cursor(&self,key:&str)->bool{
         match self {Self::Zones=>zone_name(key).is_ok_and(|name|name==key),Self::Records(_)=>valid_id(key)}
     }
@@ -222,7 +222,39 @@ fn search_columns(text:&str,columns:&[&str])->String{
         "LOCATE(CONVERT({term} USING utf8mb4) COLLATE utf8mb4_0900_as_ci,CONVERT({column} USING utf8mb4))>0"
     )).collect::<Vec<_>>().join(" OR "))
 }
-fn batch_query(collection:&Collection, scope:&str, owner:&str, after:Option<&str>, q:&str, kind:Option<&str>, chunk:usize,record_page_index:bool)->String{
+#[derive(Deserialize)]
+#[serde(tag="kind",content="ids",rename_all="snake_case",deny_unknown_fields)]
+enum RowDenials {Disjoint,Finite(Vec<String>),Whole}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CollectionPlan {revision:u64,owner:String,root:String,denied:RowDenials,zone_name_allowed:bool}
+impl CollectionPlan {
+    fn check(&self,workspace:&Workspace,collection:&Collection)->R<()>{
+        let valid=self.root.strip_prefix("arn:acloud:dns::").and_then(|arn|arn.split_once(":scope/"))
+            .is_some_and(|(account,tail)|{
+                if account.len()!=12||!account.bytes().all(|b|b.is_ascii_digit()) {return false;}
+                let kind=match workspace.scope.split('/').count(){
+                    2 if self.owner==account=>"account",
+                    3 if self.owner.len()==16=>"project",
+                    _=>return false,
+                };
+                let expected=match collection{
+                    Collection::Zones=>format!("{kind}/{}",self.owner),
+                    Collection::Records(zone)=>format!("{kind}/{}/zone/{zone}",self.owner),
+                };
+                tail==expected
+            });
+        let denials_valid=match &self.denied{
+            RowDenials::Finite(ids)=>!ids.is_empty()&&ids.len()<=1024&&ids.iter().all(|id|valid_id(id)),
+            _=>true,
+        };
+        if self.revision==0||!lifecycle::owner_id(&self.owner)||!valid||!denials_valid{
+            return Err("invalid IAM DNS collection plan".to_owned().into());
+        }
+        Ok(())
+    }
+}
+fn batch_query(collection:&Collection, scope:&str, owner:&str, after:Option<&str>, q:&str, kind:Option<&str>, chunk:usize,record_page_index:bool,denied:&RowDenials)->String{
     let key=collection.key();
     let after=after.map(|value|format!(" AND {key}>{}",bin(value))).unwrap_or_default();
     let (items,search)=match collection{
@@ -236,24 +268,15 @@ fn batch_query(collection:&Collection, scope:&str, owner:&str, after:Option<&str
             (format!("{SELECT_RECORD}{hint} WHERE zone_id={}{kind}",bin(zone)),search_columns(q,&["name","kind","value"]))
         }
     };
-    format!("{items}{after}{search} ORDER BY {key} LIMIT {chunk}")
+    let exclusions=match denied{
+        RowDenials::Disjoint=>String::new(),
+        RowDenials::Whole=>" AND 1=0".to_owned(),
+        RowDenials::Finite(ids)=>format!(" AND id NOT IN ({})",ids.iter().map(|id|bin(id)).collect::<Vec<_>>().join(",")),
+    };
+    format!("{items}{after}{search}{exclusions} ORDER BY {key} LIMIT {chunk}")
 }
 
-fn list_revision_advance(value:&Value,owner:&str,revision:u64)->Option<(u64,String)>{
-    if value["owner"].as_str()!=Some(owner){return None;}
-    value["revision"].as_u64().filter(|&next|next>revision).map(|next|(next,owner.to_owned()))
-}
 async fn list_collection(app:&App,headers:&HeaderMap,q:ListQuery,collection:Collection)->R<Response>{
-    let mut advanced=None;
-    let result=list_collection_attempt(app,headers,&q,&collection,None,&mut advanced).await;
-    match (result,advanced){
-        (Err(Fault(StatusCode::CONFLICT,_)),Some(observed))=>
-            list_collection_attempt(app,headers,&q,&collection,Some(observed),&mut None).await,
-        (value,_)=>value,
-    }
-}
-async fn list_collection_attempt(app:&App,headers:&HeaderMap,q:&ListQuery,collection:&Collection,
-    floor:Option<(u64,String)>,advanced:&mut Option<(u64,String)>)->R<Response>{
     let limit=q.limit.unwrap_or(12);
     if !(1..=100).contains(&limit){return Err(bad("每页条数必须是 1 至 100"));}
     let term=q.q.as_deref().unwrap_or("").trim();
@@ -267,75 +290,31 @@ async fn list_collection_attempt(app:&App,headers:&HeaderMap,q:&ListQuery,collec
         return Err(bad("解析记录类型无效"));
     }
     let w=Workspace{scope:q.scope.clone(),role:q.role.clone()};
-    let parent=collection.parent();
-    let action=collection.action();
-    let (owner,revision)=authorize_workspace(app,headers,&w,action,parent.clone()).await?;
-    // Start from the original cursor. Discard all provisional rows and
-    // require the same owner generation at or above the observed revision.
-    if floor.as_ref().is_some_and(|(min,expected)|revision<*min||owner!=*expected){
-        return Err(conflict("账号权限已变更，请刷新后重试"));
-    }
-    // The record-list permission alone does not grant visibility into the
-    // parent zone's metadata. The old breadcrumb found it through ListZones.
-    let visible_zone=if let Some(zone)=&parent{
-        let result=iam_check(app,headers,json!({"scope":w.scope,"role":w.role,
-            "action":"dns:ListZones","targets":[zone]})).await;
-        match result {
-            Ok(value) if value["revision"].as_u64()==Some(revision)&&value["owner"].as_str()==Some(owner.as_str())=>
-                value["items"][0]["allow"].as_bool().ok_or_else(||"invalid DNS parent decision".to_owned())?,
-            Ok(value)=>{
-                *advanced=list_revision_advance(&value,&owner,revision);
-                return Err(conflict("账号权限已变更，请刷新后重试"));
-            }
-            Err(Fault(StatusCode::FORBIDDEN,_))=>false,
-            Err(other)=>return Err(other),
+    let value=iam_check(app,headers,json!({"scope":w.scope,"role":w.role,
+        "action":collection.action(),"target":collection.parent(),"collection":true})).await?;
+    let plan:CollectionPlan=serde_json::from_value(value).map_err(|_|"invalid IAM DNS collection response".to_owned())?;
+    plan.check(&w,&collection)?;
+    let query=batch_query(&collection,&w.scope,&plan.owner,q.after.as_deref(),term,kind,
+        limit+1,app.record_page_index,&plan.denied);
+    let key=collection.key();
+    let (mut items,zone_name)=in_dns_transaction(app,move|db|{
+        let is_records=matches!(&collection,Collection::Records(_));
+        let zone_name=if let Collection::Records(zone)=&collection{
+            let row=scoped_zone(db,zone,&w.scope,&plan.owner)?;
+            if plan.zone_name_allowed{Some(utf8(&row[1])?.to_owned())}else{None}
+        }else{None};
+        let mut items=row_iter(db,&query,if is_records{record_view}else{zone_view})?;
+        let segment=if is_records{"record"}else{"zone"};
+        for row in &mut items{
+            let id=row["id"].as_str().filter(|id|valid_id(id))
+                .ok_or_else(||"DNS row ID outside collection contract".to_owned())?;
+            row["arn"]=json!(format!("{}/{segment}/{id}",plan.root));
         }
-    }else{false};
-    let mut zone_name=None;
-    let mut after=q.after.clone();
-    let mut items=Vec::with_capacity(limit+1);
-    // Bound each SQL result and the associated IAM batch. Advance through raw
-    // keys internally to find enough authorized matches, but never disclose
-    // raw counts or a denied row as the public continuation cursor.
-    let chunk=(limit+1).max(24);
-    loop{
-        let query=batch_query(collection,&w.scope,&owner,after.as_deref(),term,kind,chunk,app.record_page_index);
-        let source=match collection{
-            Collection::Zones=>None,
-            Collection::Records(zone)=>Some((zone.clone(),w.scope.clone(),owner.clone())),
-        };
-        let (rows,parent_name)=in_dns_transaction(app,move|db|{
-            let parent=source.as_ref().map(|(zone,scope,owner)|scoped_zone(db,zone,scope,owner)).transpose()?;
-            let name=if visible_zone{parent.as_ref().map(|row|utf8(&row[1]).map(str::to_owned)).transpose()?}else{None};
-            let parse=if source.is_some(){record_view}else{zone_view};
-            Ok((row_iter(db,&query,parse)?,name))
-        }).await?;
-        zone_name=zone_name.or(parent_name);
-        if rows.is_empty(){break;}
-        after=Some(rows.last().and_then(|row|row[collection.key()].as_str())
-            .ok_or_else(||"DNS row has no ordering key".to_owned())?.to_owned());
-        let targets=rows.iter().map(|row|row["id"].as_str().map(|id|collection.target(id))
-            .ok_or_else(||"DNS row has no ID".to_owned())).collect::<Result<Vec<_>,_>>()?;
-        let verdict=iam_check(app,headers,json!({"scope":w.scope,"role":w.role,"action":action,"target":parent,"targets":targets})).await?;
-        if verdict["revision"].as_u64()!=Some(revision)||verdict["owner"].as_str()!=Some(owner.as_str()){
-            *advanced=list_revision_advance(&verdict,&owner,revision);
-            return Err(conflict("账号权限已变更，请刷新后重试"));
-        }
-        let decisions=verdict["items"].as_array().filter(|items|items.len()==rows.len()).ok_or_else(||"invalid DNS decision list".to_owned())?;
-        let exhausted=rows.len()<chunk;
-        for (mut row,decision) in rows.into_iter().zip(decisions){
-            if decision["allow"].as_bool().ok_or_else(||"invalid DNS decision".to_owned())?{
-                let arn=decision["arn"].as_str().ok_or_else(||"DNS decision missing ARN".to_owned())?;
-                row["arn"]=json!(arn);
-                items.push(row);
-                if items.len()>limit{break;}
-            }
-        }
-        if exhausted||items.len()>limit{break;}
-    }
+        Ok((items,zone_name))
+    }).await?;
     let next_after=if items.len()>limit {
         items.pop();
-        items.last().and_then(|row|row[collection.key()].as_str()).map(str::to_owned)
+        items.last().and_then(|row|row[key].as_str()).map(str::to_owned)
     }else{None};
     Ok(reply(StatusCode::OK,json!({"items":items,"next_after":next_after,"zone_name":zone_name})))
 }
@@ -535,13 +514,4 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
         axum::serve(listener,app).await
     })?;
     Ok(())
-}
-
-
-#[test]
-fn dns_list_restart_requires_newer_revision_and_same_owner(){
-    assert_eq!(list_revision_advance(&json!({"owner":"old","revision":3}),"old",2),Some((3,"old".into())));
-    assert_eq!(list_revision_advance(&json!({"owner":"recreated","revision":3}),"old",2),None);
-    assert_eq!(list_revision_advance(&json!({"owner":"old","revision":1}),"old",2),None);
-    assert_eq!(list_revision_advance(&json!({"owner":"old","revision":2}),"old",2),None);
 }

@@ -143,6 +143,72 @@ const roles='/api/scoped/workspace-roles-page';
     await measure('目录计数',16);
     console.log('DNS own role options: 1 or 16 results, exactly one collection check and one workspace entry check, zero per-role checks.');
 
+    // Exercise keyset pages at two sizes on real DNS data. The record
+    // breadcrumb needs exact parent proofs, never an authorization of each row.
+    const recordsUrl=zones.replace('/zones?', '/zones/'+zone.id+'/records?');
+    for(let i=0;i<15;i++){
+      const suffix=String(i).padStart(2,'0');
+      await expect(admin,zones,201,{name:'count-'+suffix+'.test'},'dns-mutation');
+      await expect(admin,recordsUrl,201,{name:'host-'+suffix,type:'A',value:'192.0.2.123',ttl:300},'dns-mutation');
+    }
+    async function measuredListing(url,limit,actions){
+      const offset=fs.statSync(log).size;
+      const page=await expect(person,url+'&limit='+limit,200);
+      assert.equal(page.items.length,limit);
+      let events;
+      for(let i=0;i<40;i++){
+        events=fs.readFileSync(log).subarray(offset).toString('utf8').split('\n').flatMap(line=>{
+          try{return [JSON.parse(line)];}catch{return [];}
+        }).filter(row=>row.event==='policy_decision'&&row.username===username);
+        if(events.length>=actions.length)break;
+        await new Promise(resolve=>setTimeout(resolve,25));
+      }
+      assert.deepEqual(events.map(e=>e.action).sort(),[...actions].sort());
+      assert.equal(new Set(events.map(e=>e.policy_request_id)).size,1);
+      assert(events.every(e=>!e.resource.includes('/record/')));
+      return page.items;
+    }
+    const zones1=await measuredListing(zones,1,['dns:ListZones']);
+    await measuredListing(zones,16,['dns:ListZones']);
+    const recordChecks=['dns:ListRecords','dns:ListRecords','dns:ListZones','dns:ListZones'];
+    const records1=await measuredListing(recordsUrl,1,recordChecks);
+    await measuredListing(recordsUrl,16,recordChecks);
+    const narrow=async(name,statements)=>{
+      const p=await change({kind:'policy',scope,name,document_json:JSON.stringify({Version:'2012-10-17',Statement:statements})});
+      const r=await change({kind:'role',scope,name,policies:[p]});
+      await change({kind:'grant',scope,subject_kind:'user',subject:username,role:r});
+      return r;
+    };
+    const finite=await narrow('DNS finite exclusions',[
+      {Effect:'Deny',Action:'dns:ListZones',Resource:zones1[0].arn},
+      {Effect:'Deny',Action:'dns:ListRecords',Resource:records1[0].arn},
+    ]);
+    const remaining=await measuredListing(zones,15,['dns:ListZones']);
+    assert(!remaining.some(item=>item.id===zones1[0].id));
+    const remainingRecords=await measuredListing(recordsUrl,15,recordChecks);
+    assert(!remainingRecords.some(item=>item.id===records1[0].id));
+    await change({kind:'revoke',scope,subject_kind:'user',subject:username,role:finite});
+    const exactCollection=zones1[0].arn.split('/zone/')[0];
+    const uncertain=await narrow('DNS selected-role uncertain child',[
+      {Effect:'Allow',Action:'dns:ListZones',Resource:exactCollection},
+      {Effect:'Allow',Action:'dns:ListZones',Resource:zones1[0].arn,
+        Condition:{StringEquals:{'acloud:resourcearn':'${acloud:missing-fixture-variable}'}}},
+    ]);
+    const allRoles=await expect(person,zones+'&limit=100',200);
+    assert.equal(allRoles.items.length,16);
+    assert(allRoles.items.some(item=>item.id===zones1[0].id));
+    const selectedOnly=await expect(person,zones+'&limit=100&'+new URLSearchParams({role:uncertain}),200);
+    assert.equal(selectedOnly.items.length,15);
+    assert(!selectedOnly.items.some(item=>item.id===zones1[0].id));
+    await change({kind:'revoke',scope,subject_kind:'user',subject:username,role:uncertain});
+    const ambiguous=await narrow('DNS unsupported child pattern',[
+      {Effect:'Deny',Action:'dns:ListZones',Resource:zones1[0].arn.replace(/[a-f0-9]{32}$/,'0*')},
+    ]);
+    const blocked=await expect(person,zones,403);
+    assert.match(blocked.error,/DNS 列表策略/);
+    await change({kind:'revoke',scope,subject_kind:'user',subject:username,role:ambiguous});
+    console.log('DNS collections: 1 or 16 rows in one Policy RPC, finite deny filters precede paging; unsupported projection refuses the list.');
+
     const denyPolicy=await change({kind:'policy',scope,name:'DNS project list deny',document_json:JSON.stringify({
       Version:'2012-10-17',Statement:[{Effect:'Deny',Action:'dns:ListZones',Resource:'*'}]
     })});

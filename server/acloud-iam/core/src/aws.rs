@@ -346,6 +346,15 @@ fn group(op: &str) -> Option<(Op, bool)> {
     })
 }
 impl Clause {
+    #[cfg(feature="scoped-policy")]
+    pub(crate) fn reads_key(&self, key: &str) -> bool {
+        self.key == key || self.expected.iter().any(|operand|match operand {
+            Compiled::Template(t) => t.reads_key(key),
+            Compiled::ArnTemplates(ts) => ts.iter().any(|t|t.reads_key(key)),
+            _ => false,
+        })
+    }
+
     pub fn compile(raw: &str, key: String, value: Value) -> Result<Self, String> {
         Self::compile_inner(raw, key, value, None)
     }

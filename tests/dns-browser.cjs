@@ -44,6 +44,11 @@ const uri=(tail='',workspace=scope)=>'/api/dns/zones'+tail+'?'+new URLSearchPara
       const got=await (change.kind==='user'?accountPerson(admin,data):req(admin,'/api/scoped/changes','POST',data));
       assert.equal(got.status,201,JSON.stringify(got));
       revision=got.data.revision;
+      if(change.kind==='user'){
+        // Login is granted deliberately and is independent of DNS access.
+        await write({kind:'grant',scope:'system',subject_kind:'user',subject:change.username,
+          role:'system/personal-self-service'});
+      }
     }
     await write({kind:'account',code:'infra',name:'基础设施',owner_user:adminName});
     await write({kind:'account',code:'foreign',name:'隔离账号',owner_user:adminName});

@@ -167,7 +167,7 @@ struct Caller {
     #[serde(default, deserialize_with = "unique")]
     attributes: Attributes,
 }
-#[derive(Deserialize)]
+#[derive(Clone,Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Tuple {
     action: String,
@@ -397,6 +397,9 @@ impl Patterns {
 }
 // Each 8-byte gram is a necessary, not sufficient, condition of a static
 // glob. Byte windows preserve UTF-8 literal equality without changing '?' semantics.
+#[cfg(feature="scoped-policy")]
+pub(crate) mod dns_collection_projection;
+
 const GRAM_BYTES: usize = 8;
 fn gram(v: &[u8]) -> u64 {
     u64::from_le_bytes(v.try_into().expect("8-byte literal window"))
@@ -2370,6 +2373,10 @@ pub struct Snapshot {
     // snapshot's rules, never to positional IDs in a different generation.
     scoped_spans: Option<HashMap<String, std::ops::Range<usize>>>,
     scoped_shards: Option<Box<ScopedShards>>,
+    // Only populated by scoped bundle compilation, for statements relevant
+    // to a typed DNS collection. Unknown Allow can also block a child.
+    #[cfg(feature="scoped-policy")]
+    dns_collection_rules: Option<HashMap<String,Vec<Id>>>,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -2860,6 +2867,9 @@ impl Snapshot {
         let mut condition_pool = ConditionPool::new();
         let mut selector_pool = SelectorPool::default();
         let mut glob_pool = HashMap::new();
+        #[cfg(feature="scoped-policy")]
+        let mut dns_group_rules = matches!(&source, BindingInput::Scoped { .. })
+            .then(HashMap::<usize,Vec<Id>>::new);
         let mut scoped_spans = matches!(&source, BindingInput::Scoped { keep_spans: true, .. })
             .then(HashMap::new);
         let mut parsed_docs = 0;
@@ -2962,6 +2972,12 @@ impl Snapshot {
         let mut predicate_ids: HashMap<&Clause,(usize,Arc<GateKey>)> = HashMap::new();
         for (i, g) in scopes.into_iter().enumerate() {
             let r = &rules[i];
+            #[cfg(feature="scoped-policy")]
+            if let Some(groups)=dns_group_rules.as_mut() {
+                if identity_groups[g] && dns_collection_projection::relevant_rule(r) {
+                    groups.entry(g).or_default().push(i);
+                }
+            }
             let index = if r.effect == Effect::Deny {
                 &mut groups_by_id[g].deny
             } else {
@@ -3130,7 +3146,13 @@ impl Snapshot {
         }
         let mut slots: Vec<_> = groups_by_id.into_iter().map(Some).collect();
         let mut groups: HashMap<KeyKind, HashMap<String, Group>> = HashMap::new();
+        #[cfg(feature="scoped-policy")]
+        let mut dns_collection_rules = dns_group_rules.as_ref().map(|_|HashMap::new());
         for ((kind, name), i) in scope_ids {
+            #[cfg(feature="scoped-policy")]
+            if let Some((rows,denies))=dns_group_rules.as_mut().zip(dns_collection_rules.as_mut()) {
+                if let Some(ids)=rows.remove(&i) {denies.insert(name.clone(),ids);}
+            }
             groups
                 .entry(kind)
                 .or_default()
@@ -3159,6 +3181,8 @@ impl Snapshot {
             rules,
             scoped_spans,
             scoped_shards: None,
+            #[cfg(feature="scoped-policy")]
+            dns_collection_rules,
         })
     }
     fn rule_applies(&self, id: Id, subject: &Subject<'_>, t: &TuplePlan<'_>, memo: &mut EvalMemo, work: &mut WorkStats) -> (Option<bool>,Match) {
