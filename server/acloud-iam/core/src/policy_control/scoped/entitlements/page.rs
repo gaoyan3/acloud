@@ -181,7 +181,7 @@ struct Viewer<'a> {
     active:Option<&'a ActiveRole>,
     base:&'a str,
     covered:BTreeMap<&'a str,bool>,
-    project_role_list:Option<bool>,
+    project_role_list:bool,
     chosen_roles:BTreeMap<&'a str,Option<&'a str>>,
     readable_objects:BTreeMap<(u8,&'a str,&'a str),bool>,
 }
@@ -379,18 +379,11 @@ impl<'a> Viewer<'a> {
         (out,candidates.next().is_some())
     }
 
-    fn project_role_list(&mut self)->R<bool>{
-        if let Some(allowed)=self.project_role_list{return Ok(allowed);}
-        let allow=read_batch::collection_scope(self.g,self.actor,self.active,&self.g.scopes[self.base],"iam:ListRoles")?;
-        self.project_role_list=Some(allow);
-        Ok(allow)
-    }
-
     fn project_policy_roles(&self,policy:&Entry,after:&str,term:&str,limit:usize)->(Vec<NamedEntry<'a>>,bool){
         let mut candidates=self.g.entitlements_index.roles_of(&policy.id).into_iter()
             .flat_map(|links|links.range::<str,_>((Excluded(after),Unbounded))).filter_map(|id|{
                 let role=self.g.roles.get(id)?;
-                if !self.g.can_reference(role,self.base){return None;}
+                if !self.g.can_reference(role,self.base)||!self.g.can_reference(policy,&role.owner){return None;}
                 let data=named_entry(self.g,IamKind::Role,role)?;
                 matches_entry(&data,term).then_some(data)
             });
@@ -567,15 +560,12 @@ impl<'a> Viewer<'a> {
     // Qualification (visibility AND search) does not require filling previews.
     fn advance_policy_links(&mut self,rows:&mut [PolicyRow<'a>],term:&str,previews:bool)->R<()>{
         if self.g.scopes[self.base].kind=="project"{
-            if rows.is_empty()||!self.project_role_list()?{return Ok(());}
+            if rows.is_empty()||!self.project_role_list{return Ok(());}
             let base=self.base;
-            // A single project has no child views: exact GetPolicy is the
-            // policy-read witness, and ListRoles controls scoped link summaries.
-            self.entries_allow_many(IamKind::Policy,rows.iter()
-                .filter(|r|self.g.can_reference(r.policy,base))
-                .map(|r|(base,r.policy)).collect::<Vec<_>>())?;
+            // Scope coverage admits policy metadata. The project role
+            // collection gate controls its linked-role summaries.
             for row in rows{
-                if !self.entry_is_allowed(IamKind::Policy,base,row.policy){continue;}
+                if !self.g.can_reference(row.policy,base){continue;}
                 row.visible=true;
                 if previews{
                     row.preview=self.project_policy_roles(row.policy,"","",PREVIEW+1).0;
@@ -593,32 +583,33 @@ impl<'a> Viewer<'a> {
                 let slot=pending.pop_front().unwrap();
                 let row=&mut rows[slot];
                 if (previews&&row.preview.len()>PREVIEW)||(!previews&&row.visible&&row.matched){continue;}
-                // For a policy whose own metadata doesn't match, never send
-                // unrelated roles to Policy just to reject the search hit.
+                // Reuse the scope cache for links; search matching happens
+                // after a role's effective collection view is established.
                 let search_only=!previews&&!row.matched;
                 let stream=if search_only{&mut row.search}else{&mut row.remaining};
                 let Some(roles)=stream.as_mut()else{continue;};
                 let mut exhausted=false;
-                for _ in 0..(64-batch.len()).min(PREVIEW+1){
+                // Search can cross many scopes. Group that work by scope in
+                // larger batches without expanding the bounded preview.
+                let stream_limit=if search_only{32}else{PREVIEW+1};
+                for _ in 0..(64-batch.len()).min(stream_limit){
                     let Some((role,data))=roles.find_map(|id|{
                         let role=g.roles.get(id)?;
-                        let data=named_entry(g,IamKind::Role,role)?;
-                        (!search_only||matches_entry(&data,term)).then_some((role,data))
+                        if !g.can_reference(row.policy,&role.owner){return None;}
+                        Some((role,named_entry(g,IamKind::Role,role)?))
                     })else{exhausted=true;break;};
                     batch.push((slot,role,data,search_only));
                 }
                 if exhausted{*stream=None;}else{pending.push_back(slot);}
                 if batch.len()==64{break;}
             }
-            self.role_views(&batch.iter().map(|(_,role,_,_)|*role).collect::<Vec<_>>())?;
-            let chosen:Vec<_>=batch.into_iter().filter_map(|(slot,role,data,matched)|
-                self.chosen_roles[role.id.as_str()].map(|view|(slot,view,data,matched))).collect();
-            self.entries_allow_many(IamKind::Policy,chosen.iter().map(|(slot,view,_,_)|(*view,rows[*slot].policy)))?;
-            for (slot,view,data,search_only) in chosen{
+            let views=self.role_collection_views(&batch.iter().map(|(_,role,_,_)|*role).collect::<Vec<_>>())?;
+            for (slot,role,data,search_only) in batch{
+                let Some(&view)=views.get(role.id.as_str())else{continue;};
                 let row=&mut rows[slot];
-                if !self.entry_is_allowed(IamKind::Policy,view,row.policy){continue;}
+                if !g.can_reference(row.policy,view){continue;}
                 row.visible=true;
-                row.matched|=search_only;
+                row.matched|=search_only&&matches_entry(&data,term);
                 if !search_only&&row.preview.len()<=PREVIEW{row.preview.push(data);}
             }
         }
@@ -640,24 +631,18 @@ impl<'a> Viewer<'a> {
         let mut page=Vec::new();
         let mut more=false;
         while !more{
-            let chunk:Vec<_>=candidates.by_ref().take((limit-page.len()+1).clamp(16,64)).collect();
+            let chunk:Vec<_>=candidates.by_ref().take((limit-page.len()+9).clamp(24,32)).collect();
             if chunk.is_empty(){break;}
             let chunk:Vec<_>=chunk.into_iter().map(|(p,data)|{
                 let matched=matches_entry(&data,term);
                 (p,data,matched)
             }).collect();
-            // An authorized inverse hit proves both visibility and search.
-            // A direct GetPolicy Allow cannot qualify a metadata miss.
-            self.cover_many(chunk.iter().filter_map(|(p,_,matched)|matched.then_some(p.owner.as_str())))?;
-            let with_views:Vec<_>=chunk.into_iter().map(|(p,data,matched)|{
-                let view=if self.covered.get(p.owner.as_str())==Some(&true){p.owner.as_str()}else{base};
-                (view,p,data,matched)
-            }).collect();
-            self.entries_allow_many(IamKind::Policy,with_views.iter().filter_map(|(view,p,_,matched)|matched.then_some((*view,*p))))?;
-            let mut rows:Vec<_>=with_views.into_iter().map(|(view,policy,data,matched)|{
+            self.cover_many(chunk.iter().map(|(p,_,_)|p.owner.as_str()))?;
+            let mut rows:Vec<_>=chunk.into_iter().map(|(policy,data,matched)|{
                 let remaining=g.entitlements_index.roles_of(&policy.id).map(BTreeSet::iter);
+                let visible=self.covered[policy.owner.as_str()]||g.can_reference(policy,base);
                 PolicyRow{policy,matched,data,search:if matched{None}else{remaining.clone()},remaining,
-                    visible:self.entry_is_allowed(IamKind::Policy,view,policy),preview:Vec::new()}
+                    visible,preview:Vec::new()}
             }).collect();
             self.advance_policy_links(&mut rows,term,false)?;
             for row in rows{
@@ -701,13 +686,27 @@ pub(in crate::policy_control::scoped) fn load_page(g:&Graph,actor:&str,q:Query)-
     let scope=scope_view(g,&q.scope).ok_or_else(forbidden)?;
     let active=q.active_role.as_ref();
     if let Some(role)=active{g.selected_at(actor,role,scope.id)?;}
-    let mut viewer=Viewer{g,actor,active,base:scope.id,covered:BTreeMap::new(),project_role_list:None,chosen_roles:BTreeMap::new(),readable_objects:BTreeMap::new()};
+    let mut viewer=Viewer{g,actor,active,base:scope.id,covered:BTreeMap::new(),project_role_list:false,chosen_roles:BTreeMap::new(),readable_objects:BTreeMap::new()};
     let project_inverse=matches!(q.tab,Tab::PolicyRoles)&&scope.kind=="project";
     let explicit=matches!(q.tab,Tab::RolePolicies)&&q.link_view.is_some()||project_inverse;
     if matches!(q.tab,Tab::PolicyRoles)&&q.link_view.as_ref().is_some_and(|view|!project_inverse||view!=scope.id){
         return Err(forbidden());
     }
-    if !explicit&&!viewer.covered(scope.id)?{return Err(forbidden());}
+    if matches!(q.tab,Tab::Policies)&&scope.kind=="project"{
+        if !g.access(actor,scope.id){return Err(forbidden());}
+        let view=&g.scopes[scope.id];
+        // The policy collection and optional linked-role previews are two
+        // independent decisions for the same scope, in one request.
+        let checks=[
+            read_batch::Check::workspace(g,view,"iam:ViewEntitlements"),
+            read_batch::Check::workspace(g,view,"iam:ListRoles"),
+        ];
+        let decisions=read_batch::visibility(g,actor,active,&checks.iter().collect::<Vec<_>>())?;
+        if decisions.len()!=checks.len(){return Err(Fault(StatusCode::SERVICE_UNAVAILABLE,"Policy 判定不完整"));}
+        if !default_roles::check_outcome(&decisions[..1])?{return Err(forbidden());}
+        viewer.covered.insert(scope.id,true);
+        viewer.project_role_list=default_roles::check_outcome(&decisions[1..])?;
+    }else if !explicit&&!viewer.covered(scope.id)?{return Err(forbidden());}
     let term=q.query.trim().to_lowercase();
     let context=crate::scoped_policy::fingerprint(&serde_json::to_vec(&json!([actor,q.scope,q.tab,&term,q.filter_scope,q.target,q.link_view,active.map(|a|[&a.account,&a.role])]))
         .map_err(|_|bad("分页参数无效"))?);

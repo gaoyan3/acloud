@@ -2,7 +2,6 @@
 import concurrent.futures
 import hashlib
 import json
-import os
 from pathlib import Path
 import runpy
 import statistics
@@ -12,12 +11,17 @@ import urllib.request
 
 base=runpy.run_path(str(Path(__file__).with_name("overview-batch-fixture.py")))
 ACCOUNT,PROJECTS,USER,ROUTE,ADMIN_ROLE=(base[k] for k in ("ACCOUNT","PROJECTS","USER","ROUTE","ADMIN_ROLE"))
+FALLBACK_ACTOR="overview-policy-fallback"
+FALLBACK_VIEW=PROJECTS[3][0]
+LINKED_POLICY=ACCOUNT+"/shared-policy-0"
+DORMANT_POLICY=ACCOUNT+"/shared-policy-dormant"
 
 
 def seed(cur):
     base["seed"](cur, grants_only=False)
     cur.execute("SELECT doc FROM scoped_policy WHERE id=%s",(ADMIN_ROLE,))
     doc=json.loads(cur.fetchone()[0])
+    doc["Statement"][0]["Action"].append("iam:ListRoles")
     doc["Statement"].append({
         "Effect":"Deny","Action":"iam:GetPolicy","Resource":"*",
         "Condition":{"StringEquals":{"acloud:workspaceproject":PROJECTS[3][1]}}
@@ -31,6 +35,25 @@ def seed(cur):
         cur.execute("INSERT INTO scoped_policy VALUES (%s,%s,%s,FALSE,%s)",
                     (policy,scope,f"本地策略 {i:02}",body))
         cur.execute("INSERT INTO scoped_role_policy VALUES (%s,%s)",(scope+"/local-role",policy))
+
+    # The parent's collection is excluded. Only a structural link from an
+    # authorized descendant should reveal an account-owned policy summary.
+    base["fixture"]["add_identity_fixture"](cur,FALLBACK_ACTOR,FALLBACK_ACTOR)
+    cur.execute("INSERT INTO scoped_user_login VALUES (%s,%s)",(FALLBACK_ACTOR,FALLBACK_ACTOR))
+    reader="system/overview-policy-fallback"
+    allowed=json.dumps({"Version":"2012-10-17","Statement":[
+        {"Effect":"Allow","Action":"iam:ViewEntitlements","Resource":[
+            "arn:acloud:iam:::workspace/system",
+            f"arn:acloud:iam::{base['fixture']['NUMBER']}:project/{PROJECTS[3][1]}",
+        ]},
+        {"Effect":"Deny","Action":"iam:GetPolicy","Resource":"*"},
+    ]})
+    cur.execute("INSERT INTO scoped_role VALUES (%s,'system','Policy fallback reader',FALSE)",(reader,))
+    cur.execute("INSERT INTO scoped_policy VALUES (%s,'system','Policy fallback reader',FALSE,%s)",(reader,allowed))
+    cur.execute("INSERT INTO scoped_role_policy VALUES (%s,%s)",(reader,reader))
+    cur.execute("INSERT INTO scoped_grant VALUES ('user',%s,'system/personal-self-service','system'),"
+                "('user',%s,%s,'system')",(FALLBACK_ACTOR,FALLBACK_ACTOR,reader))
+    cur.execute("INSERT INTO scoped_policy VALUES (%s,%s,'共享关联 dormant',TRUE,%s)",(DORMANT_POLICY,ACCOUNT,body))
 
 
 def verify(backend,password,log,wait):
@@ -47,9 +70,8 @@ def verify(backend,password,log,wait):
             assert exc.code==status,(route,payload,exc.code,exc.read())
             return None,None
     cookie=call("/api/login",{"username":USER,"password":password})[1].split(";",1)[0]
-    expected=[(scope,scope+"/local-policy") for i,(scope,_) in enumerate(PROJECTS) if i not in (0,1,3)]
+    expected=[(scope,scope+"/local-policy") for i,(scope,_) in enumerate(PROJECTS) if i not in (0,1)]
     policy_args={"scope":ACCOUNT,"limit":15,"query":"本地策略","tab":"policies"}
-    baseline=os.getenv("ACLOUD_TEST_OVERVIEW_POLICIES_BASELINE")=="1"
     def get(params,**kw):
         return call(ROUTE,params|kw,cookie)[0]
     def view(params,description):
@@ -65,9 +87,8 @@ def verify(backend,password,log,wait):
         flat=[row for page in batches for row in page["items"]]
         assert [(row["scope"]["id"],row["id"]) for row in flat]==expected
         assert all(not row["more_links"] for row in flat)
-        assert flat[0]["links"]==[]  # Explicit GetRole Deny; the policy itself is directly readable.
-        assert all([r["id"] for r in row["links"]]==[row["scope"]["id"]+"/local-role"] for row in flat[1:])
-        assert get(params,query="被授角色 02")["items"]==[]
+        assert all([r["id"] for r in row["links"]]==[row["scope"]["id"]+"/local-role"] for row in flat)
+        assert flat[0] in get(params,query="被授角色 02")["items"]
         assert flat[-1] in get(params,query="被授角色 35")["items"]
         print(description+" ordered SHA256:",hashlib.sha256(json.dumps(
             batches,sort_keys=True,separators=(",",":")).encode()).hexdigest(),flush=True)
@@ -91,7 +112,8 @@ def verify(backend,password,log,wait):
             if rpc%30:
                 raise OSError("waiting for complete Policy request log")
             rpc//=30
-            assert (rpc>=40 if baseline else 5<=rpc<=14),rpc
+            assert 2<=rpc<=4,rpc
+            assert all(r["action"].lower()=="iam:viewentitlements" for r in details),details[:5]
             return rpc
         def perf(ms):
             return f"P50 {statistics.median(ms):.2f} ms, P95 {sorted(ms)[(len(ms)*95+99)//100-1]:.2f} ms"
@@ -100,6 +122,39 @@ def verify(backend,password,log,wait):
             burst=list(pool.map(one,range(160)))
         print(f"{description} at 16 concurrent: {len(burst)}/160 correct, {perf(burst)}",flush=True)
 
+    # Both detail gates remain independent of the Policies overview.
+    local={"workspace":{"scope":FALLBACK_VIEW},"kind":"policy","id":FALLBACK_VIEW+"/local-policy"}
+    call("/api/scoped/catalog-item",local,cookie,403)
+    call(ROUTE,{"scope":FALLBACK_VIEW,"tab":"policy_roles","target":FALLBACK_VIEW+"/local-policy",
+                "link_view":FALLBACK_VIEW,"limit":15},cookie,403)
+    call(ROUTE,policy_args|{"scope":PROJECTS[1][0]},cookie,403)
+    fallback_cookie=call("/api/login",{"username":FALLBACK_ACTOR,"password":password})[1].split(";",1)[0]
+    fallback_query={"scope":"system","tab":"policies","query":"共享关联","limit":15}
+    fallback=call(ROUTE,fallback_query,fallback_cookie)[0]["items"]
+    assert DORMANT_POLICY not in {r["id"] for r in fallback}
+    linked=next(r for r in fallback if r["id"]==LINKED_POLICY)
+    assert [r["id"] for r in linked["links"]]==[FALLBACK_VIEW+"/local-role"],linked
+    call(ROUTE,fallback_query|{"scope":ACCOUNT},fallback_cookie,403)
+    project_without_role_list=call(ROUTE,policy_args|{"scope":FALLBACK_VIEW},fallback_cookie)[0]["items"]
+    assert [r["id"] for r in project_without_role_list]==[FALLBACK_VIEW+"/local-policy"]
+    assert not project_without_role_list[0]["links"],project_without_role_list
+    time.sleep(.15)
+    offset=log.stat().st_size
+    project=get(policy_args,scope=FALLBACK_VIEW)
+    assert [r["id"] for r in project["items"]]==[FALLBACK_VIEW+"/local-policy"]
+    assert [r["id"] for r in project["items"][0]["links"]]==[FALLBACK_VIEW+"/local-role"]
+    def project_trace():
+        with log.open() as stream:
+            stream.seek(offset)
+            events=[json.loads(line) for line in stream if line.startswith("{") and line.rstrip().endswith("}")]
+        details=[r for r in events if r.get("event")=="policy_decision" and r.get("username")==USER]
+        if len(details)<2:
+            raise OSError("waiting for both project collection decisions")
+        assert [r["action"] for r in details]==["iam:ViewEntitlements","iam:ListRoles"],details
+        assert len({r["policy_request_id"] for r in details})==1,details
+        return True
+    wait(project_trace)
+    print("Single-project policies page: 1 Policy RPC combining ViewEntitlements and ListRoles.",flush=True)
     view(policy_args,"Overview policies")
-    print("Overview policy scope gates, explicit deny, unchanged ordered pagination and inverse search: passed",flush=True)
+    print("Overview collection scope, stable pagination and inverse search, independently denied detail, and descendant link boundary: passed",flush=True)
     return lambda status:call(ROUTE,policy_args,cookie,status)
