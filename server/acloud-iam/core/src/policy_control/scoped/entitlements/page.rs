@@ -69,8 +69,8 @@ fn grant_scopes<'a>(
 type EffectiveRole<'a>=(&'a str,&'a str); // (grant scope, role id)
 type PolicyPreview<'a>=BTreeMap<EffectiveRole<'a>,Vec<NamedEntry<'a>>>;
 
-/// Overview reads use their own collection action. Each referenced object
-/// still needs its exact read permission in the effective workspace.
+/// One collection decision per effective workspace. A grant summary is
+/// not a read of the underlying role, account identity, or policy document.
 fn workspace_coverage(g:&Graph,actor:&str,active:Option<&ActiveRole>,ids:&[&str])->R<Vec<bool>>{
     let checks=ids.iter().map(|id|
         read_batch::Check::workspace(g,&g.scopes[*id],"iam:ViewEntitlements")).collect::<Vec<_>>();
@@ -152,6 +152,20 @@ fn policy_previews<'a>(
     Ok(visible)
 }
 
+/// Grant-list previews project metadata from already authorized bindings.
+fn grant_policy_metadata<'a>(
+    g:&'a Graph,key:EffectiveRole<'a>,term:&'a str,
+)->impl Iterator<Item=NamedEntry<'a>>+'a + use<'a>{
+    let role=g.roles.get(key.1);
+    role.into_iter().flat_map(move|role|g.linked_policy_ids(role))
+        .filter_map(move|id|{
+            let (policy,_)=g.policies.get(id)?;
+            if !g.can_reference(policy,key.0){return None;}
+            let data=named_entry(g,IamKind::Policy,policy)?;
+            matches_entry(&data,term).then_some(data)
+        })
+}
+
 #[derive(Copy, Clone, Deserialize, Serialize)]
 #[serde(rename_all="snake_case")]
 enum Tab { Grants, Roles, Policies, RolePolicies, PolicyRoles }
@@ -222,24 +236,33 @@ impl<'a> Viewer<'a> {
         self.readable_objects.insert(key,visible);
         Ok(visible)
     }
-    fn subject_candidate(&self,view:&'a str,kind:&'a str,id:&'a str)
-        ->Option<((&'a str,&'a str,&'a str),Subject<'a>,read_batch::Check<'a>)>{
+    fn subject_metadata(&self,kind:&'a str,id:&'a str)->Option<Subject<'a>>{
         let g=self.g;
         match kind{
             "user"=>{
                 let user=g.users.get(id)?;
-                let arn=g.user_arn(id);
-                let check=read_batch::Check::one(view,IamKind::User,arn.clone());
-                Some(((view,kind,id),Subject{kind,id,name:&user.name,username:Some(&user.username),arn,scope:None},check))
+                Some(Subject{kind,id,name:&user.name,username:Some(&user.username),arn:g.user_arn(id),scope:None})
             }
             "group"=>{
                 let group=g.groups.get(id)?;
-                let owner=group.owner.as_str();
-                let check=read_batch::Check::entry(g,owner,IamKind::Group,group);
-                Some(((owner,kind,id),Subject{kind,id,name:&group.name,username:None,
-                    arn:g.entry_arn(IamKind::Group,group),scope:scope_view(g,owner)},check))
+                Some(Subject{kind,id,name:&group.name,username:None,
+                    arn:g.entry_arn(IamKind::Group,group),scope:scope_view(g,&group.owner)})
             }
             _=>None,
+        }
+    }
+    fn subject_candidate(&self,view:&'a str,kind:&'a str,id:&'a str)
+        ->Option<((&'a str,&'a str,&'a str),Subject<'a>,read_batch::Check<'a>)>{
+        let g=self.g;
+        let subject=self.subject_metadata(kind,id)?;
+        if kind=="user"{
+            let check=read_batch::Check::one(view,IamKind::User,subject.arn.clone());
+            Some(((view,kind,id),subject,check))
+        }else{
+            let group=&g.groups[id];
+            let owner=group.owner.as_str();
+            let check=read_batch::Check::entry(g,owner,IamKind::Group,group);
+            Some(((owner,kind,id),subject,check))
         }
     }
     fn cover_many(&mut self,ids:impl IntoIterator<Item=&'a str>)->R<()>{
@@ -434,7 +457,7 @@ impl<'a> Viewer<'a> {
         let g=self.g;
         let resumed_all=after.first().is_some_and(|phase|phase=="1");
         let kind=&g.scopes[self.base].kind;
-        let mut candidates=[(false,&g.grant_order),(true,&g.wildcard_order)].into_iter()
+        let candidates=[(false,&g.grant_order),(true,&g.wildcard_order)].into_iter()
             .filter(|(all,_)|!resumed_all||*all)
             .flat_map(|(all,order)|{
                 let after_scope=after.get(1).filter(|_|all==resumed_all).map(String::as_str).unwrap_or("");
@@ -446,54 +469,44 @@ impl<'a> Viewer<'a> {
                         }else{Err(bad("分页位置无效"))};
                         read_batch::expand(start,move|start|rows[start..].iter().filter_map(move |(kind,id,role_id)|{
                             let role=g.roles.get(role_id)?;
-                            let data=named_entry(g,IamKind::Role,role)?;
-                            g.can_reference(role,target).then_some(Ok((target,kind,id,role,data,all)))
+                            if !g.can_reference(role,target)||all&&!project_wildcard::eligible_role(role,target){
+                                return None;
+                            }
+                            // Subject metadata must come from a binding valid
+                            // in this scope. Keep suspended members inspectable.
+                            let in_scope=match kind.as_str(){
+                                "user"=>target=="system"||g.workspace_member(id,target),
+                                "group"=>target!="system"&&g.groups.get(id).is_some_and(|group|
+                                    if all{group.owner==target}else{g.contains(&group.owner,target)}),
+                                _=>false,
+                            };
+                            if !in_scope{return None;}
+                            let subject=self.subject_metadata(kind,id)?;
+                            let scope=scope_view(g,target)?;
+                            let role=named_entry(g,IamKind::Role,role)?;
+                            let key=(target,role_id.as_str());
+                            if !(matches_entry(&role,term)||matches_scope(&scope,term)||matches_subject(&subject,term)
+                                ||all&&matches_text("全部项目 *",term)||grant_policy_metadata(g,key,term).next().is_some()){
+                                return None;
+                            }
+                            Some(Ok((key,scope,subject,role,all)))
                         }))
                     }))
             });
-        let mut page=Vec::new();
+        let mut page=Vec::with_capacity(limit);
         let mut more=false;
-        while !more{
-            let chunk=candidates.by_ref().take((limit-page.len()+1).clamp(16,64)).collect::<R<Vec<_>>>()?;
-            if chunk.is_empty(){break;}
-            let mut unique=BTreeSet::new();
-            let checks=chunk.iter().filter_map(|(target,_,_,role,_,_)|{
-                let key=(*target,role.id.as_str());
-                unique.insert(key).then(||Ok((key,read_batch::Check::entry(g,target,IamKind::Role,role))))
-            });
-            let roles=read_batch::rows(g,self.actor,self.active,63,checks).collect::<R<BTreeSet<_>>>()?;
-            let mut unique=BTreeSet::new();
-            let mut subject_checks=Vec::new();
-            let mut readable=Vec::new();
-            for (target,kind,id,role,data,all) in chunk{
-                let key=(target,role.id.as_str());
-                if !roles.contains(&key){continue;}
-                let Some((subject_key,subject,check))=self.subject_candidate(target,kind,id)else{continue;};
-                if unique.insert(subject_key){subject_checks.push(Ok((subject_key,check)));}
-                readable.push((key,subject_key,subject,data,all));
-            }
-            let subjects=read_batch::rows(g,self.actor,self.active,63,subject_checks.into_iter()).collect::<R<BTreeSet<_>>>()?;
-            let visible=readable.into_iter().filter_map(|(key,subject_key,subject,role,all)|{
-                if !subjects.contains(&subject_key){return None;}
-                let scope=scope_view(g,key.0)?;
-                let matched=matches_entry(&role,term)||matches_scope(&scope,term)||matches_subject(&subject,term)||(all&&matches_text("全部项目 *",term));
-                Some((key,scope,subject,role,matched,all))
-            }).collect::<Vec<_>>();
-            let keys=visible.iter().filter(|row|!row.4).map(|row|row.0).collect();
-            let search=policy_previews(g,self.actor,self.active,keys,term,1)?;
-            for (key,scope,subject,role,matched,all) in visible{
-                if !matched&&!search.contains_key(&key){continue;}
-                if page.len()==limit{more=true;break;}
-                page.push((key,scope,subject,role,all));
-            }
+        for row in candidates{
+            let row=row?;
+            if page.len()==limit{more=true;break;}
+            page.push(row);
         }
         let last=if more{page.last().map(|(key,_,subject,_,all)|
             vec![if *all{"1".into()}else{"0".into()},key.0.into(),subject.kind.into(),subject.id.into(),key.1.into()])}else{None};
-        let previews=policy_previews(g,self.actor,self.active,page.iter().map(|row|row.0).collect(),"",PREVIEW+1)?;
         let out=page.into_iter().map(|(key,scope,subject,role,all)|{
-            let links=previews.get(&key).map(Vec::as_slice).unwrap_or_default();
-            json!({"all_projects":all,"scope":scope,"subject":subject,"role":role,"links":&links[..links.len().min(PREVIEW)],
-                "more_links":links.len()>PREVIEW,"link_view":key.0})
+            let mut linked=grant_policy_metadata(g,key,"");
+            let links=linked.by_ref().take(PREVIEW).collect::<Vec<_>>();
+            json!({"all_projects":all,"scope":scope,"subject":subject,"role":role,"links":links,
+                "more_links":linked.next().is_some(),"link_view":key.0})
         }).collect();
         Ok((out,last))
     }

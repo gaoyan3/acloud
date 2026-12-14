@@ -2,7 +2,6 @@
 import concurrent.futures
 import hashlib
 import json
-import os
 from pathlib import Path
 import runpy
 import statistics
@@ -19,6 +18,12 @@ ROUTE = "/api/scoped/entitlements-page"
 
 def seed(cur):
     fixture["seed"](cur)
+    cur.execute("INSERT INTO scoped_member VALUES ('gaoyan',%s,FALSE)",(ACCOUNT,))
+    orphan="overview-outside-membership"
+    fixture["add_identity_fixture"](cur,orphan,orphan)
+    cur.execute("INSERT INTO scoped_user_login VALUES (%s,%s)",(orphan,orphan))
+    cur.execute("INSERT INTO scoped_grant VALUES ('user',%s,%s,%s)",
+                (orphan,PROJECTS[4][0]+"/local-role",PROJECTS[4][0]))
     cur.execute("SELECT doc FROM scoped_policy WHERE id=%s",(ADMIN_ROLE,))
     doc=json.loads(cur.fetchone()[0])
     doc["Statement"][0]["Action"]+=["iam:ViewEntitlements","iam:GetPolicy"]
@@ -29,6 +34,7 @@ def seed(cur):
         if stmt["Effect"]=="Deny" and (stmt["Action"]=="iam:ListRoleGrants"
                 or stmt["Action"]=="iam:ListScopeRoleGrants" and ":project/" in stmt["Resource"]):
             stmt["Action"]="iam:ViewEntitlements"
+    doc["Statement"].append({"Effect":"Deny","Action":["iam:GetGroup","iam:GetPolicy"],"Resource":"*"})
     doc["Statement"].append({"Effect":"Deny","Action":"iam:UpdateAccount",
         "Resource":f"arn:acloud:iam::{fixture['NUMBER']}:account/{fixture['NUMBER']}"})
     cur.execute("UPDATE scoped_policy SET doc=%s WHERE id=%s",(json.dumps(doc),ADMIN_ROLE))
@@ -74,8 +80,8 @@ def verify(backend,password,log,wait):
         all_payloads.append(data)
         seen+=rows(data)
         cursor=data["next_cursor"]
-        assert len(seen)<=34
-    expected=[(scope,"user","gaoyan") for scope,_ in PROJECTS[4:]]
+        assert len(seen)<=36
+    expected=[(scope,"user","gaoyan") for scope,_ in PROJECTS[2:]]
     expected.extend([(PROJECTS[4][0],"group",fixture["GROUP"]),(PROJECTS[-1][0],"user",TOO_FEW)])
     assert seen==sorted(expected),seen
     print("Overview ordered full-response SHA256:",hashlib.sha256(
@@ -85,8 +91,29 @@ def verify(backend,password,log,wait):
     assert rows(page(filter_scope=PROJECTS[-1][0]))==sorted(expected)[-2:]
     call(ROUTE,q|{"cursor":first["next_cursor"],"filter_scope":PROJECTS[-1][0]},cookie,400)
     call(ROUTE,q|{"scope":"a/foreign"},cookie,403)
+    call(ROUTE,q|{"scope":PROJECTS[0][0]},cookie,403)
+    call("/api/scoped/catalog-item",{"workspace":{"scope":PROJECTS[2][0]},
+         "kind":"role","id":PROJECTS[2][0]+"/local-role"},cookie,403)
+    call("/api/scoped/catalog-item",{"workspace":{"scope":PROJECTS[4][0]},
+         "kind":"policy","id":ACCOUNT+"/shared-policy-3"},cookie,403)
     reader=call("/api/login",{"username":TOO_FEW,"password":password})[1].split(";",1)[0]
     call(ROUTE,q|{"scope":PROJECTS[-1][0]},reader,403)
+    for size in (1, 2):
+        time.sleep(.15)
+        start=log.stat().st_size
+        data=page(scope=PROJECTS[4][0],limit=size)
+        assert len(rows(data))==size
+        def one_scope_trace():
+            with log.open() as f:
+                f.seek(start)
+                events=[json.loads(line) for line in f if line.startswith("{") and line.rstrip().endswith("}")]
+            rows_=[r for r in events if r.get("event")=="policy_decision" and r.get("username")==USER]
+            if not any(r["action"].lower()=="iam:viewentitlements" for r in rows_):
+                raise OSError("waiting for project collection decision")
+            assert len(rows_)==1 and rows_[0]["action"].lower()=="iam:viewentitlements",rows_
+            return True
+        wait(one_scope_trace)
+    print("Single-project grant page: 1 or 2 rows, 1 Policy RPC and no per-row decisions.",flush=True)
     time.sleep(.15)
     offset=log.stat().st_size
 
@@ -97,7 +124,6 @@ def verify(backend,password,log,wait):
 
     serial=[one(i) for i in range(30)]
     time.sleep(.15)
-    baseline=os.getenv("ACLOUD_TEST_OVERVIEW_BASELINE")=="1"
     def rpc_count():
         with log.open() as f:
             f.seek(offset)
@@ -110,7 +136,8 @@ def verify(backend,password,log,wait):
         if len(jobs)%30:
             raise OSError("waiting for complete Policy request log")
         count=len(jobs)//30
-        assert (count>65 if baseline else 5<=count<=14),count
+        assert count==2,count
+        assert all(r["action"].lower()=="iam:viewentitlements" for r in details),details[:5]
         return count
     def perf(ms):
         return f"P50 {statistics.median(ms):.2f} ms, P95 {sorted(ms)[(len(ms)*95+99)//100-1]:.2f} ms"
@@ -118,5 +145,5 @@ def verify(backend,password,log,wait):
     with concurrent.futures.ThreadPoolExecutor(max_workers=16) as pool:
         burst=list(pool.map(one,range(160)))
     print(f"Overview grants at 16 concurrent: {len(burst)}/160 correct, {perf(burst)}",flush=True)
-    print("Overview ViewEntitlements independent of UpdateAccount, per-object explicit deny, bounded preview, deep search and typed cursor: passed",flush=True)
+    print("Overview ViewEntitlements independent of UpdateAccount, known-object Deny isolated to details, scope Deny, structural membership, bounded preview, deep search and typed cursor: passed",flush=True)
     return lambda status:call(ROUTE,q,cookie,status)
