@@ -62,6 +62,20 @@ fn account_candidates<'a>(g:&'a Graph,actor:&str,after:&str)->impl Iterator<Item
         .chain(direct.into_iter().flatten().map(|(id,_)|id)
             .filter(move|id|g.account_catalog_ids.contains(*id)))
 }
+/// Pair each account's metadata and console admission decisions. Keep them
+/// distinct: an Allow on a different account is not an admission witness.
+fn account_console_proofs<'a>(g:&'a Graph,actor:&str,scopes:impl IntoIterator<Item=&'a Scope>)->R<Vec<Decision>>{
+    let checks:Vec<_>=scopes.into_iter().flat_map(|scope|[
+        read_batch::Check::one(&scope.id,IamKind::Account,g.scope_arn(scope)),
+        read_batch::Check::workspace(g,scope,"iam:ViewAccountConsole"),
+    ]).collect();
+    let decisions=read_batch::visibility(g,actor,None,&checks.iter().collect::<Vec<_>>())?;
+    if decisions.len()!=checks.len(){return Err(Fault(StatusCode::SERVICE_UNAVAILABLE,"Policy 判定不完整"));}
+    Ok(decisions.chunks_exact(2).map(|proof|{
+        if proof[0]==Decision::Allow{proof[1]}else{proof[0]}
+    }).collect())
+}
+
 fn require_console(g:&Graph,actor:&str)->R<()>{
     if console_scope(g,actor,"system")?{return Ok(());}
     let candidates=account_candidates(g,actor,"").filter(|id|g.access(actor,id)).map(|id|&g.scopes[id]);
@@ -71,15 +85,7 @@ fn require_console(g:&Graph,actor:&str)->R<()>{
         if let [scope]=chunk{
             return Ok(vec![if can_view(g,actor,scope)?{Decision::Allow}else{Decision::ImplicitDeny}]);
         }
-        let reads:Vec<_>=chunk.iter().map(|s|read_batch::Check::one(&s.id,IamKind::Account,g.scope_arn(s))).collect();
-        let mut result=read_batch::visibility(g,actor,None,&reads.iter().collect::<Vec<_>>())?;
-        let passed:Vec<_>=result.iter().take_while(|d|**d!=Decision::Indeterminate)
-            .enumerate().filter_map(|(i,d)|(*d==Decision::Allow).then_some(i)).collect();
-        let checks=read_batch::workspace_actions(g,actor,"iam:ViewAccountConsole",
-            passed.iter().map(|&i|chunk[i].id.as_str()))?;
-        if checks.len()!=passed.len(){return Err(Fault(StatusCode::SERVICE_UNAVAILABLE,"Policy 判定不完整"));}
-        for (i,decision) in passed.into_iter().zip(checks){result[i]=decision;}
-        Ok(result)
+        account_console_proofs(g,actor,chunk.iter().copied())
     })?;
     if allowed{Ok(())}else{Err(forbidden())}
 }
@@ -105,12 +111,11 @@ pub(super) fn accounts(g:&Graph,actor:&str,q:Page)->R<Value>{
     'pages:loop{
         let chunk:Vec<_>=candidates.by_ref().take((q.limit-rows.len()+1).clamp(16,64)).collect();
         if chunk.is_empty(){break;}
-        let metadata=chunk.iter().map(|&(id,scope)|
-            Ok(((id,scope),read_batch::Check::one(id,IamKind::Account,g.scope_arn(scope)))));
-        let readable=read_batch::rows(g,actor,None,63,metadata).collect::<R<Vec<_>>>()?;
-        let console=readable.into_iter().map(|(id,scope)|
-            Ok(((id,scope),read_batch::Check::workspace(g,scope,"iam:ViewAccountConsole"))));
-        let console=read_batch::rows(g,actor,None,63,console).collect::<R<Vec<_>>>()?;
+        let proofs=account_console_proofs(g,actor,chunk.iter().map(|&(_,scope)|scope))?;
+        let mut console=Vec::new();
+        for (row,decision) in chunk.into_iter().zip(proofs){
+            if default_roles::check_outcome(&[decision])?{console.push(row);}
+        }
         let owner_checks=console.iter().take(q.limit-rows.len()).filter_map(|&(id,_)| {
             let owner=g.account_owners.get(id)?;
             Some(Ok(((id,owner),read_batch::Check::one(id,IamKind::User,g.user_arn(owner)))))

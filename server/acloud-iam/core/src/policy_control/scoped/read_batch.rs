@@ -406,21 +406,6 @@ pub(super) fn require_directory_workspace(g:&Graph, actor:&str, scope:&Scope)->R
     Ok(())
 }
 
-/// Scope actions use the workspace target, rather than the typed metadata
-/// read used for GetAccount. Callers already established structural access.
-pub(super) fn workspace_actions(
-    g:&Graph,actor:&str,action:&str,scopes:impl Iterator<Item=impl AsRef<str>>,
-)->R<Vec<Decision>>{
-    let inputs=scopes.map(|id|{
-        let scope=g.scopes.get(id.as_ref()).ok_or_else(not_found)?;
-        let id=g.scope_arn(scope).ok_or_else(forbidden)?;
-        let target=Resource{id,owner:scope.id.clone(),name:String::new(),resource_type:"iam-target".into()};
-        let all=g.resolve(actor,&target,None);
-        Ok(attachment_input(g,actor,action,&target,&all))
-    }).collect::<R<Vec<_>>>()?;
-    run(g,actor,None,'a',inputs)
-}
-
 /// Gate actual child workspaces in ordered chunks before expanding their
 /// object candidates. A None entry is a locally gated owner, not a child.
 pub(super) fn project_owners<'a>(

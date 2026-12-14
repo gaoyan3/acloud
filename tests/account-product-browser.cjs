@@ -411,6 +411,43 @@ const one='a/engineering',two='a/delivery';
     assert.deepEqual(await relational('portal-member'),[],'proofs from two accounts cannot be combined');
     await write({kind:'revoke',...relationshipBinding});
     assert.deepEqual(await relational('portal-project-admin'),[]);
+    const directory=async(query='')=>{
+      const response=await api(delegate,'/account/accounts-page',{query,limit:15});
+      assert.equal(response.status,200,JSON.stringify(response));
+      return response.data.accounts;
+    };
+    const directoryOffset=policyLog&&fs.statSync(policyLog).size;
+    const visibleDirectory=await directory('研发平台');
+    assert.deepEqual(visibleDirectory.map(row=>[row.id,row.owner?.username]),[[one,'portal-owner']]);
+    if(policyLog){
+      await new Promise(resolve=>setTimeout(resolve,40));
+      const events=fs.readFileSync(policyLog).subarray(directoryOffset).toString().split('\n')
+        .filter(line=>line.startsWith('{')).map(JSON.parse)
+        .filter(row=>row.event==='policy_decision'&&row.username==='directory-delegate');
+      const metadata=events.find(row=>row.action==='iam:GetAccount');
+      assert.ok(metadata);
+      assert.deepEqual(events.filter(row=>row.policy_request_id===metadata.policy_request_id).map(row=>row.action).sort(),
+        ['iam:GetAccount','iam:ViewAccountConsole']);
+      assert(events.some(row=>row.action==='iam:GetUser'&&row.policy_request_id!==metadata.policy_request_id));
+      console.log('Account directory: metadata and named account admission in one batch; owner visibility is independent.');
+    }
+    assert.deepEqual(await directory('交付平台'),[],'console permission cannot substitute for a denied GetAccount');
+    const directoryDeny=async(action,arn)=>{
+      const deny=await write({kind:'policy',scope:'system',name:'账号目录核对 '+action,document_json:JSON.stringify({
+        Version:'2012-10-17',Statement:[{Effect:'Deny',Action:action,Resource:arn}]
+      })});
+      const role=await write({kind:'role',scope:'system',name:'账号目录核对 '+action,policies:[deny.id]});
+      const binding={scope:'system',subject_kind:'user',subject:delegateUser.id,role:role.id};
+      await write({kind:'grant',...binding});return binding;
+    };
+    const oneMeta=info.data.scopes.find(row=>row.id===one);
+    const denyOwner=await directoryDeny('iam:GetUser','arn:acloud:iam:::user/'+oneMeta.owner.id);
+    assert.deepEqual((await directory('研发平台')).map(row=>[row.id,row.owner]),[[one,null]]);
+    await write({kind:'revoke',...denyOwner});
+    const denyEntry=await directoryDeny('iam:ViewAccountConsole',oneMeta.arn);
+    assert.deepEqual(await directory('研发平台'),[],'GetAccount cannot substitute for denied account console admission');
+    await write({kind:'revoke',...denyEntry});
+    assert.deepEqual((await directory('研发平台')).map(row=>row.id),[one]);
     console.log('Account user access panel: true account, project-only, disabled, removed, and denied delegated requests verified.');
     if(process.env.ACLOUD_TEST_ACCOUNT_USER_PAGING==='1'){
       const fixture=[];
