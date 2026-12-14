@@ -351,14 +351,29 @@ impl<'a> Viewer<'a> {
         if self.entry_allowed(IamKind::Policy,policy,view)?{return Ok(true);}
         Ok(!self.policy_roles(policy,"","",1)?.0.is_empty())
     }
-    fn role_policies(&mut self,role:&'a str,view:&'a str,after:&str,term:&str,limit:usize)->R<(Vec<NamedEntry<'a>>,bool)>{
-        let scope=self.g.scopes.get(view).ok_or_else(forbidden)?;
-        // The named role and its view have already been authorized. Only
-        // the collection permission governs linked summaries; a document
-        // still requires GetPolicy through its separate detail endpoint.
-        if !read_batch::collection_scope(self.g,self.actor,None,scope,"iam:ListPolicies")?{
-            return Err(forbidden());
+    fn explicit_role_policy_view(&self,role:&Entry,requested:&str)->R<&'a str>{
+        let g=self.g;
+        let base=g.scopes.get(self.base).ok_or_else(forbidden)?;
+        let view=g.scopes.get(requested).ok_or_else(forbidden)?;
+        if !g.contains(&base.id,&view.id)||!g.access(self.actor,&base.id)||!g.access(self.actor,&view.id)
+            ||!g.can_reference(role,&view.id){return Err(forbidden());}
+        // No need to discover a default binding view when one was supplied.
+        // Keep each permission independently required, in a single request.
+        let mut checks=vec![read_batch::Check::workspace(g,base,"iam:ViewEntitlements")];
+        if view.id!=base.id{
+            checks.push(read_batch::Check::workspace(g,view,"iam:ViewEntitlements"));
         }
+        checks.push(read_batch::Check::entry(g,&view.id,IamKind::Role,role));
+        checks.push(read_batch::Check::workspace(g,view,"iam:ListPolicies"));
+        let decisions=read_batch::visibility(g,self.actor,None,&checks.iter().collect::<Vec<_>>())?;
+        if decisions.len()!=checks.len(){return Err(Fault(StatusCode::SERVICE_UNAVAILABLE,"Policy 判定不完整"));}
+        if !default_roles::check_outcome(&decisions)?{return Err(forbidden());}
+        Ok(&view.id)
+    }
+
+    // Both callers authorize the named role, scope and collection first.
+    // This only returns linked summaries, not policy documents.
+    fn role_policies(&self,role:&'a str,view:&'a str,after:&str,term:&str,limit:usize)->(Vec<NamedEntry<'a>>,bool){
         let mut candidates=self.g.role_policies.get(role).into_iter()
             .flat_map(|links|links.range::<str,_>((Excluded(after),Unbounded)))
             .filter_map(|id|{
@@ -368,7 +383,7 @@ impl<'a> Viewer<'a> {
                 matches_entry(&data,term).then_some(data)
             });
         let out=candidates.by_ref().take(limit).collect();
-        Ok((out,candidates.next().is_some()))
+        (out,candidates.next().is_some())
     }
 
     fn policy_roles(&mut self,policy:&'a Entry,after:&str,term:&str,limit:usize)->R<(Vec<NamedEntry<'a>>,bool)>{
@@ -623,7 +638,8 @@ pub(in crate::policy_control::scoped) fn load_page(g:&Graph,actor:&str,q:Query)-
         ||q.link_view.as_ref().is_some_and(|id|id.len()>140){return Err(bad("分页或搜索参数无效"));}
     let scope=scope_view(g,&q.scope).ok_or_else(forbidden)?;
     let mut viewer=Viewer{g,actor,base:scope.id,covered:BTreeMap::new(),chosen_roles:BTreeMap::new(),readable_objects:BTreeMap::new()};
-    if !viewer.covered(scope.id)?{return Err(forbidden());}
+    let explicit=matches!(q.tab,Tab::RolePolicies)&&q.link_view.is_some();
+    if !explicit&&!viewer.covered(scope.id)?{return Err(forbidden());}
     let term=q.query.trim().to_lowercase();
     let context=crate::scoped_policy::fingerprint(&serde_json::to_vec(&json!([actor,q.scope,q.tab,&term,q.filter_scope,q.target,q.link_view]))
         .map_err(|_|bad("分页参数无效"))?);
@@ -647,13 +663,16 @@ pub(in crate::policy_control::scoped) fn load_page(g:&Graph,actor:&str,q:Query)-
             let target=q.target.as_deref().ok_or_else(||bad("关联对象无效"))?;
             let (rows,more)=if matches!(q.tab,Tab::RolePolicies){
                 let role=g.roles.get(target).ok_or_else(forbidden)?;
-                let chosen=viewer.choose_role_view(role)?;
                 let view=if let Some(link_view)=q.link_view.as_deref(){
-                    let v=g.scopes.get(link_view).ok_or_else(forbidden)?.id.as_str();
-                    if Some(v)!=chosen&&(!viewer.covered(v)?||!viewer.entry_allowed(IamKind::Role,role,v)?){return Err(forbidden());}
-                    v
-                }else{chosen.ok_or_else(forbidden)?};
-                viewer.role_policies(&role.id,view,id_after,&term,q.limit)?
+                    viewer.explicit_role_policy_view(role,link_view)?
+                }else{
+                    let chosen=viewer.choose_role_view(role)?.ok_or_else(forbidden)?;
+                    if !read_batch::collection_scope(g,actor,None,&g.scopes[chosen],"iam:ListPolicies")?{
+                        return Err(forbidden());
+                    }
+                    chosen
+                };
+                viewer.role_policies(&role.id,view,id_after,&term,q.limit)
             }else{
                 let (policy,_)=g.policies.get(target).ok_or_else(forbidden)?;
                 if !viewer.can_see_policy(policy)?{return Err(forbidden());}

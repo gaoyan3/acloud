@@ -281,9 +281,10 @@ async function api(page,url,data){
         .filter(row=>row.startsWith('{')).map(JSON.parse)
         .filter(row=>row.event==='policy_decision'&&row.username==='ops-admin');
       const actions=decisions.map(row=>row.action).sort();
-      assert.equal(actions.filter(action=>action==='iam:ListPolicies').length,1);
-      assert(!actions.includes('iam:GetPolicy'));
-      return {actions,rpc:new Set(decisions.map(row=>row.policy_request_id)).size};
+      assert.deepEqual(actions,['iam:GetRole','iam:ListPolicies','iam:ViewEntitlements','iam:ViewEntitlements']);
+      const rpc=new Set(decisions.map(row=>row.policy_request_id)).size;
+      assert.equal(rpc,1);
+      return {actions,rpc};
     }
     const oneExpansion=await measureExpansion(1), fullExpansion=await measureExpansion(4);
     assert.deepEqual(oneExpansion,fullExpansion);
@@ -332,6 +333,22 @@ async function api(page,url,data){
     assert.equal((await overview({tab:'role_policies',target:scopedRole,link_view:qa})).items.length,4);
     await change({kind:'revoke',...listDenyGrant});
     assert.equal((await overview({tab:'role_policies',target:scopedRole,link_view:prod})).items.length,4);
+    await overview({tab:'role_policies',target:scopedRole,link_view:elsewhere},403);
+    const targetRole=(await api(owner,'/scoped/catalog-item',{
+      workspace:{scope:account,all_projects:false},kind:'role',id:scopedRole,
+    })).data.item.arn;
+    for(const [action,resource] of [['iam:ViewEntitlements','*'],['iam:GetRole',targetRole]]){
+      const denyPolicy=await change({kind:'policy',scope:account,name:'展开权限拒绝 '+action,
+        document_json:JSON.stringify({Version:'2012-10-17',Statement:[{
+          Effect:'Deny',Action:action,Resource:resource,Condition:{StringEquals:{'acloud:workspaceproject':prodId}},
+        }]})});
+      const denyRole=await change({kind:'role',scope:account,name:'展开验证 '+action,policies:[denyPolicy]});
+      const binding={scope:account,subject_kind:'user',subject:adminId,role:denyRole};
+      await change({kind:'grant',...binding});
+      await overview({tab:'role_policies',target:scopedRole,link_view:prod},403);
+      assert.equal((await overview({tab:'role_policies',target:scopedRole,link_view:qa})).items.length,4);
+      await change({kind:'revoke',...binding});
+    }
     assert.deepEqual((await overview({filter_scope:elsewhere})).items,[]);
     const globalForeign=await api(admin,'/scoped/entitlements-page',{
       scope:'system',tab:'grants',limit:15,query:'销售内部角色',
