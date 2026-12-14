@@ -112,7 +112,9 @@ def verify(bin_dir, output):
             def iam_binding_hints(cookie):
                 page=request(iam,"/api/scoped/grants-page",{"scope":"system","user":recipient,"limit":30},cookie)
                 assert page["next_cursor"] is None
-                return {r["role"]:r["can_revoke"] for r in page["items"]
+                return {r["role"]:request(iam,"/api/scoped/grant-revoke-capability",{
+                            "scope":r["scope"],"role":r["role"],"all_projects":r["all_projects"],
+                        },cookie)["allowed"] for r in page["items"]
                         if r["scope"]=="system" and r["kind"]=="user" and r["subject"]==recipient}
             for cookie,can_revoke in ((admin,True),(peer,False)):
                 expected={self_role:can_revoke,role:can_revoke,restricted:can_revoke}

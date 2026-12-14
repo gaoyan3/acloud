@@ -119,7 +119,13 @@ const builtin=type=>'system/builtin-'+type;
     }
     const grants=await api(owner,'/scoped/grants-page',{scope,limit:30});
     assert.equal(grants.status,200);
-    assert.ok(grants.data.items.some(x=>x.role===builtin('account-admin')&&x.can_revoke));
+    const administrator=grants.data.items.find(x=>x.role===builtin('account-admin'));
+    assert.ok(administrator&&!Object.hasOwn(administrator,'can_revoke'));
+    const revokeHint=await api(owner,'/scoped/grant-revoke-capability',{
+      scope:administrator.scope,role:administrator.role,all_projects:administrator.all_projects
+    });
+    assert.equal(revokeHint.status,200);
+    assert.equal(revokeHint.data.allowed,true);
     await owner.goto(host('iam')+'/?scope='+encodeURIComponent(scope));
     await owner.getByRole('heading',{name:'用户',exact:true}).waitFor();
     const nav=owner.getByRole('navigation',{name:'管理工作区'});

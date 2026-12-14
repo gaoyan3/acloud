@@ -1210,8 +1210,14 @@ def workflows(ports, unavailable, nodes, password, *, role_policy_details=True):
         return expect(request(iam,"/api/scoped/grants-page",method="POST",cookie=operator,payload={
             "scope":capability_scope,"active_role":{"account":capability_scope,"role":active},
             "limit":30,**filters}),{status},"exact grant list")[0].get("items",[])
+    def revoke_hint(row, active=None):
+        result,_=expect(request(iam,"/api/scoped/grant-revoke-capability",method="POST",cookie=operator,payload={
+            "scope":row["scope"],"role":row["role"],"all_projects":row["all_projects"],
+            "active_role":active,
+        }),{200},"on-demand Policy revoke capability")
+        return result["allowed"]
     own_rows=grants_for(observer)
-    fixture.need(own_rows and all(r["subject"]==operator_id and not r["can_revoke"] for r in own_rows),
+    fixture.need(own_rows and all(r["subject"]==operator_id and "can_revoke" not in r and not revoke_hint(r,{"account":capability_scope,"role":observer}) for r in own_rows),
                  "personal grant-list permission exposed other grants or writes")
     grants_for(observer,403,user=other_subject)
     grants_for(observer,403,group=relation_group)
@@ -1219,9 +1225,9 @@ def workflows(ports, unavailable, nodes, password, *, role_policy_details=True):
         {"Effect":"Allow","Action":read_actions+["iam:GetGroup"],"Resource":"*"}])
     scope_auditor_binding=dict(action_grant,role=scope_auditor)
     change(scope_auditor_binding)
-    fixture.need(any(r["role"]==relation_role and not r["can_revoke"] for r in grants_for(scope_auditor,user=other_subject)),
+    fixture.need(any(r["role"]==relation_role and not revoke_hint(r,{"account":capability_scope,"role":scope_auditor}) for r in grants_for(scope_auditor,user=other_subject)),
                  "scope grant read incorrectly required workspace management")
-    fixture.need(any(r["role"]==relation_role and not r["can_revoke"] for r in grants_for(scope_auditor,group=relation_group)),
+    fixture.need(any(r["role"]==relation_role and not revoke_hint(r,{"account":capability_scope,"role":scope_auditor}) for r in grants_for(scope_auditor,group=relation_group)),
                  "group grant read incorrectly required workspace management")
     fixture.need(any(r["role"]==relation_role and r["subject"]==other_subject for r in grants_for(scope_auditor)),
                  "workspace grant listing failed to include allowed subjects")
@@ -1255,14 +1261,14 @@ def workflows(ports, unavailable, nodes, password, *, role_policy_details=True):
         page = expect(request(iam,"/api/scoped/grants-page",method="POST",cookie=operator,payload=grant_payload),
                       {200},"Policy-based revoke capability")[0]
         return next(row for row in page["items"] if row["role"]==action_role)
-    fixture.need(not capability_grant()["can_revoke"],"explicit revoke Deny must suppress the action")
+    fixture.need(not revoke_hint(capability_grant()),"explicit revoke Deny must suppress the action")
     change(dict(action_grant,kind="revoke"),{403},actor=operator)
     def selected_rows(role):
         page,_=expect(request(iam,"/api/scoped/grants-page",method="POST",cookie=operator,payload={
             **grant_payload,"active_role":{"account":capability_scope,"role":role},
         }),{200},"selected role current-scope grant list")
         return page["items"]
-    fixture.need(any(r["role"]==action_role and not r["can_revoke"] for r in selected_rows(action_role)),
+    fixture.need(any(r["role"]==action_role and not revoke_hint(r,{"account":capability_scope,"role":action_role}) for r in selected_rows(action_role)),
                  "selected role could not read its current-scope grant list")
     no_grants=capability_role("Current-scope grant list denied", [
         {"Effect":"Allow","Action":["iam:GetUser","iam:GetRole"],"Resource":"*"},
@@ -1281,7 +1287,7 @@ def workflows(ports, unavailable, nodes, password, *, role_policy_details=True):
     change({"kind":"edit_policy","policy":policy_id,"name":"Exact capability actions","description":"fixture",
             "document_json":json.dumps({"Version":"2012-10-17","Statement":[
                 {"Effect":"Allow","Action":read_actions+["iam:RevokeRole"],"Resource":"*"}]})})
-    fixture.need(capability_grant()["can_revoke"],"updated exact revoke Allow did not reach the same session")
+    fixture.need(revoke_hint(capability_grant()),"updated exact revoke Allow did not reach the same session")
     fixture.need(not capability_member()["can_set_account_access"],"old account toggle Allow is still visible")
     change(dict(action_grant,kind="revoke"),actor=operator)
     member_page(operator,capability_scope,{403})
@@ -1526,8 +1532,9 @@ def workflows(ports, unavailable, nodes, password, *, role_policy_details=True):
         result,_=expect(request(iam,"/api/scoped/grants-page",method="POST",cookie=operator,payload={
               "scope":scope,"user":conditional_subject,"limit":30,"active_role":conditional_selection}),
               {200},"same Policy revoke hint")
-        return next(row["can_revoke"] for row in result["items"]
-                    if row["role"]==target_roles[0] and row["kind"]=="user" and row["all_projects"]==all_projects)
+        row=next(row for row in result["items"]
+                 if row["role"]==target_roles[0] and row["kind"]=="user" and row["all_projects"]==all_projects)
+        return revoke_hint(row,conditional_selection)
     fixture.need(contextual_hint(allowed_project,False),"direct project revoke hint should match custom condition")
     fixture.need(not contextual_hint(capability_scope,True),"wildcard revoke hint diverged from Policy denial")
     change(contextual_wild_revoke,{403},actor=operator,active_role=conditional_selection)

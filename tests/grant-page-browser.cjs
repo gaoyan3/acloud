@@ -354,6 +354,7 @@ const route='/api/scoped/grants-page';
         const offset=fs.statSync(log).size;
         const result=await request(route,{scope:project,limit});
         assert.equal(result.items.length,limit);
+        assert(result.items.every(row=>!Object.hasOwn(row,'can_revoke')));
         await new Promise(resolve=>setTimeout(resolve,25));
         const events=fs.readFileSync(log).subarray(offset).toString().split('\n')
           .filter(line=>line.startsWith('{')).map(JSON.parse)
@@ -367,8 +368,9 @@ const route='/api/scoped/grants-page';
       assert.deepEqual(short.list_actions,long.list_actions);
       assert.equal(short.list_rpcs,long.list_rpcs);
       assert(long.list_actions.includes('iam:ListRoleGrants'));
+      assert.deepEqual([short.revoke_checks,long.revoke_checks],[0,0]);
       console.log(JSON.stringify({grant_rows:[1,15],list_actions:long.list_actions,list_rpcs:long.list_rpcs,
-        remaining_revoke_hints:[short.revoke_checks,long.revoke_checks]}));
+        revoke_checks_on_load:[short.revoke_checks,long.revoke_checks]}));
     }
 
     const denyList=await addDeny('iam:ListRoleGrants','列表');
@@ -383,6 +385,42 @@ const route='/api/scoped/grants-page';
     assert.deepEqual((await request(route,{...q,query:probeName})).items,[]);
     await change({kind:'revoke',...denyMetadata});
     assert.deepEqual((await request(route,{...q,query:probeName})).items.map(x=>x.role),[probeRole]);
+    const revokeEndpoint='/api/scoped/grant-revoke-capability';
+    const denyRevoke=await addDeny('iam:RevokeRole','仅拒绝单角色撤销',roleDetail.item.arn);
+    const bindingRow=page.getByRole('row').filter({hasText:probeName});
+    const button=bindingRow.getByRole('button',{name:'撤销 gaoyan 的 '+probeName,exact:true});
+    let previews=0, writes=0;
+    const changes=req=>{
+      const pathname=new URL(req.url()).pathname;
+      if(pathname===revokeEndpoint)previews++;
+      if(pathname==='/api/scoped/changes')writes++;
+    };
+    page.on('request',changes);
+    await page.getByRole('button',{name:'刷新授权绑定',exact:true}).click();
+    await button.waitFor();
+    assert.equal(previews,0,'list refresh must not request action capabilities');
+    const deniedPreview=page.waitForResponse(r=>new URL(r.url()).pathname===revokeEndpoint);
+    await button.click();
+    assert.equal((await (await deniedPreview).json()).allowed,false);
+    await page.getByText('没有撤销此授权的权限',{exact:true}).waitFor();
+    const confirm=page.getByRole('button',{name:'确定',exact:true});
+    assert.equal(await confirm.isEnabled(),false);
+    assert.equal(writes,0);
+    await page.keyboard.press('Escape');
+    await confirm.waitFor({state:'hidden'});
+    page.off('request',changes);
+    await change({kind:'revoke',...denyRevoke});
+    let refreshList=page.waitForResponse(r=>r.url().endsWith(route)&&r.status()===200);
+    await page.getByRole('button',{name:'刷新授权绑定',exact:true}).click();
+    await refreshList;
+    const allowedPreview=page.waitForResponse(r=>new URL(r.url()).pathname===revokeEndpoint);
+    await button.click();
+    assert.equal((await (await allowedPreview).json()).allowed,true);
+    const revokedByClick=page.waitForResponse(r=>r.url().endsWith('/api/scoped/changes')&&r.request().postDataJSON()?.change?.role===probeRole);
+    await confirm.click();
+    assert.equal((await revokedByClick).status(),201);
+    await bindingRow.waitFor({state:'hidden'});
+    console.log('Revoke preflight is fetched on action click only, explicit Deny blocks confirmation, Escape closes, same-session restored Allow can revoke.');
     console.log('Bindings use exact Policy: real browser list and exact subject unaffected by workspace menu Deny; exact ListRoleGrants and child GetProject Deny enforced, same-session revoke restores reads.');
     console.log('IAM Users entry + switch account: backend page 2 and deep search; no aggregate catalogue fetched.');
     console.log('IAM bindings backend paging: '+expected.length+' persisted fixture bindings, page 15 + '+second.items.length+', deep search, stable cursor across unrelated update, revoked row disappears, no full catalogue fetched by table.');

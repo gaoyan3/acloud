@@ -109,13 +109,17 @@ def verify(backend, password, log, wait):
     own = {"scope":ACCOUNT,"user":USER,"limit":15}
     mine = call(ROUTE,own,cookie)[0]
     assert {r["role"] for r in mine["items"]} == {ADMIN_ROLE,LIST_ROLE}
-    assert all(not r["can_revoke"] for r in mine["items"])
+    def can_revoke(row,active_role=None):
+        assert "can_revoke" not in row
+        return call("/api/scoped/grant-revoke-capability",{"scope":row["scope"],"role":row["role"],
+                    "all_projects":row["all_projects"],"active_role":active_role},cookie)[0]["allowed"]
+    assert all(not can_revoke(r) for r in mine["items"])
     call(ROUTE,own|{"user":"gaoyan"},cookie,403)
     for role,status in ((ADMIN_ROLE,200),(LIST_ROLE,403)):
         group = call(ROUTE,{"scope":PROJECTS[4][0],"group":GROUP,"limit":15,
             "active_role":{"account":ACCOUNT,"role":role}},cookie,status)[0]
         if group:
-            assert len(group["items"]) == 1 and not group["items"][0]["can_revoke"]
+            assert len(group["items"]) == 1 and not can_revoke(group["items"][0],{"account":ACCOUNT,"role":role})
     single_cookie=login(TOO_FEW)
     # Project membership cannot authorize reading the parent account.
     call(ROUTE,defaults,single_cookie,403)

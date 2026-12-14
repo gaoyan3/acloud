@@ -7,6 +7,31 @@ import {IconRight,IconSearch} from '@arco-design/web-react/icon';
 import {roleOwnerLabel} from './GrantScopeForm.jsx';
 import {GroupPermissionPolicies} from './GroupPermissionPolicies.jsx';
 
+function GrantRevokeAction({row,activeRole,title,label,text,disabled,onConfirm}) {
+  const [open,setOpen]=useState(false);
+  const [check,setCheck]=useState({allowed:false,message:''});
+  const {scope,role,all_projects}=row;
+  useEffect(()=>{
+    if(!open)return;
+    const abort=new AbortController();
+    api('/scoped/grant-revoke-capability',{method:'POST',signal:abort.signal,body:JSON.stringify({
+      scope,role,all_projects:Boolean(all_projects),active_role:activeRole??null
+    })}).then(result=>{
+      if(!abort.signal.aborted)setCheck({allowed:result.allowed===true,message:result.allowed?'':'没有撤销此授权的权限'});
+    }).catch(e=>{if(!abort.signal.aborted)setCheck({allowed:false,message:errorText(e)});});
+    return()=>abort.abort();
+  },[open,scope,role,all_projects,activeRole?.account,activeRole?.role]);
+  function visible(next){
+    setCheck({allowed:false,message:next?'正在检查撤销权限…':''});
+    setOpen(next);
+  }
+  return <Popconfirm popupVisible={open} onVisibleChange={visible} title={title}
+    content={check.message||undefined} okButtonProps={{disabled:!check.allowed||disabled}}
+    onOk={()=>{if(check.allowed&&!disabled)return onConfirm();}}>
+    <Button type="text" status="danger" size="mini" disabled={disabled} aria-label={label}>{text}</Button>
+  </Popconfirm>;
+}
+
 export function GrantPage({scope,accountScope,accountName,activeRole,byScope,refresh,onRevoke,user,group,roleHref,follow,compact=false,groupPermissions=null,toolbarActions}) {
   const [text,setText]=useState('');
   const [query,setQuery]=useState('');
@@ -102,14 +127,13 @@ export function GrantPage({scope,accountScope,accountName,activeRole,byScope,ref
           <IamTableTextAction href={roleHref(r)} onClick={follow} title={v}>{v}</IamTableTextAction>:<IamListText value={v}/> },
         ...(!compact||groupPermissions?[{title:'角色归属',dataIndex:'role_owner_kind',render:(_,r)=><IamListText value={roleOwnerLabel(r.role_owner_kind,r.role_owner_name)||'—'}/>}]:[]),
         ...(!compact||groupPermissions||accountScope?[{title:'生效范围',dataIndex:'scope',render:(_,r)=><IamListText value={targetScope(r)}/>}]:[]),
-        ...(onRevoke?[{title:'操作',dataIndex:'actions',width:groupPermissions?130:80,align:groupPermissions?'left':'right',render:(_,r)=>r.can_revoke?
-          <Popconfirm title={compact||r.all_projects
+        ...(onRevoke?[{title:'操作',dataIndex:'actions',width:groupPermissions?130:80,align:groupPermissions?'left':'right',render:(_,r)=>
+          <GrantRevokeAction key={requestKey+'|'+rowKey(r)} row={r} activeRole={activeRole} title={compact||r.all_projects
             ?'撤销角色「'+r.role_name+'」'+(accountScope||r.all_projects?'在「'+targetScope(r)+'」的授权':'')+'？'
             :'撤销'+(r.kind==='group'?'用户组':'用户')+'「'+r.subject_name+'」在「'+targetScope(r)+'」的角色「'+r.role_name+'」授权？'}
-            onOk={()=>revoke(r)}>
-            <Button type="text" status="danger" size="mini" disabled={pending||Boolean(recovery)}
-              aria-label={compact||r.all_projects?'撤销角色 '+r.role_name:'撤销 '+r.subject_name+' 的 '+r.role_name}>{groupPermissions?'移除权限':'撤销'}</Button>
-          </Popconfirm>:null}]:[]),
+            onConfirm={()=>revoke(r)} disabled={pending||Boolean(recovery)}
+            label={compact||r.all_projects?'撤销角色 '+r.role_name:'撤销 '+r.subject_name+' 的 '+r.role_name}
+            text={groupPermissions?'移除权限':'撤销'}/>}]:[]),
       ]}/>
     <IamListPager label="授权绑定分页" number={trail.length} hasPage={Boolean(data)} hasNext={Boolean(data?.next_cursor)}
       count={data?.items.length} limit={limit} onLimit={v=>{setLimit(v);setTrail([null]);}}

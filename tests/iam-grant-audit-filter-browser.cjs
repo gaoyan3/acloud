@@ -153,10 +153,11 @@ const initialRow={revision:307,operation:'grant',actor_username:'admin',subject_
     // Exercise the ordinary (not wildcard) binding's revoke from the main list.
     // This is a distinct synthetic grant in the real MySQL-backed test as well.
     if(dist){
+      await page.route('**/api/scoped/grant-revoke-capability',route=>route.fulfill({json:{allowed:true}}));
       let present=true;
       await page.route('**/api/scoped/grants-page',route=>route.fulfill({json:{revision:307,items:present?[{
         kind:'group',subject:row.subject,subject_name:subjectName,role:row.role,role_name:roleName,
-        scope:project.id,scope_name:project.name,scope_kind:'project',can_revoke:true,
+        scope:project.id,scope_name:project.name,scope_kind:'project',
       }]:[],next_cursor:null}}));
       await page.route('**/api/scoped/changes',route=>{
         present=false;
@@ -346,7 +347,7 @@ const initialRow={revision:307,operation:'grant',actor_username:'admin',subject_
       }
       if(!dist)return route.continue();
       return route.fulfill({json:{revision:actualCommit??revision,next_cursor:null,items:actualCommit?[]:[{
-        kind:'group',scope:project.id,scope_name:project.name,scope_kind:'project',can_revoke:true,
+        kind:'group',scope:project.id,scope_name:project.name,scope_kind:'project',
         subject:uncertainGroup,subject_name:'Lost-response group',role:uncertainRole,role_name:uncertainRoleName,
       }] }});
     });
