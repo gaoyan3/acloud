@@ -67,7 +67,6 @@ fn grant_scopes<'a>(
 }
 
 type EffectiveRole<'a>=(&'a str,&'a str); // (grant scope, role id)
-type PolicyPreview<'a>=BTreeMap<EffectiveRole<'a>,Vec<NamedEntry<'a>>>;
 
 /// One collection decision per effective workspace. A grant summary is
 /// not a read of the underlying role, account identity, or policy document.
@@ -112,48 +111,17 @@ fn covered_grant_scopes<'a>(
     })
 }
 
-/// Collect only up to cap visible links per (scope, role). Keep each role's
-/// sorted link stream and share bounded Policy batches with other roles.
-fn policy_previews<'a>(
-    g:&'a Graph,actor:&str,active:Option<&ActiveRole>,keys:BTreeSet<EffectiveRole<'a>>,term:&str,cap:usize,
-)->R<PolicyPreview<'a>>{
-    let mut sources=keys.into_iter().filter_map(|key|{
-        let links=g.role_policies.get(key.1)?;
-        let candidates=links.iter().filter_map(move |id|{
-            let (policy,_)=g.policies.get(id)?;
-            if !g.can_reference(policy,key.0){return None;}
-            let data=named_entry(g,IamKind::Policy,policy)?;
-            matches_entry(&data,term).then_some((policy,data))
-        });
-        Some((key,candidates))
-    }).collect::<VecDeque<_>>();
-    let mut visible=PolicyPreview::new();
-    while !sources.is_empty(){
-        let mut checks=Vec::new();
-        for _ in 0..sources.len(){
-            let (key,mut candidates)=sources.pop_front().unwrap();
-            let count=visible.get(&key).map_or(0,Vec::len);
-            if count>=cap {continue;}
-            let size=(cap-count).clamp(4,16).min(64-checks.len());
-            let mut exhausted=false;
-            for _ in 0..size{
-                let Some((policy,data))=candidates.next()else{exhausted=true;break;};
-                checks.push(Ok(((key,data),read_batch::Check::entry(g,key.0,IamKind::Policy,policy))));
-            }
-            if !exhausted{sources.push_back((key,candidates));}
-            if checks.len()==64{break;}
-        }
-        for item in read_batch::rows(g,actor,active,63,checks.into_iter()){
-            let (key,data)=item?;
-            let items=visible.entry(key).or_default();
-            if items.len()<cap{items.push(data);}
-        }
+fn grant_subject_in_scope(g:&Graph,target:&str,kind:&str,id:&str,all:bool)->bool{
+    match kind{
+        "user"=>g.users.contains_key(id)&&(target=="system"||g.workspace_member(id,target)),
+        "group"=>target!="system"&&g.groups.get(id).is_some_and(|group|
+            if all{group.owner==target}else{g.contains(&group.owner,target)}),
+        _=>false,
     }
-    Ok(visible)
 }
 
-/// Grant-list previews project metadata from already authorized bindings.
-fn grant_policy_metadata<'a>(
+/// Project linked-policy metadata from an authorized collection view.
+fn collection_policy_metadata<'a>(
     g:&'a Graph,key:EffectiveRole<'a>,term:&'a str,
 )->impl Iterator<Item=NamedEntry<'a>>+'a + use<'a>{
     let role=g.roles.get(key.1);
@@ -474,19 +442,13 @@ impl<'a> Viewer<'a> {
                             }
                             // Subject metadata must come from a binding valid
                             // in this scope. Keep suspended members inspectable.
-                            let in_scope=match kind.as_str(){
-                                "user"=>target=="system"||g.workspace_member(id,target),
-                                "group"=>target!="system"&&g.groups.get(id).is_some_and(|group|
-                                    if all{group.owner==target}else{g.contains(&group.owner,target)}),
-                                _=>false,
-                            };
-                            if !in_scope{return None;}
+                            if !grant_subject_in_scope(g,target,kind,id,all){return None;}
                             let subject=self.subject_metadata(kind,id)?;
                             let scope=scope_view(g,target)?;
                             let role=named_entry(g,IamKind::Role,role)?;
                             let key=(target,role_id.as_str());
                             if !(matches_entry(&role,term)||matches_scope(&scope,term)||matches_subject(&subject,term)
-                                ||all&&matches_text("全部项目 *",term)||grant_policy_metadata(g,key,term).next().is_some()){
+                                ||all&&matches_text("全部项目 *",term)||collection_policy_metadata(g,key,term).next().is_some()){
                                 return None;
                             }
                             Some(Ok((key,scope,subject,role,all)))
@@ -503,12 +465,62 @@ impl<'a> Viewer<'a> {
         let last=if more{page.last().map(|(key,_,subject,_,all)|
             vec![if *all{"1".into()}else{"0".into()},key.0.into(),subject.kind.into(),subject.id.into(),key.1.into()])}else{None};
         let out=page.into_iter().map(|(key,scope,subject,role,all)|{
-            let mut linked=grant_policy_metadata(g,key,"");
+            let mut linked=collection_policy_metadata(g,key,"");
             let links=linked.by_ref().take(PREVIEW).collect::<Vec<_>>();
             json!({"all_projects":all,"scope":scope,"subject":subject,"role":role,"links":links,
                 "more_links":linked.next().is_some(),"link_view":key.0})
         }).collect();
         Ok((out,last))
+    }
+    /// Choose views using collection coverage and structural references.
+    /// This is separate from role_views, which still handles exact reads.
+    fn role_collection_views(&mut self,roles:&[&'a Entry])->R<BTreeMap<&'a str,&'a str>>{
+        let g=self.g;
+        self.cover_many(roles.iter().map(|r|r.owner.as_str()))?;
+        let mut chosen=BTreeMap::new();
+        let mut fallback=Vec::new();
+        for &role in roles{
+            let owner=role.owner.as_str();
+            if self.covered[owner]{
+                chosen.insert(role.id.as_str(),owner);
+            }else if g.can_reference(role,self.base){
+                chosen.insert(role.id.as_str(),self.base);
+            }else if role.reusable{
+                fallback.push(role);
+            }
+        }
+        // A reusable role whose owning account is excluded can still be
+        // referenced by a valid grant in an independently covered child.
+        let base=self.base;
+        let mut sources=fallback.into_iter().filter_map(|role|{
+            let by_scope=g.entitlements_index.subjects_of(&role.id)?;
+            Some((role,by_scope.iter().filter_map(move|(scope,offsets)|{
+                if !g.contains(base,scope)||!g.can_reference(role,scope){return None;}
+                let grants=g.grant_order.get(scope)?;
+                offsets.iter().filter_map(|&i|grants.get(i))
+                    .any(|(kind,id,_)|grant_subject_in_scope(g,scope,kind,id,false))
+                    .then_some(scope.as_str())
+            })))
+        }).collect::<VecDeque<_>>();
+        while !sources.is_empty(){
+            let mut batch=Vec::new();
+            for _ in 0..sources.len(){
+                let (role,mut views)=sources.pop_front().unwrap();
+                if chosen.contains_key(role.id.as_str()){continue;}
+                let available=(32-batch.len()).min(8);
+                let found=views.by_ref().take(available).collect::<Vec<_>>();
+                if found.len()==available{sources.push_back((role,views));}
+                batch.extend(found.into_iter().map(|view|(role.id.as_str(),view)));
+                if batch.len()==32{break;}
+            }
+            // Resolve only distinct scopes, never the candidate role IDs or
+            // the user/group rows from the binding index.
+            self.cover_many(batch.iter().map(|&(_,view)|view))?;
+            for (role,view) in batch{
+                if self.covered[view]{chosen.entry(role).or_insert(view);}
+            }
+        }
+        Ok(chosen)
     }
     fn roles(&mut self,after:&[String],term:&str,filter:Option<&str>,limit:usize)->R<(Vec<Value>,Option<Vec<String>>)>{
         let g=self.g;
@@ -526,28 +538,26 @@ impl<'a> Viewer<'a> {
         let mut page=Vec::new();
         let mut more=false;
         while !more{
-            let chunk:Vec<_>=candidates.by_ref().take((limit-page.len()+1).clamp(16,64)).collect();
+            let chunk:Vec<_>=candidates.by_ref().take((limit-page.len()+9).clamp(16,32)).collect();
             if chunk.is_empty(){break;}
-            self.role_views(&chunk.iter().map(|(role,_)|*role).collect::<Vec<_>>())?;
-            let chosen:Vec<_>=chunk.into_iter().filter_map(|(role,data)|
-                self.chosen_roles[role.id.as_str()].map(|view|{
-                    let matched=matches_entry(&data,term);
-                    ((view,role.id.as_str()),data,matched)
-                })).collect();
-            let hits=policy_previews(g,self.actor,self.active,chosen.iter().filter(|r|!r.2).map(|r|r.0).collect(),term,1)?;
-            for (key,data,matched) in chosen{
-                if !matched&&!hits.contains_key(&key){continue;}
+            let views=self.role_collection_views(&chunk.iter().map(|(role,_)|*role).collect::<Vec<_>>())?;
+            for (role,data) in chunk{
+                let Some(&view)=views.get(role.id.as_str())else{continue;};
+                let key=(view,role.id.as_str());
+                if !matches_entry(&data,term)&&collection_policy_metadata(g,key,term).next().is_none(){
+                    continue;
+                }
                 if page.len()==limit{more=true;break;}
                 page.push((key,data));
             }
         }
         let last=if more{page.last().map(|(key,data)|vec![data.scope.id.into(),key.1.into()])}else{None};
-        let previews=policy_previews(g,self.actor,self.active,page.iter().map(|row|row.0).collect(),"",PREVIEW+1)?;
         let out=page.into_iter().map(|(key,data)|{
-            let links=previews.get(&key).map(Vec::as_slice).unwrap_or_default();
+            let mut linked=collection_policy_metadata(g,key,"");
+            let links=linked.by_ref().take(PREVIEW).collect::<Vec<_>>();
             let mut row=json!(data);
-            row["links"]=json!(&links[..links.len().min(PREVIEW)]);
-            row["more_links"]=json!(links.len()>PREVIEW);
+            row["links"]=json!(links);
+            row["more_links"]=json!(linked.next().is_some());
             row["link_view"]=json!(key.0);
             row
         }).collect();

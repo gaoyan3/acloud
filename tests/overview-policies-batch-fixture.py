@@ -15,7 +15,7 @@ ACCOUNT,PROJECTS,USER,ROUTE,ADMIN_ROLE=(base[k] for k in ("ACCOUNT","PROJECTS","
 
 
 def seed(cur):
-    base["seed"](cur)
+    base["seed"](cur, grants_only=False)
     cur.execute("SELECT doc FROM scoped_policy WHERE id=%s",(ADMIN_ROLE,))
     doc=json.loads(cur.fetchone()[0])
     doc["Statement"].append({

@@ -11,9 +11,41 @@ import urllib.error
 import urllib.request
 
 base=runpy.run_path(str(Path(__file__).with_name("overview-batch-fixture.py")))
-seed=base["seed"]
 ACCOUNT,PROJECTS,USER,ROUTE=(base[k] for k in ("ACCOUNT","PROJECTS","USER","ROUTE"))
 POLICY=ACCOUNT+"/shared-policy-0"
+FALLBACK_ACTOR="overview-role-fallback"
+FALLBACK_ROLE=ACCOUNT+"/overview-role-fallback"
+FALLBACK_VIEW=PROJECTS[3][0]
+
+def seed(cur):
+    base["seed"](cur, grants_only=False)
+    cur.execute("SELECT doc FROM scoped_policy WHERE id=%s",(base["ADMIN_ROLE"],))
+    doc=json.loads(cur.fetchone()[0])
+    doc["Statement"][0]["Action"].append("iam:ListPolicies")
+    cur.execute("UPDATE scoped_policy SET doc=%s WHERE id=%s",(json.dumps(doc),base["ADMIN_ROLE"]))
+
+    # The viewer can inspect system and one descendant, not its parent
+    # account. A reusable role needs a real in-scope reference in that case.
+    base["fixture"]["add_identity_fixture"](cur,FALLBACK_ACTOR,FALLBACK_ACTOR)
+    cur.execute("INSERT INTO scoped_user_login VALUES (%s,%s)",(FALLBACK_ACTOR,FALLBACK_ACTOR))
+    role="system/overview-role-fallback"
+    allowed=json.dumps({"Version":"2012-10-17","Statement":[
+        {"Effect":"Allow","Action":"iam:ViewEntitlements","Resource":[
+            "arn:acloud:iam:::workspace/system",
+            f"arn:acloud:iam::{base['fixture']['NUMBER']}:project/{PROJECTS[3][1]}",
+        ]},
+        {"Effect":"Deny","Action":"iam:GetRole","Resource":"*"},
+    ]})
+    cur.execute("INSERT INTO scoped_role VALUES (%s,'system','Overview fallback reader',FALSE)",(role,))
+    cur.execute("INSERT INTO scoped_policy VALUES (%s,'system','Overview fallback reader',FALSE,%s)",(role,allowed))
+    cur.execute("INSERT INTO scoped_role_policy VALUES (%s,%s)",(role,role))
+    cur.execute("INSERT INTO scoped_grant VALUES ('user',%s,'system/personal-self-service','system'),"
+                "('user',%s,%s,'system')",(FALLBACK_ACTOR,FALLBACK_ACTOR,role))
+    cur.execute("INSERT INTO scoped_member VALUES ('gaoyan',%s,FALSE)",(FALLBACK_VIEW,))
+    cur.execute("INSERT INTO scoped_role VALUES (%s,%s,'Overview collection fallback granted',TRUE),"
+                "(%s,%s,'Overview collection fallback dormant',TRUE)",
+                (FALLBACK_ROLE,ACCOUNT,FALLBACK_ROLE+"-dormant",ACCOUNT))
+    cur.execute("INSERT INTO scoped_grant VALUES ('user','gaoyan',%s,%s)",(FALLBACK_ROLE,FALLBACK_VIEW))
 
 
 def verify(backend,password,log,wait):
@@ -30,7 +62,8 @@ def verify(backend,password,log,wait):
             assert exc.code==status,(route,payload,exc.code,exc.read())
             return None,None
     cookie=call("/api/login",{"username":USER,"password":password})[1].split(";",1)[0]
-    expected=[(scope,scope+"/local-role") for scope,_ in PROJECTS[3:]]
+    expected_roles=[(scope,scope+"/local-role") for scope,_ in PROJECTS[2:]]
+    expected_inverse=expected_roles[1:]
     query={"scope":ACCOUNT,"limit":15,"query":"被授角色"}
     role_args=query|{"tab":"roles"}
     inverse_args=query|{"tab":"policy_roles","target":POLICY}
@@ -48,6 +81,7 @@ def verify(backend,password,log,wait):
             cursor=page["next_cursor"]
             assert len(batches)<6
         flat=[row for page in batches for row in page["items"]]
+        expected=expected_roles if params["tab"]=="roles" else expected_inverse
         assert [(row["scope"]["id"],row["id"]) for row in flat]==expected
         if params["tab"]=="roles":
             assert all(row["link_view"]==row["scope"]["id"] and row["more_links"] and len(row["links"])==3
@@ -75,7 +109,11 @@ def verify(backend,password,log,wait):
             if rpc%30:
                 raise OSError("waiting for complete Policy request log")
             rpc//=30
-            assert (rpc>=45 if baseline else 5<=rpc<=14),rpc
+            if params["tab"]=="roles":
+                assert rpc==2,rpc
+                assert all(r["action"].lower()=="iam:viewentitlements" for r in details),details[:5]
+            else:
+                assert (rpc>=45 if baseline else 5<=rpc<=14),rpc
             return rpc
         def perf(ms):
             return f"P50 {statistics.median(ms):.2f} ms, P95 {sorted(ms)[(len(ms)*95+99)//100-1]:.2f} ms"
@@ -84,9 +122,36 @@ def verify(backend,password,log,wait):
             burst=list(pool.map(one,range(160)))
         print(f"{description} at 16 concurrent: {len(burst)}/160 correct, {perf(burst)}",flush=True)
 
+    hidden,target=PROJECTS[2][0],PROJECTS[3][0]
+    q={"scope":ACCOUNT,"tab":"role_policies","limit":15}
+    call(ROUTE,q|{"link_view":hidden,"target":hidden+"/local-role"},cookie,403)
+    call(ROUTE,q|{"link_view":target,"target":target+"/local-role"},cookie,200)
+    call(ROUTE,role_args|{"scope":PROJECTS[1][0]},cookie,403)
+    fallback_cookie=call("/api/login",{"username":FALLBACK_ACTOR,"password":password})[1].split(";",1)[0]
+    fallback_query={"scope":"system","tab":"roles","query":"Overview collection fallback","limit":15}
+    fallback=call(ROUTE,fallback_query,fallback_cookie)[0]["items"]
+    assert [(r["id"],r["link_view"]) for r in fallback]==[(FALLBACK_ROLE,FALLBACK_VIEW)],fallback
+    call(ROUTE,fallback_query|{"scope":ACCOUNT},fallback_cookie,403)
+    call(ROUTE,fallback_query|{"tab":"role_policies","target":FALLBACK_ROLE,"link_view":FALLBACK_VIEW},fallback_cookie,403)
+    assert get(role_args,query="共享关联 3")["items"]==get(role_args)["items"]
+    time.sleep(.15)
+    offset=log.stat().st_size
+    project_rows=get(role_args,scope=target)["items"]
+    assert [r["id"] for r in project_rows]==[target+"/local-role"]
+    def check_project_rpcs():
+        with log.open() as stream:
+            stream.seek(offset)
+            events=[json.loads(line) for line in stream if line.startswith("{") and line.rstrip().endswith("}")]
+        details=[r for r in events if r.get("event")=="policy_decision" and r.get("username")==USER]
+        if not details:
+            raise OSError("waiting for project collection decision")
+        assert [r["action"] for r in details]==["iam:ViewEntitlements"],details
+        return True
+    wait(check_project_rpcs)
+    print("Single-project roles collection: one scope-only Policy RPC, no role or policy row decisions.",flush=True)
     view(role_args,"Overview roles")
     view(inverse_args,"Overview Policy → Roles")
-    print("Overview role scope gates, Role Deny, unchanged ordered pagination and deep search: passed",flush=True)
+    print("Overview role collection scope, independent selected-role denial, untouched inverse path and typed pagination: passed",flush=True)
     def status(expected):
         call(ROUTE,role_args,cookie,expected)
         call(ROUTE,inverse_args,cookie,expected)

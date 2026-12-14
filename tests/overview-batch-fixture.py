@@ -16,14 +16,15 @@ ACCOUNT, PROJECTS, USER, ADMIN_ROLE, TOO_FEW = (
 ROUTE = "/api/scoped/entitlements-page"
 
 
-def seed(cur):
+def seed(cur, *, grants_only=True):
     fixture["seed"](cur)
-    cur.execute("INSERT INTO scoped_member VALUES ('gaoyan',%s,FALSE)",(ACCOUNT,))
-    orphan="overview-outside-membership"
-    fixture["add_identity_fixture"](cur,orphan,orphan)
-    cur.execute("INSERT INTO scoped_user_login VALUES (%s,%s)",(orphan,orphan))
-    cur.execute("INSERT INTO scoped_grant VALUES ('user',%s,%s,%s)",
-                (orphan,PROJECTS[4][0]+"/local-role",PROJECTS[4][0]))
+    if grants_only:
+        cur.execute("INSERT INTO scoped_member VALUES ('gaoyan',%s,FALSE)",(ACCOUNT,))
+        orphan="overview-outside-membership"
+        fixture["add_identity_fixture"](cur,orphan,orphan)
+        cur.execute("INSERT INTO scoped_user_login VALUES (%s,%s)",(orphan,orphan))
+        cur.execute("INSERT INTO scoped_grant VALUES ('user',%s,%s,%s)",
+                    (orphan,PROJECTS[4][0]+"/local-role",PROJECTS[4][0]))
     cur.execute("SELECT doc FROM scoped_policy WHERE id=%s",(ADMIN_ROLE,))
     doc=json.loads(cur.fetchone()[0])
     doc["Statement"][0]["Action"]+=["iam:ViewEntitlements","iam:GetPolicy"]
@@ -34,7 +35,8 @@ def seed(cur):
         if stmt["Effect"]=="Deny" and (stmt["Action"]=="iam:ListRoleGrants"
                 or stmt["Action"]=="iam:ListScopeRoleGrants" and ":project/" in stmt["Resource"]):
             stmt["Action"]="iam:ViewEntitlements"
-    doc["Statement"].append({"Effect":"Deny","Action":["iam:GetGroup","iam:GetPolicy"],"Resource":"*"})
+    if grants_only:
+        doc["Statement"].append({"Effect":"Deny","Action":["iam:GetGroup","iam:GetPolicy"],"Resource":"*"})
     doc["Statement"].append({"Effect":"Deny","Action":"iam:UpdateAccount",
         "Resource":f"arn:acloud:iam::{fixture['NUMBER']}:account/{fixture['NUMBER']}"})
     cur.execute("UPDATE scoped_policy SET doc=%s WHERE id=%s",(json.dumps(doc),ADMIN_ROLE))
