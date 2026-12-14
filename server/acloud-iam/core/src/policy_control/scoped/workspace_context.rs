@@ -163,13 +163,14 @@ pub(super) fn read(g:&Graph,actor:&str,q:Query)->R<Value>{
             out["account"]=row(g,a,read);
             if let Some(id)=q.role.as_ref(){
                 if let Some(e)=g.roles.get(id){
-                    // Match exact chooser constraints, without evaluating the
-                    // other role candidates or widening the requested role.
+                    // Match the caller's own chooser bindings, without
+                    // authorizing role details or widening operation permissions.
                     let mut bindings=g.role_bindings(actor,a,id);
                     if s.kind=="project"&&project_wildcard::roles(g,actor,s).any(|grant|grant==id){
                         bindings.insert(&s.id);
                     }
-                    if workspace_roles::visible(g,actor,s,e,&bindings,&mut BTreeMap::new())?{
+                    let mut visible_scopes=BTreeMap::from([(s.id.clone(),direct)]);
+                    if workspace_roles::visible(g,actor,s,e,&bindings,&mut visible_scopes)?{
                         selected_role=Some(json!({"id":id,"name":e.name}));
                     }
                 }

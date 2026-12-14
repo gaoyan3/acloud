@@ -44,6 +44,26 @@ const endpoint='/scoped/workspace-roles-page';
     const {id:guard}=await change({kind:'role',scope:restricted.id,name:'Picker local guard',policies:[deny]});
     await grant(guard,restricted.id);
 
+    const selfScoped=await list(roleName,restricted.id,{selected_role:role});
+    assert.deepEqual(selfScoped.items.map(r=>r.id),[role]);
+    assert.equal(selfScoped.selected_role?.id,role,'own role choice is separate from management detail');
+    const detail=await post('/scoped/catalog-item',{workspace:{scope:restricted.id},kind:'role',id:role});
+    assert.equal(detail.status(),403,await detail.text());
+    const context=await post('/scoped/workspace-context',{product:'iam',scope:restricted.id,role});
+    assert.equal(context.status(),200,await context.text());
+    assert.equal((await context.json()).selected_role?.id,role);
+    const narrowedDirectory=await post('/scoped/catalog-page',{
+      workspace:{scope:restricted.id,active_role:{account,role}},kind:'role',limit:10
+    });
+    assert.equal(narrowedDirectory.status(),403,'an owned role choice cannot borrow admin directory rights');
+    const restrictedList=await post('/scoped/projects-page',{account,query:restricted.name,limit:10});
+    assert.equal(restrictedList.status(),200,await restrictedList.text());
+    const projectArn=(await restrictedList.json()).items.find(p=>p.id===restricted.id).arn;
+    const {id:scopeDeny}=await change({kind:'policy',scope:restricted.id,name:'Picker scope read deny',
+      document_json:JSON.stringify({Version:'2012-10-17',Statement:[
+        {Effect:'Deny',Action:'iam:GetProject',Resource:projectArn},
+      ]})});
+    await change({kind:'role_policies',role:guard,policies:[deny,scopeDeny]});
     const {items:[after]}=await list(roleName);
     assert.equal(after.id,role);
     assert.equal(after.grant_scope_count,5);
@@ -85,6 +105,6 @@ const endpoint='/scoped/workspace-roles-page';
     assert.equal(current(),initial);
     await chooser.getByText(roleName,{exact:true}).waitFor();
     assert.equal(await chooser.getByText('另 2 个范围',{exact:false}).count(),0);
-    console.log('Account-wide role chooser: project/account labels, bounded preview, scope search, explicit deny, cursor and stable selection verified.');
+    console.log('Own role chooser: GetRole detail Deny stays exact, scope Deny hides scope labels, account/project filtering, paging and stable selection verified.');
   }finally{await browser.close();}
 })().catch(e=>{console.error(e);process.exitCode=1;});

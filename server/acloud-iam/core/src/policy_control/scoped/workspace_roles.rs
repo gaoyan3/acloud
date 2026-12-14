@@ -25,7 +25,7 @@ fn read_scope(g:&Graph,actor:&str,scope:&Scope)->R<bool>{
     };
     g.iam_read_checked(actor,&scope.id,None,kind,g.scope_arn(scope).as_deref())
 }
-fn workspace<'a>(g:&'a Graph,actor:&str,q:&Query)->R<&'a Scope>{
+fn workspace<'a>(g:&'a Graph,actor:&str,q:&Query)->R<(&'a Scope,bool)>{
     let account=g.scopes.get(&q.account).filter(|s|s.kind=="account").ok_or_else(forbidden)?;
     let scope=g.scopes.get(&q.scope).filter(|s|s.id==account.id||s.kind=="project"&&s.parent==account.id)
         .ok_or_else(forbidden)?;
@@ -34,16 +34,16 @@ fn workspace<'a>(g:&'a Graph,actor:&str,q:&Query)->R<&'a Scope>{
         // entries. Use precisely the DNS resource and action for this scope.
         let Some(resource)=dns_resource(g,actor,scope,None) else{return Err(forbidden());};
         return match evaluate_scoped_resource(g,actor,"dns:ListZones",&resource,None)?{
-            Decision::Allow=>Ok(scope),
+            Decision::Allow=>Ok((scope,false)),
             Decision::Indeterminate=>Err(Fault(StatusCode::SERVICE_UNAVAILABLE,"Policy 未能完成 DNS 范围鉴权")),
             _=>Err(forbidden()),
         };
     }
-    if read_scope(g,actor,scope)?{return Ok(scope);}
-    // A project-only member can open the parent picker, but rows still
-    // need their own project and GetRole proof in one binding scope.
+    if read_scope(g,actor,scope)?{return Ok((scope,true));}
+    // A project-only member can open the parent picker using a real
+    // project read. The choices remain limited to their own bindings.
     if scope.id==account.id&&g.has_account_membership(actor,&account.id)
-        &&read_batch::any_readable_project(g,actor,&account.id)?{return Ok(scope);}
+        &&read_batch::any_readable_project(g,actor,&account.id)?{return Ok((scope,false));}
     Err(forbidden())
 }
 pub(super) fn visible(g:&Graph,actor:&str,at:&Scope,role:&Entry,bindings:&BTreeSet<&str>,
@@ -57,7 +57,10 @@ pub(super) fn visible(g:&Graph,actor:&str,at:&Scope,role:&Entry,bindings:&BTreeS
             scope_cache.insert(binding.to_string(),view);
             view
         };
-        if view&&g.iam_entry_refs_read_checked(actor,binding,None,IamKind::Role,role)?{return Ok(true);}
+        // Own workspace discovery is independently authorized by the
+        // caller. GetRole controls a role's management detail, not an
+        // actual binding from the caller's own role selector.
+        if view{return Ok(true);}
     }
     Ok(false)
 }
@@ -94,7 +97,7 @@ pub(super) fn page(g:&Graph,actor:&str,q:&Query)->R<Value>{
     if !(1..=100).contains(&q.limit)||q.query.len()>256
         ||q.selected_role.as_ref().is_some_and(|r|r.len()>512){return Err(bad("分页或搜索参数无效"));}
     default_roles::require_self(g,actor,"iam:ListOwnWorkspaces")?;
-    let at=workspace(g,actor,q)?;
+    let (at,direct)=workspace(g,actor,q)?;
     let query=q.query.trim().to_lowercase();
     let key=if q.product.is_some(){json!([actor,&q.account,&q.scope,&query,&q.product])}
         else{json!([actor,&q.account,&q.scope,&query])};
@@ -107,8 +110,8 @@ pub(super) fn page(g:&Graph,actor:&str,q:&Query)->R<Value>{
         if hash!=context{return Err(bad("分页位置无效"));}
         Ok(key)
     }).transpose()?.unwrap_or_default();
-    // This prefilters binding membership in one account. Each candidate and
-    // the visible lookahead still go through the same actual IAM Policy.
+    // ListOwnWorkspaces covers discovery of the caller's own bindings.
+    // A role name comes from an eligible binding, never the full directory.
     let mut candidates=g.account_roles(actor,&q.account);
     if at.kind=="project"{
         for id in project_wildcard::roles(g,actor,at){
@@ -167,6 +170,7 @@ pub(super) fn page(g:&Graph,actor:&str,q:&Query)->R<Value>{
 
     let row=|id:&str,role:&Entry|json!({"id":id,"name":role.name,"arn":g.entry_arn(IamKind::Role,role)});
     let mut scope_cache=BTreeMap::new();
+    scope_cache.insert(at.id.clone(),direct);
     let mut selected=None;
     if let Some(id)=q.selected_role.as_deref(){
         if let Some((binding,role))=candidates.get(id).zip(g.roles.get(id)){
@@ -208,11 +212,11 @@ pub(super) fn page(g:&Graph,actor:&str,q:&Query)->R<Value>{
         for binding in read_batch::rows(g,actor,None,63,scope_checks.into_iter()){
             scope_cache.insert(binding?.to_owned(),true);
         }
-        let checks=bindings().filter(|(_,_,binding)|scope_cache.get(*binding)==Some(&true))
-            .map(|(id,role,binding)|Ok(((id,binding),read_batch::Check::entry(g,binding,IamKind::Role,role))));
         let mut allows=BTreeMap::<_,GrantSummary>::new();
-        for allow in read_batch::collection_rows(g,actor,None,63,checks){
-            let (id,binding)=allow?;
+        // Scope labels are governed by scope visibility, cached across
+        // roles. Never make an independent GetRole request for each choice.
+        for (id,_,binding) in bindings(){
+            if scope_cache.get(binding)!=Some(&true){continue;}
             let summary=allows.entry(id).or_default();
             if summarize{summary.add(&g.scopes[binding],&query);}
         }
@@ -243,4 +247,33 @@ pub(super) fn page(g:&Graph,actor:&str,q:&Query)->R<Value>{
         }
     }
     Ok(json!({"revision":g.revision,"items":items,"next_cursor":next,"selected_role":selected}))
+}
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    fn scope(id:&str,kind:&str,name:&str)->Scope{
+        Scope{id:id.into(),kind:kind.into(),name:name.into(),slug:id.into(),
+            parent:String::new(),description:String::new(),public_id:None}
+    }
+    #[test]
+    fn own_role_labels_remain_bounded_with_account_first(){
+        let projects=[scope("p0","project","Zero"),scope("p1","project","One"),
+            scope("p2","project","Two"),scope("p3","project","Three")];
+        let account=scope("a","account","Account");
+        let mut grants=GrantSummary::default();
+        for project in &projects{grants.add(project,"");}
+        grants.add(&account,"");
+        assert_eq!(grants.total,5);
+        assert_eq!(grants.preview.iter().map(|v|v.id.as_str()).collect::<Vec<_>>(),["a","p0","p1"]);
+    }
+    #[test]
+    fn own_role_search_can_match_an_admitted_scope_after_the_preview(){
+        let projects=[scope("p0","project","Zero"),scope("p1","project","One"),
+            scope("p2","project","Two"),scope("p3","project","Three")];
+        let mut grants=GrantSummary::default();
+        for project in &projects{grants.add(project,"three");}
+        assert_eq!(grants.matched_scope.map(|v|v.id.as_str()),Some("p3"));
+        assert!(!grants.preview.iter().any(|v|v.id=="p3"));
+    }
 }

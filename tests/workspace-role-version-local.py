@@ -23,7 +23,8 @@ HINT = "x-acloud-policy-active-revision"
 
 
 class Relay:
-    def __init__(self):
+    def __init__(self, baseline=False):
+        self.admission_action = "iam:getrole" if baseline else "iam:getproject"
         self.pending = []
         self.trace = []
         self.lock = threading.Lock()
@@ -48,9 +49,9 @@ class Relay:
                 doc = json.loads(raw)
                 actor = self.headers.get("x-acloud-policy-requester-username") == ACTOR
                 actions = [q["action"] for q in doc["checks"]]
-                role_query = any(action.lower() == "iam:getrole" for action in actions)
+                admission = any(action.lower() == relay.admission_action for action in actions)
                 gate = None
-                if actor and role_query:
+                if actor and admission:
                     with relay.lock:
                         if relay.pending:
                             if relay.pending[0]["skip"]:
@@ -121,6 +122,14 @@ def run(ports, unavailable, password, relay, baseline):
     change({"kind": "project", "account": account, "code": "work", "name": "Work"})
     pw = secrets.token_urlsafe(24)
     change({"kind": "user", "username": ACTOR, "name": "Picker reader", "password": pw}, True)
+    own_policy = change({"kind": "policy", "scope": "system", "name": "Picker personal entry",
+                         "document_json": json.dumps({"Version":"2012-10-17","Statement":[{
+                             "Effect":"Allow","Action":["iam:GetOwnSession","iam:ListOwnWorkspaces"],
+                             "Resource":"arn:acloud:iam:::user/*",
+                         }]})})["id"]
+    own_role = change({"kind":"role","scope":"system","name":"Picker personal entry",
+                       "policies":[own_policy]})["id"]
+    change({"kind":"grant","scope":"system","subject_kind":"user","subject":ACTOR,"role":own_role})
     change({"kind": "add_member", "scope": project, "username": ACTOR})
     roles = []
     for suffix in "abc":
@@ -145,12 +154,12 @@ def run(ports, unavailable, password, relay, baseline):
     def page(**fields):
         return request(iam, PAGE, method="POST", payload=q | fields, cookie=cookie)
 
-    def hit(mutation, *, skip=1, second=None):
-        first = relay.arm(skip=skip)
+    def hit(mutation, *, second=None):
+        first = relay.arm(skip=1 if baseline else 0)
         with ThreadPoolExecutor(max_workers=1) as pool:
             future = pool.submit(page)
             try:
-                assert first["arrived"].wait(2), ("did not reach first later role check", relay.trace)
+                assert first["arrived"].wait(2), ("did not reach held admission check", relay.trace)
                 if second:
                     follow = relay.arm(skip=0)
                 rev = change(mutation)["revision"]
@@ -167,7 +176,16 @@ def run(ports, unavailable, password, relay, baseline):
     def binding(kind, role):
         return {"kind": kind, "scope": project, "subject_kind": "user", "subject": ACTOR, "role": role}
 
+    offset = len(relay.trace)
     initial, _ = expect(page(), {200}, "initial role page")
+    if not baseline:
+        proof = [acts for _, acts, _, _ in relay.trace[offset:]]
+        assert proof == [["iam:ListOwnWorkspaces"], ["iam:GetProject"]], relay.trace[offset:]
+        offset = len(relay.trace)
+        wide, _ = expect(page(limit=3), {200}, "all own role choices")
+        assert [row["id"] for row in wide["items"]] == roles
+        assert [acts for _, acts, _, _ in relay.trace[offset:]] == proof, relay.trace[offset:]
+        print("Own role choice: 1 or 3 rows, exactly one own collection check and one workspace admission check.", flush=True)
     assert [x["id"] for x in initial["items"]] == [roles[0]]
     assert initial["selected_role"]["id"] == roles[0] and initial["next_cursor"]
     cursor2, _ = expect(page(cursor=initial["next_cursor"]), {200}, "initial page 2")
@@ -175,8 +193,11 @@ def run(ports, unavailable, password, relay, baseline):
     offset = len(relay.trace)
     response, revision = hit(binding("revoke", roles[0]))
     snapshot = relay.trace[offset:]
-    assert any(status == 200 and old < revision and any(a.lower() == "iam:getrole" for a in acts)
+    prior = "iam:getrole" if baseline else "iam:listownworkspaces"
+    assert any(status == 200 and old < revision and any(a.lower() == prior for a in acts)
                for old, acts, status, _ in snapshot), snapshot
+    if not baseline:
+        assert all(a.lower()!="iam:getrole" for _,acts,_,_ in snapshot for a in acts), snapshot
     stale = [(old, hint) for old, _, status, hint in snapshot if status == 503]
     assert stale == [(revision - 1, None if baseline else str(revision))], snapshot
     if baseline:
@@ -222,7 +243,7 @@ def main():
     args = parser.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
     pw = secrets.token_urlsafe(24)
-    relay = Relay()
+    relay = Relay(baseline=args.baseline)
     with f.servers(mysqld=shutil.which("mysqld"), mysql=shutil.which("mysql")) as db:
         users = f.bootstrap(db, admin_hash=f.fixture_argon2id(pw))
         with console.serve(args.bin_dir.resolve(), db, users, args.out, fixture_password=pw,

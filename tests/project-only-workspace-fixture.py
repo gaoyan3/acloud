@@ -242,7 +242,9 @@ def verify(backend,password,log,*,navigation=False):
         role=call(ROLE_PAGE,{"account":ACCOUNT,"scope":ACCOUNT,"limit":15},role_status,cookie)[0]
         member=call(MEMBER_PAGE,{"scope":ACCOUNT,"limit":15},member_status,cookie)[0]
         if role_status==200:
-            assert role["items"]==[] and role["selected_role"] is None and role["next_cursor"] is None
+            assert {item["id"] for item in role["items"]}=={
+                ACCOUNT+"/"+code,"system/personal-self-service"
+            } and role["selected_role"] is None and role["next_cursor"] is None,role
         assert "items" not in member and "next_cursor" not in member
         return cookie
 
@@ -263,13 +265,13 @@ def verify(backend,password,log,*,navigation=False):
     split=ACCOUNT+"/shared-proof"
     same=ACCOUNT+"/same-proof"
     page=call(ROLE_PAGE,q|{"query":"shared-proof","selected_role":split},cookie=cookie)[0]
-    assert page["items"]==[] and page["selected_role"] is None and page["next_cursor"] is None
+    assert [item["id"] for item in page["items"]]==[split] and page["selected_role"]["id"]==split and page["next_cursor"] is None
     page=call(ROLE_PAGE,q|{"query":"same-proof","selected_role":same},cookie=cookie)[0]
     assert [item["id"] for item in page["items"]]==[same] and page["selected_role"]["id"]==same
     page=call(ROLE_PAGE,q|{"query":"no-match","selected_role":same},cookie=cookie)[0]
     assert page["items"]==[] and page["selected_role"]["id"]==same
     page=call(ROLE_PAGE,q|{"scope":PROJECTS[0][0],"selected_role":split},cookie=cookie)[0]
-    assert [item["id"] for item in page["items"]]==[same] and page["selected_role"] is None
+    assert [item["id"] for item in page["items"]]==[same] and page["selected_role"]["id"]==split
     call(ROLE_PAGE,q|{"scope":PROJECTS[1][0],"selected_role":split},403,cookie)
     call(ROLE_PAGE,q|{"scope":"a/default"},403,cookie)
     call(MEMBER_PAGE,{"scope":"a/default","limit":15},403,cookie)

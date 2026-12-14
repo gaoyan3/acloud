@@ -327,15 +327,6 @@ impl Pattern {
         })
     }
 }
-/// A discovery proof for a concrete IAM action, using the runtime's action
-/// selector normalization and wildcard semantics. Invalid selectors cannot
-/// justify reusing a decision.
-#[cfg(feature = "control")]
-pub(crate) fn literal_catalogue_action_mismatch(selector: &str, action: &str) -> bool {
-    Pattern::compile(selector, true, true, true).ok().and_then(|pattern|
-        pattern.matches(&action.to_ascii_lowercase(), &Attributes::default())) == Some(false)
-}
-
 #[derive(Debug)]
 struct Patterns {
     items: Vec<Pattern>,
