@@ -1,6 +1,7 @@
 """Real MySQL + Policy regression for exact-equivalent IAM collection checks."""
 import collections
 import json
+import os
 import statistics
 import time
 import urllib.error
@@ -83,6 +84,8 @@ def verify(backend,pw,log,mode):
                     assert "item" not in data
         return check_items
 
+    # Compare with the pre-action-proof master using the exact same fixture.
+    before_action_proof=os.environ.get("ACLOUD_TEST_COLLECTION_ACTION_PROOF")=="before"
     for kind in ("policy","role","group"):
         query=({"scope":scope,"query":"proof-group","limit":15} if kind=="group"
             else {"workspace":workspace,"kind":kind,"search":"Proof "+kind+" ","limit":15})
@@ -91,10 +94,10 @@ def verify(backend,pw,log,mode):
         first,counts,trips,_=measure[-1]
         assert all(value[0]==first and value[1]==counts for value in measure)
         action="iam:Get"+kind.title()
-        expected=(16 if mode=="baseline" else 1)
+        expected=(16 if mode=="baseline" or before_action_proof else 1)
         assert counts[action]==expected,(kind,counts,expected)
         if mode.startswith("workspace-"):
-            want=(4 if kind=="group" else 3)-(mode=="workspace-after")
+            want=(4 if kind=="group" and mode=="workspace-before" else 3)-(mode=="workspace-after")
             assert trips==want,(kind,trips,want,counts)
 
         second,other,_,_=traced(route,{**query,"cursor":first["next_cursor"]})

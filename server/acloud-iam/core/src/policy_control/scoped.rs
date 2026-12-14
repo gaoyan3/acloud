@@ -114,7 +114,7 @@ struct Graph {
     group_created: BTreeMap<String,String>,
     not_resource_allows: BTreeSet<String>,
     workspace_metadata_policies: BTreeMap<String,(bool,bool)>,
-    resource_uniform_policies: BTreeSet<String>,
+    resource_uniform_policies: BTreeMap<String,BTreeSet<&'static str>>,
     groups_by_code: BTreeMap<String,String>,
     disabled_accounts: BTreeMap<String,BTreeSet<String>>,
     personal_details: BTreeMap<String,PersonDetails>,
@@ -558,7 +558,7 @@ fn load(db:&Db, head:&Value, remote:&Remote)->Result<Graph,String>{
     })?;
     let mut policies=BTreeMap::new();
     let mut not_resource_allows=BTreeSet::new();
-    let mut resource_uniform_policies=BTreeSet::new();
+    let mut resource_uniform_policies=BTreeMap::new();
     let mut workspace_metadata_policies=BTreeMap::new();
     each(db,"SELECT id,owner,name,reusable,doc FROM scoped_policy",|r|{
         let [id,owner,name,reusable,doc]:[String;5]=r.try_into().map_err(|_|"policy row shape")?;
@@ -570,7 +570,9 @@ fn load(db:&Db, head:&Value, remote:&Remote)->Result<Graph,String>{
         }
         let metadata=workspace_context::metadata_candidates(statements);
         if metadata!=(false,false){workspace_metadata_policies.insert(id.clone(),metadata);}
-        if read_batch::uniform_document(statements){resource_uniform_policies.insert(id.clone());}
+        let uniform:BTreeSet<_>=[IamKind::Account,IamKind::Project,IamKind::User,IamKind::Group,IamKind::Role,IamKind::Policy]
+            .into_iter().map(IamKind::action).filter(|action|read_batch::uniform_document(statements,action)).collect();
+        if !uniform.is_empty(){resource_uniform_policies.insert(id.clone(),uniform);}
         policies.insert(id.clone(),(Entry{id,owner,name,reusable:reusable=="1"},doc));Ok(())
     })?;
     let read_entries=|query:&str|->Result<BTreeMap<String,Entry>,String>{
@@ -2713,7 +2715,7 @@ impl Wire {
         let engine=PolicySnapshot::load(Cursor::new(raw))?;
         Ok(Graph{catalog_index:catalog_page::Index::default(),revision:self.revision,scopes:self.scopes,
             users,
-            login_ids:BTreeMap::new(),descriptions:BTreeMap::new(),account_owners:BTreeMap::new(),account_catalog_ids:BTreeSet::new(),group_codes:BTreeMap::new(),group_created:BTreeMap::new(),groups_by_code:BTreeMap::new(),not_resource_allows:BTreeSet::new(),workspace_metadata_policies:BTreeMap::new(),resource_uniform_policies:BTreeSet::new(),disabled_accounts:BTreeMap::new(),personal_details:BTreeMap::new(),
+            login_ids:BTreeMap::new(),descriptions:BTreeMap::new(),account_owners:BTreeMap::new(),account_catalog_ids:BTreeSet::new(),group_codes:BTreeMap::new(),group_created:BTreeMap::new(),groups_by_code:BTreeMap::new(),not_resource_allows:BTreeSet::new(),workspace_metadata_policies:BTreeMap::new(),resource_uniform_policies:BTreeMap::new(),disabled_accounts:BTreeMap::new(),personal_details:BTreeMap::new(),
             members:self.members,policies:self.policies,roles:self.roles,role_policies:self.role_policies,
             resources:self.resources,groups:self.groups,user_groups:self.user_groups,members_by_group:BTreeMap::new(),group_member_added:BTreeMap::new(),grants,project_wildcards,wildcard_order:BTreeMap::new(),grant_order:BTreeMap::new(),entitlements_index:entitlements::page::Index::default(),workspace_member_index:workspace_members::Index::default(),evaluator:Evaluator::Review(engine)})
     }

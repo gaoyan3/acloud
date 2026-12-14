@@ -189,12 +189,36 @@ pub(super) fn visibility(g: &Graph, actor: &str, active: Option<&ActiveRole>, ch
     Ok(all)
 }
 
-/// Only a syntactically universal resource selector, with neither conditions
-/// nor principals, can prove equality between distinct resource ARNs.
-pub(super) fn uniform_document(statements:&Value)->bool{
+/// A universal resource selector without a principal selector can prove
+/// equality if its conditions only test scope attributes that are invariant
+/// for every candidate in the same collection view.
+pub(super) fn uniform_document(statements:&Value, action:&str)->bool{
     let universal=|s:&Value|{
+        // A nonmatching positive Action cannot affect this decision, even
+        // if the statement's resource predicate differs between rows. On
+        // unknown selectors (including NotAction), keep the strict proof.
+        let never_matches = |value:&Value| value.as_str().is_some_and(|pattern|
+            crate::iam_runtime::literal_catalogue_action_mismatch(pattern, action));
+        if s.get("NotAction").is_none() && s.get("Action").is_some_and(|selector|
+            selector.as_array().map_or_else(||never_matches(selector),
+                |items|!items.is_empty()&&items.iter().all(never_matches))){
+            return true;
+        }
         if !matches!(s["Effect"].as_str(),Some("Allow"|"Deny"))
-            || ["Condition","Principal","NotPrincipal","NotResource"].iter().any(|key|s.get(key).is_some()){
+            || ["Principal","NotPrincipal","NotResource"].iter().any(|key|s.get(key).is_some())
+            || !s.get("Condition").is_none_or(|condition|{
+                // Seeded account and project policies use these presence
+                // tests. Both attributes come from the fixed check.view
+                // in attachment_input, never from the row ARN. Unknown
+                // operators, resource attributes and variables stay ineligible.
+                condition.as_object().is_some_and(|operators|operators.len()==1)
+                    && condition.get("Null").and_then(Value::as_object).is_some_and(|keys|{
+                        !keys.is_empty()&&keys.iter().all(|(key,value)|{
+                            matches!(key.as_str(),"acloud:workspaceaccount"|"acloud:workspaceproject")
+                                && matches!(value.as_str(),Some("true"|"false"))
+                        })
+                    })
+            }){
             return false;
         }
         let resource=&s["Resource"];
@@ -209,23 +233,23 @@ type UniformKey<'a>=(&'a str,&'static str,&'static str,String);
 /// This is an equivalence proof, never an authorization decision. Membership,
 /// candidate ownership, Policy decisions and selected-role narrowing stay intact.
 fn uniform_key<'a>(g:&Graph,actor:&str,active:Option<&ActiveRole>,check:&Check<'a>,
-    views:&mut BTreeMap<&'a str,bool>)->Option<UniformKey<'a>>{
-    if check.subject.is_some()||check.arns[1].is_some(){return None;}
+    views:&mut BTreeMap<(&'a str,&'static str),bool>)->Option<UniformKey<'a>>{
+    if check.subject.is_some()||check.binding.is_some()||check.arns[1].is_some(){return None;}
     let arn=check.arns[0].as_deref()?;
     let name=IamName::parse(arn)?;
     if name.kind.action()!=check.action||name.kind.segment()!=check.resource_type{return None;}
-    let eligible=*views.entry(check.view).or_insert_with(||{
+    let eligible=*views.entry((check.view,check.action)).or_insert_with(||{
         let target=Resource{id:String::new(),owner:check.view.into(),name:String::new(),resource_type:String::new()};
         let all=g.resolve(actor,&target,None);
         let selected=active.map(|role|g.resolve(actor,&target,Some(role)));
         !all.is_empty()&&all.iter().copied().chain(selected.iter().flatten().copied())
-            .all(|id|g.resource_uniform_policies.contains(id))
+            .all(|id|g.resource_uniform_policies.get(id).is_some_and(|actions|actions.contains(check.action)))
     });
     eligible.then(||(check.view,check.action,check.resource_type,scoped_eval_account(arn).into()))
 }
 
 fn collection_visibility<'a>(g:&Graph,actor:&str,active:Option<&ActiveRole>,checks:&[&Check<'a>],
-    views:&mut BTreeMap<&'a str,bool>,memo:&mut BTreeMap<UniformKey<'a>,Decision>)->R<Vec<Decision>>{
+    views:&mut BTreeMap<(&'a str,&'static str),bool>,memo:&mut BTreeMap<UniformKey<'a>,Decision>)->R<Vec<Decision>>{
     let keys=checks.iter().map(|c|uniform_key(g,actor,active,c,views)).collect::<Vec<_>>();
     let mut first=BTreeMap::new();
     let mut leaders=Vec::new();
@@ -463,11 +487,36 @@ pub(super) fn expand<T, U, I: Iterator<Item = R<U>>>(scope: R<T>, open: impl FnO
 
 #[cfg(test)]
 mod witness_tests {
-    use super::*;
+    use super::{uniform_document as uniform_for, *};
+    fn uniform_document(statements:&Value)->bool { uniform_for(statements,"iam:GetPolicy") }
+
+    #[test]
+    fn irrelevant_action_must_be_proven_by_the_policy_matcher(){
+        let resource="arn:acloud:iam:::policy/one";
+        let docs=|action:Value| json!({"Effect":"Deny","Action":action,"Resource":resource});
+        assert!(uniform_document(&docs(json!(["iam:GetOwnSession","dns:*"]))));
+        for selector in [json!("IAM:GETPOLICY"),json!("iam:GetPolic?"),json!("iam:*"),
+            json!(["dns:*","iam:GetP*"]),json!([]),json!(false)] {
+            assert!(!uniform_document(&docs(selector)));
+        }
+        assert!(!uniform_document(&json!({"Effect":"Deny","NotAction":"iam:GetOwnSession","Resource":resource})));
+    }
 
     #[test]
     fn collection_equivalence_requires_literal_universal_resources_and_no_subject_tests(){
         assert!(uniform_document(&json!({"Effect":"Allow","Action":"iam:GetPolicy","Resource":"*"})));
+        assert!(uniform_document(&json!({"Effect":"Allow","Action":"*","Resource":"*",
+            "Condition":{"Null":{"acloud:workspaceaccount":"false"}}})));
+        assert!(uniform_document(&json!({"Effect":"Deny","Action":"iam:GetPolicy","Resource":"*",
+            "Condition":{"Null":{"acloud:workspaceproject":"false"}}})));
+        for condition in [
+            json!({"Null":{"acloud:resourcearn":"false"}}),
+            json!({"StringEquals":{"acloud:workspaceaccount":"example"}}),
+            json!({"Null":{"acloud:workspaceaccount":"${acloud:resourcearn}"}}),
+            json!({"Null":{"acloud:workspaceaccount":"false"},"StringEquals":{"acloud:resourcearn":"example"}}),
+        ]{
+            assert!(!uniform_document(&json!({"Effect":"Allow","Action":"*","Resource":"*","Condition":condition})));
+        }
         assert!(uniform_document(&json!([
             {"Effect":"Allow","NotAction":"iam:DeletePolicy","Resource":["*"]},
             {"Effect":"Deny","Action":"iam:GetPolicy","Resource":"*"}
