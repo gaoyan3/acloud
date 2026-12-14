@@ -51,6 +51,41 @@ fn gate(g:&Graph,actor:&str,scope:&str,action:&str,active:Option<&ActiveRole>)->
     }
 }
 
+fn scope_kind(scope:&Scope)->Option<IamKind>{
+    match scope.kind.as_str(){
+        "account"=>Some(IamKind::Account),
+        "project"=>Some(IamKind::Project),
+        _=>None,
+    }
+}
+
+// Metadata admission is intentionally independent of the selected role.
+// The two list decisions still narrow to that role and honor all-role Deny.
+fn local_collection(g:&Graph,actor:&str,obj:&Scope,active:Option<&ActiveRole>)->R<(bool,bool,bool)>{
+    if !g.access(actor,&obj.id){return Ok((false,false,false));}
+    let kind=scope_kind(obj);
+    if active.is_some(){
+        if let Some(kind)=kind{
+            if !g.iam_read_checked(actor,&obj.id,None,kind,g.scope_arn(obj).as_deref())?{
+                return Ok((false,false,false));
+            }
+        }
+    }
+    let mut checks=vec![
+        read_batch::Check::workspace(g,obj,"iam:ListRoleGrants"),
+        read_batch::Check::workspace(g,obj,"iam:ListScopeRoleGrants"),
+    ];
+    if active.is_none(){
+        if let Some(kind)=kind{checks.push(read_batch::Check::one(&obj.id,kind,g.scope_arn(obj)));}
+    }
+    let decisions=read_batch::visibility(g,actor,active,&checks.iter().collect::<Vec<_>>())?;
+    if decisions.len()!=checks.len(){return Err(Fault(StatusCode::SERVICE_UNAVAILABLE,"Policy 判定不完整"));}
+    let metadata=decisions.get(2).map_or(Ok(true),|decision|default_roles::check_outcome(std::slice::from_ref(decision)))?;
+    let list=metadata&&default_roles::check_outcome(&decisions[..1])?;
+    let others=list&&default_roles::check_outcome(&decisions[1..2])?;
+    Ok((metadata,list,others))
+}
+
 pub(super) fn page(g:&Graph,actor:&str,q:Query)->R<Value>{
     if !(1..=100).contains(&q.limit)||q.query.len()>256{return Err(bad("分页或搜索参数无效"));}
     let scope=q.scope.as_str();
@@ -77,13 +112,17 @@ pub(super) fn page(g:&Graph,actor:&str,q:Query)->R<Value>{
         std::iter::from_fn(move||if exact.is_some(){exact_targets.next()}else{catalogue.next()})
             .filter(|child|g.access(actor,child))
     };
-    let local=if g.access(actor,scope){
-        let kind=match obj.kind.as_str(){"account"=>Some(IamKind::Account),"project"=>Some(IamKind::Project),_=>None};
-        match kind{
-            Some(kind)=>g.iam_read_checked(actor,scope,None,kind,g.scope_arn(obj).as_deref())?,
-            None=>true,
-        }
-    }else{false};
+    let (local,local_list,local_others)=if exact.is_none(){
+        local_collection(g,actor,obj,active)?
+    }else{
+        let local=if g.access(actor,scope){
+            match scope_kind(obj){
+                Some(kind)=>g.iam_read_checked(actor,scope,None,kind,g.scope_arn(obj).as_deref())?,
+                None=>true,
+            }
+        }else{false};
+        (local,local&&gate(g,actor,scope,"iam:ListRoleGrants",active)?,false)
+    };
     // A system session role can make structural access true without granting
     // account metadata. A project member still has a separate child-only
     // path; neither the account name nor its bindings are read on that path.
@@ -92,7 +131,6 @@ pub(super) fn page(g:&Graph,actor:&str,q:Query)->R<Value>{
         return Err(forbidden());
     }
     let include_children=q.all_projects&&(active.is_none()||exact.is_some());
-    let local_list=local&&gate(g,actor,scope,"iam:ListRoleGrants",active)?;
     if !local_list&&exact.is_some(){return Err(forbidden());}
     // A cross-project query may be authorized by a child even when there
     // are no bindings there. Do not mistake row existence for permission.
@@ -135,10 +173,7 @@ pub(super) fn page(g:&Graph,actor:&str,q:Query)->R<Value>{
         // alone can show the caller's own direct bindings. Revocation is separate.
         if ordered.peek()==Some(&scope){
             ordered.next();
-            return Some((|| {
-                let read_others=gate(g,actor,scope,"iam:ListScopeRoleGrants",active)?;
-                Ok(Some((scope,read_others)))
-            })());
+            return Some(Ok(Some((scope,local_others))));
         }
         let batch:Vec<_>=std::iter::from_fn(||{
             if ordered.peek()==Some(&scope){None}else{ordered.next()}

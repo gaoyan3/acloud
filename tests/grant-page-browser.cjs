@@ -367,12 +367,26 @@ const route='/api/scoped/grants-page';
       const short=await measure(1),long=await measure(15);
       assert.deepEqual(short.list_actions,long.list_actions);
       assert.equal(short.list_rpcs,long.list_rpcs);
-      assert(long.list_actions.includes('iam:ListRoleGrants'));
+      assert.equal(long.list_rpcs,1);
+      assert.deepEqual(long.list_actions,['iam:GetProject','iam:ListRoleGrants','iam:ListScopeRoleGrants']);
       assert.deepEqual([short.revoke_checks,long.revoke_checks],[0,0]);
       console.log(JSON.stringify({grant_rows:[1,15],list_actions:long.list_actions,list_rpcs:long.list_rpcs,
         revoke_checks_on_load:[short.revoke_checks,long.revoke_checks]}));
     }
 
+    const selfListPolicy=await change({kind:'policy',scope:project,name:'仅本人授权列表',
+      document_json:JSON.stringify({Version:'2012-10-17',Statement:[
+        {Effect:'Allow',Action:'iam:ListRoleGrants',Resource:'*'}
+      ]})});
+    const selfListRole=await change({kind:'role',scope:project,name:'仅本人授权',policies:[selfListPolicy]});
+    const selfBinding={scope:project,subject_kind:'user',subject:session.user.id,role:selfListRole};
+    await change({kind:'grant',...selfBinding});
+    const selected={account,role:selfListRole};
+    const selectedPage=await request(route,{scope:project,limit:15,active_role:selected});
+    assert.ok(selectedPage.items.length>0,'independently authorized project metadata is not restricted by a list-only selected role');
+    assert(selectedPage.items.every(row=>row.kind==='user'&&row.subject===session.user.id));
+    await change({kind:'revoke',...selfBinding});
+    await request(route,{scope:project,limit:15,active_role:selected},403);
     const denyList=await addDeny('iam:ListRoleGrants','列表');
     assert.deepEqual((await request(route,probe)).items,[]);
     await request(route,{...probe,user:session.user.id},403);
