@@ -36,7 +36,7 @@ def seed(cur):
     def member(user,scope):
         cur.execute("INSERT INTO scoped_member VALUES (%s,%s,FALSE)", (user,scope))
 
-    names=["split","mixed","project","system","first","last","none","nav-scale"]
+    names=["split","mixed","project","system","first","last","none","nav-scale","project-labels"]
     for code in names:
         id="entry-"+code
         add_identity_fixture(cur,id,id)
@@ -82,6 +82,10 @@ def seed(cur):
     cur.execute("INSERT INTO scoped_workspace_number VALUES (%s,%s),(%s,%s)",
                 (LEGACY_NUMBER,LEGACY,LEGACY_NUMBER+"01",legacy_default))
     grant("entry-nav-scale","system",role("system","entry-nav-scale-allow",[rule("iam:GetAccount")]))
+    grant("entry-project-labels","system",role("system","entry-project-labels-allow",[
+        rule(["iam:GetAccount","iam:GetProject"]),
+        rule("iam:GetAccount",f"arn:acloud:iam::{TENANTS[0][1]}:account/{TENANTS[0][1]}","Deny"),
+    ]))
     grant("entry-system","system",role("system","entry-proof-console",[
         rule(["iam:ViewAccountConsole","iam:GetAccount"]),
         rule("iam:GetAccount",f"arn:acloud:iam::{TENANTS[0][1]}:account/{TENANTS[0][1]}","Deny"),
@@ -108,6 +112,37 @@ def verify(backend,account_backend,password,log):
 
     def login(who):
         return call("/api/login",{"username":who,"password":password})[1].split(";",1)[0]
+
+    # In the multi-account project switcher, one ordinary search spans
+    # many account owners. The child remains visible on parent metadata Deny.
+    projects="/api/scoped/projects-page"
+    label_cookie=login("entry-project-labels")
+    def pick(args,names_expected,named_accounts):
+        time.sleep(.15)
+        offset=log.stat().st_size
+        result=call(projects,args,cookie=label_cookie)[0]
+        time.sleep(.15)
+        with log.open() as stream:
+            stream.seek(offset)
+            events=[json.loads(line) for line in stream if line.startswith("{") and line.rstrip().endswith("}")]
+        rows=[e for e in events if e.get("username")=="entry-project-labels"]
+        exact=Counter(e["action"] for e in rows if e.get("event")=="policy_decision")
+        proofs=Counter(e["event"] for e in rows if e.get("event") in
+            {"workspace_project_projection","account_collection_projection"})
+        assert exact["iam:GetAccount"]==named_accounts and exact["iam:GetProject"]==0,(args,exact,proofs)
+        if "account" not in args: assert proofs["account_collection_projection"]==1,(args,exact,proofs)
+        assert [r["account_name"] for r in result["items"]]==names_expected,(args,result)
+        print(f"Project picker parent labels (limit {args['limit']}): {len(names_expected)} rows, "
+              f"exact {dict(exact)}, aggregate {dict(proofs)}, SHA256 "
+              f"{hashlib.sha256(json.dumps(result,sort_keys=True).encode()).hexdigest()}",flush=True)
+        return result
+    pick({"query":"entry-proof-00","limit":15},[None],0)
+    pick({"query":"Entry proof 00","limit":15},[],0)
+    pick({"query":"Entry proof 01","limit":15},["Entry proof 01"],0)
+    pick({"query":"entry-proof","limit":1},[None],0)
+    wide=pick({"query":"entry-proof","limit":15},[None]+[f"Entry proof {i:02}" for i in range(1,15)],0)
+    pick({"query":"entry-proof","limit":15,"cursor":wide["next_cursor"]},[f"Entry proof {i:02}" for i in range(15,30)],0)
+    pick({"account":B,"query":"Entry proof 01","limit":1},["Entry proof 01"],1)
 
     summary,accounts,detail,owners=[ROUTE+part for part in
         ("summary","accounts-page","details-page","owner-options-page")]
@@ -237,6 +272,11 @@ def verify(backend,account_backend,password,log):
                   f"concurrent P95 {burst[121]:.2f} ms, 136/136 exact, SHA256 {digest}",flush=True)
 
     def outage(expected):
+        result=call(projects,{"query":"entry-proof","limit":15},expected,label_cookie)[0]
+        if expected==200:
+            assert [r["account_name"] for r in result["items"]]==[None]+[f"Entry proof {i:02}" for i in range(1,15)]
+        else:
+            assert "items" not in result,result
         for path,args in [(summary,None),(accounts,q)]:
             call(path,args,expected,cookies["last"])
     return outage

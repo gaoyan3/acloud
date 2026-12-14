@@ -94,7 +94,17 @@ fn page_with_parent(g:&Graph,actor:&str,q:Query,purpose:Purpose<'_>)->R<Value>{
     // labels and project checks still use the caller's own view.
     let parent_read=std::cell::RefCell::new(BTreeMap::<&str,bool>::from_iter(
         readable_parent.filter(|p|active.is_none()&&account==Some(p.id.as_str())).map(|p|(p.id.as_str(),true))));
+    let picker_parent_labels=std::cell::RefCell::new(None);
     let read_parent=|parent_id:&str|->R<bool>{
+        if picker&&account.is_none()&&active.is_none(){
+            let mut proof=picker_parent_labels.borrow_mut();
+            if proof.is_none(){
+                *proof=Some(account_collection::Authority::workspace_metadata(g,actor)?);
+            }
+            // No role is active in a multi-account chooser. Explicit
+            // scoped/selected views retain their one exact parent check.
+            return proof.as_ref().ok_or_else(forbidden)?.contains(&g.scopes[parent_id]);
+        }
         let parent=&g.scopes[parent_id];
         match parent_read.borrow_mut().entry(&parent.id){
             std::collections::btree_map::Entry::Occupied(e)=>Ok(*e.get()),
