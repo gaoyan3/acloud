@@ -1,0 +1,17 @@
+# Design example only. This is not a Kubernetes resource or active gateway config.
+service: billing
+
+actions:
+  - name: billing:ExportInvoices
+    displayName: 导出账单
+    resourceType: project
+
+routes:
+  - host: billing.example.test
+    method: POST
+    path: /projects/{projectId}/invoices/export
+    action: billing:ExportInvoices
+    scope:
+      type: project
+      from: path.projectId
+      resolve: iam-project-directory
