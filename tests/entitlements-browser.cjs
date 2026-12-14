@@ -468,6 +468,39 @@ async function api(page,url,data){
     assert.deepEqual(await projectPolicyRows(matchesLateName),[[matchesLate,normalPreview,true]]);
     assert.deepEqual(await projectPolicyRows(lateRoleName),[[matchesLate,normalPreview,true]]);
     console.log('Entitlement policies: readable orphan, hidden role excluded from search, indirect policy visibility, and late link search keeps normal preview order.');
+    const selectedAllow=await change({kind:'policy',scope:account,name:'所选角色授权全览权限',
+      document_json:JSON.stringify({Version:'2012-10-17',Statement:[{
+        Effect:'Allow',Action:['iam:ViewEntitlements','iam:GetRole','iam:GetPolicy','iam:ListPolicies','iam:GetUser','iam:GetGroup'],Resource:'*',
+        Condition:{StringNotEquals:{'acloud:workspaceproject':qaId}},
+      }]})});
+    const selectedRole=await change({kind:'role',scope:account,name:'所选角色仅查看生产授权',policies:[selectedAllow]});
+    const selectedBinding={scope:account,subject_kind:'user',subject:adminId,role:selectedRole};
+    await change({kind:'grant',...selectedBinding});
+    const selected={account,role:selectedRole};
+    const selectedQuery={active_role:selected,query:'跨项目关联预览角色'};
+    assert.deepEqual((await overview(selectedQuery)).items.map(row=>row.scope.id),[prod]);
+    const selectedExpansion={active_role:selected,tab:'role_policies',target:scopedRole,link_view:prod};
+    assert.equal((await overview(selectedExpansion)).items.length,4);
+    await overview({...selectedExpansion,link_view:qa},403);
+    await overview({...selectedQuery,scope:elsewhere},403);
+    const selectedPage=await overview({active_role:selected,limit:1});
+    assert.ok(selectedPage.next_cursor);
+    await overview({limit:1,cursor:selectedPage.next_cursor},400);
+    const outsideDeny=await change({kind:'policy',scope:account,name:'其他角色拒绝授权全览',
+      document_json:JSON.stringify({Version:'2012-10-17',Statement:[{
+        Effect:'Deny',Action:'iam:ViewEntitlements',Resource:'*',
+        Condition:{StringEquals:{'acloud:workspaceproject':prodId}},
+      }]})});
+    const outsideRole=await change({kind:'role',scope:account,name:'独立的生产拒绝',policies:[outsideDeny]});
+    const outsideBinding={scope:account,subject_kind:'user',subject:adminId,role:outsideRole};
+    await change({kind:'grant',...outsideBinding});
+    assert.deepEqual((await overview(selectedQuery)).items,[]);
+    await overview(selectedExpansion,403);
+    await change({kind:'revoke',...outsideBinding});
+    assert.equal((await overview(selectedExpansion)).items.length,4);
+    await change({kind:'revoke',...selectedBinding});
+    await overview(selectedQuery,403);
+    console.log('Selected-role overview: exact Allow, child isolation, independent Deny, cursor separation and same-session revocation.');
     assert.deepEqual(errors,[]);
     console.log('Entitlements: /entitlements, group and direct grants, true scope, orphan links, filtering, selected-role denial and account isolation passed.');
   }finally{await browser.close();}
