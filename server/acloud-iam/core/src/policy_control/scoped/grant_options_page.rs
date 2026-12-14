@@ -104,6 +104,23 @@ pub(super) fn allowed_options<'a>(
     Ok(allowed.into_iter().map(|count|count==scopes.len()).collect())
 }
 
+/// Role candidates are operations, not general role reads. For every
+/// candidate use the same GrantRole binding context as the eventual write.
+fn grantable_roles<'a>(
+    g:&'a Graph,actor:&'a str,active:Option<&'a ActiveRole>,scopes:&[&'a str],all:bool,
+    candidates:&[(&'a Entry,IamKind)],
+)->R<Vec<bool>>{
+    let pairs=candidates.iter().enumerate().flat_map(|(i,&(role,_))|scopes.iter().map(move|&scope|{
+        Ok((i,[
+            read_batch::Check::entry(g,scope,IamKind::Role,role),
+            default_roles::binding_check(g,actor,scope,role,false,all,active)?,
+        ]))
+    }));
+    let mut allowed=vec![0;candidates.len()];
+    for index in read_batch::paired_rows(g,actor,active,63,pairs){allowed[index?]+=1;}
+    Ok(allowed.into_iter().map(|count|count==scopes.len()).collect())
+}
+
 pub(super) fn page(g:&Graph,actor:&str,q:Query)->R<Value>{
     if !(1..=100).contains(&q.limit)||q.query.len()>256{return Err(bad("分页或搜索参数无效"));}
     if q.group.is_some()&&matches!(&q.target,GrantTarget::Projects{ids} if ids.len()>50){
@@ -230,7 +247,10 @@ pub(super) fn page(g:&Graph,actor:&str,q:Query)->R<Value>{
         loop{
             let chunk:Vec<_>=candidates.by_ref().take((q.limit-items.len()+1).clamp(16,64)).collect();
             if chunk.is_empty(){break;}
-            let allowed=allowed_options(g,actor,active,&scopes,&chunk)?;
+            let allowed=match q.kind{
+                Kind::Role=>grantable_roles(g,actor,active,&scopes,all,&chunk)?,
+                Kind::Group=>allowed_options(g,actor,active,&scopes,&chunk)?,
+            };
             for ((item,_),allowed) in chunk.into_iter().zip(allowed){
                 if !allowed{continue;}
                 if fixed.as_ref().is_some_and(|(role,readable)|is_visible_duplicate(g,"group",&item.id,role,readable)){

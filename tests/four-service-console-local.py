@@ -1458,8 +1458,8 @@ def workflows(ports, unavailable, nodes, password, *, role_policy_details=True):
           "role":direct["role"],"subject_kind":direct["subject_kind"],"subject":direct["subject"]}
     group_bulk={"kind":"group_role_grants","account":capability_scope,"target":targets,
                 "roles":target_roles,"group":target_group}
-    # The group picker is a read operation, not workspace administration.
-    # Its grants remain protected by scope-specific Policy and GrantRole.
+    # Role metadata permission alone may not offer unusable grants. Check
+    # every target and keep all-role Deny even with a selected role.
     picker_role = capability_role("Group grant-options observer", [{
         "Effect":"Allow","Action":["iam:GetGroup","iam:GetRole","iam:ListGrantOptions","iam:ListRoleGrants"],
         "Resource":"*",
@@ -1476,9 +1476,24 @@ def workflows(ports, unavailable, nodes, password, *, role_policy_details=True):
             payload=dict(picker_query,target=target,**extra)),statuses,"group grant-options Policy")
         return {row["id"] for row in result.get("items", [])}
     for selected_target in (account_target,targets,wildcard_target):
-        fixture.need(picker(selected_target)==set(target_roles),"custom role cannot list matching group options")
+        fixture.need(picker(selected_target)==set(),"read-only role offered ungrantable group options")
     picker(account_target,{403},group="a/default/not-this-account")
     change(dict(group_bulk,target=account_target),{403},actor=operator,active_role=picker_selection)
+    def enable_picker_grant(role, extra_actions):
+        [policy]=nodes["iam"].root("SELECT policy_id FROM `acloud-iam`.scoped_role_policy "
+                                   f"WHERE role_id=0x{role.encode('ascii').hex()};")
+        change({"kind":"edit_policy","policy":policy[0],"name":"Authorized grant-options fixture","description":"",
+                "document_json":json.dumps({"Version":"2012-10-17","Statement":[{
+                    "Effect":"Allow","Action":extra_actions+["iam:GetRole","iam:ListGrantOptions",
+                                                           "iam:ListRoleGrants","iam:GrantRole"],"Resource":"*",
+                }]})})
+    enable_picker_grant(picker_role,["iam:GetGroup"])
+    fixture.need(picker(targets)==set(),"selected role borrowed a GrantRole Allow over project Deny")
+    fixture.need(picker({"kind":"projects","ids":[allowed_project]})==set(target_roles),
+                 "explicit GrantRole Deny in one project affected a sibling")
+    change(dict(deny_binding,kind="revoke"))
+    for selected_target in (account_target,targets,wildcard_target):
+        fixture.need(picker(selected_target)==set(target_roles),"permitted role cannot list matching group options")
     temporary_wildcard={"kind":"grant_targets","account":capability_scope,"target":wildcard_target,
                         "role":target_roles[0],"subject_kind":"group","subject":target_group}
     change(temporary_wildcard)
@@ -1519,17 +1534,20 @@ def workflows(ports, unavailable, nodes, password, *, role_policy_details=True):
         }),{status},"single-user picker Policy")
         return {row["id"] for row in result.get("items", [])}
     selected_user_picker={"account":capability_scope,"role":user_picker_role}
-    fixture.need(user_options(subject,selected_user_picker)==set(target_roles),"selected role alone cannot list target options")
+    fixture.need(user_options(subject,selected_user_picker)==set(),"read-only role offered ungrantable user options")
+    change(dict(wanted,role=target_roles[1]),{403},actor=operator,active_role=selected_user_picker)
+    enable_picker_grant(user_picker_role,["iam:GetUser"])
+    fixture.need(user_options(subject,selected_user_picker)==set(target_roles),"authorized role options missing")
     change(wanted)
     fixture.need(user_options(subject,selected_user_picker)=={target_roles[1]},"existing binding reappeared with exact list permissions alone")
     user_options(subject,picker_selection,403)  # Group-only role cannot borrow GetUser from other roles.
     change({"kind":"user","username":"picker-unrelated-user","password":password}, account_api=True)
     user_options("picker-unrelated-user",selected_user_picker,403)  # No target membership.
-    change(dict(wanted,role=target_roles[1]),{403},actor=operator,active_role=selected_user_picker)
     change(dict(wanted,kind="revoke"))
     fixture.need(user_options(subject,selected_user_picker)==set(target_roles),"revoked binding still hidden")
     change(dict(user_picker_binding,kind="revoke"))
     change(dict(picker_binding,kind="revoke"))
+    change(deny_binding)
 
     def delegation_revision():
         return expect(request(iam,"/api/session",cookie=admin),{200},"delegation revision")[0]["revision"]

@@ -24,7 +24,7 @@ def seed(cur):
     base["seed"](cur)
     cur.execute("SELECT doc FROM scoped_policy WHERE id=%s", (ADMIN_ROLE,))
     doc = json.loads(cur.fetchone()[0])
-    doc["Statement"][0]["Action"].append("iam:ListGrantOptions")
+    doc["Statement"][0]["Action"].extend(["iam:ListGrantOptions","iam:GrantRole"])
     cur.execute("UPDATE scoped_policy SET doc=%s WHERE id=%s", (json.dumps(doc), ADMIN_ROLE))
     cur.execute("INSERT INTO scoped_role VALUES (%s,%s,'PickerFixture',TRUE)", (ROLE, ACCOUNT))
     cur.execute("INSERT INTO scoped_role VALUES (%s,%s,'Options collection only',TRUE)", (LIST_ROLE, ACCOUNT))
@@ -135,6 +135,10 @@ def verify(backend,password,log,wait,fault):
             details=[r for r in rows if r.get("event")=="policy_decision" and r.get("username")==USER]
             gates=[r for r in details if r["action"].lower()=="iam:listgrantoptions"]
             if len(gates)<n*len(PROJECTS): raise OSError("waiting for Policy logs")
+            if not baseline:
+                grants=[r for r in details if r["action"].lower()=="iam:grantrole"]
+                if len(grants)<n*len(PROJECTS): raise OSError("waiting for exact GrantRole decisions")
+                assert len(grants)==n*len(PROJECTS)
             ids={r["policy_request_id"] for r in details}
             gate_ids={r["policy_request_id"] for r in gates}
             if len(ids)%n or len(gate_ids)%n: raise OSError("waiting for remaining Policy logs")

@@ -138,7 +138,7 @@ const active_role=null;
     assert.equal(aggregate.status,404);
     const selectedPolicy=await write({kind:'policy',scope:account,name:'单项目选择角色策略',reusable:true,
       document_json:JSON.stringify({Version:'2012-10-17',Statement:[
-        {Effect:'Allow',Action:['iam:ListGrantOptions','iam:GetRole'],Resource:'*'},
+        {Effect:'Allow',Action:['iam:ListGrantOptions','iam:GetRole','iam:GrantRole'],Resource:'*'},
       ]})});
     const selected=await write({kind:'role',scope:account,name:'单项目选择角色',reusable:true,policies:[selectedPolicy]});
     await write({kind:'grant',scope:p1,subject_kind:'user',subject:'gaoyan',role:selected});
