@@ -242,6 +242,35 @@ const [route,object]=['/scoped/catalog-page','/scoped/catalog-item'];
       const role=await write({kind:'role',scope,name,policies:[policy]});
       await write({kind:'grant',scope,subject_kind:'user',subject:username,role});
     }
+    const groupRelation={...rp,workspace:accountOnly,limit:2};
+    const policyLogForSubjects=process.env.ACLOUD_CONSOLE_POLICY_LOG;
+    async function measureSubjects(limit){
+      const offset=policyLogForSubjects&&fs.statSync(policyLogForSubjects).size;
+      const page=await call(admin,relations,{...groupRelation,limit});
+      assert.equal(page.status,200);
+      assert.equal(page.body.items.length,limit);
+      if(!policyLogForSubjects)return null;
+      await new Promise(resolve=>setTimeout(resolve,25));
+      const events=fs.readFileSync(policyLogForSubjects).subarray(offset).toString().split('\n')
+        .filter(line=>line.startsWith('{')).map(JSON.parse)
+        .filter(event=>event.event==='policy_decision'&&event.username===username);
+      const actions=events.map(event=>event.action).sort();
+      assert(actions.includes('iam:ListRoleSubjects'));
+      assert(!actions.includes('iam:GetGroup')&&!actions.includes('iam:GetUser'));
+      return {actions,rpc:new Set(events.map(event=>event.policy_request_id)).size};
+    }
+    const subjectsOne=await measureSubjects(1),subjectsTwo=await measureSubjects(2);
+    assert.deepEqual(subjectsOne,subjectsTwo);
+    if(subjectsTwo)console.log(JSON.stringify({role_group_rows:[1,2],...subjectsTwo}));
+    const currentUser=(await relationRows({...users,workspace:accountOnly}))[0];
+    assert.ok(currentUser.arn&&r1.body.items[0].arn);
+    await restrict('拒绝单条详情不影响角色关系列表',[
+      {Effect:'Deny',Action:'iam:GetGroup',Resource:r1.body.items[0].arn},
+      {Effect:'Deny',Action:'iam:GetUser',Resource:currentUser.arn},
+    ]);
+    assert.deepEqual(await scopes(accountOnly),[scope]);
+    assert.deepEqual(new Set((await call(admin,relations,groupRelation)).body.items.map(row=>row.name)),
+      new Set(['关联组甲','关联组乙']));
     await restrict('按范围过滤关联',[
       {Effect:'Deny',Action:'iam:ListUsers',Resource:'*',Condition:{StringEquals:{'acloud:workspaceproject':bNumber}}},
       {Effect:'Deny',Action:'iam:GetRole',Resource:roleAArn},

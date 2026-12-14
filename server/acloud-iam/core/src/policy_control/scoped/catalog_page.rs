@@ -496,6 +496,7 @@ pub(super) fn relations(g:&Graph,actor:&str,q:RelationQuery)->R<Value>{
                     (rows[*first].0==wanted).then_some((target,rows,&offsets[start..],all))
                 }).peekable();
             let mut empty_stripe=false;
+            let mut scope_gates=BTreeMap::new();
             'scopes:loop{
                 let previous=items.len();
                 let width=(q.limit-previous+1).clamp(if empty_stripe{16}else{4},64);
@@ -505,34 +506,38 @@ pub(super) fn relations(g:&Graph,actor:&str,q:RelationQuery)->R<Value>{
                     ||offsets.get(width-1).is_some_and(|i|rows[*i].0==wanted)){1}else{width};
                 let stripe:Vec<_>=scopes.by_ref().take(count).collect();
                 if stripe.is_empty(){break;}
+                let missing:BTreeSet<_>=stripe.iter().map(|(target,_,_,_)|target.id.as_str())
+                    .filter(|id|*id!=view&&!scope_gates.contains_key(id)).collect();
                 let permitted=relation_subject_scopes(g,actor,active,entry,
-                    stripe.iter().map(|(target,_,_,_)|*target).filter(|target|target.id!=view),wanted=="user")?;
-                let candidates=stripe.into_iter().filter(|(target,_,_,_)|target.id==view||permitted.contains(target.id.as_str()))
+                    missing.iter().map(|&id|&g.scopes[id]),wanted=="user")?;
+                scope_gates.extend(missing.into_iter().map(|id|(id,permitted.contains(id))));
+                // The collection is authorized above. An individual subject's
+                // Get permission is for its detail, not for membership rows.
+                let candidates=stripe.into_iter().filter(|(target,_,_,_)|target.id==view
+                    ||scope_gates.get(target.id.as_str())==Some(&true))
                     .flat_map(|(target,rows,offsets,all)|{
                         let search_matches=&search_matches;
                         let search=&search;
-                        let scope=target.id.as_str();
                         offsets.iter().map(|i|&rows[*i]).take_while(move |(kind,_,_)|kind==wanted)
                             .filter_map(move |(_,id,_)| {
-                                let (name,arn,check)=if wanted=="group"{
+                                let (name,arn)=if wanted=="group"{
                                     let group=g.groups.get(id)?;
                                     let arn=g.entry_arn(IamKind::Group,group);
                                     if !search_matches(&group.name,id,arn.as_deref(),&target.name)
                                         ||!g.access(actor,&group.owner){return None;}
-                                    (group.name.as_str(),arn,read_batch::Check::entry(g,scope,IamKind::Group,group))
+                                    (group.name.as_str(),arn)
                                 }else{
                                     let user=g.users.get(id)?;
                                     let arn=g.user_arn(id);
                                     if !(search_matches(&user.name,id,arn.as_deref(),&target.name)||user.username.to_lowercase().contains(search)){
                                         return None;
                                     }
-                                    (user.name.as_str(),arn.clone(),read_batch::Check::one(scope,IamKind::User,arn))
+                                    (user.name.as_str(),arn)
                                 };
-                                Some(Ok(((target,id,name,arn,all),check)))
+                                Some((target,id,name,arn,all))
                             })
                     });
-                for row in read_batch::rows(g,actor,active,q.limit-items.len(),candidates){
-                    let (target,id,name,arn,all)=row?;
+                for (target,id,name,arn,all) in candidates{
                     if items.len()==q.limit{more=true;break 'scopes;}
                     last=Some((all,target.id.clone(),id.clone()));
                     let mut row=json!({"id":id,"name":name,"arn":arn,"scope":target.id,"scope_name":target.name,"all_projects":all});
