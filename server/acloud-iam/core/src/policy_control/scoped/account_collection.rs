@@ -1,0 +1,114 @@
+//! Policy-backed account directory: compile actor binding groups, never
+//! submit selected result rows to the PDP as individual resources.
+use super::*;
+use crate::iam_runtime::account_collection_projection::{AccountProof,MAX_CHECKS};
+
+const CONSOLE:&str="iam:ViewAccountConsole";
+const METADATA:&str="iam:GetAccount";
+
+fn unavailable()->Fault{Fault(StatusCode::SERVICE_UNAVAILABLE,"无法确认账号目录权限")}
+fn target(scope:&Scope,arn:String,resource_type:&str)->Resource{
+    Resource{id:arn,owner:scope.id.clone(),name:String::new(),resource_type:resource_type.into()}
+}
+
+pub(super) struct Authority<'a>{
+    g:&'a Graph,
+    actor:&'a str,
+    // Every custom account binding is assigned to a compiled attachment
+    // program; all other candidate accounts share the system program.
+    overrides:BTreeMap<&'a str,Option<usize>>,
+    common:Option<usize>,
+    programs:Vec<Option<AccountProof>>,
+    system_entry:bool,
+}
+
+impl<'a> Authority<'a>{
+    pub(super) fn load(g:&'a Graph,actor:&'a str)->R<Self>{
+        let root=g.scopes.get("system").ok_or_else(unavailable)?;
+        let system_target=target(root,"arn:acloud:iam:::workspace/system".into(),"iam-target");
+        let global=g.resolve(actor,&system_target,None);
+        let admission=if global.is_empty()||!g.registry_action(CONSOLE){vec![]}
+            else{vec![attachment_input(g,actor,CONSOLE,&system_target,&global)]};
+        let mut overrides=BTreeMap::new();
+        let mut programs=BTreeMap::<BTreeSet<usize>,usize>::new();
+        let mut documents=BTreeMap::<&str,usize>::new();
+        let mut requests=Vec::new();
+        let mut common=None;
+        if g.registry_action(METADATA)&&g.registry_action(CONSOLE){
+            let mut add=|scope:&Scope,scopes:Vec<&'a str>|->R<Option<usize>>{
+                if scopes.is_empty(){return Ok(None);}
+                // Document identity, not policy name, determines which
+                // identity statements enter the evaluator. Identical
+                // documents/duplicates have identical Allow/Deny semantics.
+                let mut signature=BTreeSet::new();
+                for id in &scopes{
+                    let (_,document)=g.policies.get(*id).ok_or_else(unavailable)?;
+                    let next=documents.len();
+                    signature.insert(*documents.entry(document.as_str()).or_insert(next));
+                }
+                if let Some(&pos)=programs.get(&signature){return Ok(Some(pos));}
+                if requests.len()+2>MAX_CHECKS{return Err(unavailable());}
+                // This single canonical tuple establishes the shape and
+                // trusted context for the whole program. Its ARN is not a
+                // row candidate and the edge does not return its verdict.
+                let arn=g.scope_arn(scope).ok_or_else(unavailable)?;
+                let pos=requests.len()/2;
+                for (action,kind) in [(METADATA,"account"),(CONSOLE,"iam-target")]{
+                    requests.push(attachment_input(g,actor,action,&target(scope,arn.clone(),kind),&scopes));
+                }
+                programs.insert(signature,pos);
+                Ok(Some(pos))
+            };
+            if !global.is_empty(){
+                if let Some(scope)=account_paging::account_candidates(g,actor,"")
+                    .filter_map(|key|g.scopes.get(key)).find(|s|g.access(actor,&s.id)&&s.public_id.is_some()){
+                    common=add(scope,global.clone())?;
+                }
+            }
+            // An account's ancestors are only itself and system.
+            // Walk actor bindings once, then merge inherited attachments
+            // on each bound account; project wildcard grants do not apply
+            // to account objects.
+            let mut local=BTreeMap::<&str,BTreeSet<&str>>::new();
+            for (role,scope) in g.bindings(actor){
+                if !g.account_catalog_ids.contains(scope)||!g.access(actor,scope){continue;}
+                if let Some(role)=g.roles.get(role){
+                    local.entry(scope).or_default().extend(g.linked_policy_ids(role));
+                }
+            }
+            for (id,mut attached) in local{
+                let scope=g.scopes.get(id).ok_or_else(unavailable)?;
+                attached.extend(global.iter().copied());
+                let all:Vec<_>=attached.into_iter().collect();
+                if all!=global{
+                    let program=add(scope,all)?;
+                    if program!=common{overrides.insert(id,program);}
+                }
+            }
+        }
+        let bases="a".repeat(requests.len());
+        let (proof,system)=g.account_collection_plans(requests,admission,g.decision_log(actor,None,&bases))?;
+        let system_entry=default_roles::check_outcome(&system)?;
+        if proof.len()%2!=0{return Err(unavailable());}
+        let programs=proof.chunks_exact(2).map(|pair|
+            pair[0].as_ref().zip(pair[1].as_ref()).map(|(metadata,admission)|metadata.then(admission)))
+            .collect();
+        Ok(Self{g,actor,overrides,common,programs,system_entry})
+    }
+
+    pub(super) fn contains(&self,scope:&Scope)->R<bool>{
+        if !self.g.access(self.actor,&scope.id){return Ok(false);}
+        let Some(number)=scope.public_id.as_deref() else{return Ok(false);};
+        let Some(index)=self.overrides.get(scope.id.as_str()).copied().unwrap_or(self.common) else{return Ok(false);};
+        self.programs.get(index).and_then(Option::as_ref).ok_or_else(unavailable)?
+            .admits(number).map_err(|_|unavailable())
+    }
+
+    pub(super) fn require_console(&self)->R<()>{
+        if self.system_entry{return Ok(());}
+        for id in account_paging::account_candidates(self.g,self.actor,""){
+            if self.contains(&self.g.scopes[id])?{return Ok(());}
+        }
+        Err(forbidden())
+    }
+}

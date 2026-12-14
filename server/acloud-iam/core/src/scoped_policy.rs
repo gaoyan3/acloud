@@ -1,6 +1,6 @@
 //! Trusted console-to-PDP protocol. The console resolves identity and ownership;
 //! only the Policy process evaluates the supplied, version-bound policy inputs.
-use crate::{http_access::{AccessLog,DecisionCounts,PolicyFailure,PolicyFailureReason,PolicyLogDetails,PolicyLogRow,Route,access},iam_http::decision_counts,iam_runtime::{Decision,Request as EvalRequest,Snapshot,dns_collection_projection::{self,Coverage},kube_collection_projection::{self,Collection}}};
+use crate::{http_access::{AccessLog,DecisionCounts,PolicyFailure,PolicyFailureReason,PolicyLogDetails,PolicyLogRow,Route,access},iam_http::decision_counts,iam_runtime::{Decision,Request as EvalRequest,Snapshot,dns_collection_projection::{self,Coverage},kube_collection_projection::{self,Collection},account_collection_projection::{self,AccountProof}}};
 use arc_swap::ArcSwapOption;
 use axum::{body::to_bytes,extract::{Request,State},http::{HeaderMap,Method,StatusCode,header},response::{Response,IntoResponse},Json,Router};
 use serde::{Deserialize,Serialize};
@@ -147,6 +147,12 @@ pub(crate) struct Remote {
     http:reqwest::Client,url:reqwest::Url,key:String,
 }
 #[cfg(feature="control")]
+enum Projection {
+    Kubernetes(Vec<Value>),
+    Account(Vec<Value>),
+}
+
+#[cfg(feature="control")]
 impl Remote {
     pub fn from_env(key:String)->Result<Self,String>{
         let source=std::env::var("ACLOUD_SCOPED_POLICY_URL").map_err(|_|"ACLOUD_SCOPED_POLICY_URL is required")?;
@@ -162,14 +168,23 @@ impl Remote {
     }
     pub(crate) fn kube_collections(&self,revision:u64,hash:&str,requests:Vec<Value>,admission:Vec<Value>,
                            log:DecisionLogContext<'_>)->Result<(Vec<Option<Collection>>,Vec<Decision>),RemoteError>{
-        let data=self.send(revision,hash,requests,&[],Some(admission),log)?;
+        let data=self.send(revision,hash,requests,&[],Some(Projection::Kubernetes(admission)),log)?;
         Ok((data.kube_collections.ok_or(RemoteError::Unavailable)?,data.decisions))
     }
-    fn send(&self,revision:u64,hash:&str,requests:Vec<Value>, project:&[usize], kube:Option<Vec<Value>>,
+    pub(crate) fn account_collections(&self,revision:u64,hash:&str,requests:Vec<Value>,admission:Vec<Value>,
+                           log:DecisionLogContext<'_>)->Result<(Vec<Option<AccountProof>>,Vec<Decision>),RemoteError>{
+        let data=self.send(revision,hash,requests,&[],Some(Projection::Account(admission)),log)?;
+        Ok((data.account_collections.ok_or(RemoteError::Unavailable)?,data.decisions))
+    }
+    fn send(&self,revision:u64,hash:&str,requests:Vec<Value>, project:&[usize], projection:Option<Projection>,
                            log:DecisionLogContext<'_>)->Result<Verdicts,RemoteError>{
         let count=requests.len();
-        let projection=kube.is_some();
-        let decision_count=kube.as_ref().map_or(count,Vec::len);
+        let kube=matches!(projection,Some(Projection::Kubernetes(_)));
+        let account=matches!(projection,Some(Projection::Account(_)));
+        let decision_count=match &projection{
+            Some(Projection::Kubernetes(admission)|Projection::Account(admission))=>admission.len(),
+            None=>count,
+        };
         // Scoped read helpers are synchronous; park their worker while the
         // asynchronous transport runs on the multi-threaded server runtime.
         tokio::task::block_in_place(||tokio::runtime::Handle::current().block_on(async {
@@ -183,9 +198,13 @@ impl Remote {
             }
             let mut input=json!({"revision":revision,"fingerprint":hash,"checks":requests});
             if !project.is_empty(){input["dns_children"]=json!(project);}
-            if let Some(admission)=kube {
-                input["kube_collections"]=json!(true);
-                if !admission.is_empty(){input["kube_admission"]=json!(admission);}
+            if let Some(projection)=projection {
+                let (key,admission_key,admission)=match projection{
+                    Projection::Kubernetes(admission)=>("kube_collections","kube_admission",admission),
+                    Projection::Account(admission)=>("account_collections","account_admission",admission),
+                };
+                input[key]=json!(true);
+                if !admission.is_empty(){input[admission_key]=json!(admission);}
             }
             let response=request.json(&input).send().await.map_err(|_|RemoteError::Unavailable)?;
             if response.status()!=StatusCode::OK{
@@ -195,7 +214,8 @@ impl Remote {
             }
             let data=response.json::<Verdicts>().await.map_err(|_|RemoteError::Unavailable)?;
             if data.revision!=revision||data.fingerprint!=hash||data.decisions.len()!=decision_count
-                ||data.kube_collections.as_ref().map(Vec::len)!=projection.then_some(count)
+                ||data.kube_collections.as_ref().map(Vec::len)!=kube.then_some(count)
+                ||data.account_collections.as_ref().map(Vec::len)!=account.then_some(count)
                 ||!data.dns_children.keys().copied().eq(project.iter().copied()) {
                 return Err(RemoteError::Unavailable);
             }
@@ -216,6 +236,10 @@ struct Checks {
     kube_collections:bool,
     #[serde(default)]
     kube_admission:Vec<EvalRequest>,
+    #[serde(default)]
+    account_collections:bool,
+    #[serde(default)]
+    account_admission:Vec<EvalRequest>,
 }
 #[derive(Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -227,6 +251,8 @@ struct Verdicts {
     dns_children:BTreeMap<usize,Coverage>,
     #[serde(default,skip_serializing_if="Option::is_none")]
     kube_collections:Option<Vec<Option<Collection>>>,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    account_collections:Option<Vec<Option<AccountProof>>>,
 }
 struct Installed{revision:u64,fingerprint:String,snapshot:Arc<Snapshot>}
 
@@ -304,14 +330,18 @@ async fn handler(State(s):State<Arc<Edge>>,req:Request)->Response {
     let (parts,body)=req.into_parts();
     let Ok(raw)=to_bytes(body,512*1024).await else{return StatusCode::BAD_REQUEST.into_response()};
     let Ok(mut q)=serde_json::from_slice::<Checks>(&raw) else{return StatusCode::BAD_REQUEST.into_response()};
-    if q.revision==0||q.fingerprint.len()!=64||q.checks.len()>if q.kube_collections{kube_collection_projection::MAX_CHECKS}else{256}
-        ||(q.kube_collections&&!q.dns_children.is_empty())
+    let limit=if q.kube_collections{kube_collection_projection::MAX_CHECKS}
+        else if q.account_collections{account_collection_projection::MAX_CHECKS}else{256};
+    if q.revision==0||q.fingerprint.len()!=64||q.checks.len()>limit
+        ||(q.kube_collections&&(q.account_collections||!q.dns_children.is_empty()))
+        ||(q.account_collections&&!q.dns_children.is_empty())
+        ||q.account_admission.len()>1||(!q.account_collections&&!q.account_admission.is_empty())
         ||q.kube_admission.len()>2||(!q.kube_collections&&!q.kube_admission.is_empty())
         ||q.dns_children.len()>2||q.dns_children.windows(2).any(|pair|pair[0]>=pair[1])
         ||q.dns_children.last().is_some_and(|index|*index>=q.checks.len()){
         return StatusCode::BAD_REQUEST.into_response();
     }
-    let mut details=(s.detail_log&&!q.kube_collections).then(||{
+    let mut details=(s.detail_log&&!q.kube_collections&&!q.account_collections).then(||{
         let mut details=PolicyLogDetails::bind(&parts.headers,q.revision);
         details.capture(&q.checks,log_hint(&parts.headers,POLICY_BASES,256));
         details
@@ -346,7 +376,7 @@ async fn handler(State(s):State<Arc<Edge>>,req:Request)->Response {
         return response;
     };
     let mut decisions=Vec::with_capacity(if q.kube_collections{q.kube_admission.len()}else{q.checks.len()});
-    for admission in &mut q.kube_admission {
+    for admission in q.kube_admission.iter_mut().chain(&mut q.account_admission) {
         if admission.revision_floor.is_some_and(|n|n>v.revision){
             return StatusCode::SERVICE_UNAVAILABLE.into_response();
         }
@@ -359,6 +389,9 @@ async fn handler(State(s):State<Arc<Edge>>,req:Request)->Response {
     let mut kube_collections=q.kube_collections.then(||Vec::with_capacity(q.checks.len()));
     let mut kube_terms=0usize;
     let mut kube_budget=kube_collection_projection::Budget::default();
+    let mut account_collections=q.account_collections.then(||Vec::with_capacity(q.checks.len()));
+    let mut account_terms=0usize;
+    let mut account_budget=account_collection_projection::Budget::default();
     for (index,check) in q.checks.iter_mut().enumerate(){
         if check.revision_floor.is_some_and(|n|n>v.revision){
             let mut response=StatusCode::SERVICE_UNAVAILABLE.into_response();
@@ -376,6 +409,14 @@ async fn handler(State(s):State<Arc<Edge>>,req:Request)->Response {
             collections.push(result);
             continue;
         }
+        if let Some(collections)=&mut account_collections{
+            let result=account_collection_projection::plan_account(&check,&mut account_budget).ok();
+            if account_budget.exhausted(){return StatusCode::SERVICE_UNAVAILABLE.into_response();}
+            account_terms+=result.as_ref().map_or(0,AccountProof::terms);
+            if account_terms>account_collection_projection::MAX_RESPONSE_TERMS{return StatusCode::SERVICE_UNAVAILABLE.into_response();}
+            collections.push(result);
+            continue;
+        }
         decisions.push(check.evaluate().decision);
         if q.dns_children.contains(&index) {
             dns_children.insert(index,dns_collection_projection::deny_plan(&check));
@@ -383,7 +424,7 @@ async fn handler(State(s):State<Arc<Edge>>,req:Request)->Response {
     }
     if let Some(ref mut details)=details{details.finish(&decisions);}
     let counts=decision_counts(v.revision,decisions.iter().copied());
-    let mut response=Json(Verdicts{revision:v.revision,fingerprint:v.fingerprint.clone(),decisions,dns_children,kube_collections}).into_response();
+    let mut response=Json(Verdicts{revision:v.revision,fingerprint:v.fingerprint.clone(),decisions,dns_children,kube_collections,account_collections}).into_response();
     response.extensions_mut().insert(counts);
     if let Some(details)=details{response.extensions_mut().insert(details);}
     response
@@ -552,6 +593,57 @@ mod reuse_tests{
         assert!(traced>0);
         (result.revision,result.decision)
     }
+    #[tokio::test]
+    async fn account_collection_wire_is_distinct_from_named_account_checks(){
+        let action="iam:GetAccount";
+        let id="123456789012";
+        let arn=format!("arn:acloud:iam::{id}:account/{id}");
+        let policy=json!({"Version":"2012-10-17","Statement":[
+            {"Effect":"Allow","Action":action,"Resource":"*"},
+            {"Effect":"Deny","Action":action,"Resource":arn}
+        ]}).to_string();
+        let (installed,_)=built(Bundle{revision:42,registry:json!({"actions":{(action):{
+            "resource_types":{"account":"arn:acloud:iam::*:account/*"},"required_types":["account"]}}}),
+            policies:BTreeMap::from([("fixture/directory".into(),policy)])},None);
+        let fingerprint=installed.fingerprint.clone();
+        let dir=std::env::temp_dir().join(format!("acloud-account-collection-wire-unit-{}",std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (signal,_)=tokio::sync::watch::channel(42);
+        let edge=Arc::new(Edge{
+            active:ArcSwapOption::new(Some(Arc::new(installed))),key:"test-only-credential".into(),signal,
+            cache:Mutex::new(crate::sqlite_store::ScopedReviewCache::open_console_policy(&dir.join("policy.sqlite")).unwrap()),
+            detail_log:false,
+        });
+        let evaluate=|project:bool,kube:bool,token:&str,revision:u64|{
+            let mut body=json!({"revision":revision,"fingerprint":fingerprint,"checks":[{
+                "action":action,"caller":{"kind":"user","id":format!("arn:aws:iam::{id}:user/fixture"),
+                    "account":id,"identity_scopes":["fixture/directory"]},
+                "checks":[{"action":action,"resource":arn,"resource_type":"account","resource_account":id,
+                    "attributes":{"acloud:resourcearn":arn,"acloud:workspaceaccount":id}}]
+            }]});
+            if project{body["account_collections"]=json!(true);}
+            if kube{body["kube_collections"]=json!(true);}
+            let req=Request::builder().method(Method::POST).uri("/v1/scoped/evaluate")
+                .header(header::AUTHORIZATION,format!("Bearer {token}"))
+                .body(axum::body::Body::from(body.to_string())).unwrap();
+            handler(State(edge.clone()),req)
+        };
+        let one=evaluate(false,false,"test-only-credential",42).await;
+        assert_eq!(one.status(),StatusCode::OK);
+        let one:Value=serde_json::from_slice(&to_bytes(one.into_body(),4096).await.unwrap()).unwrap();
+        assert_eq!(one["decisions"],json!(["explicit_deny"]));
+        assert!(one.get("account_collections").is_none());
+        let all=evaluate(true,false,"test-only-credential",42).await;
+        assert_eq!(all.status(),StatusCode::OK);
+        let all:Value=serde_json::from_slice(&to_bytes(all.into_body(),4096).await.unwrap()).unwrap();
+        assert_eq!(all["decisions"],json!([]));
+        assert_eq!(all["account_collections"][0]["allow"],json!({"outside":true,"flips":[id]}));
+        assert_eq!(all["account_collections"][0]["indeterminate"],json!({"outside":false,"flips":[]}));
+        assert_eq!(evaluate(true,true,"test-only-credential",42).await.status(),StatusCode::BAD_REQUEST);
+        assert_eq!(evaluate(true,false,"bad-key",42).await.status(),StatusCode::UNAUTHORIZED);
+        assert_eq!(evaluate(true,false,"test-only-credential",41).await.status(),StatusCode::SERVICE_UNAVAILABLE);
+    }
+
     #[tokio::test]
     async fn kube_collection_wire_is_trusted_revision_pinned_and_not_a_single_resource_verdict() {
         let a="kubernetes:ListNodes";

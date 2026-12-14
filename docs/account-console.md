@@ -58,4 +58,6 @@ Account 后端只转发操作。IAM 对可授予角色分别做系统级角色�
 
 在 IAM 的「添加用户」中加入已有用户只创建成员关系，不会授予账号或项目的只读角色。需要资源权限时，单独绑定目标账号或项目中的角色。升级不自动撤销已有角色绑定；如需收回旧的只读权限，请在用户的授权记录中核对范围后撤销对应绑定。
 
+账号管理列表 `POST /api/account/accounts-page` 每页只向 IAM Policy 发一次集合请求。Policy 按实际角色绑定计算账号 ID 集合，同一个账号必须同时允许 `iam:GetAccount` 和 `iam:ViewAccountConsole`；不能把两个账号的许可拼接。IAM 先按账号成员资格、停用状态和策略结果过滤，再分页。当前支持精确账号 ID、全范围和可证明的排除条件；无法证明等价的条件返回 503，不回退成逐行鉴权。账号负责人不在列表查，在单个账号详情按 `iam:GetUser` 独立检查。旧版 Policy 不支持该集合协议时，列表拒绝返回数据。
+
 个人用户与所属账号只提供后端分页：`POST /api/account/users-page` 和 `POST /api/account/user-accounts-page`。账号关系仍按目标用户和账号检查 `iam:ViewMemberPermissions`，目录读取权限不会自动授予查看关系的权限。Policy 不可用时返回 503，不以空列表表示无权访问。

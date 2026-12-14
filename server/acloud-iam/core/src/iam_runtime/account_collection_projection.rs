@@ -1,0 +1,595 @@
+//! Partition typed account selectors by immutable public account ID.
+//! A predicate can be finite, cofinite, or refuse to project unsupported syntax.
+use super::Pattern;
+use std::collections::BTreeSet;
+use serde::{Deserialize,Serialize};
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd,Serialize,Deserialize)]
+#[serde(try_from="String",into="String")]
+struct AccountId([u8; 12]);
+
+impl AccountId {
+    fn parse(s: &str) -> Option<Self> {
+        let bytes: [u8; 12] = s.as_bytes().try_into().ok()?;
+        if bytes[0] == b'0' || !bytes.iter().all(u8::is_ascii_digit) {
+            return None;
+        }
+        Some(Self(bytes))
+    }
+}
+
+impl TryFrom<String> for AccountId {
+    type Error=&'static str;
+    fn try_from(value:String)->Result<Self,Self::Error>{
+        Self::parse(&value).ok_or("invalid account projection ID")
+    }
+}
+impl From<AccountId> for String {
+    fn from(id:AccountId)->Self{
+        std::str::from_utf8(&id.0).expect("ASCII account ID").to_owned()
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct AccountSet {
+    // Membership outside the finite exceptions.
+    outside: bool,
+    flips: BTreeSet<AccountId>,
+}
+
+impl AccountSet {
+    fn whole() -> Self {
+        Self { outside: true, flips:BTreeSet::new() }
+    }
+
+    fn empty() -> Self {
+        Self { outside: false, flips:BTreeSet::new() }
+    }
+
+    fn one(id:AccountId) -> Self {
+        Self { outside: false, flips:BTreeSet::from([id]) }
+    }
+
+    fn contains(&self, id: AccountId) -> bool {
+        self.outside ^ self.flips.contains(&id)
+    }
+
+    fn complement(mut self) -> Self {
+        self.outside = !self.outside;
+        self
+    }
+
+    fn combine(&self, other: &Self, op: impl Fn(bool,bool)->bool) -> Self {
+        let outside=op(self.outside,other.outside);
+        let flips=self.flips.union(&other.flips).copied().filter(|id|
+            op(self.contains(*id),other.contains(*id)) != outside).collect();
+        Self{outside,flips}
+    }
+
+    fn union(&self, other: &Self) -> Self {
+        self.combine(other,|a,b|a||b)
+    }
+
+    fn intersect(&self, other: &Self) -> Self {
+        self.combine(other,|a,b|a&&b)
+    }
+
+    fn subtract(&self, other: &Self) -> Self {
+        self.combine(other,|a,b|a&&!b)
+    }
+}
+
+const PREFIX:&str="arn:acloud:iam::";
+fn field(s:&str) -> Result<AccountSet,()> {
+    if s=="*" {return Ok(AccountSet::whole());}
+    if s.contains(['*','?','$']) {return Err(());}
+    Ok(AccountId::parse(s).map_or_else(AccountSet::empty,AccountSet::one))
+}
+
+// A directory account's ARN repeats the immutable public ID. The two
+// fields must describe the same ID, so AND their predicates. Only exact
+// account fields and a whole-field wildcard are recognized in this draft.
+fn resource(selector:&str)->Result<AccountSet,()> {
+    if selector=="*" {return Ok(AccountSet::whole());}
+    let i=selector.find(['*','?','$']).unwrap_or(selector.len());
+    let anchor=&selector[..i];
+    if !PREFIX.starts_with(anchor)&&!anchor.starts_with(PREFIX){
+        return Ok(AccountSet::empty());
+    }
+    let s=selector.strip_prefix(PREFIX).or_else(||selector.strip_prefix("arn:acloud:iam:*:")).ok_or(())?;
+    let Some((authority,object))=s.split_once(':') else {
+        return if s.contains(['*','?','$']) {Err(())} else {Ok(AccountSet::empty())};
+    };
+    let owner=field(authority)?;
+    if owner==AccountSet::empty(){return Ok(owner);}
+    if object=="*" {return Ok(owner);}
+    let Some(id)=object.strip_prefix("account/") else {
+        let anchor=&object[..object.find(['*','?','$']).unwrap_or(object.len())];
+        // The canonical resource component always starts with account/.
+        // In particular arn:...:*:role/* can never match this directory.
+        if !anchor.starts_with("account/")&&!"account/".starts_with(anchor){
+            return Ok(AccountSet::empty());
+        }
+        return if object.contains(['*','?','$']){Err(())}else{Ok(AccountSet::empty())};
+    };
+    Ok(owner.intersect(&field(id)?))
+}
+
+fn compiled_resource(pattern:&Pattern)->Result<AccountSet,()>{
+    match pattern {
+        Pattern::Exact(value)|Pattern::Simple(value,_)=>resource(value),
+        Pattern::Template(template)=>{
+            if !PREFIX.starts_with(&template.prefix)&&!template.prefix.starts_with(PREFIX){
+                return Ok(AccountSet::empty());
+            }
+            // Static ARN templates may have wildcard account fields.
+            // Substituted bytes are literals in the real engine and must
+            // never be interpreted as wildcard characters by projection.
+            if template.source.contains("${"){return Err(());}
+            resource(&template.source)
+        }
+    }
+}
+
+#[cfg(test)]
+fn resource_set(inputs:&[&str],inverted:bool)->Result<AccountSet,()>{
+    let mut set=AccountSet::empty();
+    let mut unknown=false;
+    for raw in inputs{
+        match resource(raw){
+            Ok(x)=>set=set.union(&x),
+            Err(())=>unknown=true,
+        }
+        if set==AccountSet::whole(){break;}
+    }
+    if unknown&&set!=AccountSet::whole(){return Err(());}
+    Ok(if inverted{set.complement()}else{set})
+}
+
+// Requiring both account metadata visibility and console admission
+// uses the same account ID, never borrowing permissions from two rows.
+#[cfg(feature="scoped-policy")]
+const ACCOUNT_CONTEXT:&[&str]=&["acloud:workspaceaccount","acloud:resourcearn",
+    "aws:principalaccount","aws:resourceaccount","aws:principalarn"];
+
+#[cfg(feature="scoped-policy")]
+fn exact_arn_id(text:&str,prefix:&str,suffix:impl Fn(&str,&str)->bool)->Option<AccountId>{
+    let (number,object)=text.strip_prefix(prefix)?.split_once(':')?;
+    suffix(number,object).then_some(AccountId::parse(number)?)
+}
+
+#[cfg(feature="scoped-policy")]
+fn principal_pattern(text:&str, user:&str)->Result<AccountSet,()>{
+    let prefix="arn:aws:iam::";
+    let end=text.find(['*','?','$']).unwrap_or(text.len());
+    if !text[..end].starts_with(prefix)&&!prefix.starts_with(&text[..end]){
+        return Ok(AccountSet::empty());
+    }
+    let (owner,object)=text.strip_prefix(prefix).and_then(|s|s.split_once(':')).ok_or(())?;
+    let owner=field(owner)?;
+    if object=="*"||object=="user/*"||object==format!("user/{user}"){return Ok(owner);}
+    if object.contains(['*','?','$']) {return Err(());}
+    Ok(AccountSet::empty())
+}
+
+#[cfg(feature="scoped-policy")]
+fn clause_boundaries(clause:&crate::aws::Clause,user:&str)->Result<BTreeSet<AccountId>,()>{
+    use crate::aws::AccountClauseAtoms;
+    let mut keys=BTreeSet::new();
+    match clause.account_clause_atoms(ACCOUNT_CONTEXT)?{
+        AccountClauseAtoms::Invariant=>{},
+        AccountClauseAtoms::Exact(values)=>{
+            keys.extend(values.iter().filter_map(|value|match clause.key.as_str(){
+                "acloud:resourcearn"=>exact_arn_id(value,PREFIX,|id,resource|resource.strip_prefix("account/")==Some(id)),
+                "aws:principalarn"=>exact_arn_id(value,"arn:aws:iam::",|_,resource|resource.strip_prefix("user/")==Some(user)),
+                _=>AccountId::parse(value),
+            }));
+        },
+        AccountClauseAtoms::Arn(values)=>{
+            for value in values{
+                let set=match clause.key.as_str(){
+                    "acloud:resourcearn"=>resource(&value)?,
+                    "aws:principalarn"=>principal_pattern(&value,user)?,
+                    // ARN operations on scalar account-number text aren't
+                    // projected until their unknown behaviour is tested.
+                    _=>return Err(()),
+                };
+                keys.extend(set.flips);
+            }
+        }
+    }
+    Ok(keys)
+}
+
+#[cfg(test)]
+fn managed_accounts(
+    read_allow:&AccountSet, read_excluded:&AccountSet,
+    console_allow:&AccountSet, console_excluded:&AccountSet,
+)->AccountSet{
+    read_allow.subtract(read_excluded).intersect(&console_allow.subtract(console_excluded))
+}
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    const A:&str="100000000000";
+    const B:&str="100000000001";
+    const C:&str="999999999999";
+    fn account(s:&str)->AccountId{AccountId::parse(s).unwrap()}
+    fn arn(x:&str,y:&str)->String{format!("{PREFIX}{x}:account/{y}")}
+
+    #[test]
+    fn repeated_identity_is_intersection_not_union(){
+        assert_eq!(resource(&arn(A,B)),Ok(AccountSet::empty()));
+        assert_eq!(resource(&arn(A,"*")),Ok(AccountSet::one(account(A))));
+        assert_eq!(resource(&arn("*",B)),Ok(AccountSet::one(account(B))));
+        assert_eq!(resource(&arn("*","*")),Ok(AccountSet::whole()));
+        assert_eq!(resource(&format!("{PREFIX}*:role/name")),Ok(AccountSet::empty()));
+        assert_eq!(resource(&format!("{PREFIX}*:role/*")),Ok(AccountSet::empty()));
+        assert_eq!(resource(&format!("{PREFIX}*:policy/*")),Ok(AccountSet::empty()));
+        assert_eq!(resource(&format!("{PREFIX}*:*")),Ok(AccountSet::whole()));
+    }
+
+    #[test]
+    fn complement_flips_exact_ids_not_the_off_scope_universe(){
+        let allow=resource_set(&[&arn(A,A),&arn(B,B)],true).unwrap();
+        assert!(!allow.contains(account(A)));
+        assert!(!allow.contains(account(B)));
+        assert!(allow.contains(account(C)));
+        let x=resource_set(&[&arn("10000*","*")],false);
+        assert_eq!(x,Err(()));
+        assert_eq!(resource_set(&[&arn("10000*","*"),"*"],true),Ok(AccountSet::empty()));
+    }
+
+    #[test]
+    fn supported_static_predictions_match_the_existing_engine() {
+        let patterns=[
+            "*".to_owned(),
+            "arn:acloud:iam::*:*".into(),
+            "arn:acloud:iam:*:*:*".into(),
+            arn("*","*"),
+            arn(A,A),arn(A,"*"),arn("*",B),arn(A,B),
+            arn("10000*","*"),arn("*","?00000000001"),
+            "arn:acloud:iam::*:role/*".into(),
+            "arn:acloud:iam::100000000000:account/${aws:PrincipalAccount}".into(),
+            "arn:acloud:dns::100000000000:zone/*".into(),
+        ];
+        for condition in patterns{
+            let real=Pattern::compile(&condition,false,true,true).unwrap();
+            let result=compiled_resource(&real);
+            for id in [A,B,C,"438422151125","271234567890","876987654321"] {
+                let Ok(ref set)=result else{continue;};
+                assert_eq!(real.matches(&arn(id,id),&Default::default()),Some(set.contains(account(id))),
+                    "{condition} on {id}");
+            }
+        }
+    }
+
+    #[cfg(feature="scoped-policy")]
+    #[test]
+    fn finite_clauses_cover_exact_and_negative_account_boundaries() {
+        use serde_json::json;
+        let exact=super::super::Clause::compile_document("StringNotEquals",
+            "acloud:workspaceaccount".into(),json!([A,B]),true).unwrap();
+        assert_eq!(clause_boundaries(&exact,"demo"),Ok(BTreeSet::from([account(A),account(B)])));
+
+        let resources=super::super::Clause::compile_document("ArnLike",
+            "acloud:resourcearn".into(),json!([arn(A,"*"),arn("*",B)]),true).unwrap();
+        assert_eq!(clause_boundaries(&resources,"demo"),Ok(BTreeSet::from([account(A),account(B)])));
+
+        let fixed_user=super::super::Clause::compile_document("ArnEquals",
+            "aws:principalarn".into(),json!(format!("arn:aws:iam::{A}:user/demo")),true).unwrap();
+        assert_eq!(clause_boundaries(&fixed_user,"demo"),Ok(BTreeSet::from([account(A)])));
+        assert_eq!(clause_boundaries(&fixed_user,"other"),Ok(BTreeSet::new()));
+
+        let partial=super::super::Clause::compile_document("StringLike",
+            "acloud:workspaceaccount".into(),json!("10*"),true).unwrap();
+        assert_eq!(clause_boundaries(&partial,"demo"),Err(()));
+        let rhs=super::super::Clause::compile_document("StringEquals",
+            "aws:username".into(),json!("${aws:principalaccount}"),true).unwrap();
+        assert_eq!(clause_boundaries(&rhs,"demo"),Err(()));
+    }
+
+    #[test]
+    fn account_permissions_cannot_be_borrowed_across_accounts(){
+        let a=AccountSet::one(account(A));
+        let b=AccountSet::one(account(B));
+        let everything=AccountSet::whole();
+        let empty=AccountSet::empty();
+        assert_eq!(managed_accounts(&a,&empty,&b,&empty),empty);
+        let denied=managed_accounts(&everything,&a,&everything,&b);
+        assert!(!denied.contains(account(A)));
+        assert!(!denied.contains(account(B)));
+        assert!(denied.contains(account(C)));
+    }
+}
+
+#[derive(Clone,Debug,Eq,PartialEq,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct AccountProof{
+    pub(crate) allow:AccountSet,
+    pub(crate) indeterminate:AccountSet,
+}
+impl AccountProof {
+    // Console entry is checked only once the same account's metadata
+    // is allowed. This also preserves metadata uncertainty priority.
+    pub(crate) fn then(&self,entry:&Self)->Self{
+        Self{allow:self.allow.intersect(&entry.allow),
+            indeterminate:self.indeterminate.union(&self.allow.intersect(&entry.indeterminate))}
+    }
+    pub(crate) fn admits(&self,number:&str)->Result<bool,()>{
+        let account=AccountId::parse(number).ok_or(())?;
+        if self.indeterminate.contains(account){return Err(());}
+        Ok(self.allow.contains(account))
+    }
+    pub(crate) fn terms(&self)->usize{self.allow.flips.len()+self.indeterminate.flips.len()}
+}
+
+pub(super) fn relevant_rule(rule:&super::Rule)->bool{
+    let attrs=super::Attributes::new();
+    ["iam:getaccount","iam:viewaccountconsole"].iter().any(|action|rule.action.matches(action,&attrs)==Some(true))
+}
+
+pub(crate) const MAX_CHECKS:usize=512;
+pub(crate) const MAX_RESPONSE_TERMS:usize=4096;
+pub(crate) use proof::{plan_account,Budget};
+
+mod proof {
+    use super::*;
+    use super::super::{AccessMode, Caller, CallerKind, Effect, EvalMemo, KeyKind, Plan, Rule, Subject, TuplePlan, Value, WorkStats};
+
+    const MAX_RULES:usize=8192;
+    const MAX_BOUNDARIES:usize=1024;
+    const MAX_WORK:usize=16_384;
+    const MAX_REQUEST_WORK:usize=65_536;
+
+    #[derive(Default)]
+    pub(crate) struct Budget(usize);
+    impl Budget{
+        fn consume(&mut self,count:usize)->Result<(),()>{
+            self.0=self.0.checked_add(count).ok_or(())?;
+            if self.exhausted(){Err(())}else{Ok(())}
+        }
+        pub(crate) fn exhausted(&self)->bool{self.0>MAX_REQUEST_WORK}
+    }
+
+
+    #[derive(Default)]
+    struct Coverage {
+        allow:Option<AccountSet>,
+        deny:Option<AccountSet>,
+        uncertain_allow:Option<AccountSet>,
+        uncertain_deny:Option<AccountSet>,
+    }
+    impl Coverage {
+        fn finish(self)->(AccountSet,AccountSet){
+            let allow=self.allow.unwrap_or_else(AccountSet::empty);
+            let deny=self.deny.unwrap_or_else(AccountSet::empty);
+            let unknown_allow=self.uncertain_allow.unwrap_or_else(AccountSet::empty);
+            let unknown_deny=self.uncertain_deny.unwrap_or_else(AccountSet::empty);
+            let known_allow=allow.subtract(&deny).subtract(&unknown_deny);
+            let unknown=unknown_deny.union(&unknown_allow.subtract(&allow)).subtract(&deny);
+            (known_allow,unknown)
+        }
+    }
+    impl AccountId {
+        fn as_text(&self)->&str{std::str::from_utf8(&self.0).expect("ASCII account ID")}
+    }
+    fn arn(id:&str)->String{format!("{PREFIX}{id}:account/{id}")}
+
+    fn prove_resource(rule:&Rule)->Result<AccountSet,()>{
+        let selector=rule.resource.as_ref().ok_or(())?;
+        if selector.items.len()>MAX_BOUNDARIES{return Err(());}
+        let mut set=AccountSet::empty();
+        let mut unsupported=false;
+        for pattern in &selector.items{
+            match compiled_resource(pattern){
+                Ok(proof)=>set=set.union(&proof),
+                Err(())=>unsupported=true,
+            }
+            if set==AccountSet::whole(){break;}
+        }
+        if unsupported&&set!=AccountSet::whole(){return Err(());}
+        Ok(if selector.inverted{set.complement()}else{set})
+    }
+
+    fn validate<'a>(plan:&'a Plan<'_>,target:&TuplePlan<'_>)->Result<&'a str,()>{
+        let t=target.tuple;
+        if !(matches!((t.action.as_str(),t.resource_type.as_str()),
+            ("iam:getaccount","account")|("iam:viewaccountconsole","iam-target")))
+            ||target.mode!=AccessMode::Union||plan.overlay.is_some()
+            ||plan.caller.kind!=CallerKind::User||plan.caller.role_arn.is_some(){
+            return Err(());
+        }
+        let account=t.resource_account.as_deref().ok_or(())?;
+        let user=plan.caller.id.strip_prefix(&format!("arn:aws:iam::{account}:user/")).ok_or(())?;
+        if user.is_empty()||user.contains('/')||AccountId::parse(account).is_none()
+            ||plan.caller.account.as_deref()!=Some(account)||t.resource!=arn(account){
+            return Err(());
+        }
+        let registry=plan.snapshot.actions.get(&t.action).and_then(|a|a.resource_types.get(&t.resource_type)).ok_or(())?;
+        if compiled_resource(registry)?!=AccountSet::whole(){return Err(());}
+        for (key,value) in [("acloud:workspaceaccount",account),("acloud:resourcearn",&t.resource),
+            ("aws:principalaccount",account),("aws:resourceaccount",account),("aws:principalarn",&plan.caller.id)]{
+            if !matches!(target.attrs.get(key),Some(Value::Text(actual)) if actual==value){return Err(());}
+        }
+        Ok(user)
+    }
+
+    fn decision(rule:&Rule,caller:&Caller,target:&TuplePlan<'_>,user:&str,id:AccountId)->Option<bool>{
+        let id=id.as_text();
+        let mut tuple=target.tuple.clone();
+        tuple.resource=arn(id);
+        tuple.resource_account=Some(id.into());
+        let mut attrs=target.attrs.clone();
+        attrs.insert("acloud:resourcearn".into(),Value::Text(tuple.resource.clone()));
+        attrs.insert("aws:principalarn".into(),Value::Text(format!("arn:aws:iam::{id}:user/{user}")));
+        for key in ["acloud:workspaceaccount","aws:principalaccount","aws:resourceaccount"]{
+            attrs.insert(key.into(),Value::Text(id.into()));
+        }
+        // Every accepted rule is identity-only and has no principal clause;
+        // the synthetic caller's variable-bearing attributes are above.
+        rule.applies(&Subject{caller},&tuple,&attrs,&mut EvalMemo::default(),None,&mut WorkStats::default()).0
+    }
+
+    fn merge(slot:&mut Option<AccountSet>,set:AccountSet){
+        if set==AccountSet::empty(){return;}
+        *slot=Some(slot.take().map_or_else(||set.clone(),|old|old.union(&set)));
+    }
+
+    pub(crate) fn plan_account(plan:&Plan<'_>,budget:&mut Budget)->Result<AccountProof,()>{
+        let [target]=plan.tuples.as_slice() else{return Err(());};
+        let user=validate(plan,target)?;
+        let mut coverage=Coverage::default();
+        let mut visited=0;
+        let mut work=0;
+        for group in &target.groups{
+            if group.kind!=KeyKind::Identity||!group.pages.is_empty(){return Err(());}
+            for page in group.sources(plan.snapshot){
+                let scopes=page.owner.account_collection_rules.as_ref().ok_or(())?;
+                let Some(ids)=scopes.get(group.scope) else{continue;};
+                budget.consume(ids.len())?;
+                visited+=ids.len();
+                if visited>MAX_RULES{return Err(());}
+                for &id in ids{
+                    let rule=&page.owner.rules[id];
+                    if rule.action.matches(&target.tuple.action,&target.attrs)!=Some(true){continue;}
+                    if rule.principal.is_some(){return Err(());}
+                    let set=prove_resource(rule)?;
+                    if set==AccountSet::empty(){continue;}
+                    let mut boundaries=set.flips.clone();
+                    if boundaries.len()>MAX_BOUNDARIES{return Err(());}
+                    for clause in rule.conditions.iter(){
+                        boundaries.extend(clause_boundaries(clause,user)?);
+                        if boundaries.len()>MAX_BOUNDARIES{return Err(());}
+                    }
+                    let cost=(boundaries.len()+1)*(1+rule.conditions.len()+rule.resource.as_ref().map_or(0,|r|r.items.len()));
+                    budget.consume(cost)?;
+                    work+=cost;
+                    if work>MAX_WORK{return Err(());}
+                    let mut outside=None;
+                    for i in 0..=boundaries.len(){
+                        let id=AccountId::parse(&format!("{}",100_000_000_000u64+i as u64)).ok_or(())?;
+                        if !boundaries.contains(&id){outside=Some(id);break;}
+                    }
+                    let outside=decision(rule,plan.caller,target,user,outside.ok_or(())?);
+                    let mut certain=AccountSet{outside:outside==Some(true),flips:BTreeSet::new()};
+                    let mut maybe=AccountSet{outside:outside.is_none(),flips:BTreeSet::new()};
+                    for id in boundaries{
+                        let matches=decision(rule,plan.caller,target,user,id);
+                        if (matches==Some(true))!=certain.outside{certain.flips.insert(id);}
+                        if matches.is_none()!=maybe.outside{maybe.flips.insert(id);}
+                    }
+                    if rule.effect==Effect::Deny{
+                        merge(&mut coverage.deny,certain);
+                        merge(&mut coverage.uncertain_deny,maybe);
+                    }else{
+                        merge(&mut coverage.allow,certain);
+                        merge(&mut coverage.uncertain_allow,maybe);
+                    }
+                }
+            }
+        }
+        let (allow,indeterminate)=coverage.finish();
+        Ok(AccountProof{allow,indeterminate})
+    }
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use super::super::super::{Decision, Snapshot, Request};
+        use serde_json::json;
+        use std::collections::BTreeMap;
+        const A:&str="100000000000";
+        const B:&str="100000000001";
+        const C:&str="200000000003";
+        const D:&str="200000000004";
+        const META:&str="iam:GetAccount";
+        const CONSOLE:&str="iam:ViewAccountConsole";
+
+        fn request(action:&str,account:&str,attachments:&[&str])->Request{
+            let arn=arn(account);
+            serde_json::from_value(json!({"action":action,"caller":{"kind":"user",
+                "id":format!("arn:aws:iam::{account}:user/fixture"),"account":account,"identity_scopes":attachments
+            },"checks":[{"action":action,"resource":arn,"resource_account":account,
+                "resource_type":if action==META{"account"}else{"iam-target"},
+                "attributes":{"acloud:workspaceaccount":account,"acloud:resourcearn":arn}}]})).unwrap()
+        }
+
+        fn header()->serde_json::Value{
+            json!({"revision":1,"actions":{
+                (META):{"resource_types":{"account":"arn:acloud:iam::*:account/*"},"required_types":["account"]},
+                (CONSOLE):{"resource_types":{"iam-target":"arn:acloud:iam:*:*:*"},"required_types":["iam-target"]}
+            }})
+        }
+
+        #[test]
+        fn computed_directory_partitions_match_real_policy_for_both_actions() {
+            let documents=BTreeMap::from([
+                ("platform".to_owned(),json!({"Version":"2012-10-17","Statement":[
+                    {"Effect":"Allow","Action":META,"Resource":"*",
+                     "Condition":{"StringNotEquals":{"acloud:workspaceaccount":B}}},
+                    {"Effect":"Allow","Action":CONSOLE,"NotResource":arn(C)},
+                    {"Effect":"Deny","Action":META,"Resource":arn(D)},
+                    {"Effect":"Deny","Action":"iam:*","Resource":"arn:acloud:iam::*:role/*"},
+                    {"Effect":"Deny","Action":CONSOLE,"Resource":"*",
+                     "Condition":{"ArnEquals":{"aws:principalarn":format!("arn:aws:iam::{A}:user/fixture")}}}
+                ]}).to_string()),
+                ("side".to_owned(),json!({"Version":"2012-10-17","Statement":[
+                    {"Effect":"Allow","Action":META,"Resource":"*",
+                     "Condition":{"ArnEquals":{"acloud:resourcearn":arn(B)}}},
+                    {"Effect":"Deny","Action":META,"Resource":arn(C),
+                     "Condition":{"StringEquals":{"aws:username":"${acloud:missing-test-value}"}}}
+                ]}).to_string()),
+                ("unused".to_owned(),json!({"Version":"2012-10-17","Statement":[
+                    {"Effect":"Deny","Action":[META,CONSOLE],"Resource":"*"}
+                ]}).to_string()),
+            ]);
+            for snapshot in [
+                Snapshot::load_scoped_cached(header(),&documents,true,None).unwrap(),
+                Snapshot::load_scoped_sharded(header(),&documents,None).unwrap(),
+            ]{
+                for attachments in [&["platform"][..],&["platform","side"][..]]{
+                    let mut programs=Vec::new();
+                    for action in [META,CONSOLE]{
+                        let mut representative=request(action,A,attachments);
+                        let AccountProof{allow:allowed,indeterminate:unknown}=plan_account(&snapshot.prepare_scoped_at(&mut representative,1).unwrap(),&mut Budget::default()).unwrap();
+                        for id in [A,B,C,D,"900000000001","900000000002"] {
+                            let candidate=AccountId::parse(id).unwrap();
+                            let mut q=request(action,id,attachments);
+                            let exact=snapshot.prepare_scoped_at(&mut q,1).unwrap().evaluate().decision;
+                            assert_eq!(allowed.contains(candidate),exact==Decision::Allow,"{action}/{id}/{attachments:?}");
+                            assert_eq!(unknown.contains(candidate),exact==Decision::Indeterminate,"{action}/{id}/{attachments:?}");
+                        }
+                        programs.push(allowed);
+                    }
+                    let visible=programs[0].intersect(&programs[1]);
+                    assert!(!visible.contains(AccountId::parse(A).unwrap()));
+                    assert!(!visible.contains(AccountId::parse(C).unwrap()));
+                    assert!(!visible.contains(AccountId::parse(D).unwrap()));
+                    assert!(visible.contains(AccountId::parse("900000000001").unwrap()));
+                    assert_eq!(visible.contains(AccountId::parse(B).unwrap()),attachments.len()==2);
+                }
+            }
+        }
+
+        #[test]
+        fn registry_restrictions_and_unsupported_context_do_not_widen_projection() {
+            let documents=BTreeMap::from([("platform".to_owned(),json!({"Version":"2012-10-17","Statement":[
+                {"Effect":"Allow","Action":META,"Resource":"*"},
+                {"Effect":"Deny","Action":META,"Resource":"*",
+                    "Condition":{"StringLike":{"acloud:workspaceaccount":"10*"}}}
+            ]}).to_string())]);
+            let snapshot=Snapshot::load_scoped_sharded(header(),&documents,None).unwrap();
+            let mut q=request(META,A,&["platform"]);
+            assert!(plan_account(&snapshot.prepare_scoped_at(&mut q,1).unwrap(),&mut Budget::default()).is_err());
+
+            let mut restricted=header();
+            restricted["actions"][META]["resource_types"]["account"]=json!(arn(A));
+            let snapshot=Snapshot::load_scoped_sharded(restricted,&documents,None).unwrap();
+            let mut q=request(META,A,&[]);
+            assert!(plan_account(&snapshot.prepare_scoped_at(&mut q,1).unwrap(),&mut Budget::default()).is_err());
+        }
+    }
+
+}

@@ -166,6 +166,20 @@ def verify(backend,account_backend,password,log):
     print("Account entry: split proof denied, matching account allowed, exact row/detail/owner isolation, "
           "system shortcut stays distinct, project-only denied, revoke takes effect in the same session.",flush=True)
 
+    # Search and page size must not change the authorization call count.
+    for query,size in [("entry-proof-01",1),("entry-proof",15)]:
+        time.sleep(.15)
+        offset=log.stat().st_size
+        visible=call(accounts,{"query":query,"limit":15},cookie=system)[0]["accounts"]
+        assert len(visible)==size
+        time.sleep(.15)
+        with log.open() as stream:
+            stream.seek(offset)
+            traffic=[json.loads(line) for line in stream if line.startswith("{") and line.rstrip().endswith("}")]
+        assert sum(e.get("event")=="http_request" and e.get("route")=="/v1/scoped/evaluate" for e in traffic)==1,query
+        assert not decisions(offset,"entry-system"),query
+    print("Account collection: exactly one Policy RPC for 1 or 15 accounts, zero per-account raw verdicts.",flush=True)
+
     for name,expected in [("system",200),("first",200),("last",200),("none",403)]:
         cookie=cookies[name]
         for path,args in [(summary,None),(accounts,q)]:
@@ -182,8 +196,15 @@ def verify(backend,account_backend,password,log):
             time.sleep(.12)
             rows=decisions(offset,"entry-"+name)
             counts=Counter(e["action"].lower() for e in rows)
-            trips=len({e["policy_request_id"] for e in rows})
-            assert trips and trips%8==0 and all(v%8==0 for v in counts.values()),(name,path,counts,trips)
+            if args:
+                with log.open() as stream:
+                    stream.seek(offset)
+                    traffic=[json.loads(line) for line in stream if line.startswith("{") and line.rstrip().endswith("}")]
+                trips=sum(e.get("event")=="http_request" and e.get("route")=="/v1/scoped/evaluate" for e in traffic)
+                assert trips==8 and not rows,(name,path,counts,trips)
+            else:
+                trips=len({e["policy_request_id"] for e in rows})
+                assert trips and trips%8==0 and all(v%8==0 for v in counts.values()),(name,path,counts,trips)
             with ThreadPoolExecutor(max_workers=16) as pool:
                 burst=sorted(pool.map(once,range(128)))
             digest=hashlib.sha256(json.dumps(reference,sort_keys=True,separators=(",",":")).encode()).hexdigest()

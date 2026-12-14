@@ -345,6 +345,13 @@ fn group(op: &str) -> Option<(Op, bool)> {
         _ => return None,
     })
 }
+#[cfg(feature="scoped-policy")]
+pub(crate) enum AccountClauseAtoms {
+    Invariant,
+    Exact(Vec<String>),
+    Arn(Vec<String>),
+}
+
 impl Clause {
     #[cfg(feature="scoped-policy")]
     pub(crate) fn reads_key(&self, key: &str) -> bool {
@@ -353,6 +360,46 @@ impl Clause {
             Compiled::ArnTemplates(ts) => ts.iter().any(|t|t.reads_key(key)),
             _ => false,
         })
+    }
+
+    #[cfg(feature="scoped-policy")]
+    pub(crate) fn account_clause_atoms(&self, keys:&[&str])->Result<AccountClauseAtoms,()>{
+        let depends=|t:&Template|keys.iter().any(|key|t.reads_key(key));
+        if self.expected.iter().any(|operand|match operand{
+            Compiled::Template(t)=>depends(t),
+            Compiled::ArnTemplates(terms)=>terms.iter().any(depends),
+            _=>false,
+        }){return Err(());}
+        if !keys.contains(&self.key.as_str()) || self.op==Op::Null{
+            return Ok(AccountClauseAtoms::Invariant);
+        }
+        let mut atoms=Vec::with_capacity(self.expected.len());
+        match self.op{
+            Op::String=>{
+                for term in &self.expected{
+                    let text=match term{
+                        Compiled::Text(text)=>text,
+                        Compiled::Template(template) if !template.source.contains("${")=>&template.source,
+                        _=>return Err(()),
+                    };
+                    atoms.push(text.clone());
+                }
+                Ok(AccountClauseAtoms::Exact(atoms))
+            },
+            Op::Arn=>{
+                for term in &self.expected{
+                    match term {
+                        Compiled::Text(text)=>atoms.push(text.clone()),
+                        Compiled::ArnTemplates(terms) if !terms.iter().any(|t|t.source.contains("${"))=>{
+                            atoms.push(terms.iter().map(|t|t.source.as_str()).collect::<Vec<_>>().join(":"));
+                        },
+                        _=>return Err(()),
+                    }
+                }
+                Ok(AccountClauseAtoms::Arn(atoms))
+            },
+            _=>Err(()),
+        }
     }
 
     pub fn compile(raw: &str, key: String, value: Value) -> Result<Self, String> {

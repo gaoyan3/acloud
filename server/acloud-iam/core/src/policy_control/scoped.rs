@@ -11,6 +11,7 @@ mod default_roles;
 mod workspace_members;
 mod account_detail;
 mod account_user_relations;
+mod account_collection;
 mod account_paging;
 mod catalog_page;
 mod grant_options_page;
@@ -181,6 +182,17 @@ impl Graph {
                 }
                 Ok((decisions,projections))
             },
+        }
+    }
+    fn account_collection_plans(&self,checks:Vec<Value>,admission:Vec<Value>,log:DecisionLogContext<'_>)
+        ->R<(Vec<Option<crate::iam_runtime::account_collection_projection::AccountProof>>,Vec<Decision>)>{
+        match &self.evaluator{
+            Evaluator::Remote{client,hash,..}=>client.account_collections(self.revision,hash,checks,admission,log)
+                .map_err(|error|Fault(StatusCode::SERVICE_UNAVAILABLE,match error{
+                    RemoteError::Unavailable=>POLICY_UNAVAILABLE,
+                    RemoteError::EdgeAdvanced=>POLICY_EDGE_ADVANCED,
+                })),
+            Evaluator::Review(_)=>Err(Fault(StatusCode::SERVICE_UNAVAILABLE,POLICY_UNAVAILABLE)),
         }
     }
     fn kube_collection_plans(&self,checks:Vec<Value>,admission:Vec<Value>,log:DecisionLogContext<'_>)

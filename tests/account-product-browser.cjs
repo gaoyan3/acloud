@@ -424,12 +424,8 @@ const one='a/engineering',two='a/delivery';
       const events=fs.readFileSync(policyLog).subarray(directoryOffset).toString().split('\n')
         .filter(line=>line.startsWith('{')).map(JSON.parse)
         .filter(row=>row.event==='policy_decision'&&row.username==='directory-delegate');
-      const metadata=events.find(row=>row.action==='iam:GetAccount');
-      assert.ok(metadata);
-      assert.deepEqual(events.filter(row=>row.policy_request_id===metadata.policy_request_id).map(row=>row.action).sort(),
-        ['iam:GetAccount','iam:ViewAccountConsole']);
-      assert(!events.some(row=>row.action==='iam:GetUser'));
-      console.log('Account directory: account metadata and console admission; zero per-owner GetUser checks.');
+      assert(!events.some(row=>['iam:GetAccount','iam:GetUser','iam:ViewAccountConsole'].includes(row.action)));
+      console.log('Account directory: one typed Policy collection with no per-account or per-owner evaluations.');
     }
     assert.deepEqual(await directory('交付平台'),[],'console permission cannot substitute for a denied GetAccount');
     const directoryDeny=async(action,arn)=>{

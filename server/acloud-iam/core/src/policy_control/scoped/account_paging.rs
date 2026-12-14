@@ -51,7 +51,7 @@ pub(super) fn can_view(g:&Graph,actor:&str,scope:&Scope)->R<bool>{
     Ok(g.iam_read_checked(actor,&scope.id,None,IamKind::Account,g.scope_arn(scope).as_deref())?
         &&console_scope(g,actor,&scope.id)?)
 }
-fn account_candidates<'a>(g:&'a Graph,actor:&str,after:&str)->impl Iterator<Item=&'a String>+'a{
+pub(super) fn account_candidates<'a>(g:&'a Graph,actor:&str,after:&str)->impl Iterator<Item=&'a String>+'a{
     let global=g.access(actor,"system");
     // For a tenant member, account access can only come from their direct
     // account membership; project-only membership cannot admit this console.
@@ -98,30 +98,20 @@ pub(super) fn summary(g:&Graph,actor:&str)->R<Value>{
 }
 
 pub(super) fn accounts(g:&Graph,actor:&str,q:Page)->R<Value>{
-    require_console(g,actor)?;
+    let authority=account_collection::Authority::load(g,actor)?;
+    authority.require_console()?;
     let query=q.validate(g,account_key)?;
     let mut rows=Vec::with_capacity(q.limit);
     let mut last=None;
     let mut next=None;
-    let mut candidates=account_candidates(g,actor,q.after()).filter_map(|id|{
+    for id in account_candidates(g,actor,q.after()){
         let scope=&g.scopes[id];
-        matches_query(&query,&[&scope.name,&scope.slug,scope.public_id.as_deref().unwrap_or(""),&scope.description])
-            .then_some((id,scope))
-    });
-    'pages:loop{
-        let chunk:Vec<_>=candidates.by_ref().take((q.limit-rows.len()+1).clamp(16,64)).collect();
-        if chunk.is_empty(){break;}
-        let proofs=account_console_proofs(g,actor,chunk.iter().map(|&(_,scope)|scope))?;
-        let mut console=Vec::new();
-        for (row,decision) in chunk.into_iter().zip(proofs){
-            if default_roles::check_outcome(&[decision])?{console.push(row);}
-        }
-        for (id,scope) in console{
-            if rows.len()==q.limit{next=last;break 'pages;}
-            rows.push(json!({"id":id,"name":scope.name,"slug":scope.slug,"kind":scope.kind,"public_id":scope.public_id,
-                "description":scope.description,"arn":g.scope_arn(scope)}));
-            last=Some(id);
-        }
+        if !matches_query(&query,&[&scope.name,&scope.slug,scope.public_id.as_deref().unwrap_or(""),&scope.description])
+            || !authority.contains(scope)?{continue;}
+        if rows.len()==q.limit{next=last;break;}
+        rows.push(json!({"id":id,"name":scope.name,"slug":scope.slug,"kind":scope.kind,"public_id":scope.public_id,
+            "description":scope.description,"arn":g.scope_arn(scope)}));
+        last=Some(id);
     }
     Ok(json!({"revision":g.revision,"accounts":rows,"next_after":next}))
 }
