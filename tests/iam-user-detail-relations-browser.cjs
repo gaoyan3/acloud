@@ -1,4 +1,6 @@
 const assert=require('node:assert/strict');
+const {randomBytes}=require('node:crypto');
+const {accountPerson}=require('./account-person-fixture.cjs');
 const {chromium}=require(process.env.PLAYWRIGHT_MODULE||'playwright-core');
 const origin=process.env.ACLOUD_SCOPE_UI;
 const scope='a/default';
@@ -479,6 +481,47 @@ const scope='a/default';
 
     await page.goto(at('groups'));
     await page.getByRole('link',{name:'relation-smoke',exact:true}).waitFor();
+    // Bulk removal authorizes the exact group, not each user's detail.
+    const username='bulk-remove-fixture';
+    const person=await accountPerson(page,{expected_revision:await revision(),change:{
+      kind:'user',username,name:'Bulk Remove Fixture',password:randomBytes(18).toString('base64url')
+    }});
+    assert.equal(person.status,201,JSON.stringify(person.data));
+    const other=person.data.id;
+    await change({kind:'add_member',scope,username});
+    const {id:bulk}=await change({kind:'group',scope,code:'bulk-remove-exact',name:'Bulk Remove Exact'});
+    await change({kind:'group_members',group:bulk,users:[user,other]});
+    const {id:bulkPolicy}=await change({kind:'policy',scope,name:'Bulk removal without user details',
+      document_json:JSON.stringify({Version:'2012-10-17',Statement:[
+        {Effect:'Allow',Action:['iam:ListUsers','iam:ListGroups','iam:GetGroup','iam:ViewMemberPermissions','iam:RemoveGroupMember'],Resource:'*'},
+        {Effect:'Deny',Action:'iam:GetUser',Resource:'*'},
+      ]}),
+    });
+    const {id:bulkRole}=await change({kind:'role',scope,name:'Bulk Removal Exact',policies:[bulkPolicy]});
+    await change({kind:'grant',scope,role:bulkRole,subject_kind:'user',subject:user});
+    const removeRole={account:scope,role:bulkRole};
+    const listBulk=async()=>{
+      const reply=await post('/scoped/group-members-page',{scope,group:bulk,limit:30,active_role:removeRole});
+      assert.equal(reply.status(),200,await reply.text());
+      return (await reply.json()).items.map(row=>row.id).sort();
+    };
+    const members=[user,other].sort();
+    assert.deepEqual(await listBulk(),members);
+    const hiddenUser=await post('/scoped/user-permissions-page',{
+      scope,user:other,collection:'groups',limit:30,active_role:removeRole
+    });
+    assert.equal(hiddenUser.status(),403,await hiddenUser.text());
+    const beforeBulk=await revision();
+    const bulkChange={kind:'remove_group_members',group:bulk,users:members};
+    await change(bulkChange,403,readOnly);
+    await change({...bulkChange,users:[user,'u_non_member_fixture']},404,removeRole);
+    await change({...bulkChange,users:[user,user]},400,removeRole);
+    assert.equal(await revision(),beforeBulk,'rejected bulk writes leave revision unchanged');
+    assert.deepEqual(await listBulk(),members);
+    await change(bulkChange,201,removeRole);
+    assert.deepEqual(await listBulk(),[]);
+    await change({kind:'revoke',scope,role:bulkRole,subject_kind:'user',subject:user});
+    console.log('Bulk group removal: exact action, distinct detail Deny, stable rejected batches, and atomic removal of two valid members.');
     console.log('Role revoke, Cancel, true project scope, inherited authorization, group add/duplicate/remove, stale revision, backend selected-role denial and intact group verified.');
   }finally{await browser.close();}
 })().catch(error=>{console.error(error);process.exitCode=1;});

@@ -1408,11 +1408,9 @@ fn write(
             if users.iter().collect::<BTreeSet<_>>().len()!=users.len(){return Err(bad("用户重复"));}
             let existing=g.members_by_group.get(&group).ok_or_else(not_found)?;
             if users.iter().any(|id|!existing.contains(id)){return Err(not_found());}
-            // Honor the same member visibility as the detail table before removing a batch.
-            let checks=users.iter().map(|id|Ok((id,read_batch::Check::one(&entry.owner,IamKind::User,g.user_arn(id)))));
-            let mut visible=0;
-            for id in read_batch::rows(g,actor,active,users.len(),checks){id?;visible+=1;}
-            if visible!=users.len(){return Err(forbidden());}
+            // IAM Policy has already authorized RemoveGroupMember on this
+            // exact group. Existing membership is the boundary for these IDs;
+            // an independent GetUser decision must not change the mutation.
             let ids=users.iter().map(bin).collect::<Vec<_>>().join(",");
             db.exec(&format!("DELETE FROM scoped_group_member WHERE group_id={} AND user_id IN ({ids})",bin(&group)))?;
             ("remove_group_members",format!("{group}:{}",users.len()))
