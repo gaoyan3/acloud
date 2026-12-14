@@ -435,6 +435,12 @@ impl<'a> View<'a> {
             Some(Position::Policy(id)) if valid_id(&id)=>Some(id),
             _=>return Err(bad("分页位置无效")),
         };
+        // The parent grant was authorized above. The collection needs one
+        // ListPolicies decision; policy documents still require exact GetPolicy.
+        let scope=&self.graph.scopes[&self.request.scope];
+        if !read_batch::collection_scope(self.graph,self.viewer,self.request.active_role.as_ref(),scope,"iam:ListPolicies")?{
+            return Err(forbidden());
+        }
         let tokens=terms(&self.request.query);
         let mut items=Vec::with_capacity(limit);
         let mut last=None;
@@ -444,10 +450,9 @@ impl<'a> View<'a> {
             let candidates=policies.range::<str,_>((bound,Unbounded)).filter_map(|id|{
                 let (policy,_)=self.graph.policies.get(id)?;
                 if !contains(&tokens,&[&policy.name,id])||!self.graph.can_reference(policy,&self.request.scope){return None;}
-                Some(Ok(((id,policy),read_batch::Check::entry(self.graph,&self.request.scope,IamKind::Policy,policy))))
+                Some((id,policy))
             });
-            for row in read_batch::rows(self.graph,self.viewer,self.request.active_role.as_ref(),limit,candidates){
-                let (id,policy)=row?;
+            for (id,policy) in candidates{
                 if items.len()==limit{next=last.take().map(Position::Policy);break;}
                 items.push(json!({"id":id,"name":policy.name,"arn":self.graph.entry_arn(IamKind::Policy,policy),
                     "owner":{"label":self.graph.scopes.get(&policy.owner).map(|s|s.name.as_str()).unwrap_or(&policy.owner)}}));

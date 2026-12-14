@@ -1,5 +1,6 @@
 const assert=require('node:assert/strict');
 const path=require('node:path');
+const fs=require('node:fs');
 const {chromium}=require(process.env.PLAYWRIGHT_MODULE||'playwright-core');
 const home=new URL(process.env.ACLOUD_IAM_TEST);
 const iam=new URL(home);iam.hostname='iam.acloud.example.test';
@@ -27,6 +28,22 @@ const detailHref=(params={})=>iam.origin+'/users/permissions?'+new URLSearchPara
       await p.getByTestId('login-submit').click();
       await p.getByTestId('home-iam').waitFor();
     }
+    const admin=await browser.newPage();
+    await login(admin,'gaoyan');
+    let rev=(await request(admin,'/api/session')).revision;
+    async function change(data){
+      const applied=await request(admin,'/api/scoped/changes',{expected_revision:rev,change:data},201);
+      rev=applied.revision;
+      return applied.id;
+    }
+    const observerId=scope+'/observer';
+    const observerItem=(await request(admin,'/api/scoped/catalog-item',{
+      workspace:{scope},kind:'policy',id:observerId
+    })).item;
+    const observerDocument=JSON.parse(observerItem.document);
+    observerDocument.Statement.push({Effect:'Allow',Action:'iam:ListPolicies',Resource:'*'});
+    await change({kind:'edit_policy',policy:observerId,name:observerItem.name,description:observerItem.description,
+      document_json:JSON.stringify(observerDocument)});
     await login(page,'detail-auditor');
     await request(page,'/api/scoped/permissions',{scope,user},404);
     const call=(data,status=200)=>request(page,endpoint,{scope,user,limit:5,...data},status);
@@ -52,12 +69,12 @@ const detailHref=(params={})=>iam.origin+'/users/permissions?'+new URLSearchPara
     assert.deepEqual(roles.returned.filter(r=>r.source==='user').map(r=>r.role).sort(),fixtureIds('r-'));
     assert.deepEqual(roles.returned.filter(r=>r.source==='group').map(r=>[r.grant.source_id,r.role]),[[scope+'/g-24',scope+'/r-00']]);
     assert.deepEqual(groups.returned.map(x=>x.id).sort(),fixtureIds('g-'));
-    assert.deepEqual(policies.returned.map(x=>x.id).sort(),fixtureIds('p-'));
+    assert.deepEqual(policies.returned.map(x=>x.id).sort(),[...fixtureIds('p-'),scope+'/p-01'].sort());
     assert.equal(roles.returned.length,25);
     assert.equal(groups.returned.length,24);
-    assert.equal(policies.returned.length,24);
+    assert.equal(policies.returned.length,25);
     assert(!roles.returned.some(r=>r.role.endsWith('/r-01')||r.grant.source_id.endsWith('/g-01')));
-    assert(!policies.returned.some(p=>p.id.endsWith('/p-01')||'document' in p));
+    assert(!policies.returned.some(p=>'document' in p));
     assert(!roles.returned.some(r=>'policies' in r));
     assert.deepEqual((await call({collection:'roles',query:'机密策略'})).items,[]);
     assert.deepEqual((await call({collection:'roles',query:'Ｐ－２４',source:'user',grant_scope:scope})).items.map(r=>r.role),[scope+'/r-00']);
@@ -72,6 +89,33 @@ const detailHref=(params={})=>iam.origin+'/users/permissions?'+new URLSearchPara
     await call({collection:'roles',active_role:{account,role:scope+'/r-00'}},403);
     await call({collection:'roles',query:'unrelated-search',cursor:roles.first.next_cursor},400);
     await call({collection:'roles',limit:101},400);
+    const log=process.env.ACLOUD_CONSOLE_POLICY_LOG;
+    if(log){
+      async function measure(limit){
+        const offset=fs.statSync(log).size;
+        assert.equal((await call({collection:'policies',grant:primary.grant,limit})).items.length,limit);
+        await new Promise(resolve=>setTimeout(resolve,25));
+        const events=fs.readFileSync(log).subarray(offset).toString().split('\n').filter(line=>line.startsWith('{'))
+          .map(JSON.parse).filter(e=>e.event==='policy_decision'&&e.username==='detail-auditor');
+        const actions=events.map(e=>e.action).sort();
+        assert.equal(actions.filter(a=>a==='iam:ListPolicies').length,1);
+        assert(!actions.includes('iam:GetPolicy'));
+        return {actions,rpc:new Set(events.map(e=>e.policy_request_id)).size};
+      }
+      const one=await measure(1),many=await measure(15);
+      assert.deepEqual(one,many);
+      console.log(JSON.stringify({user_grant_policy_rows:[1,15],...many}));
+    }
+    const listDenyId=await change({kind:'policy',scope,name:'拒绝关联策略列表',document_json:JSON.stringify({
+      Version:'2012-10-17',Statement:[{Effect:'Deny',Action:'iam:ListPolicies',Resource:'*'}]
+    })});
+    const listDenyRole=await change({kind:'role',scope,name:'列表拒绝样本',policies:[listDenyId]});
+    const listDenyBinding={scope,subject_kind:'user',subject:'detail-auditor',role:listDenyRole};
+    await change({kind:'grant',...listDenyBinding});
+    await call({collection:'policies',grant:primary.grant},403);
+    assert.equal((await call({collection:'policy',grant:primary.grant,policy:scope+'/p-24'})).name,'策略 24');
+    await change({kind:'revoke',...listDenyBinding});
+    assert.equal((await call({collection:'policies',grant:primary.grant})).items.length,5);
     console.log("Paged role, group and policy rows match the visible fixture IDs; the retired endpoint returns 404.");
 
     const requests=[];
@@ -97,7 +141,7 @@ const detailHref=(params={})=>iam.origin+'/users/permissions?'+new URLSearchPara
     const linkedTable=roleDetail.getByRole('region',{name:'已关联策略表格'});
     await linkedTable.getByRole('columnheader',{name:'资源名'}).waitFor();
     const linkedPager=roleDetail.getByRole('navigation',{name:'关联策略分页'});
-    await linkedPager.getByText('第 1 页 · 本页 24 条',{exact:true}).waitFor();
+    await linkedPager.getByText('第 1 页 · 本页 25 条',{exact:true}).waitFor();
     await linkedPager.getByText('30 条 / 页',{exact:true}).click();
     await page.getByRole('option',{name:'15 条 / 页',exact:true}).click();
     await linkedPager.getByText('第 1 页 · 本页 15 条',{exact:true}).waitFor();
@@ -124,14 +168,6 @@ const detailHref=(params={})=>iam.origin+'/users/permissions?'+new URLSearchPara
     assert.ok(requests.every(r=>r.url!=='/api/scoped/permissions'&&!r.url.startsWith('/api/scoped/catalog/')));
     const intents=requests.filter(r=>r.url===endpoint).map(r=>JSON.parse(r.body).collection);
     assert.ok(intents.includes('roles')&&intents.includes('groups')&&requests.some(r=>r.url==='/api/scoped/catalog-item'));
-    const admin=await browser.newPage();
-    await login(admin,'gaoyan');
-    let rev=(await request(admin,'/api/session')).revision;
-    async function change(data){
-      const applied=await request(admin,'/api/scoped/changes',{expected_revision:rev,change:data},201);
-      rev=applied.revision;
-      return applied.id;
-    }
     const mix=await change({kind:'group',scope,name:'ＧＲＡＮＴＭＩＸ',code:'grant-mix'});
     await change({kind:'group_member',group:mix,user});
     await change({kind:'grant',scope,subject_kind:'group',subject:mix,role:primary.role});
