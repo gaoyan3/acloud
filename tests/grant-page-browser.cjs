@@ -2,6 +2,7 @@ const {urlScope}=require('./workspace-url-fixture.cjs');
 const assert=require('node:assert/strict');
 const {chromium}=require(process.env.PLAYWRIGHT_MODULE||'playwright-core');
 const path=require('node:path');
+const fs=require('node:fs');
 const home=new URL(process.env.ACLOUD_IAM_TEST);
 const iam=new URL(home);iam.hostname='iam.acloud.example.test';
 const account='a/page-fixture', project=account+'/reporting';
@@ -98,7 +99,7 @@ const route='/api/scoped/grants-page';
     await page.getByRole('option',{name:'15 条 / 页',exact:true}).click();
     await page.getByRole('button',{name:'下一页'}).click();
     await page.getByText(/^第 2 页 · 本页 [0-9]+ 条$/).waitFor();
-    const searchRequest=page.waitForResponse(r=>r.url().endsWith('/api/scoped/projects-page')
+    const searchRequest=page.waitForResponse(r=>r.url().endsWith('/api/scoped/project-directory-page')
       &&r.request().postDataJSON()?.query==='paging-15'&&r.status()===200);
     await page.getByRole('textbox',{name:'搜索项目'}).fill('paging-15');
     await searchRequest;
@@ -320,9 +321,9 @@ const route='/api/scoped/grants-page';
     // Pin the open browser to the project before changing menu permissions.
     await page.goto(iam.origin+'/grants?'+new URLSearchParams({scope:project}));
     await page.getByRole('heading',{name:'授权绑定',exact:true}).waitFor();
-    const addDeny=async(action,suffix)=>{
+    const addDeny=async(action,suffix,resource='*')=>{
       const id=await change({kind:'policy',scope:project,name:'绑定验证 '+suffix,
-        document_json:JSON.stringify({Version:'2012-10-17',Statement:[{Effect:'Deny',Action:action,Resource:'*'}]})});
+        document_json:JSON.stringify({Version:'2012-10-17',Statement:[{Effect:'Deny',Action:action,Resource:resource}]})});
       const role=await change({kind:'role',scope:project,name:'绑定验证 '+suffix,policies:[id]});
       const grant={scope:project,subject_kind:'user',subject:session.user.id,role};
       await change({kind:'grant',...grant});
@@ -339,6 +340,36 @@ const route='/api/scoped/grants-page';
     await page.getByRole('button',{name:'搜索',exact:true}).click();
     assert.equal((await exactReply).status(),200);
     await page.getByRole('row').filter({hasText:probeName}).waitFor();
+
+    const itemQuery={workspace:{scope:project},kind:'role',id:probeRole};
+    const roleDetail=await request('/api/scoped/catalog-item',itemQuery);
+    const getDeny=await addDeny('iam:GetRole','仅角色详情',roleDetail.item.arn);
+    assert.deepEqual((await request(route,probe)).items.map(x=>x.role),[probeRole]);
+    assert.deepEqual((await request(route,{...probe,user:session.user.id})).items.map(x=>x.role),[probeRole]);
+    await request('/api/scoped/catalog-item',itemQuery,403);
+    await change({kind:'revoke',...getDeny});
+    const log=process.env.ACLOUD_CONSOLE_POLICY_LOG;
+    if(log){
+      const measure=async limit=>{
+        const offset=fs.statSync(log).size;
+        const result=await request(route,{scope:project,limit});
+        assert.equal(result.items.length,limit);
+        await new Promise(resolve=>setTimeout(resolve,25));
+        const events=fs.readFileSync(log).subarray(offset).toString().split('\n')
+          .filter(line=>line.startsWith('{')).map(JSON.parse)
+          .filter(event=>event.event==='policy_decision'&&event.username==='gaoyan');
+        assert(!events.some(e=>['iam:GetRole','iam:GetUser','iam:GetGroup'].includes(e.action)));
+        return {list_actions:events.filter(e=>e.action!=='iam:RevokeRole').map(e=>e.action).sort(),
+          list_rpcs:new Set(events.filter(e=>e.action!=='iam:RevokeRole').map(e=>e.policy_request_id)).size,
+          revoke_checks:events.filter(e=>e.action==='iam:RevokeRole').length};
+      };
+      const short=await measure(1),long=await measure(15);
+      assert.deepEqual(short.list_actions,long.list_actions);
+      assert.equal(short.list_rpcs,long.list_rpcs);
+      assert(long.list_actions.includes('iam:ListRoleGrants'));
+      console.log(JSON.stringify({grant_rows:[1,15],list_actions:long.list_actions,list_rpcs:long.list_rpcs,
+        remaining_revoke_hints:[short.revoke_checks,long.revoke_checks]}));
+    }
 
     const denyList=await addDeny('iam:ListRoleGrants','列表');
     assert.deepEqual((await request(route,probe)).items,[]);

@@ -75,7 +75,7 @@ pub(super) fn page(g:&Graph,actor:&str,q:Query)->R<Value>{
     let admitted=Cell::new(local);
     let query=q.query.trim().to_lowercase();
     // The token is a continuation hint, never a grant. Context fingerprint
-    // prevents accidental reuse in different queries; all rows are rechecked.
+    // prevents accidental reuse in different queries; list permissions are rechecked.
     let mut cursor_context=vec![json!(actor),json!(scope),json!(q.all_projects),json!(query),
         json!(active.map(|x|[&x.account,&x.role]))];
     if let Some(user)=q.user.as_deref(){cursor_context.push(json!(user));}
@@ -172,7 +172,7 @@ pub(super) fn page(g:&Graph,actor:&str,q:Query)->R<Value>{
     }else{(None,None)};
     let after=&after;
     let query=&query;
-    let mut candidates=list_check.into_iter().map(|pair|Ok(Some(pair))).chain(targets)
+    let candidates=list_check.into_iter().map(|pair|Ok(Some(pair))).chain(targets)
         .flat_map(|result|read_batch::expand(result,|pair|pair.into_iter().flat_map(|(target,read_others)|{
         [(false,g.grant_order.get(target)),(true,g.wildcard_order.get(target))].into_iter().flat_map(move |(all,entries)|{
         let rows=entries.map(Vec::as_slice).unwrap_or_default();
@@ -189,47 +189,31 @@ pub(super) fn page(g:&Graph,actor:&str,q:Query)->R<Value>{
         rows[start..end].iter().filter_map(move |(kind,subject,role)|{
             if !read_others&&(kind!="user"||subject!=actor){return None;}
             let r=g.roles.get(role)?;
-            let subject_name=if kind=="user"{g.users.get(subject).map(|u|u.username.as_str())}
-                else{g.groups.get(subject).map(|e|e.name.as_str())}.unwrap_or(subject);
+            let subject_name=match kind.as_str(){
+                "user"=>g.users.get(subject)?.username.as_str(),
+                "group"=>g.groups.get(subject).filter(|e|g.contains(&e.owner,target))?.name.as_str(),
+                _=>return None,
+            };
             if !query.is_empty()&&![subject_name,r.name.as_str(),g.scopes[target].name.as_str(),if all{"全部项目 *"}else{""}]
                 .iter().any(|name|name.to_lowercase().contains(query)){return None;}
-            g.can_reference(r,target).then_some(Ok((target,read_others,kind,subject,role,r,subject_name,all)))
+            g.can_reference(r,target).then_some(Ok((target,kind,subject,role,r,subject_name,all)))
         })
         })
     })));
-    // Resolve unique object checks in bounded chunks across scopes. An
-    // identical ARN in another workspace is a different policy check.
+    // The list gates authorize the relationship rows in their own scope.
+    // Exact resource reads remain at the parent/detail endpoints.
     let mut row_bindings=Vec::new();
-    'pages:loop{
-        let chunk=candidates.by_ref().take((q.limit-items.len()+1).clamp(16,64)).collect::<R<Vec<_>>>()?;
-        if chunk.is_empty(){break;}
-        let mut seen=BTreeSet::new();
-        let checks=chunk.iter().filter_map(|&(target,_,_,_,role,r,_,_)|{
-            let key=(target,role.as_str());
-            seen.insert(key).then(||Ok((key,read_batch::Check::entry(g,target,IamKind::Role,r))))
-        });
-        let roles=read_batch::rows(g,actor,active,63,checks).collect::<R<BTreeSet<_>>>()?;
-        let mut seen=BTreeSet::new();
-        let checks=chunk.iter().filter_map(|&(target,_,kind,subject,role,_,_,_)|{
-            let key=(target,kind.as_str(),subject.as_str());
-            if !roles.contains(&(target,role.as_str()))||!seen.insert(key){return None;}
-            let check=if kind=="user"{read_batch::Check::one(target,IamKind::User,g.user_arn(subject))}
-                else{read_batch::Check::entry(g,target,IamKind::Group,g.groups.get(subject)?)};
-            Some(Ok((key,check)))
-        });
-        let subjects=read_batch::rows(g,actor,active,63,checks).collect::<R<BTreeSet<_>>>()?;
-        for (target,_,kind,subject,role,r,subject_name,all) in chunk{
-            if !roles.contains(&(target,role.as_str()))||!subjects.contains(&(target,kind.as_str(),subject.as_str())){continue;}
-            if items.len()==q.limit{
-                next_cursor=Some(URL_SAFE_NO_PAD.encode(serde_json::to_vec(&(&context,last.take().unwrap()))
-                    .map_err(|_|bad("分页位置无效"))?));
-                break 'pages;
-            }
-            last=Some((target.to_owned(),all,kind.clone(),subject.clone(),role.clone()));
-            row_bindings.push((target,role.as_str(),all));
-            items.push(json!({"kind":kind,"subject":subject,"subject_name":subject_name,"role":role,"role_name":r.name,"role_owner_kind":g.scopes[&r.owner].kind,"role_owner_name":g.scopes[&r.owner].name,
-                "scope":target,"scope_name":g.scopes[target].name,"scope_kind":g.scopes[target].kind,"all_projects":all}));
+    for row in candidates{
+        let (target,kind,subject,role,r,subject_name,all)=row?;
+        if items.len()==q.limit{
+            next_cursor=Some(URL_SAFE_NO_PAD.encode(serde_json::to_vec(&(&context,last.take().unwrap()))
+                .map_err(|_|bad("分页位置无效"))?));
+            break;
         }
+        last=Some((target.to_owned(),all,kind.clone(),subject.clone(),role.clone()));
+        row_bindings.push((target,role.as_str(),all));
+        items.push(json!({"kind":kind,"subject":subject,"subject_name":subject_name,"role":role,"role_name":r.name,"role_owner_kind":g.scopes[&r.owner].kind,"role_owner_name":g.scopes[&r.owner].name,
+            "scope":target,"scope_name":g.scopes[target].name,"scope_kind":g.scopes[target].kind,"all_projects":all}));
     }
     if !admitted.get(){return Err(forbidden());}
     let can_revoke=default_roles::revoke_permissions(g,actor,active,row_bindings.iter().copied())?;
