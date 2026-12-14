@@ -167,7 +167,7 @@ function policy(effect,actions,resource){return JSON.stringify({
     await operator.getByText('已从集群目录移除',{exact:true}).waitFor();
     assert.deepEqual((await request(operator,href(account))).data.items.map(i=>i.id),[alpha]);
     assert.equal((await request(operator,href(account,beta),'DELETE',{version:1})).status,404);
-    await viewer.getByRole('button',{name:'添加集群',exact:true}).waitFor();
+    await viewer.getByRole('button',{name:'添加集群',exact:true}).waitFor({state:'hidden'});
     const registration={name:'不应保存'};
     assert.equal((await request(guest,href(obsi),'POST',registration)).status,401);
     assert.equal((await request(viewer,href(obsi),'POST',registration)).status,403);

@@ -183,6 +183,17 @@ impl Graph {
             },
         }
     }
+    fn kube_collection_plans(&self,checks:Vec<Value>,admission:Vec<Value>,log:DecisionLogContext<'_>)
+        ->R<(Vec<Option<crate::iam_runtime::kube_collection_projection::Collection>>,Vec<Decision>)>{
+        match &self.evaluator {
+            Evaluator::Remote{client,hash,..}=>client.kube_collections(self.revision,hash,checks,admission,log)
+                .map_err(|error|Fault(StatusCode::SERVICE_UNAVAILABLE,match error{
+                    RemoteError::Unavailable=>POLICY_UNAVAILABLE,
+                    RemoteError::EdgeAdvanced=>POLICY_EDGE_ADVANCED,
+                })),
+            Evaluator::Review(_)=>Err(Fault(StatusCode::SERVICE_UNAVAILABLE,POLICY_UNAVAILABLE)),
+        }
+    }
     fn decision_log<'a>(&'a self, requester:&'a str, selected:Option<&'a ActiveRole>, bases:&'a str)->DecisionLogContext<'a>{
         DecisionLogContext{entry_service:POLICY_ENTRY_SERVICE.try_with(|service|*service).ok(),
             requester:Some(requester),username:self.users.get(requester).map(|u|u.username.as_str()),
@@ -2275,7 +2286,7 @@ async fn core(s:&Arc<App>,req:Request)->R<Response>{
         return dns_check(&s.live.load(),&actor,q).map(|v|Json(v).into_response());
     }
     if s.dev_console&&method==Method::POST&&matches!(path.as_str(),
-        "/api/scoped/kubernetes/authorize"|"/api/scoped/kubernetes/inventory-authorize"|"/api/scoped/kubernetes/register"){
+        "/api/scoped/kubernetes/authorize"|"/api/scoped/kubernetes/inventory-authorize"|"/api/scoped/kubernetes/collection"|"/api/scoped/kubernetes/register"){
         kube_product::require_service(req.headers(),&s.kube_iam_token)?;
         let graph=s.live.load_full();
         let result=match path.as_str(){
@@ -2286,6 +2297,10 @@ async fn core(s:&Arc<App>,req:Request)->R<Response>{
             "/api/scoped/kubernetes/inventory-authorize"=>{
                 let q=body(req).await?;
                 blocking_with_policy_entry(move||kube_product::inventory(&graph,&actor,q)).await
+            },
+            "/api/scoped/kubernetes/collection"=>{
+                let q=body(req).await?;
+                blocking_with_policy_entry(move||kube_product::collection(&graph,&actor,q)).await
             },
             _=>{
                 let q=body(req).await?;
@@ -2616,6 +2631,7 @@ fn scoped_log_route(path: &str) -> Route {
         "/internal/console/session",
         "/internal/console/check",
         "/api/scoped/dns/authorize",
+        "/api/scoped/kubernetes/collection",
         "/api/scoped/kubernetes/inventory-authorize",
         "/api/scoped/kubernetes/authorize",
         "/api/scoped/account-admin/users-page",

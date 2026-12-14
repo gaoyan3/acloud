@@ -1,6 +1,7 @@
 //! Kubernetes directory service. No connection to managed Kubernetes APIs.
 use crate::http_access::{access, AccessLog, Route};
 mod inventory;
+mod collection;
 mod lifecycle;
 mod paging;
 use paging::{Page,parsed_workspace};
@@ -12,7 +13,7 @@ use axum::{
 };
 use serde::{Deserialize,Serialize};
 use serde_json::{json,Value};
-use std::{collections::BTreeMap,net::SocketAddr,sync::Arc,time::Duration};
+use std::{net::SocketAddr,sync::Arc,time::Duration};
 
 const ARN_PREFIX:&str="arn:acloud:kubernetes:::cluster/";
 const INTENT:&str="x-acloud-intent";
@@ -40,7 +41,7 @@ fn workspace(uri:&Uri)->R<Workspace>{
     Ok(w)
 }
 #[derive(Deserialize)]struct Authorization{revision:u64,items:Vec<Permission>,actor:String}
-#[derive(Deserialize)]struct Permission{arn:String,scope:String,scope_owner:String,list:bool,update:bool,delete:bool}
+#[derive(Deserialize)]struct Permission{arn:String,scope:String,scope_owner:String,update:bool,delete:bool}
 #[derive(Clone,Serialize)]
 struct Target{arn:String,scope:String,scope_owner:String}
 impl Target {
@@ -79,25 +80,26 @@ fn cookie(headers:&HeaderMap)->R<&axum::http::HeaderValue>{
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Mutation{version:u64,name:Option<String>,description:Option<String>}
-struct Row {target:Target,name:String,description:String,version:u64}
+struct Row {target:Target,name:String,description:String,version:u64,update:bool,delete:bool}
 
 fn cluster_id_valid(id:&str)->bool{
     !id.is_empty()&&id.len()<=128&&id.bytes().all(|b|b.is_ascii_lowercase()||b.is_ascii_digit()||b==b'-'||b==b'_')
 }
-fn read_rows(db:&Db,workspace:&str,after:Option<&str>,search:Option<&str>,batch:usize)->R<Vec<Row>>{
+fn read_rows(db:&Db,workspace:&str,after:Option<&str>,search:Option<&str>,batch:usize,policy:&[String])->R<Vec<Row>>{
+    let [list,update,delete]=policy else{return Err(unavailable());};
     let scope=bin(workspace);
     let after=after.map_or_else(String::new,|arn|format!(" AND d.arn>{}",bin(arn)));
     let search=paging::search_sql(search,&["d.arn","d.name","d.description"]);
-    let query=format!("SELECT d.arn,d.scope,d.scope_owner,d.name,d.description,d.version
+    let query=format!("SELECT d.arn,d.scope,d.scope_owner,d.name,d.description,d.version,({update}),({delete})
         FROM kubernetes_cluster_directory d
-        WHERE d.deleted=0 AND (d.scope={scope} OR d.account={scope}){after}{search}
+        WHERE d.deleted=0 AND (d.scope={scope} OR d.account={scope}) AND ({list}){after}{search}
         ORDER BY d.arn LIMIT {batch}");
     let mut rows=db.rows(&query)?;
     let mut out=Vec::new();
     while let Some(r)=rows.next()?{
-        let [arn,scope,scope_owner,name,description,version]:[Vec<u8>;6]=r.try_into().map_err(|_|unavailable())?;
+        let [arn,scope,scope_owner,name,description,version,update,delete]:[Vec<u8>;8]=r.try_into().map_err(|_|unavailable())?;
         let target=Target{arn:utf8(&arn)?.to_owned(),scope:utf8(&scope)?.to_owned(),scope_owner:utf8(&scope_owner)?.to_owned()};
-        out.push(Row{target,name:utf8(&name)?.to_owned(),description:utf8(&description)?.to_owned(),version:number(&version)?});
+        out.push(Row{target,name:utf8(&name)?.to_owned(),description:utf8(&description)?.to_owned(),version:number(&version)?,update:number(&update)?!=0,delete:number(&delete)?!=0});
     }
     Ok(out)
 }
@@ -116,63 +118,26 @@ async fn list(State(app):State<Arc<App>>,uri:Uri,headers:HeaderMap)->R<Response>
     let mut fields=paging::params(&uri,&["scope","role","limit","after","q"])?;
     let w=parsed_workspace(&mut fields)?;
     let page=Page::take(&mut fields,cluster_id_valid)?;
-    let mut advanced=None;
-    let result=list_attempt(&app,&headers,&w,&page,None,&mut advanced).await;
-    match (result,advanced){
-        (Err(Error(StatusCode::CONFLICT,_)),Some(observed))=>
-            list_attempt(&app,&headers,&w,&page,Some(observed),&mut None).await,
-        (value,_)=>value,
+    let (revision,policy)=collection::authorize(&app,&headers,&w,collection::Family::Cluster).await?;
+    let config=app.config.clone();
+    let after=page.after.as_ref().map(|id|format!("{ARN_PREFIX}{id}"));
+    let limit=page.limit;
+    let mut rows=tokio::task::spawn_blocking(move||
+        read_rows(&Db::open(&config)?,&w.scope,after.as_deref(),page.search.as_deref(),limit+1,&policy))
+        .await.map_err(|_|unavailable())??;
+    let more=rows.len()>limit;
+    if more{rows.pop();}
+    let mut items=Vec::with_capacity(rows.len());
+    for r in rows {
+        let id=r.target.arn.strip_prefix(ARN_PREFIX).filter(|id|cluster_id_valid(id)).ok_or_else(unavailable)?;
+        items.push(json!({"id":id,"name":r.name,"scope":r.target.scope,"description":r.description,
+            "provider":null,"region":null,"status":"unknown","version":null,"nodes":null,"directory_version":r.version,
+            "can_update":r.update,"can_delete":r.delete}));
     }
-}
-fn list_revision_advance(first:&Authorization,latest:&Authorization)->Option<(u64,String)>{
-    (latest.revision>first.revision&&latest.actor==first.actor).then(||(latest.revision,latest.actor.clone()))
-}
-async fn list_attempt(app:&App,headers:&HeaderMap,w:&Workspace,page:&Page,
-    floor:Option<(u64,String)>,advanced:&mut Option<(u64,String)>)->R<Response>{
-    let allowed=authorize(app,headers,w,&[]).await?;
-    let revision=allowed.revision;
-    // Restart the whole read from its original cursor, never transfer
-    // provisional rows to a different revision or authenticated actor.
-    if floor.as_ref().is_some_and(|(min,actor)|revision<*min||allowed.actor!=*actor){return Err(conflict());}
-    let mut after=page.after.as_ref().map(|id|format!("{ARN_PREFIX}{id}"));
-    let mut items=Vec::with_capacity(page.limit+1);
-    let batch=page.batch();
-    loop{
-        let config=app.config.clone();
-        let scope=w.scope.clone();
-        let seek=after.clone();
-        let search=page.search.clone();
-        let rows=tokio::task::spawn_blocking(move||read_rows(&Db::open(&config)?,&scope,seek.as_deref(),search.as_deref(),batch))
-            .await.map_err(|_|unavailable())??;
-        if rows.is_empty(){break;}
-        let targets:Vec<_>=rows.iter().filter(|r|r.target.arn.strip_prefix(ARN_PREFIX).is_some_and(cluster_id_valid)).map(|r|r.target.clone()).collect();
-        let permissions:BTreeMap<_,_>=if targets.is_empty(){BTreeMap::new()}else{
-            let checked=authorize(app,headers,w,&targets).await?;
-            if checked.revision!=revision||checked.actor!=allowed.actor{
-                *advanced=list_revision_advance(&allowed,&checked);
-                return Err(conflict());
-            }
-            checked.items.into_iter().map(|p|(p.arn.clone(),p)).collect()
-        };
-        let count=rows.len();
-        for r in rows{
-            after=Some(r.target.arn.clone());
-            let Some(id)=r.target.arn.strip_prefix(ARN_PREFIX).filter(|id|cluster_id_valid(id)) else{continue;};
-            if let Some(p)=permissions.get(&r.target.arn).filter(|p|p.list&&r.target.matches(&p.scope,&p.scope_owner)){
-                items.push(json!({"id":id,"name":r.name,"scope":r.target.scope,"description":r.description,
-                    "provider":null,"region":null,"status":"unknown","version":null,"nodes":null,"directory_version":r.version,
-                    "can_update":p.update,"can_delete":p.delete}));
-                if items.len()>page.limit{break;}
-            }
-        }
-        if items.len()>page.limit||count<batch{break;}
-    }
-    let next_cursor=if items.len()>page.limit{
-        items.pop();
-        items.last().and_then(|r|r["id"].as_str())
-    }else{None};
+    let next_cursor=if more{items.last().and_then(|r|r["id"].as_str())}else{None};
     Ok(reply(StatusCode::OK,json!({"items":items,"next_cursor":next_cursor,"source":"directory","revision":revision})))
 }
+
 fn valid_text(s:&str,limit:usize,allow_empty:bool)->bool{
     (allow_empty||!s.trim().is_empty())&&s.chars().count()<=limit&&!s.chars().any(char::is_control)
 }
@@ -347,15 +312,4 @@ pub(crate) fn serve(addr:&str,iam:&str)->Result<(),String>{
         startup.listening(addr);
         axum::serve(listener,app).await.map_err(|e|e.to_string())
     })
-}
-
-
-#[test]
-fn cluster_list_restart_requires_newer_revision_and_same_actor(){
-    let authorization=|revision,actor:&str|Authorization{revision,actor:actor.into(),items:vec![]};
-    let first=authorization(2,"original");
-    assert_eq!(list_revision_advance(&first,&authorization(3,"original")),Some((3,"original".into())));
-    assert_eq!(list_revision_advance(&first,&authorization(3,"other")),None);
-    assert_eq!(list_revision_advance(&first,&authorization(1,"original")),None);
-    assert_eq!(list_revision_advance(&first,&authorization(2,"original")),None);
 }

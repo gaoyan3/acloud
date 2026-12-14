@@ -1,17 +1,20 @@
+#[cfg(any(feature = "scoped-policy", test))]
+pub(crate) mod collection;
+
 use serde::{Deserialize,Serialize};
 
-pub(super) const CLUSTER_PREFIX:&str="arn:acloud:kubernetes:::cluster/";
+pub(crate) const CLUSTER_PREFIX:&str="arn:acloud:kubernetes:::cluster/";
 #[derive(Clone,Copy,Serialize,Deserialize,PartialEq,Eq)]
 #[serde(rename_all="snake_case")]
-pub(super) enum Kind{Node,Pod}
+pub(crate) enum Kind{Node,Pod}
 impl Kind {
-    pub(super) fn segment(self)->&'static str {match self{Self::Node=>"node",Self::Pod=>"pod"}}
-    pub(super) fn actions(self)->&'static[&'static str]{match self{
+    pub(crate) fn segment(self)->&'static str {match self{Self::Node=>"node",Self::Pod=>"pod"}}
+    pub(crate) fn actions(self)->&'static[&'static str]{match self{
         Self::Node=>&["kubernetes:ListNodes","kubernetes:CordonNode","kubernetes:UncordonNode"],
         Self::Pod=>&["kubernetes:ListPods"],
     }}
 }
-pub(super) fn cluster_id(id:&str)->bool{
+pub(crate) fn cluster_id(id:&str)->bool{
     !id.is_empty()&&id.len()<=128&&id.bytes().all(|b|b.is_ascii_lowercase()||b.is_ascii_digit()||b==b'-'||b==b'_')
 }
 fn label(name:&str)->bool{
@@ -20,9 +23,9 @@ fn label(name:&str)->bool{
     !bytes.is_empty()&&bytes.len()<=63&&alnum(bytes[0])&&alnum(bytes[bytes.len()-1])
         &&bytes.iter().all(|&b|alnum(b)||b==b'-')
 }
-pub(super) fn item_id(name:&str)->bool{name.len()<=253&&name.split('.').all(label)}
-pub(super) fn namespace(name:&str)->bool{label(name)}
-pub(super) fn cluster_of(arn:&str,kind:Kind)->Option<&str>{
+pub(crate) fn item_id(name:&str)->bool{name.len()<=253&&name.split('.').all(label)}
+pub(crate) fn namespace(name:&str)->bool{label(name)}
+pub(crate) fn cluster_of(arn:&str,kind:Kind)->Option<&str>{
     let mut p=arn.strip_prefix(CLUSTER_PREFIX)?.split('/');
     let cluster=p.next().filter(|c|cluster_id(c))?;
     match (kind,p.next()){
@@ -36,8 +39,8 @@ pub(super) fn cluster_of(arn:&str,kind:Kind)->Option<&str>{
     }
     p.next().is_none().then_some(cluster)
 }
-pub(super) fn node_arn(cluster:&str,id:&str)->String{format!("{CLUSTER_PREFIX}{cluster}/node/{id}")}
-pub(super) fn pod_arn(cluster:&str,namespace:&str,id:&str)->String{format!("{CLUSTER_PREFIX}{cluster}/namespace/{namespace}/pod/{id}")}
+pub(crate) fn node_arn(cluster:&str,id:&str)->String{format!("{CLUSTER_PREFIX}{cluster}/node/{id}")}
+pub(crate) fn pod_arn(cluster:&str,namespace:&str,id:&str)->String{format!("{CLUSTER_PREFIX}{cluster}/namespace/{namespace}/pod/{id}")}
 #[cfg(test)]
 mod tests{
     use super::*;

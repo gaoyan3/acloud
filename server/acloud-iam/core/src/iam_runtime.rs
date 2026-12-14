@@ -399,6 +399,9 @@ impl Patterns {
 // glob. Byte windows preserve UTF-8 literal equality without changing '?' semantics.
 #[cfg(feature="scoped-policy")]
 pub(crate) mod dns_collection_projection;
+#[cfg(feature="scoped-policy")]
+pub(crate) mod kube_collection_projection;
+
 
 const GRAM_BYTES: usize = 8;
 fn gram(v: &[u8]) -> u64 {
@@ -2377,6 +2380,8 @@ pub struct Snapshot {
     // to a typed DNS collection. Unknown Allow can also block a child.
     #[cfg(feature="scoped-policy")]
     dns_collection_rules: Option<HashMap<String,Vec<Id>>>,
+    #[cfg(feature="scoped-policy")]
+    kube_collection_rules: Option<HashMap<String,Vec<Id>>>,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -2870,6 +2875,10 @@ impl Snapshot {
         #[cfg(feature="scoped-policy")]
         let mut dns_group_rules = matches!(&source, BindingInput::Scoped { .. })
             .then(HashMap::<usize,Vec<Id>>::new);
+        #[cfg(feature="scoped-policy")]
+        let mut kube_group_rules = matches!(&source, BindingInput::Scoped { .. })
+            .then(HashMap::<usize,Vec<Id>>::new);
+
         let mut scoped_spans = matches!(&source, BindingInput::Scoped { keep_spans: true, .. })
             .then(HashMap::new);
         let mut parsed_docs = 0;
@@ -2975,6 +2984,12 @@ impl Snapshot {
             #[cfg(feature="scoped-policy")]
             if let Some(groups)=dns_group_rules.as_mut() {
                 if identity_groups[g] && dns_collection_projection::relevant_rule(r) {
+                    groups.entry(g).or_default().push(i);
+                }
+            }
+            #[cfg(feature="scoped-policy")]
+            if let Some(groups)=kube_group_rules.as_mut() {
+                if identity_groups[g] && kube_collection_projection::relevant_rule(r) {
                     groups.entry(g).or_default().push(i);
                 }
             }
@@ -3148,10 +3163,16 @@ impl Snapshot {
         let mut groups: HashMap<KeyKind, HashMap<String, Group>> = HashMap::new();
         #[cfg(feature="scoped-policy")]
         let mut dns_collection_rules = dns_group_rules.as_ref().map(|_|HashMap::new());
+        #[cfg(feature="scoped-policy")]
+        let mut kube_collection_rules = kube_group_rules.as_ref().map(|_|HashMap::new());
         for ((kind, name), i) in scope_ids {
             #[cfg(feature="scoped-policy")]
             if let Some((rows,denies))=dns_group_rules.as_mut().zip(dns_collection_rules.as_mut()) {
                 if let Some(ids)=rows.remove(&i) {denies.insert(name.clone(),ids);}
+            }
+            #[cfg(feature="scoped-policy")]
+            if let Some((rows, index))=kube_group_rules.as_mut().zip(kube_collection_rules.as_mut()) {
+                if let Some(ids)=rows.remove(&i) {index.insert(name.clone(),ids);}
             }
             groups
                 .entry(kind)
@@ -3183,6 +3204,8 @@ impl Snapshot {
             scoped_shards: None,
             #[cfg(feature="scoped-policy")]
             dns_collection_rules,
+            #[cfg(feature="scoped-policy")]
+            kube_collection_rules,
         })
     }
     fn rule_applies(&self, id: Id, subject: &Subject<'_>, t: &TuplePlan<'_>, memo: &mut EvalMemo, work: &mut WorkStats) -> (Option<bool>,Match) {
@@ -4978,4 +5001,9 @@ mod tests {
         assert_eq!(verdict.decision, Decision::Cancelled);
         assert_eq!(verdict.evaluated, 0);
     }
+}
+
+#[cfg(test)]
+pub(crate) fn test_resource_glob(pattern: &str, arn: &str) -> Option<bool> {
+    Pattern::compile(pattern, false, true, true).ok()?.matches(arn, &Attributes::new())
 }

@@ -51,7 +51,6 @@ impl Page {
         Ok(Self{limit,after,search:search.filter(|s|!s.is_empty())})
     }
 
-    pub fn batch(&self)->usize{(self.limit+1).max(32)}
 }
 
 pub(super) fn search_sql(search:Option<&str>,fields:&[&str])->String{
@@ -80,7 +79,6 @@ mod tests{
         let next=parse("scope=a%2Fops&after=node-01&limit=100&q=foo%25").unwrap();
         assert_eq!(next.after.as_deref(),Some("node-01"));
         assert_eq!(next.search.as_deref(),Some("foo%"));
-        assert_eq!(next.batch(),101);
         for invalid in ["limit=0","limit=101","limit=1&limit=2","after=../bad","offset=50","l%69mit=2","q=%00"]{
             assert!(parse(invalid).is_err(),"{invalid}");
         }

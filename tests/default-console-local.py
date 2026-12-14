@@ -415,8 +415,39 @@ with tempfile.TemporaryDirectory(prefix="acloud-products-") as d,contextlib.Exit
             with urllib.request.urlopen(kube_env["PORTAL_KUBE_BACKEND_URL"]+"/api/kubernetes/health",timeout=1) as r:return r.status
         assert wait(kube_ready)==200
         if inventory_check:
+            # The product owns its directory; a legacy IAM resource record
+            # does not create a Kubernetes cluster or an inventory parent.
+            initial_admin="admin" if seeded else "gaoyan"
+            login_request=urllib.request.Request(backend+"/api/login",
+                data=json.dumps({"username":initial_admin,"password":pw}).encode(),
+                headers={"Content-Type":"application/json"})
+            with urllib.request.urlopen(login_request,timeout=8) as res:
+                inventory_cookie=res.headers["Set-Cookie"].split(";",1)[0]
+            def inventory_iam(path,body=None):
+                req=urllib.request.Request(backend+path,data=None if body is None else json.dumps(body).encode(),
+                    headers={"Cookie":inventory_cookie,"Content-Type":"application/json"})
+                with urllib.request.urlopen(req,timeout=8) as res:return json.load(res)
+            inventory_revision=inventory_iam("/api/session")["revision"]
+            for change in ([{"kind":"account","code":code,"owner_user":initial_admin} for code in ("platform","foreign")]
+                + [{"kind":"project","account":"a/platform","code":code,"name":name} for code,name in (("obsi","可观测"),("lab","演练"))]
+                + ([{"kind":"project","account":"a/platform","code":f"scale-{n:02}","name":f"Scope {n:02}"}
+                    for n in range(40)] if os.environ.get("ACLOUD_TEST_KUBERNETES_PAGING")=="1" else [])):
+                inventory_revision=inventory_iam("/api/scoped/changes",{"expected_revision":inventory_revision,"change":change})["revision"]
             with pymysql.connect(host="127.0.0.1",port=mysql_port,user="root",database=test_db,
                                  ssl_disabled=True,autocommit=True) as db,db.cursor() as cur:
+                cur.execute("SELECT scope_id,public_id FROM scoped_workspace_number")
+                owners=dict(cur.fetchall())
+                clusters=[("inventory-obsi","a/platform/obsi","观测集群"),
+                          ("inventory-lab","a/platform/lab","演练集群"),
+                          ("inventory-foreign","a/foreign","外部集群")]
+                if os.environ.get("ACLOUD_TEST_KUBERNETES_PAGING")=="1":
+                    clusters += [(f"paging-kube-{n:02}","a/platform/obsi",f"Paging Test {n:02}") for n in range(24)]
+                if os.environ.get("ACLOUD_TEST_KUBERNETES_PAGING_BENCH") in {"before","after"}:
+                    clusters.append(("paging-kube-bench","a/platform/obsi","Pagination Benchmark"))
+                cur.executemany("INSERT INTO `acloud-kubernetes`.kubernetes_cluster_directory "
+                    "(arn,account,scope,scope_owner,name,description,version,updated_by) VALUES (%s,%s,%s,%s,%s,'',0,'fixture')",
+                    [(f"arn:acloud:kubernetes:::cluster/{id}","/".join(scope.split("/")[:2]),scope,owners[scope],name)
+                     for id,scope,name in clusters])
                 cur.executemany("INSERT INTO `acloud-kubernetes`.kubernetes_node_inventory(cluster_id,node_id,name,status) VALUES (%s,%s,%s,%s)",
                     [("inventory-obsi","worker-1","worker-1","ready"),("inventory-obsi","protected-1","protected-1","ready"),
                      ("inventory-lab","lab-1","lab-1","ready"),("inventory-foreign","foreign-1","foreign-1","ready")])

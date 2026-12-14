@@ -1,11 +1,11 @@
 //! Node and Pod inventory owned by the Kubernetes product. No cluster API credentials.
 use super::{bad,conflict,cookie,find_target,forbidden,lifecycle,parsed_workspace,reply,unavailable,
-    App,Error,R,Target,Workspace,INTENT,paging::{self,Page}};
+    App,Error,R,Target,Workspace,INTENT,collection,paging::{self,Page}};
 use crate::policy_control::{bin,number,utf8,Db,kube_names::{self,Kind,CLUSTER_PREFIX}};
 use axum::{body::to_bytes,extract::{Path,Request,State},http::{header,HeaderMap,StatusCode,Uri},response::Response};
 use serde::Deserialize;
 use serde_json::{json,Value};
-use std::{collections::BTreeMap,sync::Arc};
+use std::sync::Arc;
 
 struct Filters { workspace:Workspace,cluster:Option<String>,namespace:Option<String>,page:Page }
 fn cursor_parts(key:&str,kind:Kind)->Option<Vec<&str>>{
@@ -37,7 +37,7 @@ fn filters(uri:&Uri,kind:Kind,list:bool)->R<Filters>{
 }
 
 #[derive(Deserialize)]struct Checked{actor:String,revision:u64,items:Vec<Permission>}
-#[derive(Deserialize)]struct Permission{arn:String,scope:String,scope_owner:String,list:bool,cordon:bool,uncordon:bool}
+#[derive(Deserialize)]struct Permission{arn:String,scope:String,scope_owner:String,cordon:bool,uncordon:bool}
 async fn authorize(app:&App,headers:&HeaderMap,w:&Workspace,kind:Kind,resources:&[Target])->R<Checked>{
     let endpoint=app.iam.join("inventory-authorize").map_err(|_|unavailable())?;
     let response=app.http.post(endpoint).bearer_auth(&app.iam_token).header(header::COOKIE,cookie(headers)?.clone())
@@ -50,8 +50,6 @@ async fn authorize(app:&App,headers:&HeaderMap,w:&Workspace,kind:Kind,resources:
         _=>Err(unavailable()),
     }
 }
-struct InventoryRow{target:Target,item:Value}
-struct Candidate {key:Vec<String>,row:Option<InventoryRow>}
 // Expanded lexicographic clauses let MySQL use every eligible PK key part,
 // unlike a row-constructor inequality over the same columns.
 fn seek(columns:&[&str],positions:&[String])->String{
@@ -62,7 +60,12 @@ fn seek(columns:&[&str],positions:&[String])->String{
     }).collect::<Vec<_>>().join(" OR ");
     format!(" AND ({parts})")
 }
-fn rows(db:&Db,f:&Filters,kind:Kind,after:Option<&[String]>,batch:usize)->R<Vec<Candidate>>{
+fn rows(db:&Db,f:&Filters,kind:Kind,after:Option<&[String]>,batch:usize,policy:&[String])->R<Vec<(Vec<String>,Value)>>{
+    let (list,cordon,uncordon)=match (kind,policy){
+        (Kind::Node,[read,cordon,uncordon])=>(read.as_str(),cordon.as_str(),uncordon.as_str()),
+        (Kind::Pod,[read])=>(read.as_str(),"0","0"),
+        _=>return Err(unavailable()),
+    };
     let (table,cols,keys,fields):( &str,&str,&[&str],&[&str])=match kind{
         Kind::Node=>("kubernetes_node_inventory","i.node_id,i.name,i.status,i.unschedulable,i.version",
             &["i.cluster_id","i.node_id"],&["i.node_id","i.name"]),
@@ -76,79 +79,55 @@ fn rows(db:&Db,f:&Filters,kind:Kind,after:Option<&[String]>,batch:usize)->R<Vec<
     filter.push_str(&paging::search_sql(f.page.search.as_deref(),fields));
     let scope=bin(&f.workspace.scope);
     let order=keys.join(",");
-    let query=format!("SELECT i.cluster_id,d.name,d.scope,d.scope_owner,{cols}
+    let query=format!("SELECT i.cluster_id,d.name,d.scope,{cols},({cordon}),({uncordon})
         FROM {table} i JOIN kubernetes_cluster_directory d ON d.arn=CONCAT({prefix},i.cluster_id)
-        WHERE d.deleted=0 AND (d.scope={scope} OR d.account={scope}){filter}
+        WHERE d.deleted=0 AND (d.scope={scope} OR d.account={scope}) AND ({list}){filter}
         ORDER BY {order} LIMIT {batch}",prefix=bin(CLUSTER_PREFIX));
     let mut source=db.rows(&query)?;
     let mut rows=Vec::new();
     while let Some(row)=source.next()?{
-        let [cluster,cluster_name,scope,scope_owner,id,name,status,field1,field2]:[Vec<u8>;9]=row.try_into().map_err(|_|unavailable())?;
+        let [cluster,cluster_name,scope,id,name,status,field1,field2,cordon,uncordon]:[Vec<u8>;10]=row.try_into().map_err(|_|unavailable())?;
         let (cluster,id)=(utf8(&cluster)?,utf8(&id)?);
         let namespace=if kind==Kind::Pod{Some(utf8(&field1)?)}else{None};
         let position=namespace.map_or_else(||vec![cluster.to_owned(),id.to_owned()],
             |ns|vec![cluster.to_owned(),ns.to_owned(),id.to_owned()]);
         if !kube_names::cluster_id(cluster)||!kube_names::item_id(id)||namespace.is_some_and(|ns|!kube_names::namespace(ns)){
-            rows.push(Candidate{key:position,row:None});
-            continue;
+            return Err(unavailable());
         }
         let scope=utf8(&scope)?;
         let mut item=json!({"id":id,"name":utf8(&name)?,"cluster":cluster,"cluster_name":utf8(&cluster_name)?,"scope":scope,"status":utf8(&status)?});
-        let arn=if let Some(ns)=namespace{
+        if let Some(ns)=namespace{
             item["namespace"]=json!(ns);
             item["node"]=json!(utf8(&field2)?);
-            kube_names::pod_arn(cluster,ns,id)
         }else{
             item["unschedulable"]=json!(number(&field1)?!=0);
             item["version"]=json!(number(&field2)?);
-            kube_names::node_arn(cluster,id)
-        };
-        rows.push(Candidate{key:position,row:Some(InventoryRow{target:Target{arn,scope:scope.to_owned(),scope_owner:utf8(&scope_owner)?.to_owned()},item})});
+            item["can_cordon"]=json!(number(&cordon)?!=0);
+            item["can_uncordon"]=json!(number(&uncordon)?!=0);
+        }
+        rows.push((position,item));
     }
     Ok(rows)
 }
 async fn list(app:Arc<App>,uri:Uri,headers:HeaderMap,kind:Kind)->R<Response>{
-    let filters=Arc::new(filters(&uri,kind,true)?);
-    let auth=authorize(&app,&headers,&filters.workspace,kind,&[]).await?;
+    let filters=filters(&uri,kind,true)?;
+    let family=if kind==Kind::Node{collection::Family::Node}else{collection::Family::Pod};
+    let (revision,policy)=collection::authorize(&app,&headers,&filters.workspace,family).await?;
     let limit=filters.page.limit;
-    let batch=filters.page.batch();
-    let mut after=filters.page.after.as_deref().and_then(|key|cursor_parts(key,kind))
-        .map(|parts|parts.into_iter().map(str::to_owned).collect::<Vec<_>>());
-    let mut visible=Vec::with_capacity(limit+1);
-    loop{
-        let config=app.config.clone();
-        let f=filters.clone();
-        let seek=after.clone();
-        let candidates=tokio::task::spawn_blocking(move||rows(&Db::open(&config)?,&f,kind,seek.as_deref(),batch))
-            .await.map_err(|_|unavailable())??;
-        if candidates.is_empty(){break;}
-        let target:Vec<_>=candidates.iter().filter_map(|entry|entry.row.as_ref().map(|row|row.target.clone())).collect();
-        let permissions=if target.is_empty(){BTreeMap::new()}else{
-            let checked=authorize(&app,&headers,&filters.workspace,kind,&target).await?;
-            if auth.actor!=checked.actor||auth.revision!=checked.revision{return Err(conflict());}
-            checked.items.into_iter().map(|item|(item.arn.clone(),item)).collect()
-        };
-        let count=candidates.len();
-        for Candidate{key,row} in candidates{
-            after=Some(key.clone());
-            let Some(mut row)=row else{continue;};
-            let Some(p)=permissions.get(&row.target.arn).filter(|p|p.list&&row.target.matches(&p.scope,&p.scope_owner)) else{continue;};
-            if kind==Kind::Node{
-                row.item["can_cordon"]=json!(p.cordon);
-                row.item["can_uncordon"]=json!(p.uncordon);
-            }
-            visible.push((key,row.item));
-            if visible.len()>limit{break;}
-        }
-        if visible.len()>limit||count<batch{break;}
-    }
+    let config=app.config.clone();
+    let mut visible=tokio::task::spawn_blocking(move||{
+        let after=filters.page.after.as_deref().and_then(|key|cursor_parts(key,kind))
+            .map(|parts|parts.into_iter().map(str::to_owned).collect::<Vec<_>>());
+        rows(&Db::open(&config)?,&filters,kind,after.as_deref(),limit+1,&policy)
+    }).await.map_err(|_|unavailable())??;
     let next_cursor=if visible.len()>limit{
         visible.pop();
         visible.last().map(|(key,_)|key.join("/"))
     }else{None};
     let items:Vec<_>=visible.into_iter().map(|(_,item)|item).collect();
-    Ok(reply(StatusCode::OK,json!({"source":"inventory","items":items,"next_cursor":next_cursor,"revision":auth.revision})))
+    Ok(reply(StatusCode::OK,json!({"source":"inventory","items":items,"next_cursor":next_cursor,"revision":revision})))
 }
+
 pub(super) async fn nodes(State(app):State<Arc<App>>,uri:Uri,headers:HeaderMap)->R<Response>{list(app,uri,headers,Kind::Node).await}
 pub(super) async fn pods(State(app):State<Arc<App>>,uri:Uri,headers:HeaderMap)->R<Response>{list(app,uri,headers,Kind::Pod).await}
 

@@ -1,6 +1,7 @@
 const {accountPerson}=require('./account-person-fixture.cjs');
 const assert=require('node:assert/strict');
 const crypto=require('node:crypto');
+const fs=require('node:fs');
 const path=require('node:path');
 const {chromium}=require(process.env.PLAYWRIGHT_MODULE||'playwright-core');
 const home=process.env.ACLOUD_IAM_TEST;
@@ -38,20 +39,17 @@ const body=(...Statement)=>JSON.stringify({Version:'2012-10-17',Statement});
         return {status:response.status,data:await response.json().catch(()=>null)};
       },{path,method,data,intent});
     }
-    await login(admin,'gaoyan',process.env.ACLOUD_CONSOLE_BROWSER_PASSWORD);
+    const initialAdmin=process.env.ACLOUD_TEST_ACCESS_BOOTSTRAP==='1'?'admin':'gaoyan';
+    await login(admin,initialAdmin,process.env.ACLOUD_CONSOLE_BROWSER_PASSWORD);
     let rev=(await req(admin,'/api/session')).data.revision;
     async function write(change){
       const r=await (change.kind==='user'?accountPerson(admin,{expected_revision:rev,change}):req(admin,'/api/scoped/changes','POST',{expected_revision:rev,change}));
       assert.equal(r.status,201,JSON.stringify({kind:change.kind,data:r.data}));
       rev=r.data.revision;return r.data.id;
     }
-    for(const code of ['platform','foreign'])await write({kind:'account',owner_user:'gaoyan',code});
-    for(const [code,name] of [['obsi','可观测'],['lab','演练']])await write({kind:'project',account,code,name});
-    for(const [id,scope,name] of [[alpha,obsi,'观测集群'],[beta,lab,'演练集群'],[gamma,other,'外部集群']]){
-      await write({kind:'resource',scope,id:cluster(id),name,resource_type:'cluster'});
-    }
     for(const username of ['inventory-operator','inventory-reader']){
       await write({kind:'user',username,password});
+      await write({kind:'grant',scope:'system',subject_kind:'user',subject:username,role:'system/personal-self-service'});
     }
     await write({kind:'add_member',username:'inventory-operator',scope:account});
     await write({kind:'add_member',username:'inventory-reader',scope:obsi});
@@ -93,11 +91,13 @@ const body=(...Statement)=>JSON.stringify({Version:'2012-10-17',Statement});
     assert(position.y<=1&&position.width>=1370&&sidebar.y>=position.y+position.height-1);
     assert.equal(await header.getByTestId('person-menu').count(),1);
     assert.equal(await header.getByTestId('product-menu').count(),1);
-    assert.deepEqual((await req(ops,route(account))).data.items.map(i=>i.id),[beta,alpha]);
+    assert.deepEqual((await req(ops,route(account,'clusters',{q:'inventory-'}))).data.items.map(i=>i.id),[beta,alpha]);
     await ops.getByRole('link',{name:'节点',exact:true}).click();
     await ops.getByRole('button',{name:'禁止调度 worker-1',exact:true}).waitFor();
     const nodes=await req(ops,route(account,'nodes'));
-    assert.deepEqual(nodes.data.items.map(r=>[r.id,r.can_cordon]),[['lab-1',false],['protected-1',false],['worker-1',true]]);
+    assert(!nodes.data.items.some(r=>r.cluster===gamma));
+    assert.deepEqual(nodes.data.items.filter(r=>r.cluster===alpha||r.cluster===beta).map(r=>[r.id,r.can_cordon]),
+      [['lab-1',false],['protected-1',false],['worker-1',true]]);
     const typed=await req(ops,route(account,'nodes',{cluster:alpha}));
     assert.deepEqual(typed.data.items.map(r=>r.id),['protected-1','worker-1']);
     assert.equal((await req(ops,route(other,'nodes'))).status,403);
@@ -120,8 +120,9 @@ const body=(...Statement)=>JSON.stringify({Version:'2012-10-17',Statement});
     await board.getByText('prometheus-0',{exact:true}).waitFor();
     await board.getByText('demo-0',{exact:true}).waitFor();
     assert.equal(await board.getByText('vault-0',{exact:true}).count(),0);
-    const pods=(await req(ops,route(account,'pods'))).data.items.map(p=>p.name);
-    assert.deepEqual(pods,['demo-0','prometheus-0']);
+    const pods=(await req(ops,route(account,'pods'))).data.items;
+    assert(!pods.some(r=>r.cluster===gamma));
+    assert.deepEqual(pods.filter(r=>r.cluster===alpha||r.cluster===beta).map(r=>r.name),['demo-0','prometheus-0']);
     assert.equal((await req(ops,route(account,'pods',{cluster:alpha,namespace:'secret-ns'}))).data.items.length,0);
     assert.equal((await req(ops,route(account,'pods',{namespace:'monitoring/../../'}))).status,400);
     const namespace=board.getByRole('textbox',{name:'命名空间'});
@@ -144,7 +145,6 @@ const body=(...Statement)=>JSON.stringify({Version:'2012-10-17',Statement});
     const bench=process.env.ACLOUD_TEST_KUBERNETES_PAGING_BENCH;
     if(bench==='before'||bench==='after'){
       const benchId='paging-kube-bench';
-      await write({kind:'resource',scope:obsi,id:cluster(benchId),name:'Pagination Benchmark',resource_type:'cluster'});
       for(const list of ['nodes','pods']){
         const samples=[];
         const target=route(account,list,{cluster:benchId});
@@ -167,17 +167,41 @@ const body=(...Statement)=>JSON.stringify({Version:'2012-10-17',Statement});
     }
     if(process.env.ACLOUD_TEST_KUBERNETES_PAGING==='1'){
       const pagingCluster='paging-kube-00';
-      await write({kind:'resource',scope:obsi,id:cluster(pagingCluster),name:'Paging Test 00',resource_type:'cluster'});
-      for(let n=1;n<24;n++){
-        const suffix=String(n).padStart(2,'0');
-        await write({kind:'resource',scope:obsi,id:cluster('paging-kube-'+suffix),name:'Paging Test '+suffix,resource_type:'cluster'});
-      }
       const hidden=await role(obsi,'hide-pagination-fixtures',[
         {Effect:'Deny',Action:'kubernetes:ListNodes',Resource:cluster(pagingCluster+'/node/a-hidden-*')},
         {Effect:'Deny',Action:'kubernetes:ListPods',Resource:cluster(pagingCluster+'/namespace/a-hidden/pod/*')},
         {Effect:'Deny',Action:'kubernetes:ListClusters',Resource:cluster('paging-kube-12')},
       ]);
       await grant('user','inventory-operator',obsi,hidden);
+      const policyLog=process.env.ACLOUD_CONSOLE_POLICY_LOG;
+      assert.ok(policyLog);
+      async function measured(what,params){
+        const offset=fs.statSync(policyLog).size;
+        const page=await req(ops,route(account,what,params));
+        let requests=[];
+        for(let i=0;i<40;i++){
+          requests=fs.readFileSync(policyLog).subarray(offset).toString('utf8').split('\n').flatMap(line=>{
+            try{return [JSON.parse(line)];}catch{return [];}
+          }).filter(row=>row.event==='http_request'&&row.route==='/v1/scoped/evaluate');
+          if(requests.length)break;
+          await new Promise(resolve=>setTimeout(resolve,25));
+        }
+        assert.equal(page.status,200,JSON.stringify(page.data));
+        assert.equal(requests.length,1,`Policy request count for ${what} ${JSON.stringify(params)}`);
+        assert.equal(requests[0].status,200);
+        return page;
+      }
+      for(const [family,search] of [
+        ['clusters',{q:'paging test'}],
+        ['nodes',{cluster:pagingCluster}],
+        ['pods',{cluster:pagingCluster}],
+      ]){
+        for(const limit of [1,16]){
+          const result=await measured(family,{...search,limit});
+          assert.equal(result.data.items.length,limit);
+        }
+      }
+      console.log('Kubernetes clusters, nodes and pods: exactly one real Policy RPC for 1 or 16 visible rows.');
       async function collect(what,params,expect){
         let after=null, rows=[],firstMs=0,firstBytes=0,pages=0;
         do{

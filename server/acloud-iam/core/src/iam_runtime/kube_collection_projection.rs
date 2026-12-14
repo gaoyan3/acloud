@@ -1,0 +1,279 @@
+//! Compile the exact set allowed by identity policies for one Kubernetes
+//! family in one authoritative owner scope. The plan consumes installed
+//! rules, never resource rows. Product SQL evaluates the resulting terms.
+use super::{AccessMode, Attributes, Effect, KeyKind, Pattern, Plan, Rule, Value};
+use crate::kube_names::{self, collection::{project, Family, Field, Selector}};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+
+const ARN_ATTR: &str = "acloud:resourcearn";
+const MAX_RULES: usize = 8192;
+pub(crate) const MAX_CHECKS: usize = 512;
+pub(crate) const MAX_RESPONSE_TERMS: usize = 4096;
+const MAX_REQUEST_WORK: usize = 65536;
+
+#[derive(Default)]
+pub(crate) struct Budget(usize);
+impl Budget {
+    fn consume(&mut self,count:usize)->Result<(),()> {
+        self.0=self.0.checked_add(count).ok_or(())?;
+        if self.exhausted(){Err(())}else{Ok(())}
+    }
+    pub(crate) fn exhausted(&self)->bool{self.0>MAX_REQUEST_WORK}
+}
+const MAX_TERMS: usize = 1024;
+
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
+#[serde(rename_all="snake_case", tag="kind", content="value", deny_unknown_fields)]
+pub(crate) enum Term {
+    Exact(String),
+    Prefix(String),
+}
+
+impl From<Field<'_>> for Term {
+    fn from(value: Field<'_>) -> Self {
+        match value {
+            Field::Exact(s) => Self::Exact(s.to_owned()),
+            Field::Prefix(s) => Self::Prefix(s.to_owned()),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Predicate {
+    pub(crate) cluster: Option<Term>,
+    pub(crate) namespace: Option<Term>,
+    pub(crate) item: Option<Term>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RuleSet {
+    // The complement of the union, not the union of complements.
+    pub(crate) invert: bool,
+    pub(crate) any: BTreeSet<Predicate>,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Collection {
+    pub(crate) allow: BTreeSet<RuleSet>,
+    pub(crate) deny: BTreeSet<RuleSet>,
+}
+
+fn family(action: &str, resource_type: &str) -> Option<Family> {
+    match (action, resource_type) {
+        ("kubernetes:listclusters" | "kubernetes:updatecluster" | "kubernetes:deletecluster","cluster") => Some(Family::Cluster),
+        ("kubernetes:listnodes" | "kubernetes:cordonnode" | "kubernetes:uncordonnode","node") => Some(Family::Node),
+        ("kubernetes:listpods","pod") => Some(Family::Pod),
+        _ => None,
+    }
+}
+
+pub(super) fn relevant_rule(rule: &Rule) -> bool {
+    let attrs=Attributes::new();
+    ["kubernetes:listclusters","kubernetes:updatecluster","kubernetes:deletecluster",
+     "kubernetes:listnodes","kubernetes:cordonnode","kubernetes:uncordonnode","kubernetes:listpods"]
+        .into_iter().any(|action|rule.action.matches(action,&attrs)==Some(true))
+}
+
+fn representative(family: Family, arn: &str) -> bool {
+    match family {
+        Family::Cluster => arn.strip_prefix(kube_names::CLUSTER_PREFIX).is_some_and(kube_names::cluster_id),
+        Family::Node => kube_names::cluster_of(arn,kube_names::Kind::Node).is_some(),
+        Family::Pod => kube_names::cluster_of(arn,kube_names::Kind::Pod).is_some(),
+    }
+}
+
+fn hit(family: Family, pattern: &Pattern) -> Selector<'_> {
+    match pattern {
+        Pattern::Exact(value) | Pattern::Simple(value,_) => project(family,value),
+        Pattern::Template(_) => {
+            let (anchor,_)=pattern.literal();
+            if anchor.starts_with(kube_names::CLUSTER_PREFIX) || kube_names::CLUSTER_PREFIX.starts_with(anchor) {
+                Selector::Unsupported
+            } else {
+                Selector::Empty
+            }
+        }
+    }
+}
+
+fn compile_rule(rule: &Rule, attrs: &Attributes, family: Family) -> Result<Option<RuleSet>, ()> {
+    if rule.principal.is_some() { return Err(()); }
+    let Some(selector)=&rule.resource else {return Err(());};
+    let mut any=BTreeSet::new();
+    let mut unsupported=false;
+    for pattern in &selector.items {
+        let hit=hit(family,pattern);
+        match hit {
+            Selector::Unsupported => unsupported=true,
+            Selector::Empty => {},
+            Selector::Fields{cluster,namespace,item}=>{
+                if cluster.is_none()&&namespace.is_none()&&item.is_none() {
+                    if selector.inverted {return Ok(None);}
+                    any.clear();
+                    any.insert(Predicate{cluster:None,namespace:None,item:None});
+                    unsupported=false;
+                    break;
+                }
+                any.insert(Predicate{cluster:cluster.map(Into::into),namespace:namespace.map(Into::into),item:item.map(Into::into)});
+            }
+        }
+    }
+    if any.is_empty() && !selector.inverted && !unsupported {return Ok(None);}
+    // A condition that is definitively false for the entire collection can
+    // suppress even a selector that we cannot express. For the other
+    // conditions, never treat unknown or row-dependent values as false.
+    let mut unknown=false;
+    let mut memo=super::aws::TypedMemo::default();
+    let mut checks=0;
+    for clause in rule.conditions.iter() {
+        if clause.reads_key(ARN_ATTR) {unknown=true;continue;}
+        match clause.eval_counted(attrs,&mut memo,&mut checks) {
+            Some(false)=>return Ok(None),
+            Some(true)=>{},
+            None=>unknown=true,
+        }
+    }
+    if unsupported||unknown {return Err(());}
+    Ok(Some(RuleSet{invert:selector.inverted,any}))
+}
+
+pub(crate) fn allow_plan(plan: &Plan<'_>,budget:&mut Budget) -> Result<Collection, ()> {
+    let [target]=plan.tuples.as_slice() else{return Err(());};
+    let t=target.tuple;
+    let family=family(&t.action,&t.resource_type).ok_or(())?;
+    if plan.overlay.is_some()||target.mode!=AccessMode::Union
+        ||t.resource_account.as_ref().is_some_and(|account|Some(account)!=plan.caller.account.as_ref())
+        || !plan.caller.kind.iam() || !representative(family,&t.resource)
+        || !matches!(target.attrs.get(ARN_ATTR),Some(Value::Text(arn)) if arn==&t.resource) {
+        return Err(());
+    }
+    // An action catalog can constrain its ARN family. A single valid
+    // placeholder never authorizes other IDs outside that registry pattern.
+    let registry=plan.snapshot.actions.get(&t.action).and_then(|action|action.resource_types.get(&t.resource_type)).ok_or(())?;
+    if !matches!(hit(family,registry),Selector::Fields{cluster:None,namespace:None,item:None}) {return Err(());}
+    let mut result=Collection::default();
+    let mut visited=0;
+    let mut terms=0;
+    for group in &target.groups {
+        if group.kind!=KeyKind::Identity||!group.pages.is_empty() {return Err(());}
+        for page in group.sources(plan.snapshot) {
+            let index=page.owner.kube_collection_rules.as_ref().ok_or(())?;
+            let Some(ids)=index.get(group.scope) else{continue;};
+            budget.consume(ids.len())?;
+            visited+=ids.len();
+            if visited>MAX_RULES {return Err(());}
+            for &id in ids {
+                let rule=&page.owner.rules[id];
+                if rule.action.matches(&t.action,&target.attrs)!=Some(true) {continue;}
+                let work=1+rule.resource.as_ref().map_or(0,|ss|ss.items.len())+rule.conditions.len();
+                budget.consume(work)?;
+                terms+=work;
+                if terms>MAX_TERMS {return Err(());}
+                let Some(set)=compile_rule(rule,&target.attrs,family)? else{continue;};
+                match rule.effect {
+                    Effect::Allow=>result.allow.insert(set),
+                    Effect::Deny=>result.deny.insert(set),
+                };
+            }
+        }
+    }
+    Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::iam_runtime::{Decision, Request, Snapshot};
+    use serde_json::{json, Value as JsonValue};
+
+    const ACCOUNT: &str = "100000000000";
+    const PROJECT: &str = "1000000000000000";
+    const PODS: &str = "kubernetes:ListPods";
+    const NODES: &str = "kubernetes:ListNodes";
+
+    fn request(action:&str, resource_type:&str, arn:&str, scopes:&[&str]) -> Request {
+        serde_json::from_value(json!({"action":action,"caller":{
+            "kind":"user","id":format!("arn:aws:iam::{ACCOUNT}:user/fixture-user"),
+            "account":ACCOUNT,"identity_scopes":scopes
+        },"checks":[{"action":action,"resource":arn,"resource_type":resource_type,
+            "resource_account":ACCOUNT,"attributes":{"acloud:resourcearn":arn,"acloud:workspaceproject":PROJECT}
+        }]})).unwrap()
+    }
+
+    fn snapshot(documents:&[(&str,JsonValue)], sharded:bool) -> Snapshot {
+        let header=json!({"revision":1,"actions":{
+            PODS:{"resource_types":{"pod":"arn:acloud:kubernetes:::cluster/*/namespace/*/pod/*"},"required_types":["pod"]},
+            NODES:{"resource_types":{"node":"arn:acloud:kubernetes:::cluster/*/node/*"},"required_types":["node"]}
+        }});
+        let policies=documents.iter().map(|(k,v)|(k.to_string(),v.to_string())).collect();
+        if sharded {Snapshot::load_scoped_sharded(header,&policies,None).unwrap()}
+        else {Snapshot::load_scoped(header,&policies).unwrap()}
+    }
+
+    fn admits(plan:&Collection, cluster:&str, ns:&str, item:&str)->bool {
+        let satisfied=|s:&RuleSet|{
+            let same=|t:Option<&Term>,value:&str|t.is_none_or(|t|match t {
+                Term::Exact(id)=>id==value,Term::Prefix(id)=>value.starts_with(id)
+            });
+            s.any.iter().any(|p|same(p.cluster.as_ref(),cluster)
+                &&same(p.namespace.as_ref(),ns)&&same(p.item.as_ref(),item)) != s.invert
+        };
+        plan.allow.iter().any(satisfied)&&!plan.deny.iter().any(satisfied)
+    }
+
+    #[test]
+    fn cold_and_sharded_plans_agree_with_exact_list_decisions() {
+        let prefix=kube_names::CLUSTER_PREFIX;
+        let custom=json!({"Version":"2012-10-17","Statement":[
+            {"Effect":"Allow","Action":PODS,"Resource":format!("{prefix}alpha/namespace/*/pod/*"),
+             "Condition":{"StringEquals":{"acloud:workspaceproject":PROJECT}}},
+            {"Effect":"Deny","Action":PODS,"Resource":format!("{prefix}alpha/namespace/secret/pod/*")},
+            {"Effect":"Allow","Action":NODES,"NotResource":format!("{prefix}beta/node/*")},
+            {"Effect":"Deny","Action":NODES,"Resource":format!("{prefix}alpha/node/hidden-*")},
+            {"Effect":"Deny","Action":NODES,"Resource":"*",
+             "Condition":{"StringEquals":{"acloud:workspaceproject":"wrong"}}}
+        ]});
+        let sibling=json!({"Version":"2012-10-17","Statement":[{"Effect":"Deny","Action":[PODS,NODES],"Resource":"*"}]});
+        for sharded in [false,true] {
+            let snapshot=snapshot(&[("custom",custom.clone()),("not-attached",sibling.clone())],sharded);
+            for (action,family,representative) in [(PODS,"pod",kube_names::pod_arn("seed","default","zero")),
+                (NODES,"node",kube_names::node_arn("seed","zero"))] {
+                let mut fixture=request(action,family,&representative,&["custom"]);
+                let plan=allow_plan(&snapshot.prepare_scoped_at(&mut fixture,1).unwrap(),&mut Budget::default()).unwrap();
+                for cluster in ["alpha","alpha-foo","beta"] {
+                    for ns in ["default","secret","node"] {
+                        for item in ["ok","hidden-1","hidden","zero"] {
+                            let arn=if family=="pod" {kube_names::pod_arn(cluster,ns,item)}
+                                else {kube_names::node_arn(cluster,item)};
+                            let mut q=request(action,family,&arn,&["custom"]);
+                            let decision=snapshot.prepare_scoped_at(&mut q,1).unwrap().evaluate().decision;
+                            assert_eq!(admits(&plan,cluster,ns,item),decision==Decision::Allow,"{arn}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn unsupported_or_unknown_rule_does_not_widen_a_plan() {
+        let prefix=kube_names::CLUSTER_PREFIX;
+        for bad in [
+            json!({"Effect":"Deny","Action":PODS,"Resource":format!("{prefix}*/namespace/??/pod/*")}),
+            json!({"Effect":"Deny","Action":PODS,"Resource":"*",
+                "Condition":{"ArnLike":{"acloud:resourcearn":format!("{prefix}alpha/*")}}}),
+            json!({"Effect":"Allow","Action":PODS,"Resource":"*",
+                "Condition":{"StringEquals":{"acloud:workspaceproject":"${acloud:unavailable}"}}}),
+        ]{
+            let snap=snapshot(&[("test",json!({"Version":"2012-10-17","Statement":[
+                {"Effect":"Allow","Action":PODS,"Resource":"*"},bad
+            ]}))],true);
+            let mut q=request(PODS,"pod",&kube_names::pod_arn("alpha","test","p1"),&["test"]);
+            assert!(allow_plan(&snap.prepare_scoped_at(&mut q,1).unwrap(),&mut Budget::default()).is_err());
+        }
+    }
+}

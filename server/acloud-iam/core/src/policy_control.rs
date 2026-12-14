@@ -2,7 +2,7 @@
 use crate::http_access::{access, AccessLog, Route};
 pub(crate) mod scoped;
 pub(crate) mod kubernetes;
-mod kube_names;
+use crate::kube_names;
 pub(crate) mod accounts;
 mod resource_name;
 use crate::{authentic, error, iam_runtime::Snapshot, iam_syntax::Kind, identity::{self, CheckedChange, IdentityChange, IdentityKind}, setting, token};

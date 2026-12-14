@@ -393,3 +393,115 @@ mod tests {
         assert!(!cluster_arn("arn:aws:kubernetes:::cluster/c-a"));
     }
 }
+
+// The product presents no inventory IDs here. Scope selection is structural;
+// the Policy service compiles what the authenticated user can see or operate on.
+#[derive(Clone,Copy,Deserialize)]
+#[serde(rename_all="snake_case")]
+enum DirectoryKind { Cluster, Node, Pod }
+
+impl DirectoryKind {
+    fn descriptor(self)->(String,&'static str,&'static[&'static str]){
+        match self {
+            Self::Cluster=>(format!("{}fixture",kube_names::CLUSTER_PREFIX),"cluster",CLUSTER_ACTIONS),
+            Self::Node=>(kube_names::node_arn("fixture","fixture"),"node",kube_names::Kind::Node.actions()),
+            Self::Pod=>(kube_names::pod_arn("fixture","fixture","fixture"),"pod",kube_names::Kind::Pod.actions()),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct CollectionQuery { scope:String, role:Option<String>, kind:DirectoryKind }
+
+fn collection_unavailable()->Fault {
+    Fault(StatusCode::SERVICE_UNAVAILABLE,"无法确认 Kubernetes 列表授权范围")
+}
+
+pub(super) fn collection(graph:&Graph,actor:&str,q:CollectionQuery)->R<Value> {
+    let workspace=workspace(graph,actor,&q.scope,q.role)?;
+    let scope=workspace.scope;
+    let member=if scope.kind=="account" {
+        graph.has_account_membership(actor,workspace.account)&&!graph.account_disabled(actor,workspace.account)
+    } else {
+        graph.tenant_binding_recipient(actor,&scope.id)
+    };
+    let mut admission=Vec::new();
+    if !member {
+        // The former empty-directory admission used the canonical GetAccount/
+        // GetProject check (one ARN; no alias). Preserve its two policy bases.
+        let kind=if scope.kind=="account"{super::IamKind::Account}else{super::IamKind::Project};
+        let action=kind.action();
+        if !graph.access(actor,&scope.id)||!graph.registry_action(action){return Err(forbidden());}
+        let target=Resource{id:graph.scope_arn(scope).ok_or_else(forbidden)?,owner:scope.id.clone(),
+            name:String::new(),resource_type:kind.segment().into()};
+        let all=graph.resolve(actor,&target,None);
+        if all.is_empty(){return Err(forbidden());}
+        admission.push(super::attachment_input(graph,actor,action,&target,&all));
+        if let Some(role)=workspace.selected.as_ref(){
+            let selection=graph.resolve(actor,&target,Some(role));
+            if selection.is_empty(){return Err(forbidden());}
+            if selection!=all{admission.push(super::attachment_input(graph,actor,action,&target,&selection));}
+        }
+    }
+
+    let (arn,resource_type,actions)=q.kind.descriptor();
+    if actions.iter().any(|action|!graph.registry_action(action)){return Err(collection_unavailable());}
+    let mut requests=Vec::new();
+    let mut ranges=Vec::new();
+    let mut bases=String::new();
+    // Include descendants only for an account directory, and bind every
+    // predicate to the exact immutable ID as well as its friendly scope ID.
+    let project_prefix=format!("{}/",scope.id);
+    let projects=graph.scopes.range(project_prefix.clone()..)
+        .take_while(|(id,_)|scope.kind=="account"&&id.starts_with(&project_prefix))
+        .map(|(_,candidate)|candidate)
+        .filter(|candidate|candidate.kind=="project"&&candidate.parent==scope.id);
+    for owner in std::iter::once(scope).chain(projects) {
+        if !graph.access(actor,&owner.id)||workspace.selected.as_ref().is_some_and(|role|
+            graph.selected_at(actor,role,&owner.id).is_err()){
+            continue;
+        }
+        let scope_owner=owner.public_id.as_deref().ok_or_else(collection_unavailable)?;
+        let target=Resource{id:arn.clone(),owner:owner.id.clone(),name:String::new(),resource_type:resource_type.into()};
+        let all=graph.resolve(actor,&target,None);
+        if all.is_empty(){continue;}
+        let narrowed=workspace.selected.as_ref().map(|role|graph.resolve(actor,&target,Some(role)));
+        if narrowed.as_ref().is_some_and(Vec::is_empty){continue;}
+        let mut indices=Vec::with_capacity(actions.len());
+        for action in actions {
+            let begin=requests.len();
+            requests.push(super::attachment_input(graph,actor,action,&target,&all));
+            bases.push('a');
+            if let Some(selected)=narrowed.as_ref().filter(|selected|**selected!=all) {
+                requests.push(super::attachment_input(graph,actor,action,&target,selected));
+                bases.push('s');
+            }
+            indices.push(begin..requests.len());
+            if requests.len()>crate::iam_runtime::kube_collection_projection::MAX_CHECKS{return Err(collection_unavailable());}
+        }
+        ranges.push((owner.id.as_str(),scope_owner,indices));
+    }
+    // Even an empty access set must prove the installed Policy revision.
+    let (plans,admitted)=graph.kube_collection_plans(requests,admission,graph.decision_log(actor,workspace.selected.as_ref(),&bases))?;
+    for result in admitted {
+        match result {
+            Decision::Allow=>{},
+            Decision::ImplicitDeny|Decision::ExplicitDeny=>return Err(forbidden()),
+            _=>return Err(collection_unavailable()),
+        }
+    }
+    let mut owners=Vec::new();
+    for (scope,scope_owner,indices) in ranges {
+        let mut action_plans=Vec::new();
+        for (i,range) in indices.into_iter().enumerate() {
+            let groups=plans.get(range).ok_or_else(collection_unavailable)?;
+            if i==0&&groups.iter().any(Option::is_none){return Err(collection_unavailable());}
+            // Unsupported write hints must not be displayed as allowed.
+            // The exact operation still independently checks Policy.
+            action_plans.push(groups.iter().map(Option::as_ref).collect::<Option<Vec<_>>>());
+        }
+        owners.push(json!({"scope":scope,"scope_owner":scope_owner,"actions":action_plans}));
+    }
+    Ok(json!({"actor":actor,"revision":graph.revision,"owners":owners}))
+}

@@ -1,6 +1,6 @@
 //! Trusted console-to-PDP protocol. The console resolves identity and ownership;
 //! only the Policy process evaluates the supplied, version-bound policy inputs.
-use crate::{http_access::{AccessLog,DecisionCounts,PolicyFailure,PolicyFailureReason,PolicyLogDetails,PolicyLogRow,Route,access},iam_http::decision_counts,iam_runtime::{Decision,Request as EvalRequest,Snapshot,dns_collection_projection::{self,Coverage}}};
+use crate::{http_access::{AccessLog,DecisionCounts,PolicyFailure,PolicyFailureReason,PolicyLogDetails,PolicyLogRow,Route,access},iam_http::decision_counts,iam_runtime::{Decision,Request as EvalRequest,Snapshot,dns_collection_projection::{self,Coverage},kube_collection_projection::{self,Collection}}};
 use arc_swap::ArcSwapOption;
 use axum::{body::to_bytes,extract::{Request,State},http::{HeaderMap,Method,StatusCode,header},response::{Response,IntoResponse},Json,Router};
 use serde::{Deserialize,Serialize};
@@ -158,7 +158,18 @@ impl Remote {
     }
     pub(crate) fn decide_dns(&self,revision:u64,hash:&str,requests:Vec<Value>, project:&[usize],
                            log:DecisionLogContext<'_>)->Result<(Vec<Decision>,BTreeMap<usize,Coverage>),RemoteError>{
+        self.send(revision,hash,requests,project,None,log).map(|data|(data.decisions,data.dns_children))
+    }
+    pub(crate) fn kube_collections(&self,revision:u64,hash:&str,requests:Vec<Value>,admission:Vec<Value>,
+                           log:DecisionLogContext<'_>)->Result<(Vec<Option<Collection>>,Vec<Decision>),RemoteError>{
+        let data=self.send(revision,hash,requests,&[],Some(admission),log)?;
+        Ok((data.kube_collections.ok_or(RemoteError::Unavailable)?,data.decisions))
+    }
+    fn send(&self,revision:u64,hash:&str,requests:Vec<Value>, project:&[usize], kube:Option<Vec<Value>>,
+                           log:DecisionLogContext<'_>)->Result<Verdicts,RemoteError>{
         let count=requests.len();
+        let projection=kube.is_some();
+        let decision_count=kube.as_ref().map_or(count,Vec::len);
         // Scoped read helpers are synchronous; park their worker while the
         // asynchronous transport runs on the multi-threaded server runtime.
         tokio::task::block_in_place(||tokio::runtime::Handle::current().block_on(async {
@@ -172,6 +183,10 @@ impl Remote {
             }
             let mut input=json!({"revision":revision,"fingerprint":hash,"checks":requests});
             if !project.is_empty(){input["dns_children"]=json!(project);}
+            if let Some(admission)=kube {
+                input["kube_collections"]=json!(true);
+                if !admission.is_empty(){input["kube_admission"]=json!(admission);}
+            }
             let response=request.json(&input).send().await.map_err(|_|RemoteError::Unavailable)?;
             if response.status()!=StatusCode::OK{
                 return Err(if edge_advanced(response.status(), response.headers(), revision){
@@ -179,11 +194,12 @@ impl Remote {
                 }else{RemoteError::Unavailable});
             }
             let data=response.json::<Verdicts>().await.map_err(|_|RemoteError::Unavailable)?;
-            if data.revision!=revision||data.fingerprint!=hash||data.decisions.len()!=count
+            if data.revision!=revision||data.fingerprint!=hash||data.decisions.len()!=decision_count
+                ||data.kube_collections.as_ref().map(Vec::len)!=projection.then_some(count)
                 ||!data.dns_children.keys().copied().eq(project.iter().copied()) {
                 return Err(RemoteError::Unavailable);
             }
-            Ok((data.decisions,data.dns_children))
+            Ok(data)
         }))
     }
 }
@@ -196,6 +212,10 @@ struct Checks {
     checks:Vec<EvalRequest>,
     #[serde(default)]
     dns_children:Vec<usize>,
+    #[serde(default)]
+    kube_collections:bool,
+    #[serde(default)]
+    kube_admission:Vec<EvalRequest>,
 }
 #[derive(Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -205,6 +225,8 @@ struct Verdicts {
     decisions:Vec<Decision>,
     #[serde(default,skip_serializing_if="BTreeMap::is_empty")]
     dns_children:BTreeMap<usize,Coverage>,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    kube_collections:Option<Vec<Option<Collection>>>,
 }
 struct Installed{revision:u64,fingerprint:String,snapshot:Arc<Snapshot>}
 
@@ -282,12 +304,14 @@ async fn handler(State(s):State<Arc<Edge>>,req:Request)->Response {
     let (parts,body)=req.into_parts();
     let Ok(raw)=to_bytes(body,512*1024).await else{return StatusCode::BAD_REQUEST.into_response()};
     let Ok(mut q)=serde_json::from_slice::<Checks>(&raw) else{return StatusCode::BAD_REQUEST.into_response()};
-    if q.revision==0||q.fingerprint.len()!=64||q.checks.len()>256
+    if q.revision==0||q.fingerprint.len()!=64||q.checks.len()>if q.kube_collections{kube_collection_projection::MAX_CHECKS}else{256}
+        ||(q.kube_collections&&!q.dns_children.is_empty())
+        ||q.kube_admission.len()>2||(!q.kube_collections&&!q.kube_admission.is_empty())
         ||q.dns_children.len()>2||q.dns_children.windows(2).any(|pair|pair[0]>=pair[1])
         ||q.dns_children.last().is_some_and(|index|*index>=q.checks.len()){
         return StatusCode::BAD_REQUEST.into_response();
     }
-    let mut details=s.detail_log.then(||{
+    let mut details=(s.detail_log&&!q.kube_collections).then(||{
         let mut details=PolicyLogDetails::bind(&parts.headers,q.revision);
         details.capture(&q.checks,log_hint(&parts.headers,POLICY_BASES,256));
         details
@@ -321,8 +345,20 @@ async fn handler(State(s):State<Arc<Edge>>,req:Request)->Response {
         if let Some(details)=details{response.extensions_mut().insert(details);}
         return response;
     };
-    let mut decisions=Vec::with_capacity(q.checks.len());
+    let mut decisions=Vec::with_capacity(if q.kube_collections{q.kube_admission.len()}else{q.checks.len()});
+    for admission in &mut q.kube_admission {
+        if admission.revision_floor.is_some_and(|n|n>v.revision){
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
+        let Ok(admission)=v.snapshot.prepare_scoped_at(admission,v.revision) else {
+            return StatusCode::BAD_REQUEST.into_response();
+        };
+        decisions.push(admission.evaluate().decision);
+    }
     let mut dns_children=BTreeMap::new();
+    let mut kube_collections=q.kube_collections.then(||Vec::with_capacity(q.checks.len()));
+    let mut kube_terms=0usize;
+    let mut kube_budget=kube_collection_projection::Budget::default();
     for (index,check) in q.checks.iter_mut().enumerate(){
         if check.revision_floor.is_some_and(|n|n>v.revision){
             let mut response=StatusCode::SERVICE_UNAVAILABLE.into_response();
@@ -331,6 +367,15 @@ async fn handler(State(s):State<Arc<Edge>>,req:Request)->Response {
             return response;
         }
         let Ok(check)=v.snapshot.prepare_scoped_at(check,v.revision) else{return StatusCode::BAD_REQUEST.into_response()};
+        if let Some(collections)=&mut kube_collections {
+            let result=kube_collection_projection::allow_plan(&check,&mut kube_budget).ok();
+            if kube_budget.exhausted(){return StatusCode::SERVICE_UNAVAILABLE.into_response();}
+            kube_terms+=result.as_ref().map_or(0,|plan| plan.allow.iter().chain(&plan.deny)
+                .map(|rule|1+rule.any.len()).sum::<usize>());
+            if kube_terms>kube_collection_projection::MAX_RESPONSE_TERMS {return StatusCode::SERVICE_UNAVAILABLE.into_response();}
+            collections.push(result);
+            continue;
+        }
         decisions.push(check.evaluate().decision);
         if q.dns_children.contains(&index) {
             dns_children.insert(index,dns_collection_projection::deny_plan(&check));
@@ -338,7 +383,7 @@ async fn handler(State(s):State<Arc<Edge>>,req:Request)->Response {
     }
     if let Some(ref mut details)=details{details.finish(&decisions);}
     let counts=decision_counts(v.revision,decisions.iter().copied());
-    let mut response=Json(Verdicts{revision:v.revision,fingerprint:v.fingerprint.clone(),decisions,dns_children}).into_response();
+    let mut response=Json(Verdicts{revision:v.revision,fingerprint:v.fingerprint.clone(),decisions,dns_children,kube_collections}).into_response();
     response.extensions_mut().insert(counts);
     if let Some(details)=details{response.extensions_mut().insert(details);}
     response
@@ -507,6 +552,59 @@ mod reuse_tests{
         assert!(traced>0);
         (result.revision,result.decision)
     }
+    #[tokio::test]
+    async fn kube_collection_wire_is_trusted_revision_pinned_and_not_a_single_resource_verdict() {
+        let a="kubernetes:ListNodes";
+        let arn="arn:acloud:kubernetes:::cluster/fixture/node/placeholder";
+        let resource="arn:acloud:kubernetes:::cluster/allowed/node/*";
+        let document=json!({"Version":"2012-10-17","Statement":[
+            {"Effect":"Allow","Action":a,"Resource":resource},
+            {"Effect":"Deny","Action":a,"Resource":"arn:acloud:kubernetes:::cluster/allowed/node/hidden-*"}
+        ]}).to_string();
+        let (installed,_)=built(Bundle {revision:42,
+            registry:json!({"actions":{(a):{"resource_types":{"node":"arn:acloud:kubernetes:::cluster/*/node/*"},"required_types":["node"]}}}),
+            policies:BTreeMap::from([("demo/kube".into(),document)])},None);
+        let fp=installed.fingerprint.clone();
+        let dir=std::env::temp_dir().join(format!("acloud-scoped-kube-proof-unit-{}",std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (signal,_)=tokio::sync::watch::channel(42);
+        let edge=Arc::new(Edge{
+            active:ArcSwapOption::new(Some(Arc::new(installed))),key:"test-only-credential".into(),signal,
+            cache:Mutex::new(crate::sqlite_store::ScopedReviewCache::open_console_policy(&dir.join("policy.sqlite")).unwrap()),
+            detail_log:false,
+        });
+        let evaluate=|mode:bool, dns:bool, token:&str, revision:u64|{
+            let mut body=json!({"revision":revision,"fingerprint":fp,"checks":[{
+                "action":a,"caller":{"kind":"user","id":"arn:aws:iam::111111111111:user/fixture",
+                "account":"111111111111","identity_scopes":["demo/kube"]},
+                "checks":[{"action":a,"resource":arn,"resource_type":"node","resource_account":"111111111111",
+                "attributes":{"acloud:resourcearn":arn}}]
+            }]});
+            if mode {body["kube_collections"]=json!(true);}
+            if dns {body["dns_children"]=json!([0]);}
+            let req=Request::builder().method(Method::POST).uri("/v1/scoped/evaluate")
+                .header(header::AUTHORIZATION,format!("Bearer {token}"))
+                .body(axum::body::Body::from(body.to_string())).unwrap();
+            handler(State(edge.clone()),req)
+        };
+        let plain=evaluate(false,false,"test-only-credential",42).await;
+        assert_eq!(plain.status(),StatusCode::OK);
+        let plain:Value=serde_json::from_slice(&to_bytes(plain.into_body(),4096).await.unwrap()).unwrap();
+        assert_eq!(plain["decisions"],json!(["implicit_deny"]));
+        assert!(plain.get("kube_collections").is_none());
+        let projection=evaluate(true,false,"test-only-credential",42).await;
+        assert_eq!(projection.status(),StatusCode::OK);
+        let projection:Value=serde_json::from_slice(&to_bytes(projection.into_body(),4096).await.unwrap()).unwrap();
+        assert_eq!(projection["revision"],42);
+        assert_eq!(projection["fingerprint"],fp);
+        assert_eq!(projection["decisions"],json!([]));
+        assert_eq!(projection["kube_collections"][0]["allow"][0]["any"][0]["cluster"]["value"],"allowed");
+        assert_eq!(projection["kube_collections"][0]["deny"][0]["any"][0]["item"],json!({"kind":"prefix","value":"hidden-"}));
+        assert_eq!(evaluate(true,true,"test-only-credential",42).await.status(),StatusCode::BAD_REQUEST);
+        assert_eq!(evaluate(true,false,"bad-key",42).await.status(),StatusCode::UNAUTHORIZED);
+        assert_eq!(evaluate(true,false,"test-only-credential",41).await.status(),StatusCode::SERVICE_UNAVAILABLE);
+    }
+
     #[tokio::test]
     async fn dns_projection_is_optional_typed_and_pinned_to_the_evaluated_snapshot() {
         let root="arn:acloud:dns::123456789012:scope/project/1234567890123456";

@@ -1,3 +1,6 @@
+#[cfg(any(feature = "scoped-policy", test))]
+mod kube_names;
+
 mod aws;
 mod cow_map;
 mod identity;
