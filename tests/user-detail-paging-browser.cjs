@@ -98,7 +98,8 @@ const detailHref=(params={})=>iam.origin+'/users/permissions?'+new URLSearchPara
         await new Promise(resolve=>setTimeout(resolve,25));
         const events=fs.readFileSync(log).subarray(offset).toString().split('\n').filter(line=>line.startsWith('{'))
           .map(JSON.parse).filter(e=>e.event==='policy_decision'&&e.username==='detail-auditor');
-        const reads=events.filter(e=>e.action!=='iam:RevokeRole');
+        assert(!events.some(e=>e.action==='iam:RevokeRole'));
+        const reads=events;
         const actions=reads.map(e=>e.action).sort();
         assert.equal(actions.filter(a=>a===action).length,1);
         assert(!actions.includes(detail));

@@ -297,20 +297,13 @@ impl<'a> View<'a> {
             items.push(self.grant_json(&key,row.role,row.group));
             last=Some(key);
         }
-        let mut keys=Vec::with_capacity(items.len());
-        for row in &items{
+        for row in &mut items{
             let target=row["scope"].as_str().ok_or_else(not_found)?;
-            // Do not turn an inherited display row into a mutation on an
-            // ancestor. Use that workspace's own page to manage its binding.
+            // Structural eligibility only. The confirmation checks RevokeRole
+            // on demand; inherited bindings are managed at their source.
             let local=target==q.scope||self.projects.contains(target);
-            let eligible=local&&row["source"]=="user";
-            keys.push(if eligible{Some((target,row["role"].as_str().ok_or_else(not_found)?,
-                row["all_projects"]==true))}else{None});
+            row["revocable_here"]=json!(local&&row["source"]=="user");
         }
-        let allowed=default_roles::revoke_permissions(self.graph,self.viewer,q.active_role.as_ref(),
-            keys.iter().flatten().copied())?;
-        let values=keys.iter().map(|key|key.is_some_and(|key|allowed[&key])).collect::<Vec<_>>();
-        for (row,value) in items.iter_mut().zip(values){row["can_revoke"]=json!(value);}
         let mut response=self.output(items,next)?;
         let mut choices=Vec::new();
         for target in &self.ancestors{

@@ -156,15 +156,30 @@ function AddUserGroup({context,person,scopeKind,scopeName,user,close,reload}){
   </Modal>;
 }
 
-function RemoveUserRelation({relation,user,person,submit,reload,close}){
+function RemoveUserRelation({relation,user,person,activeRole,submit,reload,close}){
   const [busy,setBusy]=useState(false);
   const [error,setError]=useState('');
   const [stale,setStale]=useState(false);
   const [uncertain,setUncertain]=useState(false);
   const isRole=relation.kind==='role';
   const title=isRole?'撤销授权':'移出用户组';
+  const [check,setCheck]=useState(null);
+  const body=isRole?JSON.stringify({
+    scope:relation.change.scope??relation.change.account,role:relation.change.role,
+    all_projects:relation.change.kind==='revoke_all_projects',active_role:activeRole??null
+  }):null;
+  const result=check?.body===body?check:null;
+  const allowed=!isRole||result?.allowed===true;
+  useEffect(()=>{
+    if(!body)return;
+    const abort=new AbortController();
+    api('/scoped/grant-revoke-capability',{method:'POST',body,signal:abort.signal})
+      .then(reply=>{if(!abort.signal.aborted)setCheck({body,allowed:reply.allowed===true,message:'没有撤销此授权的权限'});})
+      .catch(e=>{if(!abort.signal.aborted)setCheck({body,allowed:false,message:errorText(e)});});
+    return()=>abort.abort();
+  },[body]);
   async function remove(){
-    if(busy||stale||uncertain)return;
+    if(busy||stale||uncertain||!allowed)return;
     setBusy(true);setError('');
     try{
       await submit(relation.change,relation.revision,true,isRole?'已撤销授权':'已移出用户组');
@@ -184,12 +199,14 @@ function RemoveUserRelation({relation,user,person,submit,reload,close}){
   }
   return <Modal title={title} visible maskClosable={false} closable={!busy} escToExit={!busy}
     confirmLoading={busy} okText={uncertain?'关闭并刷新列表':isRole?'确认撤销':'确认移除'} cancelText="取消"
-    okButtonProps={{status:uncertain?'default':'danger',disabled:stale}}
+    okButtonProps={{status:uncertain?'default':'danger',disabled:stale||(!uncertain&&!allowed)}}
     cancelButtonProps={{disabled:busy,style:uncertain?{display:'none'}:undefined}}
     onOk={uncertain?finish:remove} onCancel={finish}>
     <p>{isRole
       ?<>撤销「{person?.name||user}」在「{relation.scope}」的「{relation.name}」直接授权？来自其他绑定的权限不受影响。</>
       :<>将「{person?.name||user}」从「{relation.scope}」的「{relation.name}」移除？只取消该用户的成员关系，不会删除用户组或用户。</>}</p>
+    {isRole&&!result&&<p role="status">正在检查撤销权限…</p>}
+    {isRole&&result&&!allowed&&<Alert type="warning" content={result.message}/>}
     {error&&<Alert type={uncertain?'warning':'error'} content={error}/>}
   </Modal>;
 }
@@ -257,7 +274,7 @@ export function PermissionSummary({user,scope,scopeName,scopeKind,role,account,b
     {title:'角色',render:(_,r)=>trace('roles',r.role,r.role_name,allProjects&&r.scope_kind==='project'?r.scope:null)},
     {title:'授权来源',render:(_,r)=><div className="permission-source"><Tag color={r.source==='group'?'arcoblue':'gray'}>{r.source==='group'?'用户组授权':'用户授权'}</Tag>{r.source==='group'&&<IamListText value={r.source_name}/>}</div>},
     {title:'生效范围',render:(_,r)=><span title={r.scope}>{bindingLabel(r)}</span>},
-    ...(manageHere?[{title:'操作',width:110,render:(_,r)=>r.can_revoke===true?<Button type="text" status="danger" size="mini" aria-label={'撤销授权 '+r.role_name}
+    ...(manageHere?[{title:'操作',width:110,render:(_,r)=>r.revocable_here===true?<Button type="text" status="danger" size="mini" aria-label={'撤销授权 '+r.role_name}
       onClick={()=>setRemoval({kind:'role',name:r.role_name,scope:bindingLabel(r),
         revision:roles.data.revision,change:{kind:r.all_projects?'revoke_all_projects':'revoke',...(r.all_projects?{account:r.grant.scope}:{scope:r.grant.scope}),subject_kind:'user',subject:r.grant.source_id,role:r.grant.role}})}>撤销授权</Button>:null}]:[]),
   ];
@@ -329,7 +346,7 @@ export function PermissionSummary({user,scope,scopeName,scopeKind,role,account,b
     {groupOpen&&manageHere&&person?.id&&<AddUserGroup context={grantContext} person={person} scopeKind={scopeKind}
       scopeName={scopeLabel(scopeKind,scopeName||scope)} user={person.id} reload={groups.reload} close={()=>setGroupOpen(false)}/>}
     {removal&&manageHere&&<RemoveUserRelation relation={removal} person={person} user={user}
-      submit={grantContext.submit} reload={removal.kind==='role'?roles.reload:groups.reload} close={()=>setRemoval(null)}/>}
+      activeRole={grantContext.activeRole} submit={grantContext.submit} reload={removal.kind==='role'?roles.reload:groups.reload} close={()=>setRemoval(null)}/>}
     {grantOpen&&grantContext&&<UserGrantDialog {...grantContext} user={{id:user,name:person?.name}}
       close={(message,verify)=>{setGrantOpen(false);if(message||verify)roles.reload();}}/>}
   </section>;
