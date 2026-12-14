@@ -6,16 +6,17 @@ use serde::{Deserialize,Serialize};
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd,Serialize,Deserialize)]
 #[serde(try_from="String",into="String")]
-struct AccountId([u8; 12]);
+struct AccountId(u64);
+const LEGACY_MIN:u64=1_000_000_000_000_000;
 
 impl AccountId {
     fn parse(s: &str) -> Option<Self> {
-        let bytes: [u8; 12] = s.as_bytes().try_into().ok()?;
-        if bytes[0] == b'0' || !bytes.iter().all(u8::is_ascii_digit) {
+        if !matches!(s.len(),12|16)||s.starts_with('0')||!s.bytes().all(|c|c.is_ascii_digit()){
             return None;
         }
-        Some(Self(bytes))
+        Some(Self(s.parse().ok()?))
     }
+    fn legacy(self)->bool{self.0>=LEGACY_MIN}
 }
 
 impl TryFrom<String> for AccountId {
@@ -26,7 +27,7 @@ impl TryFrom<String> for AccountId {
 }
 impl From<AccountId> for String {
     fn from(id:AccountId)->Self{
-        std::str::from_utf8(&id.0).expect("ASCII account ID").to_owned()
+        id.0.to_string()
     }
 }
 
@@ -35,36 +36,45 @@ impl From<AccountId> for String {
 pub(crate) struct AccountSet {
     // Membership outside the finite exceptions.
     outside: bool,
+    #[serde(default,skip_serializing_if="is_false")]
+    outside_legacy: bool,
     flips: BTreeSet<AccountId>,
 }
 
+fn is_false(value:&bool)->bool{!*value}
+
 impl AccountSet {
     fn whole() -> Self {
-        Self { outside: true, flips:BTreeSet::new() }
+        Self { outside: true, outside_legacy:true, flips:BTreeSet::new() }
     }
 
     fn empty() -> Self {
-        Self { outside: false, flips:BTreeSet::new() }
+        Self { outside: false, outside_legacy:false, flips:BTreeSet::new() }
     }
 
     fn one(id:AccountId) -> Self {
-        Self { outside: false, flips:BTreeSet::from([id]) }
+        Self { outside: false, outside_legacy:false, flips:BTreeSet::from([id]) }
     }
 
+    fn outside_for(&self,id:AccountId)->bool{
+        if id.legacy(){self.outside_legacy}else{self.outside}
+    }
     fn contains(&self, id: AccountId) -> bool {
-        self.outside ^ self.flips.contains(&id)
+        self.outside_for(id) ^ self.flips.contains(&id)
     }
 
     fn complement(mut self) -> Self {
         self.outside = !self.outside;
+        self.outside_legacy = !self.outside_legacy;
         self
     }
 
     fn combine(&self, other: &Self, op: impl Fn(bool,bool)->bool) -> Self {
         let outside=op(self.outside,other.outside);
+        let outside_legacy=op(self.outside_legacy,other.outside_legacy);
         let flips=self.flips.union(&other.flips).copied().filter(|id|
-            op(self.contains(*id),other.contains(*id)) != outside).collect();
-        Self{outside,flips}
+            op(self.contains(*id),other.contains(*id)) != if id.legacy(){outside_legacy}else{outside}).collect();
+        Self{outside,outside_legacy,flips}
     }
 
     fn union(&self, other: &Self) -> Self {
@@ -373,9 +383,6 @@ mod proof {
             (known_allow,unknown)
         }
     }
-    impl AccountId {
-        fn as_text(&self)->&str{std::str::from_utf8(&self.0).expect("ASCII account ID")}
-    }
     fn arn(id:&str)->String{format!("{PREFIX}{id}:account/{id}")}
 
     fn prove_resource(rule:&Rule)->Result<AccountSet,()>{
@@ -402,15 +409,17 @@ mod proof {
             ||plan.caller.kind!=CallerKind::User||plan.caller.role_arn.is_some(){
             return Err(());
         }
-        let account=t.resource_account.as_deref().ok_or(())?;
+        let (public,repeated)=t.resource.strip_prefix(PREFIX).and_then(|s|s.split_once(":account/")).ok_or(())?;
+        let id=AccountId::parse(public).ok_or(())?;
+        let account=if id.legacy(){"111111111111"}else{public};
         let user=plan.caller.id.strip_prefix(&format!("arn:aws:iam::{account}:user/")).ok_or(())?;
-        if user.is_empty()||user.contains('/')||AccountId::parse(account).is_none()
-            ||plan.caller.account.as_deref()!=Some(account)||t.resource!=arn(account){
+        if user.is_empty()||user.contains('/')||public!=repeated
+            ||plan.caller.account.as_deref()!=Some(account)||t.resource_account.as_deref()!=Some(account){
             return Err(());
         }
         let registry=plan.snapshot.actions.get(&t.action).and_then(|a|a.resource_types.get(&t.resource_type)).ok_or(())?;
         if compiled_resource(registry)?!=AccountSet::whole(){return Err(());}
-        for (key,value) in [("acloud:workspaceaccount",account),("acloud:resourcearn",&t.resource),
+        for (key,value) in [("acloud:workspaceaccount",public),("acloud:resourcearn",&t.resource),
             ("aws:principalaccount",account),("aws:resourceaccount",account),("aws:principalarn",&plan.caller.id)]{
             if !matches!(target.attrs.get(key),Some(Value::Text(actual)) if actual==value){return Err(());}
         }
@@ -418,16 +427,18 @@ mod proof {
     }
 
     fn decision(rule:&Rule,caller:&Caller,target:&TuplePlan<'_>,user:&str,id:AccountId)->Option<bool>{
-        let id=id.as_text();
+        let public=id.0.to_string();
+        let account=if id.legacy(){"111111111111"}else{public.as_str()};
         let mut tuple=target.tuple.clone();
-        tuple.resource=arn(id);
-        tuple.resource_account=Some(id.into());
+        tuple.resource=arn(&public);
+        tuple.resource_account=Some(account.into());
         let mut attrs=target.attrs.clone();
         attrs.insert("acloud:resourcearn".into(),Value::Text(tuple.resource.clone()));
-        attrs.insert("aws:principalarn".into(),Value::Text(format!("arn:aws:iam::{id}:user/{user}")));
-        for key in ["acloud:workspaceaccount","aws:principalaccount","aws:resourceaccount"]{
-            attrs.insert(key.into(),Value::Text(id.into()));
+        attrs.insert("aws:principalarn".into(),Value::Text(format!("arn:aws:iam::{account}:user/{user}")));
+        for key in ["aws:principalaccount","aws:resourceaccount"]{
+            attrs.insert(key.into(),Value::Text(account.into()));
         }
+        attrs.insert("acloud:workspaceaccount".into(),Value::Text(public));
         // Every accepted rule is identity-only and has no principal clause;
         // the synthetic caller's variable-bearing attributes are above.
         rule.applies(&Subject{caller},&tuple,&attrs,&mut EvalMemo::default(),None,&mut WorkStats::default()).0
@@ -464,22 +475,22 @@ mod proof {
                         boundaries.extend(clause_boundaries(clause,user)?);
                         if boundaries.len()>MAX_BOUNDARIES{return Err(());}
                     }
-                    let cost=(boundaries.len()+1)*(1+rule.conditions.len()+rule.resource.as_ref().map_or(0,|r|r.items.len()));
+                    let cost=(boundaries.len()+2)*(1+rule.conditions.len()+rule.resource.as_ref().map_or(0,|r|r.items.len()));
                     budget.consume(cost)?;
                     work+=cost;
                     if work>MAX_WORK{return Err(());}
-                    let mut outside=None;
-                    for i in 0..=boundaries.len(){
-                        let id=AccountId::parse(&format!("{}",100_000_000_000u64+i as u64)).ok_or(())?;
-                        if !boundaries.contains(&id){outside=Some(id);break;}
-                    }
-                    let outside=decision(rule,plan.caller,target,user,outside.ok_or(())?);
-                    let mut certain=AccountSet{outside:outside==Some(true),flips:BTreeSet::new()};
-                    let mut maybe=AccountSet{outside:outside.is_none(),flips:BTreeSet::new()};
+                    let outside=|start|{
+                        let id=(0..=boundaries.len()).map(|i|AccountId(start+i as u64))
+                            .find(|id|!boundaries.contains(id)).ok_or(())?;
+                        Ok::<_,()>(decision(rule,plan.caller,target,user,id))
+                    };
+                    let (native,legacy)=(outside(100_000_000_000)?,outside(LEGACY_MIN)?);
+                    let mut certain=AccountSet{outside:native==Some(true),outside_legacy:legacy==Some(true),flips:BTreeSet::new()};
+                    let mut maybe=AccountSet{outside:native.is_none(),outside_legacy:legacy.is_none(),flips:BTreeSet::new()};
                     for id in boundaries{
                         let matches=decision(rule,plan.caller,target,user,id);
-                        if (matches==Some(true))!=certain.outside{certain.flips.insert(id);}
-                        if matches.is_none()!=maybe.outside{maybe.flips.insert(id);}
+                        if (matches==Some(true))!=certain.outside_for(id){certain.flips.insert(id);}
+                        if matches.is_none()!=maybe.outside_for(id){maybe.flips.insert(id);}
                     }
                     if rule.effect==Effect::Deny{
                         merge(&mut coverage.deny,certain);
@@ -592,4 +603,43 @@ mod proof {
         }
     }
 
+}
+#[cfg(all(test,feature="scoped-policy"))]
+#[test]
+fn console_account_proof_distinguishes_public_width_from_engine_identity(){
+    use super::{Decision,Request,Snapshot};
+    use serde_json::json;
+    use std::collections::BTreeMap;
+    const NATIVE:&str="111111111111";
+    const LEGACY:&str="1234567890123456";
+    const LEGACY_SIBLING:&str="1234567890123457";
+    let header=json!({"revision":7,"actions":{"iam:GetAccount":{
+        "resource_types":{"account":"arn:acloud:iam::*:account/*"},"required_types":["account"]
+    }}});
+    let policy=json!({"Version":"2012-10-17","Statement":[
+        {"Effect":"Allow","Action":"iam:GetAccount","Resource":"*"},
+        {"Effect":"Deny","Action":"iam:GetAccount","Resource":"*","Condition":{
+            "StringEquals":{"aws:principalaccount":NATIVE,"acloud:workspaceaccount":LEGACY}
+        }}
+    ]}).to_string();
+    let snapshot=Snapshot::load_scoped(header,&BTreeMap::from([("fixture/account".into(),policy)])).unwrap();
+    let make=|id:&str,engine_account:&str|->Request{
+        let arn=format!("arn:acloud:iam::{id}:account/{id}");
+        serde_json::from_value(json!({"action":"iam:GetAccount",
+            "caller":{"kind":"user","id":format!("arn:aws:iam::{engine_account}:user/fixture"),
+                "account":engine_account,"identity_scopes":["fixture/account"]},
+            "checks":[{"action":"iam:GetAccount","resource":arn,"resource_type":"account","resource_account":engine_account,
+                "attributes":{"acloud:resourcearn":arn,"acloud:workspaceaccount":id}}]
+        })).unwrap()
+    };
+    let mut seed=make(LEGACY,NATIVE);
+    let runtime=snapshot.prepare_scoped_at(&mut seed,7).unwrap();
+    let typed=plan_account(&runtime,&mut Budget::default()).unwrap();
+    for (id,account,allowed) in [(LEGACY,NATIVE,false),(LEGACY_SIBLING,NATIVE,true),(NATIVE,NATIVE,true),
+        ("222222222222","222222222222",true)]{
+        let mut exact=make(id,account);
+        let old=snapshot.prepare_scoped_at(&mut exact,7).unwrap().evaluate().decision;
+        assert_eq!(old,if allowed{Decision::Allow}else{Decision::ExplicitDeny});
+        assert_eq!(typed.admits(id),Ok(allowed),"{id}");
+    }
 }

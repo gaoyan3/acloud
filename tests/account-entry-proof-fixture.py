@@ -12,6 +12,8 @@ ROUTE = "/api/account/"
 TENANTS = [(f"a/entry-proof-{i:02}",str(779600000000+i)) for i in range(36)]
 A, B = TENANTS[0][0], TENANTS[1][0]
 OWNER = "arn:acloud:iam:::user/gaoyan"
+LEGACY = "a/width-proof-legacy"
+LEGACY_NUMBER = "7796000000016000"
 
 
 from console_split_fixture import add_identity_fixture
@@ -34,7 +36,7 @@ def seed(cur):
     def member(user,scope):
         cur.execute("INSERT INTO scoped_member VALUES (%s,%s,FALSE)", (user,scope))
 
-    names=["split","mixed","project","system","first","last","none"]
+    names=["split","mixed","project","system","first","last","none","nav-scale"]
     for code in names:
         id="entry-"+code
         add_identity_fixture(cur,id,id)
@@ -73,6 +75,13 @@ def seed(cur):
                 rule(["iam:ViewAccountConsole","iam:ListWorkspace","iam:GetUser"]),
                 rule("iam:GetUser",OWNER,"Deny"),
             ]))
+    # Synthetic 16-digit native account, not a cloud identity account.
+    legacy_default=LEGACY+"/default"
+    cur.execute("INSERT INTO scoped_scope VALUES (%s,'system','account',%s,%s),(%s,%s,'project','default','Default project')",
+                (LEGACY,"width-proof-legacy","Legacy width fixture",legacy_default,LEGACY))
+    cur.execute("INSERT INTO scoped_workspace_number VALUES (%s,%s),(%s,%s)",
+                (LEGACY_NUMBER,LEGACY,LEGACY_NUMBER+"01",legacy_default))
+    grant("entry-nav-scale","system",role("system","entry-nav-scale-allow",[rule("iam:GetAccount")]))
     grant("entry-system","system",role("system","entry-proof-console",[
         rule(["iam:ViewAccountConsole","iam:GetAccount"]),
         rule("iam:GetAccount",f"arn:acloud:iam::{TENANTS[0][1]}:account/{TENANTS[0][1]}","Deny"),
@@ -116,6 +125,25 @@ def verify(backend,account_backend,password,log):
             stream.seek(offset)
             events=[json.loads(line) for line in stream if line.startswith("{") and line.rstrip().endswith("}")]
         return sum(e.get("event")=="http_request" and e.get("route")=="/v1/scoped/evaluate" for e in events)
+
+    # Own Account picker separately from the Account management product:
+    # stable filter and pagination, no per-row metadata or child verdicts.
+    chooser="/api/scoped/workspace-accounts-page"
+    nav_scale=login("entry-nav-scale")
+    for term,size in [("entry-proof-01",1),("entry-proof",15),("width-proof-legacy",1)]:
+        time.sleep(.12)
+        offset=log.stat().st_size
+        page=call(chooser,{"query":term,"limit":15},cookie=nav_scale)[0]
+        time.sleep(.12)
+        assert len(page["items"])==size,term
+        assert all(r["access"] for r in page["items"]),term
+        if term=="width-proof-legacy":
+            assert page["items"][0]["public_id"]==LEGACY_NUMBER,page
+        assert traffic_since(offset)==2,(term,traffic_since(offset))
+        assert {event["action"] for event in decisions(offset,"entry-nav-scale")}=={"iam:ListOwnWorkspaces"},term
+    empty=call(chooser,{"query":"entry-proof-00","limit":15},cookie=system)[0]
+    assert empty["items"]==[] and empty["next_cursor"] is None
+    print("Own account collection: 1 and 15 accounts each use 2 Policy calls, no named GetAccount/GetProject; legacy width and Deny preserved.",flush=True)
 
     # The metadata Allow on account A and console Allow on B do not form
     # a witness. Only one exact system verdict is logged; the fallback

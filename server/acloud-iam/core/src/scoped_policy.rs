@@ -110,7 +110,7 @@ impl PolicyLogDetails{
             username:log_hint(headers,REQUESTER_USERNAME,48).map(str::to_owned),
             selected_role:log_hint(headers,SELECTED_ROLE,200).map(str::to_owned),
             requested_revision:revision,
-            rows:Vec::new(),omitted:0,group_source_programs:None,workspace_project_programs:None,
+            rows:Vec::new(),omitted:0,account_collection_programs:None,group_source_programs:None,workspace_project_programs:None,
         }
     }
     fn capture(&mut self,checks:&[EvalRequest],bases:Option<&str>){
@@ -372,9 +372,11 @@ async fn handler(State(s):State<Arc<Edge>>,req:Request)->Response {
         ||q.dns_children.last().is_some_and(|index|*index>=q.checks.len()){
         return StatusCode::BAD_REQUEST.into_response();
     }
-    let mut details=(s.detail_log&&!q.kube_collections&&!q.account_collections).then(||{
+    let mut details=(s.detail_log&&!q.kube_collections).then(||{
         let mut details=PolicyLogDetails::bind(&parts.headers,q.revision);
-        if q.group_sources {
+        if q.account_collections{
+            details.account_collection_programs=Some(q.checks.len());
+        }else if q.group_sources {
             // Trace only the scope-program count. No per-group IDs or
             // synthetic representer decisions are logged.
             details.group_source_programs=Some(q.checks.len());
@@ -811,7 +813,7 @@ mod reuse_tests{
         assert_eq!(all.status(),StatusCode::OK);
         let all:Value=serde_json::from_slice(&to_bytes(all.into_body(),4096).await.unwrap()).unwrap();
         assert_eq!(all["decisions"],json!([]));
-        assert_eq!(all["account_collections"][0]["allow"],json!({"outside":true,"flips":[id]}));
+        assert_eq!(all["account_collections"][0]["allow"],json!({"outside":true,"outside_legacy":true,"flips":[id]}));
         assert_eq!(all["account_collections"][0]["indeterminate"],json!({"outside":false,"flips":[]}));
         assert_eq!(evaluate(true,true,"test-only-credential",42).await.status(),StatusCode::BAD_REQUEST);
         assert_eq!(evaluate(true,false,"bad-key",42).await.status(),StatusCode::UNAUTHORIZED);

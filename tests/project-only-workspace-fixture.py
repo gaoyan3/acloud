@@ -192,7 +192,6 @@ def verify(backend,password,log,*,navigation=False):
         selected=call(projects,args,cookie=cookie)[0]["items"]
         assert [(r["id"],r["account_name"]) for r in selected]==[(project,None)]
         assert call(projects,{**args,"query":display_name},cookie=cookie)[0]["items"]==[]
-        import hashlib
         # Wider input scopes and later witnesses must not make Policy work
         # simply proportional to DB result candidates. Preserve exact JSON.
         for code in ("first","last","none","account-meta","system-exact-account"):
@@ -220,6 +219,12 @@ def verify(backend,password,log,*,navigation=False):
                 exact=Counter(e["action"].lower() for e in events
                     if e.get("event")=="policy_decision" and e.get("username")=="proof-"+code)
                 assert trips%8==0 and all(count%8==0 for count in exact.values())
+                if purpose=="accounts":
+                    assert exact["iam:getproject"]==0 and exact["iam:getaccount"]==0,(code,exact)
+                    projections=[e for e in events if e.get("event") in
+                        {"account_collection_projection","workspace_project_projection"}
+                        and e.get("username")=="proof-"+code]
+                    assert len(projections) in (8,16) and all(e["status"]==200 for e in projections), (code,projections)
                 if purpose=="projects":
                     programs=[e for e in events if e.get("event")=="workspace_project_projection"
                         and e.get("username")=="proof-"+code]

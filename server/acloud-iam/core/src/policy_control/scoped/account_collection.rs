@@ -6,6 +6,17 @@ use crate::iam_runtime::account_collection_projection::{AccountProof,MAX_CHECKS}
 const CONSOLE:&str="iam:ViewAccountConsole";
 const METADATA:&str="iam:GetAccount";
 
+#[derive(Clone,Copy)]
+enum Purpose{Directory,ConsoleWitness,WorkspaceMetadata}
+impl Purpose{
+    fn actions(self)->&'static [(&'static str,&'static str)]{
+        match self{
+            Self::Directory|Self::ConsoleWitness=> &[(METADATA,"account"),(CONSOLE,"iam-target")],
+            Self::WorkspaceMetadata=> &[(METADATA,"account")],
+        }
+    }
+}
+
 fn unavailable()->Fault{Fault(StatusCode::SERVICE_UNAVAILABLE,"无法确认账号目录权限")}
 fn target(scope:&Scope,arn:String,resource_type:&str)->Resource{
     Resource{id:arn,owner:scope.id.clone(),name:String::new(),resource_type:resource_type.into()}
@@ -24,7 +35,7 @@ pub(super) struct Authority<'a>{
 
 impl<'a> Authority<'a>{
     pub(super) fn load(g:&'a Graph,actor:&'a str)->R<Self>{
-        Self::load_with_system_admission(g,actor,true)
+        Self::load_for(g,actor,Purpose::Directory)
     }
 
     // A standalone entry check already checked its exact system target.
@@ -33,10 +44,17 @@ impl<'a> Authority<'a>{
     pub(super) fn require_account_witness(g:&'a Graph,actor:&'a str)->R<()>{
         if !account_paging::account_candidates(g,actor,"")
             .any(|id|g.access(actor,id)){return Err(forbidden());}
-        Self::load_with_system_admission(g,actor,false)?.require_console()
+        Self::load_for(g,actor,Purpose::ConsoleWitness)?.require_console()
     }
 
-    fn load_with_system_admission(g:&'a Graph,actor:&'a str,check_system:bool)->R<Self>{
+    pub(super) fn workspace_metadata(g:&'a Graph,actor:&'a str)->R<Self>{
+        Self::load_for(g,actor,Purpose::WorkspaceMetadata)
+    }
+
+    fn load_for(g:&'a Graph,actor:&'a str,purpose:Purpose)->R<Self>{
+        let actions=purpose.actions();
+        let width=actions.len();
+        let check_system=matches!(purpose,Purpose::Directory);
         let root=g.scopes.get("system").ok_or_else(unavailable)?;
         let system_target=target(root,"arn:acloud:iam:::workspace/system".into(),"iam-target");
         let global=g.resolve(actor,&system_target,None);
@@ -47,7 +65,7 @@ impl<'a> Authority<'a>{
         let mut documents=BTreeMap::<&str,usize>::new();
         let mut requests=Vec::new();
         let mut common=None;
-        if g.registry_action(METADATA)&&g.registry_action(CONSOLE){
+        if actions.iter().all(|(action,_)|g.registry_action(action)){
             let mut add=|scope:&Scope,scopes:Vec<&'a str>|->R<Option<usize>>{
                 if scopes.is_empty(){return Ok(None);}
                 // Document identity, not policy name, determines which
@@ -60,13 +78,13 @@ impl<'a> Authority<'a>{
                     signature.insert(*documents.entry(document.as_str()).or_insert(next));
                 }
                 if let Some(&pos)=programs.get(&signature){return Ok(Some(pos));}
-                if requests.len()+2>MAX_CHECKS{return Err(unavailable());}
+                if requests.len()+width>MAX_CHECKS{return Err(unavailable());}
                 // This single canonical tuple establishes the shape and
                 // trusted context for the whole program. Its ARN is not a
                 // row candidate and the edge does not return its verdict.
                 let arn=g.scope_arn(scope).ok_or_else(unavailable)?;
-                let pos=requests.len()/2;
-                for (action,kind) in [(METADATA,"account"),(CONSOLE,"iam-target")]{
+                let pos=requests.len()/width;
+                for &(action,kind) in actions{
                     requests.push(attachment_input(g,actor,action,&target(scope,arn.clone(),kind),&scopes));
                 }
                 programs.insert(signature,pos);
@@ -99,13 +117,20 @@ impl<'a> Authority<'a>{
                 }
             }
         }
+        if requests.is_empty()&&admission.is_empty()&&matches!(purpose,Purpose::WorkspaceMetadata){
+            // Project-only actors need no account metadata proof. Their
+            // separate self and child-project checks still use Policy.
+            return Ok(Self{g,actor,overrides,common,programs:Vec::new(),system_entry:false});
+        }
         let bases="a".repeat(requests.len());
         let (proof,system)=g.account_collection_plans(requests,admission,g.decision_log(actor,None,&bases))?;
         let system_entry=default_roles::check_outcome(&system)?;
-        if proof.len()%2!=0{return Err(unavailable());}
-        let programs=proof.chunks_exact(2).map(|pair|
-            pair[0].as_ref().zip(pair[1].as_ref()).map(|(metadata,admission)|metadata.then(admission)))
-            .collect();
+        if proof.len()%width!=0{return Err(unavailable());}
+        let programs=if width==1{proof}else{
+            proof.chunks_exact(2).map(|pair|
+                pair[0].as_ref().zip(pair[1].as_ref()).map(|(metadata,admission)|metadata.then(admission)))
+                .collect()
+        };
         Ok(Self{g,actor,overrides,common,programs,system_entry})
     }
 
