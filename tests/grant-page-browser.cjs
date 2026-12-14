@@ -374,6 +374,36 @@ const route='/api/scoped/grants-page';
         revoke_checks_on_load:[short.revoke_checks,long.revoke_checks]}));
     }
 
+    if(log){
+      for(const limit of [1,15]){
+        const offset=fs.statSync(log).size;
+        const named=await request(route,{scope:project,user:session.user.id,limit});
+        assert.equal(named.items.length,limit);
+        await new Promise(resolve=>setTimeout(resolve,30));
+        const events=fs.readFileSync(log).subarray(offset).toString().split('\n')
+          .filter(line=>line.startsWith('{')).map(JSON.parse)
+          .filter(event=>event.event==='policy_decision'&&event.username==='gaoyan');
+        assert.equal(new Set(events.map(e=>e.policy_request_id)).size,1);
+        assert.deepEqual(events.map(e=>e.action).sort(),
+          ['iam:GetProject','iam:GetUser','iam:ListRoleGrants','iam:ListScopeRoleGrants']);
+      }
+      console.log('Named user grants: 1/15 rows, one batch with scoped list and exact subject read.');
+    }
+    const exactGroup=await change({kind:'group',scope:project,code:'named-grant-fixture',name:'精确绑定查询组'});
+    const namedGroupQuery={scope:project,group:exactGroup,limit:15};
+    const groupGrant={scope:project,subject_kind:'group',subject:exactGroup,role:probeRole};
+    await change({kind:'grant',...groupGrant});
+    const namedGroup=await request(route,namedGroupQuery);
+    assert.equal(namedGroup.subject_name,'精确绑定查询组');
+    assert.deepEqual(namedGroup.items.map(row=>row.role),[probeRole]);
+    const groupInfo=(await request('/api/scoped/groups-page',{scope:project,query:'named-grant-fixture',limit:15}))
+      .items.find(row=>row.id===exactGroup);
+    assert.ok(groupInfo?.arn);
+    const deniedNamed=await addDeny('iam:GetGroup','仅拒绝精确查询组',groupInfo.arn);
+    await request(route,namedGroupQuery,403);
+    assert.ok((await request(route,{scope:project,limit:100})).items.some(row=>row.subject===exactGroup));
+    await change({kind:'revoke',...deniedNamed});
+    await change({kind:'revoke',...groupGrant});
     const selfListPolicy=await change({kind:'policy',scope:project,name:'仅本人授权列表',
       document_json:JSON.stringify({Version:'2012-10-17',Statement:[
         {Effect:'Allow',Action:'iam:ListRoleGrants',Resource:'*'}
@@ -385,6 +415,7 @@ const route='/api/scoped/grants-page';
     const selectedPage=await request(route,{scope:project,limit:15,active_role:selected});
     assert.ok(selectedPage.items.length>0,'independently authorized project metadata is not restricted by a list-only selected role');
     assert(selectedPage.items.every(row=>row.kind==='user'&&row.subject===session.user.id));
+    await request(route,{scope:project,user:session.user.id,limit:15,active_role:selected},403);
     await change({kind:'revoke',...selfBinding});
     await request(route,{scope:project,limit:15,active_role:selected},403);
     const denyList=await addDeny('iam:ListRoleGrants','列表');

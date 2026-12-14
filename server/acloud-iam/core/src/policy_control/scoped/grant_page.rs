@@ -43,14 +43,6 @@ pub(super) fn revoke_capability(g:&Graph,actor:&str,q:RevokeQuery)->R<Value>{
 
 type Key=(String,bool,String,String,String);
 
-fn gate(g:&Graph,actor:&str,scope:&str,action:&str,active:Option<&ActiveRole>)->R<bool>{
-    match default_roles::require(g,actor,scope,action,None,active){
-        Ok(())=>Ok(true),
-        Err(Fault(StatusCode::NOT_FOUND|StatusCode::FORBIDDEN,_))=>Ok(false),
-        Err(e)=>Err(e),
-    }
-}
-
 fn scope_kind(scope:&Scope)->Option<IamKind>{
     match scope.kind.as_str(){
         "account"=>Some(IamKind::Account),
@@ -61,7 +53,8 @@ fn scope_kind(scope:&Scope)->Option<IamKind>{
 
 // Metadata admission is intentionally independent of the selected role.
 // The two list decisions still narrow to that role and honor all-role Deny.
-fn local_collection(g:&Graph,actor:&str,obj:&Scope,active:Option<&ActiveRole>)->R<(bool,bool,bool)>{
+fn local_collection<'a>(g:&'a Graph,actor:&str,obj:&'a Scope,active:Option<&ActiveRole>,
+    named:Option<(read_batch::Check<'a>,bool)>)->R<(bool,bool,bool)>{
     if !g.access(actor,&obj.id){return Ok((false,false,false));}
     let kind=scope_kind(obj);
     if active.is_some(){
@@ -75,14 +68,26 @@ fn local_collection(g:&Graph,actor:&str,obj:&Scope,active:Option<&ActiveRole>)->
         read_batch::Check::workspace(g,obj,"iam:ListRoleGrants"),
         read_batch::Check::workspace(g,obj,"iam:ListScopeRoleGrants"),
     ];
-    if active.is_none(){
-        if let Some(kind)=kind{checks.push(read_batch::Check::one(&obj.id,kind,g.scope_arn(obj)));}
+    let meta_index=checks.len();
+    let metadata_batched=active.is_none()&&kind.is_some();
+    if metadata_batched{
+        checks.push(read_batch::Check::one(&obj.id,kind.unwrap(),g.scope_arn(obj)));
     }
+    let subject_index=checks.len();
+    let requires_others=named.map(|(check,requires_others)|{
+        checks.push(check);
+        requires_others
+    });
     let decisions=read_batch::visibility(g,actor,active,&checks.iter().collect::<Vec<_>>())?;
     if decisions.len()!=checks.len(){return Err(Fault(StatusCode::SERVICE_UNAVAILABLE,"Policy 判定不完整"));}
-    let metadata=decisions.get(2).map_or(Ok(true),|decision|default_roles::check_outcome(std::slice::from_ref(decision)))?;
+    let metadata=!metadata_batched||default_roles::check_outcome(&decisions[meta_index..meta_index+1])?;
     let list=metadata&&default_roles::check_outcome(&decisions[..1])?;
     let others=list&&default_roles::check_outcome(&decisions[1..2])?;
+    if let Some(requires_others)=requires_others{
+        if !list||requires_others&&!others||!default_roles::check_outcome(&decisions[subject_index..subject_index+1])?{
+            return Err(forbidden());
+        }
+    }
     Ok((metadata,list,others))
 }
 
@@ -100,6 +105,20 @@ pub(super) fn page(g:&Graph,actor:&str,q:Query)->R<Value>{
     if q.all_projects&&obj.kind!="account"{return Err(bad("全部项目筛选仅适用于账号"));}
     let active=q.active_role.as_ref();
     if let Some(role)=active{g.selected_at(actor,role,scope)?;}
+    // A named target is independently readable before any binding rows or
+    // cross-project candidates are considered. Keep the group ARN aliases and
+    // require the broader ListScopeRoleGrants decision except for one's own user.
+    let (named,name)=if let Some(user)=q.user.as_deref(){
+        let entry=g.users.get(user).ok_or_else(forbidden)?;
+        let arn=g.user_arn(user).ok_or_else(forbidden)?;
+        (Some((read_batch::Check::one(scope,IamKind::User,Some(arn)),user!=actor)),Some(entry.name.as_str()))
+    }else if let Some(group)=q.group.as_deref(){
+        let entry=g.groups.get(group).filter(|e|g.access(actor,&e.owner)&&g.contains(&e.owner,scope)
+            &&(!q.all_projects||e.owner==scope)).ok_or_else(forbidden)?;
+        (Some((read_batch::Check::entry(g,scope,IamKind::Group,entry),true)),Some(entry.name.as_str()))
+    }else{(None,None)};
+    let (local,local_list,local_others)=local_collection(g,actor,obj,active,named)?;
+    if exact.is_some()&&!local_list{return Err(forbidden());}
     let exact_user=q.user.as_deref();
     let exact_projects:BTreeSet<_>=exact.filter(|_|q.all_projects).into_iter()
         .flat_map(|(kind,id)|g.grants.get(&(kind.into(),id.into())))
@@ -112,17 +131,6 @@ pub(super) fn page(g:&Graph,actor:&str,q:Query)->R<Value>{
         std::iter::from_fn(move||if exact.is_some(){exact_targets.next()}else{catalogue.next()})
             .filter(|child|g.access(actor,child))
     };
-    let (local,local_list,local_others)=if exact.is_none(){
-        local_collection(g,actor,obj,active)?
-    }else{
-        let local=if g.access(actor,scope){
-            match scope_kind(obj){
-                Some(kind)=>g.iam_read_checked(actor,scope,None,kind,g.scope_arn(obj).as_deref())?,
-                None=>true,
-            }
-        }else{false};
-        (local,local&&gate(g,actor,scope,"iam:ListRoleGrants",active)?,false)
-    };
     // A system session role can make structural access true without granting
     // account metadata. A project member still has a separate child-only
     // path; neither the account name nor its bindings are read on that path.
@@ -131,7 +139,6 @@ pub(super) fn page(g:&Graph,actor:&str,q:Query)->R<Value>{
         return Err(forbidden());
     }
     let include_children=q.all_projects&&(active.is_none()||exact.is_some());
-    if !local_list&&exact.is_some(){return Err(forbidden());}
     // A cross-project query may be authorized by a child even when there
     // are no bindings there. Do not mistake row existence for permission.
     let admitted=Cell::new(local);
@@ -206,29 +213,7 @@ pub(super) fn page(g:&Graph,actor:&str,q:Query)->R<Value>{
     });
     let mut last=None;
     let mut next_cursor=None;
-    let (list_check,name)=if exact.is_some(){
-        let target=scope;
-        let read_others=gate(g,actor,scope,"iam:ListScopeRoleGrants",active)?;
-        if let Some(user)=q.user.as_deref(){
-            // Never reveal whether another subject has any direct bindings
-            // outside the scope-level read permission or the self path.
-            let arn=g.user_arn(user).ok_or_else(forbidden)?;
-            if (!read_others&&user!=actor)||!g.iam_read_checked(actor,target,active,IamKind::User,Some(arn.as_str()))?{
-                return Err(forbidden());
-            }
-            (Some((target,read_others)),g.users.get(user).map(|u|u.name.as_str()))
-        }else if let Some(group)=q.group.as_deref(){
-            let entry=g.groups.get(group).filter(|e|g.access(actor,&e.owner)&&g.contains(&e.owner,target)
-                &&(!q.all_projects||e.owner==scope))
-                .ok_or_else(forbidden)?;
-            if !read_others||!g.iam_entry_refs_read_checked(actor,target,active,IamKind::Group,entry)?{
-                return Err(forbidden());
-            }
-            (Some((target,read_others)),Some(entry.name.as_str()))
-        }else{
-            return Err(forbidden());
-        }
-    }else{(None,None)};
+    let list_check=exact.map(|_|(scope,local_others));
     let after=&after;
     let query=&query;
     let candidates=list_check.into_iter().map(|pair|Ok(Some(pair))).chain(targets)
