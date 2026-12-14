@@ -140,9 +140,13 @@ const {chromium}=require(process.env.PLAYWRIGHT_MODULE||'playwright-core');
     const roleCatalogue=await post('/scoped/catalog-page',{workspace:{scope:peer},kind:'role',limit:30,search:secondName});
     assert.equal(roleCatalogue.status(),200,await roleCatalogue.text());
     const blockedArn=(await roleCatalogue.json()).items.find(r=>r.id===secondReusable).arn;
+    const projectCatalogue=await post('/scoped/project-directory-page',{account:peer,limit:30});
+    assert.equal(projectCatalogue.status(),200,await projectCatalogue.text());
+    const projectArn=(await projectCatalogue.json()).items.find(item=>item.id===peerProject).arn;
     const document_json=JSON.stringify({Version:'2012-10-17',Statement:[
       {Effect:'Allow',Action:'*',Resource:'*'},
       {Effect:'Deny',Action:'iam:GrantRole',Resource:blockedArn},
+      {Effect:'Deny',Action:'iam:GetProject',Resource:projectArn},
     ]});
     const {id:narrowPolicy}=await change({kind:'policy',scope:peer,name:'Batch fixture restricted grant policy',reusable:true,document_json});
     const {id:narrow}=await change({kind:'role',scope:peer,name:'Batch fixture restricted grant role',policies:[narrowPolicy]});
@@ -152,6 +156,25 @@ const {chromium}=require(process.env.PLAYWRIGHT_MODULE||'playwright-core');
     const target={kind:'projects',ids:[peerProject,peerOther].sort()};
     const roleBatch={kind:'group_role_grants',account:peer,target,group:peerGroup,roles:[peerReusable,secondReusable].sort()};
     const active_role={account:peer,role:narrow};
+    const optionsPath='/scoped/grant-project-options-page';
+    const listRequest={account:peer,limit:30,active_role};
+    const listed=await post(optionsPath,listRequest);
+    assert.equal(listed.status(),200,await listed.text());
+    const projectRows=(await listed.json()).items;
+    assert.ok(projectRows.some(item=>item.id===peerProject),'GetProject deny must not remove a ListProjects row');
+    assert.ok(projectRows.every(item=>item.id.startsWith(peer+'/')&&
+      Object.keys(item).sort().join(',')==='id,name,slug'));
+    const crossAccountOptions=await post(optionsPath,{...listRequest,account});
+    assert.equal(crossAccountOptions.status(),403,await crossAccountOptions.text());
+    const {id:projectDetailPolicy}=await change({kind:'policy',scope:peer,name:'Only project detail fixture',
+      document_json:JSON.stringify({Version:'2012-10-17',Statement:[
+        {Effect:'Allow',Action:'iam:GetProject',Resource:projectArn},
+      ]})});
+    const {id:projectDetailRole}=await change({kind:'role',scope:peer,name:'Only project detail role',policies:[projectDetailPolicy]});
+    await change({kind:'grant',scope:peer,role:projectDetailRole,subject_kind:'user',subject:'admin'});
+    const listDenied=await post(optionsPath,{...listRequest,active_role:{account:peer,role:projectDetailRole}});
+    assert.equal(listDenied.status(),403,'selected GetProject role cannot borrow ListProjects from admin');
+    await change({kind:'revoke',scope:peer,role:projectDetailRole,subject_kind:'user',subject:'admin'});
     const revision=async()=>(await (await page.request.get(origin+'/api/session')).json()).revision;
     const narrowedGrant=await post('/scoped/changes',{expected_revision:await revision(),active_role,
       change:{kind:'grant_targets',account:peer,target,subject_kind:'group',subject:controlGroup,role:peerReusable}});
@@ -179,10 +202,14 @@ const {chromium}=require(process.env.PLAYWRIGHT_MODULE||'playwright-core');
     await page.getByRole('tab',{name:'角色',exact:true}).click();
     const location=page.url();
     await open();
+    const pickerRequest=expectResponse(r=>new URL(r.url()).pathname==='/api'+optionsPath
+      &&r.request().postDataJSON()?.account===peer);
     await pickMode('指定项目（可多选）','账号：Peer owner fixture');
     await drawer.getByText(/可选当前账号和系统级中允许在所选项目使用的角色/).waitFor();
     const picker=drawer.getByTestId('group-grant-projects');
     await picker.click();
+    const pickerReply=await pickerRequest;
+    assert.equal(pickerReply.status(),200,await pickerReply.text());
     let options=awaitOptions('projects');
     await page.getByRole('option',{name:/Foreign owner project/}).click();
     const projectOptions=await options;

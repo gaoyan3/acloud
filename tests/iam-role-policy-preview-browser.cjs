@@ -410,7 +410,11 @@ const mockRole={id:'preview-fixture-role',owner:account.id,owner_kind:'account',
       await groupGrant.getByTestId('grant-target-mode').click();
       await page.getByRole('option',{name:'指定项目',exact:true}).click();
       const projects=groupGrant.getByTestId('grant-target-projects');
+      const projectChoices=page.waitForResponse(r=>new URL(r.url()).pathname==='/api/scoped/grant-project-options-page'
+        &&r.request().postDataJSON()?.query===projectName);
       await projects.click();await projects.locator('input').fill(projectName);
+      const choicesReply=await projectChoices;
+      assert.equal(choicesReply.status(),200,await choicesReply.text());
       await page.getByRole('option',{name:new RegExp('^'+projectName+' · ')}).click();
       await page.keyboard.press('Escape');
       const groupPicker=groupGrant.getByTestId('grant-target-group');
@@ -825,8 +829,12 @@ const mockRole={id:'preview-fixture-role',owner:account.id,owner_kind:'account',
         await page.getByRole('option',{name:'指定项目',exact:true}).click();
         for(const label of ['候选范围甲','候选范围乙']){
           const projects=grant.getByTestId('grant-target-projects');
+          const userProjects=page.waitForResponse(r=>new URL(r.url()).pathname==='/api/scoped/grant-project-options-page'
+            &&r.request().postDataJSON()?.query===label);
           await projects.click();
           await projects.locator('input').fill(label);
+          const optionsReply=await userProjects;
+          assert.equal(optionsReply.status(),200,await optionsReply.text());
           await page.getByRole('option',{name:new RegExp('^'+label+' · ')}).click();
           await page.keyboard.press('Escape');
         }

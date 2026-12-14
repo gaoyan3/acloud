@@ -158,7 +158,7 @@ export function GrantScopeForm({account,scope,scopes,activeRole,submit,close,sub
         </Form.Item>
         {mode==='account'&&<p className="scope-wide scope-ownership-hint">授权覆盖账号级资源及其项目，包括此账号以后新建的项目。Policy 的资源和条件仍需匹配。</p>}
         {mode==='projects'&&<Form.Item label="项目（可多选）" className="scope-wide" required>
-          <RemoteOptions key={JSON.stringify([account.id,activeRole])} endpoint="/scoped/projects-page"
+          <RemoteOptions key={JSON.stringify([account.id,activeRole])} endpoint="/scoped/grant-project-options-page"
             params={{account:account.id,...(activeRole?{active_role:activeRole}:{})}} label="选择项目" testId="grant-target-projects"
             selected={projects} pick={items=>{clearChoices();setProjects(items);}} multiple
             format={item=>item.name+' · '+item.slug} disabled={locked} placeholder="只授权勾选的项目"/>

@@ -2348,12 +2348,14 @@ async fn core(s:&Arc<App>,req:Request)->R<Response>{
             .map_err(|_|Fault(StatusCode::SERVICE_UNAVAILABLE,"切换角色列表暂不可用"))??;
         return Ok(Json(value).into_response());
     }
-    if method==Method::POST&&matches!(path.as_str(),"/api/scoped/projects-page"|"/api/scoped/project-directory-page"){
+    if method==Method::POST&&matches!(path.as_str(),"/api/scoped/projects-page"|"/api/scoped/project-directory-page"|"/api/scoped/grant-project-options-page"){
         let q=body(req).await?;
         let g=s.live.load_full();
-        let management=path=="/api/scoped/project-directory-page";
-        let value=blocking_with_policy_entry(move||if management{project_page::management(&g,&actor,q)}
-            else{project_page::page(&g,&actor,q)}).await
+        let value=blocking_with_policy_entry(move||match path.as_str(){
+            "/api/scoped/project-directory-page"=>project_page::management(&g,&actor,q),
+            "/api/scoped/grant-project-options-page"=>project_page::grant_options(&g,&actor,q),
+            _=>project_page::page(&g,&actor,q),
+        }).await
             .map_err(|_|Fault(StatusCode::SERVICE_UNAVAILABLE,"项目列表暂不可用"))??;
         return Ok(Json(value).into_response());
     }
@@ -2587,6 +2589,7 @@ fn scoped_log_route(path: &str) -> Route {
         "/api/scoped/groups-page",
         "/api/scoped/projects-page",
         "/api/scoped/project-directory-page",
+        "/api/scoped/grant-project-options-page",
         "/api/scoped/workspace-accounts-page",
         "/api/scoped/workspace-roles-page",
         "/api/scoped/workspace-context",

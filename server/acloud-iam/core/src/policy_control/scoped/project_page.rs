@@ -13,7 +13,7 @@ pub(super) struct Query{
 }
 type Key=(bool,String);
 #[derive(Clone,Copy)]
-enum Purpose<'a>{WorkspacePicker,Management,AccountDetails(&'a Scope)}
+enum Purpose<'a>{WorkspacePicker,Management,GrantOptions,AccountDetails(&'a Scope)}
 
 pub(super) fn account_page(view:account_detail::AccountProjectView<'_>,query:String,limit:usize,cursor:Option<String>)->R<Value>{
     let (g,actor,scope)=view.parts();
@@ -28,12 +28,18 @@ pub(super) fn management(g:&Graph,actor:&str,q:Query)->R<Value>{
     page_with_parent(g,actor,q,Purpose::Management)
 }
 
+pub(super) fn grant_options(g:&Graph,actor:&str,q:Query)->R<Value>{
+    if q.account.is_none(){return Err(bad("请选择授权账号"));}
+    page_with_parent(g,actor,q,Purpose::GrantOptions)
+}
+
 fn page_with_parent(g:&Graph,actor:&str,q:Query,purpose:Purpose<'_>)->R<Value>{
     if !(1..=100).contains(&q.limit)||q.query.len()>256{return Err(bad("分页或搜索参数无效"));}
     // Account Details already proved ListProjects on this parent. The
     // standalone workspace switcher still needs its own-session permission.
     let picker=matches!(purpose,Purpose::WorkspacePicker);
-    let management=matches!(purpose,Purpose::Management);
+    let grant_options=matches!(purpose,Purpose::GrantOptions);
+    let management=matches!(purpose,Purpose::Management|Purpose::GrantOptions);
     let readable_parent=if let Purpose::AccountDetails(parent)=purpose{Some(parent)}else{None};
     if picker{default_roles::require_self(g,actor,"iam:ListOwnWorkspaces")?;}
     let active=q.active_role.as_ref();
@@ -47,7 +53,8 @@ fn page_with_parent(g:&Graph,actor:&str,q:Query,purpose:Purpose<'_>)->R<Value>{
     }
     let query=q.query.trim().to_lowercase();
     let mut params=vec![json!(actor),json!(account),json!(query),json!(active.map(|r|[&r.account,&r.role]))];
-    if management{params.push(json!("project_management"));}
+    if grant_options{params.push(json!("grant_project_options"));}
+    else if management{params.push(json!("project_management"));}
     let context=crate::scoped_policy::fingerprint(&serde_json::to_vec(&params).map_err(|_|bad("分页参数无效"))?);
     // The collection grant belongs to a real account; it cannot authorize
     // a different account or a child the selected role cannot structurally use.
@@ -56,8 +63,18 @@ fn page_with_parent(g:&Graph,actor:&str,q:Query,purpose:Purpose<'_>)->R<Value>{
         let scope=g.scopes.get(id).filter(|p|p.kind=="account").ok_or_else(forbidden)?;
         match list_coverage.borrow_mut().entry(&scope.id){
             std::collections::btree_map::Entry::Occupied(entry)=>Ok(*entry.get()),
-            std::collections::btree_map::Entry::Vacant(entry)=>Ok(*entry.insert(
-                read_batch::collection_scope(g,actor,active,scope,"iam:ListProjects")?)),
+            std::collections::btree_map::Entry::Vacant(entry)=>{
+                let visible=if grant_options{
+                    // This is one account collection action. The canonical
+                    // evaluator packs all-roles Deny and role narrowing into the same RPC.
+                    match default_roles::require(g,actor,&scope.id,"iam:ListProjects",None,active){
+                        Ok(())=>true,
+                        Err(Fault(StatusCode::FORBIDDEN,_))=>false,
+                        Err(e)=>return Err(e),
+                    }
+                }else{read_batch::collection_scope(g,actor,active,scope,"iam:ListProjects")?};
+                Ok(*entry.insert(visible))
+            },
         }
     };
     if management&&account.is_some_and(|id|!g.access(actor,id)){return Err(forbidden());}
@@ -111,16 +128,18 @@ fn page_with_parent(g:&Graph,actor:&str,q:Query,purpose:Purpose<'_>)->R<Value>{
             if active_scopes.as_ref().is_some_and(|bindings|!bindings.contains(id.as_str())
                 &&!bindings.contains(s.parent.as_str())){return Ok(None);}
             if management&&!can_list(&s.parent)?{return Ok(None);}
-            let own_match=query.is_empty()||[Some(s.slug.as_str()),Some(s.name.as_str()),s.public_id.as_deref(),Some(s.description.as_str())]
+            let own_match=query.is_empty()||[Some(s.slug.as_str()),Some(s.name.as_str()),(!grant_options).then_some(s.public_id.as_deref()).flatten(),
+                (!grant_options).then_some(s.description.as_str())]
                 .into_iter().flatten().any(|v|v.to_lowercase().contains(&query));
             if !own_match{
+                if grant_options{return Ok(None);}
                 let p=&g.scopes[&s.parent];
                 // The slug is safe navigation. Search by the full display
                 // name only after the same GetAccount proof used to render it.
                 if !p.slug.to_lowercase().contains(&query)
                     &&(!p.name.to_lowercase().contains(&query)||!read_parent(&p.id)?){return Ok(None);}
             }
-            let arn=g.scope_arn(s);
+            let arn=if grant_options{None}else{g.scope_arn(s)};
             Ok(Some((id,s,arn)))
             })();
             candidate.transpose()
@@ -139,10 +158,16 @@ fn page_with_parent(g:&Graph,actor:&str,q:Query,purpose:Purpose<'_>)->R<Value>{
                     .map_err(|_|bad("分页位置无效"))?));
                 break 'pages;
             }
-            let parent=&g.scopes[&s.parent];
-            let label=read_parent(&parent.id)?.then_some(&parent.name);
-            items.push(json!({"id":s.id,"parent":s.parent,"account_name":label,"kind":s.kind,"slug":s.slug,"name":s.name,
-                "description":s.description,"public_id":s.public_id,"arn":arn,"is_default":s.is_default_project()}));
+            if grant_options{
+                // The picker only needs a stable ID and two visible labels.
+                // No per-project GetProject or unrelated GetAccount label lookup.
+                items.push(json!({"id":s.id,"slug":s.slug,"name":s.name}));
+            }else{
+                let parent=&g.scopes[&s.parent];
+                let label=read_parent(&parent.id)?.then_some(&parent.name);
+                items.push(json!({"id":s.id,"parent":s.parent,"account_name":label,"kind":s.kind,"slug":s.slug,"name":s.name,
+                    "description":s.description,"public_id":s.public_id,"arn":arn,"is_default":s.is_default_project()}));
+            }
             last=Some((ordinary,id.clone()));
         }
     }
