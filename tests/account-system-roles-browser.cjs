@@ -100,7 +100,7 @@ const password=process.env.ACLOUD_CONSOLE_BROWSER_PASSWORD;
     const readerPolicyName='Role directory read only';
     const readerStatements=[{
       Effect:'Allow',Action:['iam:ViewAccountConsole','iam:GetRole','iam:ListRoleGrants',
-        'iam:ListPersonalUsers','iam:GetUser','iam:GetProject','iam:GetGroup'],Resource:'*',
+        'iam:ListPersonalUsers','iam:GetUser','iam:GetProject','iam:ListGroups','iam:GetGroup'],Resource:'*',
     },{Effect:'Allow',Action:'iam:ViewMemberPermissions',Resource:aliceArn},
     {Effect:'Deny',Action:'iam:ListWorkspace',Resource:'*'},
     {Effect:'Deny',Action:'iam:ListRoleGrants',Resource:firstEntry.arn}];
@@ -162,6 +162,27 @@ const password=process.env.ACLOUD_CONSOLE_BROWSER_PASSWORD;
     assert.deepEqual(await personGroups(alice),[],'explicit Deny must hide the relation in the same session');
     await editReader(readerStatements);
     assert.deepEqual(await personGroups(alice),[group]);
+    // The group list permission is scoped to its owning project, not to a
+    // GetGroup action for each output row.
+    const moreGroups=[];
+    for(const code of ['extra-a','extra-b']){
+      const id=(await change({kind:'group',scope:project,code,name:'账号关联测试 '+code})).id;
+      await change({kind:'group_member',group:id,user:alice});
+      moreGroups.push(id);
+    }
+    const groupIds=[group,...moreGroups].sort();
+    assert.deepEqual((await personGroups(alice)).sort(),groupIds);
+    await editReader([...readerStatements,{Effect:'Deny',Action:'iam:GetGroup',Resource:'*'}]);
+    assert.deepEqual((await personGroups(alice)).sort(),groupIds,'individual reads must not filter this list');
+    const groupsResponse=reader.waitForResponse(r=>new URL(r.url()).pathname==='/api/account/user-relations-page'
+      &&r.request().postDataJSON()?.tab==='groups');
+    await readerRoles.getByRole('button',{name:'刷新',exact:true}).click();
+    assert.equal((await groupsResponse).status(),200);
+    await readerRoles.getByRole('row').filter({hasText:'账号关联测试 extra-b'}).waitFor();
+    await editReader([...readerStatements,{Effect:'Deny',Action:'iam:ListGroups',Resource:'*'}]);
+    assert.deepEqual(await personGroups(alice),[]);
+    await editReader(readerStatements);
+    assert.deepEqual((await personGroups(alice)).sort(),groupIds);
     const readableSecond=await post('/account/system-role-directory-page',{query:secondName,limit:15});
     const secondArn=(await readableSecond.json()).items.find(row=>row.id===second).arn;
     await editReader([...readerStatements,{Effect:'Deny',Action:'iam:GetRole',Resource:secondArn}]);

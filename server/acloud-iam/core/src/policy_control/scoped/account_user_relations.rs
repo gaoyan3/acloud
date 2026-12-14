@@ -17,7 +17,7 @@ enum Position { Group(String), Role(bool,String,bool,String,String) }
 
 struct View<'a>{
     g:&'a Graph,viewer:&'a str,subject:&'a str,user:&'a User,arn:Option<String>,
-    limit:usize,query:String,checked:BTreeMap<String,bool>,
+    limit:usize,query:String,checked:BTreeMap<(String,Option<&'static str>),bool>,
 }
 
 fn permitted(result:R<()>)->R<bool>{
@@ -30,45 +30,55 @@ impl View<'_>{
     fn matches(&self,fields:&[&str])->bool{
         self.query.is_empty()||fields.iter().any(|v|v.to_lowercase().contains(&self.query))
     }
-    fn scope_visible(&mut self,scope:&str)->R<bool>{
-        if let Some(value)=self.checked.get(scope){return Ok(*value);}
-        let Some(s)=self.g.scopes.get(scope)else{return Ok(false);};
+    fn scope_visible(&mut self,scope:&str,collection:Option<&'static str>)->R<bool>{
+        let key=(scope.to_owned(),collection);
+        if let Some(value)=self.checked.get(&key){return Ok(*value);}
         let g=self.g;
-        let v=self.viewer;
-        let scope_read=match s.kind.as_str(){
-            "system"=>g.access(v,scope),
-            "account"=>g.iam_read_checked(v,scope,None,IamKind::Account,g.scope_arn(s).as_deref())?,
-            "project"=>g.iam_read_checked(v,scope,None,IamKind::Project,g.scope_arn(s).as_deref())?,
-            _=>false,
+        let Some(s)=g.scopes.get(scope).filter(|s|g.access(self.viewer,&s.id))else{return Ok(false);};
+        let kind=match s.kind.as_str(){
+            "system"=>None,
+            "account"=>Some(IamKind::Account),
+            "project"=>Some(IamKind::Project),
+            _=>return Ok(false),
         };
-        // Viewing a person's bindings is independent of managing the workspace.
-        // The Policy target is the resolved subject ARN, not a workspace wildcard.
-        let Some(arn)=self.arn.as_deref() else{return Ok(false);};
-        let allowed=scope_read
-            &&permitted(default_roles::require(g,v,scope,"iam:ViewMemberPermissions",Some(arn.to_owned()),None))?
-            &&g.iam_read_checked(v,scope,None,IamKind::User,Some(arn))?;
-        self.checked.insert(scope.to_owned(),allowed);
+        // The list covers a real owner scope. It cannot substitute for the
+        // target-person relationship or for the workspace label being returned.
+        let Some(arn)=self.arn.as_ref() else{return Ok(false);};
+        let mut checks=vec![
+            read_batch::Check::target(&s.id,"iam:ViewMemberPermissions",Some(arn.clone())),
+            read_batch::Check::one(&s.id,IamKind::User,Some(arn.clone())),
+        ];
+        if let Some(kind)=kind{
+            checks.push(read_batch::Check::one(&s.id,kind,g.scope_arn(s)));
+        }
+        if let Some(action)=collection{
+            checks.push(read_batch::Check::workspace(g,s,action));
+        }
+        let decisions=read_batch::visibility(g,self.viewer,None,&checks.iter().collect::<Vec<_>>())?;
+        if decisions.len()!=checks.len(){return Err(Fault(StatusCode::SERVICE_UNAVAILABLE,"Policy 判定不完整"));}
+        let allowed=default_roles::check_outcome(&decisions)?;
+        self.checked.insert(key,allowed);
         Ok(allowed)
     }
     fn group_visible(&mut self,group:&Entry)->R<bool>{
-        Ok(self.scope_visible(&group.owner)?&&self.g.iam_entry_refs_read_checked(self.viewer,&group.owner,None,IamKind::Group,group)?)
+        Ok(self.scope_visible(&group.owner,None)?&&self.g.iam_entry_refs_read_checked(self.viewer,&group.owner,None,IamKind::Group,group)?)
     }
     fn groups(&mut self,after:Option<Position>)->R<(Vec<Value>,Option<Position>)>{
         let after=match after{None=>None,Some(Position::Group(id))=>Some(id),_=>return Err(bad("分页位置无效"))};
         let g=self.g;
         let mut rows=Vec::with_capacity(self.limit);
         let mut last=None;
-        let viewer=self.viewer;
         let subject=self.subject;
         let limit=self.limit;
         let candidates=g.user_groups.get(subject).into_iter().flat_map(|set|
             set.range::<str,_>((after.as_deref().map_or(Unbounded,Excluded),Unbounded))).filter_map(|id| (||->R<_>{
             let Some(group)=g.groups.get(id) else{return Ok(None);};
             let Some(scope)=g.scopes.get(&group.owner) else{return Ok(None);};
-            if !self.matches(&[&group.id,&group.name,&scope.id,&scope.name])||!self.scope_visible(&group.owner)?{return Ok(None);}
-            Ok(Some(((id,group,scope),read_batch::Check::entry(g,&group.owner,IamKind::Group,group))))
+            if !self.matches(&[&group.id,&group.name,&scope.id,&scope.name])
+                ||!self.scope_visible(&group.owner,Some("iam:ListGroups"))?{return Ok(None);}
+            Ok(Some((id,group,scope)))
         })().transpose());
-        for row in read_batch::rows(g,viewer,None,limit,candidates){
+        for row in candidates{
             let (id,group,scope)=row?;
             if rows.len()==limit{return Ok((rows,last));}
             rows.push(json!({"id":id,"name":group.name,"arn":g.entry_arn(IamKind::Group,group),
@@ -113,7 +123,7 @@ impl View<'_>{
             let candidates=ordinary.chain(all).filter_map(|(id,scope_id,all)| (||->R<_>{
                 let (Some(role),Some(scope))=(g.roles.get(id),g.scopes.get(scope_id))else{return Ok(None);};
                 if !g.can_reference(role,scope_id)||!self.matches(&[id,&role.name,&scope.id,&scope.name,
-                    group.map_or("",|e|e.name.as_str()),if all{"全部项目 *"}else{""}])||!self.scope_visible(scope_id)?{return Ok(None);}
+                    group.map_or("",|e|e.name.as_str()),if all{"全部项目 *"}else{""}])||!self.scope_visible(scope_id,None)?{return Ok(None);}
                 Ok(Some(((id,role,scope,scope_id,all),read_batch::Check::entry(g,scope_id,IamKind::Role,role))))
             })().transpose());
             for row in read_batch::rows(g,viewer,None,limit-rows.len(),candidates){
