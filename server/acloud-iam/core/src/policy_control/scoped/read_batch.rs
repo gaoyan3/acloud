@@ -430,6 +430,17 @@ pub(super) fn project_owners<'a>(
     project_owners_with_list(g,actor,read_role,page_size,"iam:ListWorkspace",owners)
 }
 
+/// One collection decision on the exact scope. Structural membership and
+/// the requested role are checked before constructing its Policy input.
+pub(super) fn collection_scope(g:&Graph,actor:&str,active:Option<&ActiveRole>,scope:&Scope,action:&'static str)->R<bool>{
+    if !g.access(actor,&scope.id){return Ok(false);}
+    if let Some(role)=active{g.selected_at(actor,role,&scope.id)?;}
+    let check=Check::workspace(g,scope,action);
+    let decisions=visibility(g,actor,active,&[&check])?;
+    if decisions.len()!=1{return Err(Fault(StatusCode::SERVICE_UNAVAILABLE,"Policy 判定不完整"));}
+    default_roles::check_outcome(&decisions)
+}
+
 /// Authorize each structurally in-scope directory, never its individual rows.
 pub(super) fn collection_owners<'a>(
     g: &'a Graph, actor: &'a str, active: Option<&'a ActiveRole>, page_size: usize,
@@ -443,7 +454,11 @@ pub(super) fn collection_owners<'a>(
         if owners.peek().is_some_and(|(_, child)| child.is_none()) {
             return owners.next().map(|(id, _)| Ok(id));
         }
-        let chunk: Vec<_> = owners.by_ref().take(batch_size).filter_map(|(id, p)| p.map(|p| (id, p))).collect();
+        let mut chunk = Vec::new();
+        for _ in 0..batch_size {
+            let Some((id, Some(child))) = owners.next_if(|(_, child)| child.is_some()) else { break; };
+            chunk.push((id, child));
+        }
         if chunk.is_empty() { return None; }
         let checks: Vec<_> = chunk.iter().map(|(_, p)| Check::workspace(g, p, action)).collect();
         match visibility(g, actor, active, &checks.iter().collect::<Vec<_>>()).and_then(|decisions| {

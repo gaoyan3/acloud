@@ -41,6 +41,7 @@ impl Index {
 #[serde(rename_all="snake_case")]
 enum Kind { Role, Policy }
 impl Kind {
+    fn list(self)->&'static str { match self {Self::Role=>"iam:ListRoles",Self::Policy=>"iam:ListPolicies"} }
     fn iam(self)->IamKind {match self {Self::Role=>IamKind::Role,Self::Policy=>IamKind::Policy}}
     fn find<'a>(self,g:&'a Graph,id:&str)->Option<&'a Entry>{match self{
         Self::Role=>g.roles.get(id), Self::Policy=>g.policies.get(id).map(|(entry,_)|entry),
@@ -160,14 +161,14 @@ fn encode(context:&str,key:&Key)->R<String>{
 struct Scan<'a>{
     g:&'a Graph, kind:Kind, term:&'a str, assignable:bool, excluded:Option<&'a BTreeSet<String>>,
 }
-type Candidate<'a>=((&'a str,&'a str,&'a String,&'a Entry),read_batch::Check<'a>);
+type Candidate<'a>=(&'a str,&'a str,&'a String,&'a Entry);
 impl<'a> Scan<'a>{
     fn candidates(self,view:&'a str,owner:&'a str,ids:&'a BTreeSet<String>,after:&str)->impl Iterator<Item=R<Candidate<'a>>>+'a + use<'a>{
         ids.range::<str,_>((Excluded(after),Unbounded)).filter_map(move|id|{
             let e=self.kind.find(self.g,id)?;
             if self.assignable&&(self.excluded.is_some_and(|links|links.contains(id))){return None;}
             if !matches(self.term,e)||!self.g.can_reference(e,view){return None;}
-            Some(Ok(((view,owner,id,e),read_batch::Check::entry(self.g,view,self.kind.iam(),e))))
+            Some(Ok((view,owner,id,e)))
         })
     }
 }
@@ -184,8 +185,18 @@ pub(super) fn page(g:&Graph,actor:&str,q:Query)->R<Value>{
     let search=q.search.trim().to_lowercase();
     let context=context(actor,&q,&search)?;
     let key=q.cursor.as_deref().map(|s|decode(s,&context)).transpose()?;
-    let local=workspace(g,actor,&q.workspace,q.project_only)?;
     let scope=q.workspace.scope.as_str();
+    let listing=q.linked_role.is_none()&&!q.assignable;
+    let local=if listing{
+        let base=g.scopes.get(scope).ok_or_else(forbidden)?;
+        if q.workspace.all_projects&&base.kind!="account"{return Err(bad("全部项目筛选仅适用于账号"));}
+        if q.project_only&&base.kind!="project"{return Err(bad("仅项目自有对象筛选需要项目范围"));}
+        let active=q.workspace.active_role.as_ref();
+        if let Some(role)=active{g.selected_at(actor,role,scope)?;}
+        let local=read_batch::collection_scope(g,actor,active,base,q.kind.list())?;
+        if !local&&(!q.workspace.all_projects||!g.account_visible(actor,scope)){return Err(forbidden());}
+        local
+    }else{workspace(g,actor,&q.workspace,q.project_only)?};
     let excluded=if let Some(id)=q.exclude_linked_role.as_ref(){
         let role=g.roles.get(id).filter(|r|r.owner==scope).ok_or_else(forbidden)?;
         authorized_item_view(g,actor,&q.workspace,local,Some(scope),role,Kind::Role)?;
@@ -209,12 +220,19 @@ pub(super) fn page(g:&Graph,actor:&str,q:Query)->R<Value>{
         let local_view=local.then_some(scope).filter(|v|bounds.is_none_or(|key|*v>=key.0.as_str()));
         let children=g.catalog_index.children.get(scope).into_iter().flatten().filter_map(|id|{
             let id=id.as_str();
-            if !q.workspace.all_projects||bounds.is_some_and(|key|id<key.0.as_str())
-                ||!g.catalog_index.entries(kind).contains_key(id)||!g.access(actor,id){return None;}
+            if !q.workspace.all_projects||(!listing||local)&&(bounds.is_some_and(|key|id<key.0.as_str())
+                ||!g.catalog_index.entries(kind).contains_key(id))||!g.access(actor,id){return None;}
+            if listing&&active.is_some_and(|role|g.selected_at(actor,role,id).is_err()){return None;}
             let p=g.scopes.get(id).filter(|p|p.kind=="project"&&p.parent==scope)?;
             Some((id,Some(p)))
         });
-        let projects=read_batch::project_owners(g,actor,active,q.limit,children);
+        let projects:Box<dyn Iterator<Item=R<&str>>>=if listing{
+            let mut rows=read_batch::collection_owners(g,actor,active,q.limit,kind.list(),children).peekable();
+            if !local{
+                match rows.peek(){None=>return Err(forbidden()),Some(Err(error))=>return Err(Fault(error.0,error.1)),_=>()}
+            }
+            Box::new(rows.filter(|r|r.as_ref().map_or(true,|id|bounds.is_none_or(|k|*id>=k.0.as_str()))))
+        }else{Box::new(read_batch::project_owners(g,actor,active,q.limit,children))};
         let views=local_view.into_iter().map(Ok).chain(projects);
         Box::new(views.flat_map(move|view|read_batch::expand(view,move|view|{
             let owners=if view==scope&&!project_only{g.ancestry(view).into_iter().collect()}else{BTreeSet::from([view])};
@@ -227,9 +245,10 @@ pub(super) fn page(g:&Graph,actor:&str,q:Query)->R<Value>{
         })))
     };
     // Linked policies and mutation candidates keep their original exact reads.
-    let admitted:Box<dyn Iterator<Item=R<_>>+'_>=if q.linked_role.is_none()&&!q.assignable{
-        Box::new(read_batch::collection_rows(g,actor,active,q.limit,list))
-    }else{Box::new(read_batch::rows(g,actor,active,q.limit,list))};
+    let admitted:Box<dyn Iterator<Item=R<_>>+'_>=if listing{
+        list
+    }else{Box::new(read_batch::rows(g,actor,active,q.limit,list.map(|row|row.map(|entry|
+        (entry,read_batch::Check::entry(g,entry.0,kind.iam(),entry.3))))))};
     for row in admitted{
         let (view,owner,id,e)=row?;
         if items.len()==q.limit{more=true;break;}

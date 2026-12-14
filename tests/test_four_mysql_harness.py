@@ -262,6 +262,39 @@ bootstrap = SourceFileLoader("fresh_bootstrap", str(
 
 
 class FreshBootstrapTest(unittest.TestCase):
+    def test_existing_inputs_offline_and_private(self):
+        import json
+        import sys
+        from unittest.mock import patch as mock_patch
+        with mock_patch.dict(sys.modules, {"build_fresh_bootstrap": bootstrap}):
+            prepare = SourceFileLoader("offline_prepare", str(
+                BOOTSTRAP_ROOT / "tools/prepare-acloud-init.py"
+            )).load_module()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            inputs = root / "inputs.json"
+            inputs.write_text(json.dumps({product+"-db-password": "synthetic-"+product
+                                         for product in bootstrap.PRODUCTS}))
+            hash_value = "$argon2id$v=19$m=19456,t=2,p=1$" + "a" * 22 + "$" + "b" * 43
+            out = root/"private"
+            inputs.chmod(0o644)
+            with mock_patch.object(prepare.subprocess, "check_output", return_value=hash_value+"\n") as hasher:
+                with self.assertRaises(ValueError):
+                    prepare.prepare(BOOTSTRAP_ROOT,inputs,out,Path("/unused/hasher"))
+                hasher.assert_not_called()
+                inputs.chmod(0o600)
+                prepare.prepare(BOOTSTRAP_ROOT,inputs,out,Path("/unused/hasher"))
+                self.assertEqual(hasher.call_args.args[0],["/unused/hasher","hash-password"])
+                self.assertEqual(hasher.call_count,1)
+                with self.assertRaises(FileExistsError):
+                    prepare.prepare(BOOTSTRAP_ROOT,inputs,out,Path("/unused/hasher"))
+            self.assertEqual(stat.S_IMODE(out.stat().st_mode),0o700)
+            self.assertEqual({stat.S_IMODE(x.stat().st_mode) for x in out.iterdir()},{0o600})
+            sql=(out/"acloud-init.sql").read_text()
+            self.assertTrue(sql.endswith(bootstrap.render_sql_source(BOOTSTRAP_ROOT)))
+            self.assertIn(hash_value,sql)
+            self.assertNotIn("REPLACE_",sql)
+
     def test_matched_private_no_placeholder_artifacts(self):
         hash_value = "$argon2id$v=19$m=19456,t=2,p=1$" + "a" * 22 + "$" + "b" * 43
         with tempfile.TemporaryDirectory() as tmp, patch.object(
@@ -283,8 +316,8 @@ class FreshBootstrapTest(unittest.TestCase):
             keys = dict(re.findall(r'^  ([a-z-]+): "([0-9a-f]{64})"$', manifest, re.M))
             self.assertEqual(len(keys), 14)
             self.assertEqual(len(set(keys.values())), 14)
-            source = (BOOTSTRAP_ROOT / "tools/sql/acloud-init.sql").read_text()
-            self.assertEqual(source, bootstrap.render_sql_source(BOOTSTRAP_ROOT))
+            self.assertFalse((BOOTSTRAP_ROOT / "tools/sql/acloud-init.sql").exists())
+            source = bootstrap.render_sql_source(BOOTSTRAP_ROOT)
             self.assertTrue(sql.endswith(source))
             self.assertNotIn(hash_value, source)
             for product in ("iam", "account", "dns", "kubernetes"):

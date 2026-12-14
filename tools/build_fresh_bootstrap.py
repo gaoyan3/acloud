@@ -120,9 +120,9 @@ def render_sql_source(root):
 
 
 def render_sql(root, values, phc):
-    source = (root / "tools/sql/acloud-init.sql").read_text(encoding="utf-8")
-    if source != render_sql_source(root):
-        raise ValueError("tools/sql/acloud-init.sql is stale; refresh it with --refresh-sql-source")
+    # Render from the canonical, per-service files at preparation time. A
+    # second checked-in SQL copy could silently ship older role definitions.
+    source = render_sql_source(root)
     inputs = "".join(f"SET @acloud_{product}_db_password = '{values[product+'-db-password']}';\n"
                      for product in PRODUCTS)
     return inputs + f"SET @acloud_admin_password_hash = '{phc}';\n" + source
@@ -169,12 +169,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, default=root / "acloud-bootstrap.local")
     parser.add_argument("--hasher", type=Path, default=root / "target/debug/acloud-iam-api")
-    parser.add_argument("--refresh-sql-source", action="store_true",
-                        help="refresh the tracked SQL source without adding any credentials")
     args = parser.parse_args()
-    if args.refresh_sql_source:
-        (root / "tools/sql/acloud-init.sql").write_text(render_sql_source(root), encoding="utf-8")
-        return
     try:
         if args.output.exists() or args.output.is_symlink():
             raise ValueError("output directory already exists; choose a new directory")

@@ -4,7 +4,7 @@
 
 ## 单份 SQL 空环境初始化（推荐）
 
-完整单文件 SQL 在 [`tools/sql/acloud-init.sql`](sql/acloud-init.sql)，不依赖其他 SQL 文件，也不含真实凭据。Git 中的版本读取会话变量；实际执行用生成后的同名 SQL，凭据已自动写入会话变量，无需手工编辑。维护分库 SQL 时，运行 `python3 tools/build_fresh_bootstrap.py --refresh-sql-source` 更新这份入库文件。
+公开仓库只维护各服务的建表和初始数据。生成器从这些源文件组装一份完整的本地 SQL；不再维护第二份容易过期的合并 SQL。实际执行的文件仍叫 acloud-init.sql，无需手工拼接。
 
 在仓库根目录生成一套本机专用文件，不输入密码或 Token：
 
@@ -23,13 +23,13 @@ python3 tools/build_fresh_bootstrap.py
 
 授权变更记录按操作者精确筛选，区分大小写。空库初始化会建立对应索引；已建表的环境无需重跑初始化，也不会在服务启动时自动新增索引。旧库上的查询行为不变。
 
+已有环境不重跑初始化。新版 IAM 主目录分别要求 `iam:ListGroups`、`iam:ListRoles`、`iam:ListPolicies`；如有旧的只读策略需要保留相应列表入口，由管理员在对应范围明确授权，详情仍由 `Get*` 控制。
+
 ## 已建表但 IAM 提示 `missing scoped revision`
 
 仅当确认 IAM 和 Account 没有已有身份数据时，才用完整 SQL 补初始化。不要手插版本行，也不要为此清库或重新应用 MySQL YAML。
 
-从仓库根目录运行 `python3 tools/prepare-acloud-init.py`。它使用当前 kubectl context，读取 `acloud` 命名空间下 `acloud-lab-credentials` 的四个数据库密码；请先核对当前 context 就是目标集群。它需要 Python 的 `argon2-cffi` 或本机 Cargo，仅在本地生成 `acloud-bootstrap.local/acloud-init.sql` 和 `admin-login.txt`，不会写集群或覆盖已有文件。
-
-确认后将生成的 SQL 导入同一台 MySQL，看到 `acloud_initialized` 再检查 IAM。两个本地文件都含凭据，不要提交或共享。
+此辅助入口不访问集群或数据库。操作者可把已有且有权使用的数据库输入保存在仅自己可读的本地 JSON 文件中，使用 `python3 tools/prepare-acloud-init.py --database-inputs 私有文件路径` 在本机生成 SQL。JSON 的键使用部署配置中的四个数据库密码键。不要提交或共享输入或产物，不要对已初始化环境重跑安装。
 
 ## 手动执行的 SQL
 
@@ -38,25 +38,14 @@ python3 tools/build_fresh_bootstrap.py
 | 执行位置 | 按顺序执行 |
 | --- | --- |
 | IAM 实例 | `sql/acloud-iam/ddl.sql`、`db-user.sql`、`init.sql` |
-| Account 实例 | `sql/acloud-account/ddl.sql`、`db-user.sql`、`admin.sql`（先在本会话设置下方的哈希） |
+| Account 实例 | `sql/acloud-account/ddl.sql`、`db-user.sql`、`admin.sql`（按脚本头部说明准备当前会话） |
 | DNS 实例 | `sql/acloud-dns/ddl.sql`、`db-user.sql` |
 | Kubernetes 实例 | `sql/acloud-kubernetes/ddl.sql`、`db-user.sql` |
 | 回到 IAM 实例 | 依次执行 `sql/acloud-account/iam-roles.sql`、`sql/acloud-dns/iam-roles.sql`、`sql/acloud-kubernetes/iam-roles.sql`、`sql/acloud-iam/admin.sql` |
 
 `iam-roles.sql` 由部署人员导入 IAM，不是产品服务去连接 IAM 数据库。账号/项目管理员是使用范围限定的 `*` 权限；DNS 管理员是 `dns:*`。只读按操作显式授予。初始化的 `admin` 只有通过绑定的角色和策略才能获得管理员权限。 新装还会在默认账号为 `admin` 显式绑定「账号管理员」，因此能在该账号的 IAM 用户角色列表中查看；系统级「全局管理员」绑定仍独立。已初始化的环境无需重跑 SQL，可在默认账号通过 IAM 的「管理角色」补这条账号级绑定。
 
-拆分执行时，Account 的 `admin.sql` 返回 `user_id`，供 IAM 的 `admin.sql` 绑定同一人。在同一 MySQL 会话执行会直接沿用；换连接或实例时，先在 IAM 会话执行 `SET @acloud_admin_user_id = 'Account 返回的 user_id';`。
-
-执行 Account 的 `admin.sql` 前，在同一 MySQL 会话设置：
-
-```sql
-SET @acloud_admin_password_hash = '替换为本机生成的完整 Argon2id PHC 字符串';
-```
-
-哈希参数须为 Argon2id v19，m=19456、t=2、p=1，盐 16 字节、哈希 32 字节。此值不是明文密码。不要把实际密码或使用中的哈希提交到 Git。网页登录仍用 `admin` 和生成该哈希时的原密码。新环境的内部用户 ID 与普通用户一样是随机的 `u_` 加 32 位小写十六进制；单文件初始化会把同一个 ID 写到 Account 和 IAM。旧环境不会被自动改 ID。默认账号 ID 为 `100000000000`，默认项目 ID 为 `1000000000000000`。
-
-
-已存在的初始 `admin` 如需重置密码，不用清库、也不用重跑 IAM 的 SQL。按上面设置新的哈希，再在同一个会话执行 `SET @acloud_admin_reset = 1;`，随后执行 Account 的 `admin.sql`。返回 `password_reset` 表示只更新了该账号的密码；角色、其他用户不变。默认不覆盖已有账号。以新的浏览器会话验证登录。
+分库部署时，Account 与 IAM 必须关联同一个初始用户。优先使用本地生成器，或由有权限的部署人员按对应服务的 SQL 约定处理；不要把已有环境的身份材料保存在仓库中。
 
 ## K3s
 

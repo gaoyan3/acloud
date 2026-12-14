@@ -71,7 +71,7 @@ const [route,object]=['/scoped/catalog-page','/scoped/catalog-item'];
     await write({kind:'grant',scope,subject_kind:'user',subject:'catalogue-reader',role:parentRole});
     const viewerPolicy=await write({kind:'policy',scope,name:'分页目录查看规则',document_json:JSON.stringify({
       Version:'2012-10-17',Statement:[{Effect:'Allow',
-        Action:['iam:GetAccount','iam:GetProject','iam:ListWorkspace','iam:GetRole','iam:GetPolicy'],Resource:'*'}]
+        Action:['iam:GetAccount','iam:GetProject','iam:ListWorkspace','iam:ListRoles','iam:ListPolicies','iam:GetRole','iam:GetPolicy'],Resource:'*'}]
     })});
     const viewerRole=await write({kind:'role',scope,name:'分页目录查看',policies:[viewerPolicy]});
     await write({kind:'grant',scope,subject_kind:'user',subject:'catalogue-reader',role:viewerRole});
@@ -193,7 +193,7 @@ const [route,object]=['/scoped/catalog-page','/scoped/catalog-item'];
     await reader.waitForURL(url=>url.pathname.startsWith('/iam'),{waitUntil:'domcontentloaded'});
     const invisible=await call(reader,route,{workspace,kind:'policy',search:'需隐藏策略',limit:15});
     assert.equal(invisible.status,200,JSON.stringify(invisible.body));
-    assert.deepEqual(invisible.body.items,[]);assert.equal(invisible.body.next_cursor,null);
+    assert.deepEqual(invisible.body.items.map(row=>row.id),[denied]);assert.equal(invisible.body.next_cursor,null);
     assert.equal((await call(reader,object,{workspace,kind:'policy',id:denied})).status,403);
     assert.equal((await call(reader,relations,rp)).status,403);
     assert.equal((await call(reader,relations,{workspace,kind:'policy',id:denied,relation:'roles',limit:15})).status,403);
@@ -269,7 +269,11 @@ const [route,object]=['/scoped/catalog-page','/scoped/catalog-item'];
     const active_role={account:scope,role:viewerRole};
     const roleItem={workspace:{...workspace,active_role},kind:'role',id:parentRole};
     const childItem={workspace:{...workspace,active_role},kind:'policy',id:child,view:a};
+    assert.equal((await call(reader,route,{workspace,kind:'role',limit:15})).status,200);
+    const denyRoleList=await restrictReader('仅拒绝角色列表',[{Effect:'Deny',Action:'iam:ListRoles',Resource:'*'}]);
     assert.equal((await call(reader,route,{workspace,kind:'role',limit:15})).status,403);
+    assert.equal((await call(reader,route,{workspace,kind:'policy',limit:15})).status,200);
+    await write({kind:'revoke',...denyRoleList});
     assert.equal((await call(reader,object,roleItem)).body.item.name,'附带多项策略');
     const visiblePolicy=await call(reader,object,childItem);
     assert.equal(visiblePolicy.status,200,JSON.stringify(visiblePolicy.body));

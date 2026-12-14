@@ -1,77 +1,70 @@
 #!/usr/bin/env python3
-"""Prepare local bootstrap SQL using current ACloud Kubernetes database credentials."""
-import base64
+"""Prepare a private SQL bundle for a verified empty identity database, offline."""
+import argparse
 import json
 import os
 from pathlib import Path
 import re
 import secrets
-import shutil
+import stat
 import subprocess
-import sys
 
-PRODUCTS = ("iam", "account", "dns", "kubernetes")
+from build_fresh_bootstrap import PRODUCTS, render_sql
 
-def prepare():
-    source = Path("tools/sql/acloud-init.sql")
-    if not source.is_file():
-        sys.exit("请先进入 acloud Git 仓库根目录")
-    template = source.read_text(encoding="utf-8")
-    if "acloud_missing_bootstrap_credentials" not in template:
-        sys.exit("当前 SQL 模板版本不匹配")
-    out = Path("acloud-bootstrap.local")
-    targets = [out / "acloud-init.sql", out / "admin-login.txt"]
-    if out.is_symlink() or any(p.exists() or p.is_symlink() for p in targets):
-        sys.exit("本地文件已存在，不覆盖。先检查或移走原文件。")
 
-    data = json.loads(subprocess.check_output([
-        "kubectl", "-n", "acloud", "get", "secret",
-        "acloud-lab-credentials", "-o", "json",
-    ]))["data"]
-    prefix = []
+def prepare(root, database_inputs, out, hasher):
+    fd = os.open(database_inputs, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, encoding="utf-8") as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) & 0o077:
+            raise ValueError("expected a private local input file owned by the operator")
+        payload = stream.read(65537)
+        if len(payload) > 65536:
+            raise ValueError("database input file is too large")
+        source = json.loads(payload)
+    values = {}
     for product in PRODUCTS:
-        key = f"{product}-db-password"
-        if key not in data:
-            sys.exit(f"现有 Secret 缺少 {key}，未生成任何文件。")
-        value = base64.b64decode(data[key], validate=True).decode("ascii")
-        if not re.fullmatch(r"[!-~]+", value) or "'" in value or chr(92) in value:
-            sys.exit(f"{key} 不符合现有 SQL 模板的字符要求，未生成任何文件。")
-        prefix.append(f"SET @acloud_{product}_db_password = '{value}';\n")
-
-    password = secrets.token_urlsafe(24)
-    try:
-        from argon2.low_level import Type, hash_secret
-    except ImportError:
-        if not shutil.which("cargo"):
-            sys.exit("缺少 Argon2 和 cargo。可在临时 Python 虚拟环境安装 argon2-cffi 后再运行。")
-        phc = subprocess.check_output(
-            ["cargo", "run", "--quiet", "--locked", "-p", "acloud-iam-api", "--", "hash-password"],
-            input=password + "\n", text=True, timeout=300,
-        ).strip()
-    else:
-        phc = hash_secret(password.encode(), secrets.token_bytes(16), 2, 19456, 1, 32, Type.ID).decode()
+        key = product+"-db-password"
+        value = source.get(key) if isinstance(source, dict) else None
+        if not isinstance(value, str) or not re.fullmatch(r"[!-~]+", value) or "'" in value or chr(92) in value:
+            raise ValueError("invalid database input format")
+        values[key] = value
+    if out.exists() or out.is_symlink():
+        raise FileExistsError("output directory already exists")
+    initial = secrets.token_urlsafe(24)
+    phc = subprocess.check_output([str(hasher), "hash-password"], input=initial+"\n", text=True, stderr=subprocess.DEVNULL, timeout=30).strip()
     if not re.fullmatch(r"\$argon2id\$v=19\$m=19456,t=2,p=1\$[A-Za-z0-9+/]{22}\$[A-Za-z0-9+/]{43}", phc):
-        sys.exit("管理员密码哈希格式不正确，未生成任何文件。")
-
-    os.umask(0o077)
-    out.mkdir(mode=0o700, exist_ok=True)
-    created = []
+        raise ValueError("administrator hash output is invalid")
+    sql = render_sql(root, values, phc)
+    out.mkdir(mode=0o700)
+    files = []
     try:
-        for path, content in (
-            (targets[0], "".join(prefix) + f"SET @acloud_admin_password_hash = '{phc}';\n" + template),
-            (targets[1], f"username=admin\npassword={password}\n"),
-        ):
-            with path.open("x", encoding="utf-8") as file:
-                created.append(path)
-                file.write(content)
+        for name, item in (("acloud-init.sql",sql),("admin-login.txt","admin\n"+initial+"\n")):
+            destination = out/name
+            with os.fdopen(os.open(destination, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600),
+                           "w", encoding="utf-8") as stream:
+                files.append(destination)
+                stream.write(item)
     except OSError:
-        for path in created:
-            path.unlink(missing_ok=True)
-        sys.exit("无法保存本地文件，未保留不完整的输出。")
-    print("已生成 acloud-bootstrap.local/acloud-init.sql 和 admin-login.txt（未更改集群）。")
+        for file in files:
+            file.unlink(missing_ok=True)
+        out.rmdir()
+        raise
+
+
+def main():
+    root = Path(__file__).resolve().parents[1]
+    cli = argparse.ArgumentParser(description=__doc__)
+    cli.add_argument("--database-inputs", type=Path, required=True, help="private local JSON inputs")
+    cli.add_argument("--output", type=Path, default=root/"acloud-bootstrap.local")
+    cli.add_argument("--hasher", type=Path, default=root/"target/debug/acloud-iam-api")
+    args = cli.parse_args()
+    try:
+        prepare(root,args.database_inputs,args.output,args.hasher.resolve())
+    except (OSError, ValueError, subprocess.SubprocessError):
+        cli.exit(1, "未生成初始化文件：请检查本地输入权限、格式和哈希程序；不会连接数据库或集群。\n")
+    print("已生成本地初始化文件；未修改数据库或集群。")
+
 
 if __name__ == "__main__":
-    try:
-        prepare()
-    except (ValueError, KeyError, OSError, subprocess.SubprocessError):
-        sys.exit("无法读取当前集群凭据或计算哈希；未向数据库写入任何内容。")
+    main()

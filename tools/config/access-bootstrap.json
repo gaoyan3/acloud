@@ -165,6 +165,9 @@
         "iam:GetGroup",
         "iam:GetRole",
         "iam:GetPolicy",
+        "iam:ListGroups",
+        "iam:ListRoles",
+        "iam:ListPolicies",
         "iam:ListUsers"
       ],
       "roles": [
@@ -183,6 +186,9 @@
                   "iam:GetGroup",
                   "iam:GetRole",
                   "iam:GetPolicy",
+                  "iam:ListGroups",
+                  "iam:ListRoles",
+                  "iam:ListPolicies",
                   "iam:ListUsers"
                 ],
                 "Resource": "*"

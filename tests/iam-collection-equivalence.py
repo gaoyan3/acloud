@@ -67,6 +67,51 @@ def verify(backend,pw,log,mode):
                         assert (gate["policy_request_id"]==lists[0]["policy_request_id"])==(mode=="workspace-after"),(mode,gate,lists)
         return result,collections.Counter(x["action"] for x in events),len({x["policy_request_id"] for x in events}),duration
 
+    if mode=="listing-only" or (mode=="workspace-after" and os.environ.get("ACLOUD_TEST_COLLECTION_ACTION_PROOF")!="before"):
+        write("group",scope=scope+"/nested",code="allowed-child",name="Child group")
+        write("role",scope=scope+"/nested",name="Child-only role",policies=[])
+        for kind in ("policy","role","group"):
+            action="iam:List"+("Policies" if kind=="policy" else kind.title()+"s")
+            route="/scoped/groups-page" if kind=="group" else cat
+            q=({"scope":scope,"query":"proof-group","limit":15} if kind=="group"
+                else {"workspace":{"scope":scope},"kind":kind,"search":"Proof "+kind+" ","limit":15})
+            first,checks,rpc,_=traced(route,q)
+            assert len(first["items"])==15 and first["next_cursor"]
+            assert checks=={action:1} and rpc==1,(kind,checks,rpc)
+            second,checks,rpc,_=traced(route,{**q,"cursor":first["next_cursor"]})
+            assert len(second["items"])==9 and checks=={action:1} and rpc==1
+            ids=[row["id"] for row in first["items"]+second["items"]]
+            assert len(ids)==len(set(ids))
+            exact=first["items"][0]
+            pid=write("policy",scope=scope,id=f"list-proof-deny-get-{kind}",name=f"Deny detail {kind}",document_json=document(
+                {"Effect":"Deny","Action":"iam:Get"+kind.title(),"Resource":exact["arn"]}))
+            rid=write("role",scope=scope,id=f"list-proof-role-{kind}",name=f"Detail deny role {kind}",policies=[pid])
+            write("grant",scope=scope,subject_kind="user",subject="gaoyan",role=rid)
+            again,checks,rpc,_=traced(route,q)
+            assert [row["id"] for row in again["items"]]==ids[:15] and checks=={action:1} and rpc==1
+            target_route="/scoped/group-item" if kind=="group" else item
+            target={"scope":scope,"group":exact["id"]} if kind=="group" else {
+                "workspace":{"scope":scope},"kind":kind,"id":exact["id"]}
+            _,checks,_,_=traced(target_route,target,403)
+            assert checks["iam:Get"+kind.title()]>0
+            lp=write("policy",scope=scope,id=f"list-proof-deny-list-{kind}",name=f"Deny list {kind}",document_json=document(
+                {"Effect":"Deny","Action":action,"Resource":"*",
+                    "Condition":{"Null":{"acloud:workspaceproject":"true"}}}))
+            lr=write("role",scope=scope,id=f"list-proof-list-role-{kind}",name=f"List deny role {kind}",policies=[lp])
+            write("grant",scope=scope,subject_kind="user",subject="gaoyan",role=lr)
+            _,checks,rpc,_=traced(route,q,403)
+            assert checks=={action:1} and rpc==1
+            child_query={"scope":scope,"all_projects":True,"limit":15} if kind=="group" else {
+                "workspace":{"scope":scope,"all_projects":True},"kind":kind,"limit":15}
+            aggregated,_,_,_=traced(route,child_query)
+            assert aggregated["items"] and all(row["owner"]==scope+"/nested" for row in aggregated["items"])
+            write("revoke",scope=scope,subject_kind="user",subject="gaoyan",role=lr)
+            write("revoke",scope=scope,subject_kind="user",subject="gaoyan",role=rid)
+            print(json.dumps({"directory":kind,"rows":len(ids),"per_page_policy_rpc":1,
+                "per_page_policy_decisions":1,"action":action,"get_deny_independent":True,
+                "base_list_deny_403":True,"allowed_child_fallback":True}),flush=True)
+        return lambda status:api(cat,{"workspace":{"scope":scope},"kind":"policy","limit":15},cookie,status)
+
     if mode=="item-outage":
         for kind,entry in (("role",role),("policy",policies[2])):
             query={"workspace":workspace,"kind":kind,"id":entry}

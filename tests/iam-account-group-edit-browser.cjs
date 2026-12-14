@@ -105,6 +105,7 @@ const editRole='system/builtin-account-admin',readRole='system/builtin-account-r
     const projectReader=await roleFor('Exact project group reader',[
       {Effect:'Allow',Action:['iam:ListWorkspace','iam:GetAccount','iam:GetProject','iam:GetRole'],Resource:'*'},
       {Effect:'Allow',Action:'iam:GetGroup',Resource:childArn},
+      {Effect:'Allow',Action:'iam:ListGroups',Resource:'*',Condition:{Null:{'acloud:workspaceproject':'false'}}},
     ]);
     await change(platform,{kind:'grant',scope:account,role:projectReader,subject_kind:'user',subject:user});
     const narrow=await readOnlyContext(projectReader);
@@ -115,7 +116,15 @@ const editRole='system/builtin-account-admin',readRole='system/builtin-account-r
     await change(platform,{kind:'grant',...deny});
     const denied=await readOnlyContext(readRole);
     assert.equal(denied.status(),200);
-    assert.deepEqual((await denied.json()).items.map(row=>row.id),[projectGroup]);
+    assert((await denied.json()).items.some(row=>row.id===accountGroup));
+    assert.equal((await read(account,accountGroup,readRole)).status(),403);
+    const denyParentList=await roleFor('Parent groups list deny',[
+      {Effect:'Deny',Action:'iam:ListGroups',Resource:'*',Condition:{Null:{'acloud:workspaceproject':'true'}}},
+    ]);
+    const listDeny={scope:account,role:denyParentList,subject_kind:'user',subject:user};
+    await change(platform,{kind:'grant',...listDeny});
+    assert.deepEqual((await (await readOnlyContext(readRole)).json()).items.map(row=>row.id),[projectGroup]);
+    await change(platform,{kind:'revoke',...listDeny});
     await change(platform,{kind:'revoke',...deny});
     const restored=await readOnlyContext(readRole);
     assert((await restored.json()).items.some(row=>row.id===accountGroup));
