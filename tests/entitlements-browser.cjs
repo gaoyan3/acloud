@@ -411,6 +411,10 @@ async function api(page,url,data){
       assert.deepEqual((await overview({tab:'roles',query:inverseName})).items.map(row=>row.id),expectedRoles);
     };
     await inspectChoice(prod,[],[]);
+    await overview({scope:prod,tab:'policy_roles',target:inverse},403);
+    const scopedInverse=await overview({scope:qa,tab:'policy_roles',target:inverse});
+    assert.deepEqual(scopedInverse.items.map(row=>row.id).sort(),[scopedPolicyRole,mixedRole].sort(),
+      'fixed project ListRoles does not borrow a policy read from a different view');
     await change({kind:'revoke',scope:prod,subject_kind:'user',subject:bobId,role:scopedPolicyRole});
     await inspectChoice(qa,[inverse],[scopedPolicyRole]);
     // A project detail can still include its account-owned reusable role
@@ -467,10 +471,59 @@ async function api(page,url,data){
     const lateRoleName=allInverse.at(-1).name;
     assert.deepEqual(await projectPolicyRows(matchesLateName),[[matchesLate,normalPreview,true]]);
     assert.deepEqual(await projectPolicyRows(lateRoleName),[[matchesLate,normalPreview,true]]);
+    // Project inverse links have exactly one possible view. Policy detail
+    // remains exact, while ListRoles authorizes the collection in that view.
+    const projectLinks={scope:prod,tab:'policy_roles',target:matchesLate};
+    const measuredProject=async limit=>{
+      const offset=policyLog&&fs.statSync(policyLog).size;
+      const linkPage=await overview({...projectLinks,limit});
+      assert.equal(linkPage.items.length,limit);
+      if(policyLog){
+        await new Promise(resolve=>setTimeout(resolve,40));
+        const decisions=fs.readFileSync(policyLog).subarray(offset).toString().split('\n')
+          .filter(row=>row.startsWith('{')).map(JSON.parse)
+          .filter(row=>row.event==='policy_decision'&&row.username==='ops-admin');
+        assert.deepEqual(decisions.map(row=>row.action).sort(),['iam:GetPolicy','iam:ListRoles','iam:ViewEntitlements']);
+        assert.equal(new Set(decisions.map(row=>row.policy_request_id)).size,1);
+      }
+      return linkPage;
+    };
+    const projectFirst=await measuredProject(1);
+    assert.ok(projectFirst.next_cursor);
+    assert.deepEqual((await measuredProject(5)).items.map(row=>row.id),allInverse.map(row=>row.id));
+    await overview({...projectLinks,scope:qa,cursor:projectFirst.next_cursor},400);
+    assert.deepEqual((await overview({...projectLinks,scope:qa})).items,[]);
+    const hiddenRows=await overview({scope:prod,tab:'policies',query:hiddenRoleName});
+    assert.deepEqual(hiddenRows.items.map(row=>row.id),[hiddenPolicy],'GetRole Deny must not suppress a permitted ListRoles relationship');
+    assert.deepEqual((await overview({scope:prod,tab:'policy_roles',target:hiddenPolicy})).items.map(row=>row.name),[hiddenRoleName]);
+    await owner.goto(new URL('/entitlements?'+new URLSearchParams({scope:prod}),iam).href);
+    await table.getByRole('tab',{name:/策略引用/}).click();
+    await table.getByRole('textbox',{name:'搜索授权关系'}).fill(matchesLateName);
+    const projectLinkRow=table.getByRole('row').filter({hasText:matchesLateName});
+    await projectLinkRow.getByText('查看更多',{exact:true}).click();
+    const projectLinkDialog=owner.getByRole('dialog',{name:matchesLateName+' · 引用角色'});
+    for(const row of allInverse)await projectLinkDialog.getByText(row.name,{exact:true}).waitFor();
+    await owner.keyboard.press('Escape');
+    await projectLinkDialog.waitFor({state:'hidden'});
+
+    const listDenied=await change({kind:'policy',scope:account,name:'明确拒绝生产关联角色列表',
+      document_json:JSON.stringify({Version:'2012-10-17',Statement:[
+        deny('iam:ListRoles','*',{StringEquals:{'acloud:workspaceproject':prodId}})
+      ]})});
+    const listDeniedRole=await change({kind:'role',scope:account,name:'限制生产关联角色',policies:[listDenied]});
+    const listDeniedBinding={scope:account,role:listDeniedRole,subject_kind:'user',subject:adminId};
+    await change({kind:'grant',...listDeniedBinding});
+    await overview(projectLinks,403);
+    const noPreview=(await overview({scope:prod,tab:'policies',query:matchesLateName})).items;
+    assert.deepEqual(noPreview.map(row=>[row.id,row.links]),[[matchesLate,[]]]);
+    assert.deepEqual((await overview({scope:prod,tab:'policies',query:lateRoleName})).items,[]);
+    await change({kind:'revoke',...listDeniedBinding});
+    assert.equal((await overview(projectLinks)).items.length,5);
+    console.log('Project inverse role links: 1/5 rows per one Policy batch, exact policy admission, relation preview/search parity, browser expansion, explicit ListRoles Deny and scope-bound cursor.');
     console.log('Entitlement policies: readable orphan, hidden role excluded from search, indirect policy visibility, and late link search keeps normal preview order.');
     const selectedAllow=await change({kind:'policy',scope:account,name:'所选角色授权全览权限',
       document_json:JSON.stringify({Version:'2012-10-17',Statement:[{
-        Effect:'Allow',Action:['iam:ViewEntitlements','iam:GetRole','iam:GetPolicy','iam:ListPolicies','iam:GetUser','iam:GetGroup'],Resource:'*',
+        Effect:'Allow',Action:['iam:ViewEntitlements','iam:GetRole','iam:GetPolicy','iam:ListPolicies','iam:ListRoles','iam:GetUser','iam:GetGroup'],Resource:'*',
         Condition:{StringNotEquals:{'acloud:workspaceproject':qaId}},
       }]})});
     const selectedRole=await change({kind:'role',scope:account,name:'所选角色仅查看生产授权',policies:[selectedAllow]});
@@ -482,6 +535,8 @@ async function api(page,url,data){
     const selectedExpansion={active_role:selected,tab:'role_policies',target:scopedRole,link_view:prod};
     assert.equal((await overview(selectedExpansion)).items.length,4);
     await overview({...selectedExpansion,link_view:qa},403);
+    assert.equal((await overview({...projectLinks,active_role:selected})).items.length,5);
+    await overview({...projectLinks,scope:qa,active_role:selected},403);
     await overview({...selectedQuery,scope:elsewhere},403);
     const selectedPage=await overview({active_role:selected,limit:1});
     assert.ok(selectedPage.next_cursor);
