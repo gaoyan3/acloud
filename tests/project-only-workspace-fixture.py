@@ -97,7 +97,8 @@ def seed(cur):
     acct_arn=f"arn:acloud:iam::{NUMBER}:account/{NUMBER}"
     user("direct",role("direct",[
         rule(["iam:GetAccount","iam:ListWorkspace"]),
-        rule(["iam:GetProject","iam:ListUsers","iam:GetUser"],projects=(0,)),
+        rule(["iam:GetProject","iam:ListUsers"],projects=(0,)),
+        rule("iam:ListWorkspace","Deny",projects=(0,)),
         rule(["iam:GetAccount","iam:ListWorkspace"],"Deny",resource=acct_arn)]),scopes[:1],account_member=True)
 
     metadata_reader=user("account-meta",role("account-meta",[
@@ -242,14 +243,13 @@ def verify(backend,password,log,*,navigation=False):
         member=call(MEMBER_PAGE,{"scope":ACCOUNT,"limit":15},member_status,cookie)[0]
         if role_status==200:
             assert role["items"]==[] and role["selected_role"] is None and role["next_cursor"] is None
-        if member_status==200:
-            assert member["items"]==[] and member["next_cursor"] is None
+        assert "items" not in member and "next_cursor" not in member
         return cookie
 
     cookies={}
     for code,roles,members in [
-        ("get-only",200,403),("list-only",403,200),("first",200,200),
-        ("last",200,200),("none",403,403),("direct",403,403),("legacy",200,403),
+        ("get-only",200,403),("list-only",403,403),("first",200,403),
+        ("last",200,403),("none",403,403),("direct",200,403),("legacy",200,403),
     ]:
         cookies[code]=check(code,roles,members)
     direct=cookies["direct"]
@@ -273,24 +273,24 @@ def verify(backend,password,log,*,navigation=False):
     call(ROLE_PAGE,q|{"scope":PROJECTS[1][0],"selected_role":split},403,cookie)
     call(ROLE_PAGE,q|{"scope":"a/default"},403,cookie)
     call(MEMBER_PAGE,{"scope":"a/default","limit":15},403,cookie)
-    members=call(MEMBER_PAGE,{"scope":ACCOUNT,"limit":15},cookie=cookie)[0]
-    assert members["items"]==[] and members["next_cursor"] is None
+    call(MEMBER_PAGE,{"scope":ACCOUNT,"limit":15},403,cookie)
     editor=call("/api/login",{"username":"gaoyan","password":password})[1].split(";",1)[0]
-    call("/api/scoped/changes",{"expected_revision":members["revision"],"change":{
+    call("/api/scoped/changes",{"expected_revision":page["revision"],"change":{
         "kind":"revoke","scope":PROJECTS[0][0],"subject_kind":"user","subject":"proof-split","role":same
     }},201,editor)
     revoked=call(ROLE_PAGE,q|{"query":"same-proof","selected_role":same},cookie=cookie)[0]
     assert revoked["items"]==[] and revoked["selected_role"] is None
 
     for code,expected in [("first",200),("last",200),("none",403)]:
-        for path,args in [(ROLE_PAGE,q|{"query":"absent from fixture"}),(MEMBER_PAGE,{"scope":ACCOUNT,"limit":15})]:
+        for path,args,status in [(ROLE_PAGE,q|{"query":"absent from fixture"},expected),
+                                 (MEMBER_PAGE,{"scope":ACCOUNT,"limit":15},403)]:
             cookie=cookies[code]
-            reference=call(path,args,expected,cookie)[0]
+            reference=call(path,args,status,cookie)[0]
             time.sleep(.15)
             offset=log.stat().st_size
             def one(_):
                 start=time.perf_counter()
-                assert call(path,args,expected,cookie)[0]==reference
+                assert call(path,args,status,cookie)[0]==reference
                 return 1_000*(time.perf_counter()-start)
             elapsed=[one(i) for i in range(8)]
             time.sleep(.15)
@@ -300,19 +300,35 @@ def verify(backend,password,log,*,navigation=False):
             rows=[e for e in events if e.get("event")=="policy_decision" and e.get("username")=="proof-"+code]
             counts=Counter(e["action"].lower() for e in rows)
             trips=len({e["policy_request_id"] for e in rows})
-            assert trips and trips%8==0 and all(v%8==0 for v in counts.values()),(code,path,counts,trips)
+            if path==MEMBER_PAGE:
+                assert trips==8 and counts=={"iam:listusers":8},(code,path,counts,trips)
+            else:
+                assert trips and trips%8==0 and all(v%8==0 for v in counts.values()),(code,path,counts,trips)
             with ThreadPoolExecutor(max_workers=16) as pool:
                 burst=sorted(pool.map(one,range(128)))
             digest=hashlib.sha256(json.dumps(reference,sort_keys=True,separators=(",",":")).encode()).hexdigest()
-            print(f"Project-only {code} {path.rsplit('/',1)[1]}: status {expected}, {trips//8} RPCs, "
+            print(f"Project-only {code} {path.rsplit('/',1)[1]}: status {status}, {trips//8} RPCs, "
                   f"checks {dict((k,v//8) for k,v in sorted(counts.items()))}, P50 {statistics.median(elapsed):.2f} ms, "
                   f"16-concurrent P95 {burst[121]:.2f} ms, 136/136 exact, SHA256 {digest}",flush=True)
 
-    print("Project-only workspace: separate GetProject and ListWorkspace witnesses; first/last/none; "
-          "no account-deny fallback; no cross-scope proof or selected-role laundering; "
-          "empty parent members and unrelated account denied.",flush=True)
+    time.sleep(.15)
+    offset=log.stat().st_size
+    selected={"account":ACCOUNT,"role":ACCOUNT+"/direct"}
+    for limit in (1,6):
+        result=call(MEMBER_PAGE,{"scope":direct_project,"limit":limit,"active_role":selected},cookie=direct)[0]
+        assert len(result["items"])==limit
+    time.sleep(.15)
+    with log.open() as stream:
+        stream.seek(offset)
+        events=[json.loads(line) for line in stream if line.startswith("{") and line.rstrip().endswith("}")]
+    rows=[e for e in events if e.get("event")=="policy_decision" and e.get("username")=="proof-direct"]
+    assert len({e["policy_request_id"] for e in rows})==2,rows
+    assert all(e.get("action")=="iam:ListUsers" for e in rows),rows
+    print("Project-only workspace: parent member directory checks only its own ListUsers regardless of child "
+          "ListWorkspace; an authorized child uses ListUsers once for one or six rows. Role navigation unchanged.",flush=True)
 
     def outage(expected):
-        for path,args in [(ROLE_PAGE,q|{"query":"absent from fixture"}),(MEMBER_PAGE,{"scope":ACCOUNT,"limit":15})]:
-            call(path,args,expected,cookies["last"])
+        call(ROLE_PAGE,q|{"query":"absent from fixture"},expected,cookies["last"])
+        call(MEMBER_PAGE,{"scope":direct_project,"limit":15},expected,direct)
+        call(MEMBER_PAGE,{"scope":ACCOUNT,"limit":15},403 if expected==200 else expected,cookies["last"])
     return outage

@@ -383,28 +383,6 @@ pub(super) fn any_readable_project(g:&Graph,actor:&str,account:&str)->R<bool>{
         |chunk|visibility(g,actor,None,&chunk.iter().collect::<Vec<_>>()))
 }
 
-pub(super) fn any_list_workspace(g:&Graph,actor:&str,account:&str)->R<bool>{
-    // Seek the actor's direct memberships in the same namespace as the
-    // previous scope-index walk; an out-of-prefix historical child does
-    // not become a new witness for this endpoint.
-    let prefix=format!("{account}/");
-    let candidates=g.members.get(actor).into_iter().flat_map(|m|{
-        m.range::<str,_>((std::ops::Bound::Excluded(prefix.as_str()),std::ops::Bound::Unbounded))
-    }).take_while(|(id,_)|id.starts_with(&prefix)).filter_map(|(id,_)|{
-        let scope=g.scopes.get(id).filter(|s|s.parent==account&&g.access(actor,id))?;
-        Some(Resource{id:g.scope_arn(scope)?,owner:id.clone(),name:String::new(),resource_type:"iam-target".into()})
-    });
-    first_witness(candidates,|targets|{
-        // Match default_roles::require with the ordinary role set. Unlike a
-        // resource metadata read, its transport also receives empty sets.
-        let inputs=targets.iter().map(|target|{
-            let all=g.resolve(actor,target,None);
-            attachment_input(g,actor,"iam:ListWorkspace",target,&all)
-        }).collect();
-        run(g,actor,None,'a',inputs)
-    })
-}
-
 /// One collection decision on the exact scope. Structural membership and
 /// the requested role are checked before constructing its Policy input.
 pub(super) fn collection_scope(g:&Graph,actor:&str,active:Option<&ActiveRole>,scope:&Scope,action:&'static str)->R<bool>{

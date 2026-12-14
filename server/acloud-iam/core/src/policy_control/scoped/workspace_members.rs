@@ -109,17 +109,12 @@ pub(super) fn page(g:&Graph,actor:&str,q:Query)->R<Value>{
     if !is_account&&obj.kind!="project"{return Err(bad("请选择账号或项目"));}
     let active=q.active_role.as_ref();
     if let Some(role)=active{g.selected_at(actor,role,scope)?;}
-    if !g.access(actor,scope){
-        if q.for_group.is_some(){return Err(forbidden());}
-        if !is_account||!g.account_visible(actor,scope){return Err(forbidden());}
-        if !read_batch::any_list_workspace(g,actor,scope)?{return Err(forbidden());}
-        // A project-only viewer may enter its containing account's workspace,
-        // but cannot list the account's people from that broader scope.
-        return Ok(json!({"revision":g.revision,"items":[],"next_cursor":null}));
-    }
+    // This endpoint lists one directory. Navigating to an account from a
+    // child project does not authorize the parent directory or require scans
+    // of its other projects. An empty page means the authorized list is empty.
+    if !g.access(actor,scope){return Err(forbidden());}
     if let Some(group)=q.for_group.as_ref(){
-        let entry=g.groups.get(group).filter(|entry|entry.owner==scope).ok_or_else(forbidden)?;
-        if !g.access(actor,&entry.owner){return Err(forbidden());}
+        g.groups.get(group).filter(|entry|entry.owner==scope).ok_or_else(forbidden)?;
         default_roles::authorize_change(g,actor,&Change::GroupMembers{group:group.clone(),users:vec![]},active)?;
     }
     authorize(g,actor,obj,active)?;
