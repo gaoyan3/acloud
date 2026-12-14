@@ -1,7 +1,6 @@
 //! User details: independently page role grants, groups and a grant's policies.
 //! A grant key identifies a possible relation, not authorization to read it.
 use super::*;
-use std::collections::VecDeque;
 use std::ops::Bound::{Excluded,Included,Unbounded};
 
 #[derive(Clone,Copy,PartialEq,Eq,Serialize,Deserialize)]
@@ -211,70 +210,15 @@ impl<'a> View<'a> {
         tokens.iter().filter(|t|!base.contains(t.as_str())).collect()
     }
 
-    fn may_match(&self,mut missing:Vec<&String>,role:&Entry)->bool{
-        if missing.is_empty(){return true;}
-        // Cheap negative screen only: skip provably nonmatching rows before
-        // remote checks. Positive matching runs again against visible policies.
+    fn policy_labels_match(&self,mut missing:Vec<&String>,role:&Entry,view:&str)->bool{
         for id in self.policy_links(&role.id).into_iter().flatten(){
-            if let Some((p,_))=self.graph.policies.get(id){
-                let label=folded(&[p.name.as_str(),id.as_str()].join(" "));
-                missing.retain(|t|!label.contains(t.as_str()));
-                if missing.is_empty(){return true;}
-            }
+            let Some((policy,_))=self.graph.policies.get(id) else{continue;};
+            if !self.graph.can_reference(policy,view){continue;}
+            let label=folded(&[policy.name.as_str(),id.as_str()].join(" "));
+            missing.retain(|t|!label.contains(t.as_str()));
+            if missing.is_empty(){return true;}
         }
         false
-    }
-
-    // Cache only inside one immutable graph, viewer, workspace and active role.
-    // Distinct bindings still keep their own labels, search tokens and cursor.
-    fn allow_entries(&self,kind:IamKind,entries:impl IntoIterator<Item=(&'a str,&'a Entry)>,
-        cache:&mut BTreeMap<(&'a str,&'a str),bool>)->R<()>{
-        if cache.len()>=4096{cache.clear();}
-        let mut unknown=BTreeMap::new();
-        for (view,e) in entries{
-            let key=(view,e.id.as_str());
-            if !cache.contains_key(&key){unknown.insert(key,e);}
-        }
-        let checks=unknown.iter().map(|(&key,&e)|
-            Ok((key,read_batch::Check::entry(self.graph,key.0,kind,e))));
-        let visible=read_batch::rows(self.graph,self.viewer,self.request.active_role.as_ref(),63,checks)
-            .collect::<R<BTreeSet<_>>>()?;
-        cache.extend(unknown.keys().map(|&key|(key,visible.contains(&key))));
-        Ok(())
-    }
-
-    fn search_role_links(&self,rows:&mut [RoleRow<'a,'_>],cache:&mut BTreeMap<(&'a str,&'a str),bool>)->R<()>{
-        let mut queue=rows.iter().enumerate().filter_map(|(i,row)|{
-            (!row.missing.is_empty()).then(||self.policy_links(&row.role.id).map(|ids|(i,ids.iter()))).flatten()
-        }).collect::<VecDeque<_>>();
-        while !queue.is_empty(){
-            let mut batch=Vec::new();
-            for _ in 0..queue.len(){
-                let (i,mut links)=queue.pop_front().unwrap();
-                let row=&rows[i];
-                let view=self.role_view(row.bound);
-                if row.missing.is_empty(){continue;}
-                let mut done=false;
-                for _ in 0..(64-batch.len()).min(8){
-                    let next=links.find_map(|id|{
-                        let (policy,_)=self.graph.policies.get(id)?;
-                        let label=folded(&[policy.name.as_str(),id.as_str()].join(" "));
-                        (!cache.get(&(view,id.as_str())).is_some_and(|allowed|!*allowed)
-                            &&row.missing.iter().any(|token|label.contains(token.as_str()))
-                            &&self.graph.can_reference(policy,view)).then_some((policy,label))
-                    });
-                    let Some((policy,label))=next else {done=true;break;};
-                    batch.push((i,view,policy,label));
-                }
-                if !done{queue.push_back((i,links));}
-                if batch.len()==64{break;}
-            }
-            self.allow_entries(IamKind::Policy,batch.iter().map(|(_,v,p,_)|(*v,*p)),cache)?;
-            for (i,view,policy,label) in batch{
-                if cache[&(view,policy.id.as_str())]{rows[i].missing.retain(|token|!label.contains(token.as_str()));}
-            }
-        }
-        Ok(())
     }
 
     fn roles(&self,limit:usize)->R<Value>{
@@ -284,6 +228,14 @@ impl<'a> View<'a> {
             _=>return Err(bad("分页位置无效")),
         };
         let q=self.request;
+        let graph=self.graph;
+        let active=q.active_role.as_ref();
+        let scope=&graph.scopes[&q.scope];
+        let local=read_batch::collection_scope(graph,self.viewer,active,scope,"iam:ListRoles")?;
+        let child_lists=read_batch::collection_owners(graph,self.viewer,active,limit,"iam:ListRoles",
+            self.projects.iter().map(|&id|(id,Some(&graph.scopes[id])))).collect::<R<BTreeSet<_>>>()?;
+        if !local&&child_lists.is_empty(){return Err(forbidden());}
+        let child_lists=&child_lists;
         let tokens=terms(&q.query);
         let group_start=after.as_ref().filter(|key|key.source==Source::Group)
             .map(|key|Included(key.source_id.as_str())).unwrap_or(Unbounded);
@@ -292,7 +244,7 @@ impl<'a> View<'a> {
         let sources=std::iter::once((Source::User,self.actor)).chain(groups);
         let after=after.as_ref();
         let tokens=&tokens;
-        let mut candidates=sources.flat_map(|(kind,id)|{
+        let candidates=sources.flat_map(|(kind,id)|{
             let eligible=q.source.is_none_or(|source|source==kind)&&after.is_none_or(|k|kind>=k.source);
             let rows=if eligible{self.grants(kind,id)}else{&[]};
             let offset=after.filter(|k|k.source==kind&&k.source_id==id);
@@ -308,37 +260,42 @@ impl<'a> View<'a> {
                 if q.grant_scope.as_ref().is_some_and(|s|s!=bound){return None;}
                 let role=self.role_allowed(role,bound)?;
                 let view=self.role_view(bound);
+                if (view==q.scope&&!local)||(view!=q.scope&&!child_lists.contains(view)){
+                    return None;
+                }
                 let group=if kind==Source::Group{
                     Some(self.graph.groups.get(id).filter(|group|self.graph.contains(&group.owner,view)
                         &&self.graph.member_scope_for_inspection(self.viewer,self.actor,&group.owner))?)
                 }else{None};
                 let missing=self.unmatched(tokens,role,bound,group);
-                if !self.may_match(missing.clone(),role)||!self.graph.can_reference(role,view){return None;}
+                if !self.graph.can_reference(role,view){return None;}
                 Some(RoleRow{source:kind,source_id:id,bound,all_projects,role,group,missing})
             })
         });
         let mut items=Vec::with_capacity(limit);
         let mut last=None;
         let mut next=None;
-        let (mut group_reads,mut role_reads,mut policy_reads)=(BTreeMap::new(),BTreeMap::new(),BTreeMap::new());
-        'page:loop{
-            let mut batch:Vec<_>=candidates.by_ref().take((limit-items.len()+1).clamp(16,64)).collect();
-            if batch.is_empty(){break;}
-            self.allow_entries(IamKind::Group,batch.iter().filter_map(|row|row.group.map(|group|(self.role_view(row.bound),group))),&mut group_reads)?;
-            batch.retain(|row|row.group.is_none_or(|group|group_reads[&(self.role_view(row.bound),group.id.as_str())]));
-            self.allow_entries(IamKind::Role,batch.iter().map(|row|(self.role_view(row.bound),row.role)),&mut role_reads)?;
-            batch.retain(|row|role_reads[&(self.role_view(row.bound),row.role.id.as_str())]);
-            self.search_role_links(&mut batch,&mut policy_reads)?;
-            for row in batch{
-                if !row.missing.is_empty(){continue;}
-                if items.len()==limit{
-                    next=last.take().map(Position::Role);
-                    break 'page;
-                }
-                let key=GrantKey{source:row.source,source_id:row.source_id.to_owned(),role:row.role.id.clone(),scope:row.bound.to_owned(),all_projects:row.all_projects};
-                items.push(self.grant_json(&key,row.role,row.group));
-                last=Some(key);
+        // The relationship list includes role/source summaries within each
+        // admitted view. Search may also use linked policy labels, but only
+        // where the caller can list policies, never by reading each document.
+        let mut policy_lists=BTreeMap::new();
+        for row in candidates{
+            if !row.missing.is_empty(){
+                let view=self.role_view(row.bound);
+                let allowed=match policy_lists.entry(view){
+                    std::collections::btree_map::Entry::Occupied(entry)=>*entry.get(),
+                    std::collections::btree_map::Entry::Vacant(entry)=>*entry.insert(
+                        read_batch::collection_scope(graph,self.viewer,active,&graph.scopes[view],"iam:ListPolicies")?),
+                };
+                if !allowed||!self.policy_labels_match(row.missing,row.role,view){continue;}
             }
+            if items.len()==limit{
+                next=last.take().map(Position::Role);
+                break;
+            }
+            let key=GrantKey{source:row.source,source_id:row.source_id.to_owned(),role:row.role.id.clone(),scope:row.bound.to_owned(),all_projects:row.all_projects};
+            items.push(self.grant_json(&key,row.role,row.group));
+            last=Some(key);
         }
         let mut keys=Vec::with_capacity(items.len());
         for row in &items{

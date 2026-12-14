@@ -1547,7 +1547,7 @@ def workflows(ports, unavailable, nodes, password, *, role_policy_details=True):
     # all-roles mode a project-level Deny still hides that project's relations.
     auditor_role = capability_role("Read configured user relations", [{
         "Effect":"Allow","Action":["iam:GetAccount","iam:GetProject","iam:GetUser","iam:GetGroup",
-                                  "iam:GetRole","iam:GetPolicy","iam:ViewMemberPermissions","iam:ListGroups"],"Resource":"*",
+                                  "iam:GetRole","iam:GetPolicy","iam:ViewMemberPermissions","iam:ListGroups","iam:ListRoles"],"Resource":"*",
     }])
     auditor_grant = dict(action_grant, role=auditor_role)
     change(auditor_grant)

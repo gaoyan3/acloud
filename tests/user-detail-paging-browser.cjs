@@ -41,7 +41,7 @@ const detailHref=(params={})=>iam.origin+'/users/permissions?'+new URLSearchPara
       workspace:{scope},kind:'policy',id:observerId
     })).item;
     const observerDocument=JSON.parse(observerItem.document);
-    observerDocument.Statement.push({Effect:'Allow',Action:['iam:ListPolicies','iam:ListGroups'],Resource:'*'});
+    observerDocument.Statement.push({Effect:'Allow',Action:['iam:ListPolicies','iam:ListGroups','iam:ListRoles'],Resource:'*'});
     await change({kind:'edit_policy',policy:observerId,name:observerItem.name,description:observerItem.description,
       document_json:JSON.stringify(observerDocument)});
     await login(page,'detail-auditor');
@@ -66,17 +66,17 @@ const detailHref=(params={})=>iam.origin+'/users/permissions?'+new URLSearchPara
     const policies=await all({collection:'policies',grant:primary.grant});
     const fixtureIds=prefix=>Array.from({length:25},(_,i)=>i).filter(i=>i!==1)
       .map(i=>scope+'/'+prefix+String(i).padStart(2,'0'));
-    assert.deepEqual(roles.returned.filter(r=>r.source==='user').map(r=>r.role).sort(),fixtureIds('r-'));
-    assert.deepEqual(roles.returned.filter(r=>r.source==='group').map(r=>[r.grant.source_id,r.role]),[[scope+'/g-24',scope+'/r-00']]);
+    assert.deepEqual(roles.returned.filter(r=>r.source==='user').map(r=>r.role).sort(),[...fixtureIds('r-'),scope+'/r-01'].sort());
+    assert.deepEqual(roles.returned.filter(r=>r.source==='group').map(r=>[r.grant.source_id,r.role]),[[scope+'/g-01',scope+'/r-00'],[scope+'/g-24',scope+'/r-00']]);
     assert.deepEqual(groups.returned.map(x=>x.id).sort(),[...fixtureIds('g-'),scope+'/g-01'].sort());
     assert.deepEqual(policies.returned.map(x=>x.id).sort(),[...fixtureIds('p-'),scope+'/p-01'].sort());
-    assert.equal(roles.returned.length,25);
+    assert.equal(roles.returned.length,27);
     assert.equal(groups.returned.length,25);
     assert.equal(policies.returned.length,25);
-    assert(!roles.returned.some(r=>r.role.endsWith('/r-01')||r.grant.source_id.endsWith('/g-01')));
+    await request(page,'/api/scoped/catalog-item',{workspace:{scope},kind:'role',id:scope+'/r-01'},403);
     assert(!policies.returned.some(p=>'document' in p));
     assert(!roles.returned.some(r=>'policies' in r));
-    assert.deepEqual((await call({collection:'roles',query:'机密策略'})).items,[]);
+    assert.equal((await call({collection:'roles',query:'机密策略'})).items.length,3);
     assert.deepEqual((await call({collection:'roles',query:'Ｐ－２４',source:'user',grant_scope:scope})).items.map(r=>r.role),[scope+'/r-00']);
     assert.deepEqual((await call({collection:'groups',query:' 24'})).items.map(g=>g.id),[scope+'/g-24']);
     assert.equal((await call({collection:'policy',grant:primary.grant,policy:scope+'/p-24'})).name,'策略 24');
@@ -98,13 +98,14 @@ const detailHref=(params={})=>iam.origin+'/users/permissions?'+new URLSearchPara
         await new Promise(resolve=>setTimeout(resolve,25));
         const events=fs.readFileSync(log).subarray(offset).toString().split('\n').filter(line=>line.startsWith('{'))
           .map(JSON.parse).filter(e=>e.event==='policy_decision'&&e.username==='detail-auditor');
-        const actions=events.map(e=>e.action).sort();
+        const reads=events.filter(e=>e.action!=='iam:RevokeRole');
+        const actions=reads.map(e=>e.action).sort();
         assert.equal(actions.filter(a=>a===action).length,1);
         assert(!actions.includes(detail));
-        return {actions,rpc:new Set(events.map(e=>e.policy_request_id)).size};
+        return {actions,rpc:new Set(reads.map(e=>e.policy_request_id)).size};
       }
       for(const [collection,action,detail] of [
-        ['policies','iam:ListPolicies','iam:GetPolicy'],['groups','iam:ListGroups','iam:GetGroup']
+        ['policies','iam:ListPolicies','iam:GetPolicy'],['groups','iam:ListGroups','iam:GetGroup'],['roles','iam:ListRoles','iam:GetRole']
       ]){
         const one=await measure(collection,action,detail,1),many=await measure(collection,action,detail,15);
         assert.deepEqual(one,many);
@@ -112,13 +113,15 @@ const detailHref=(params={})=>iam.origin+'/users/permissions?'+new URLSearchPara
       }
     }
     const listDenyId=await change({kind:'policy',scope,name:'拒绝关联策略列表',document_json:JSON.stringify({
-      Version:'2012-10-17',Statement:[{Effect:'Deny',Action:['iam:ListPolicies','iam:ListGroups'],Resource:'*'}]
+      Version:'2012-10-17',Statement:[{Effect:'Deny',Action:['iam:ListPolicies','iam:ListGroups','iam:ListRoles'],Resource:'*'}]
     })});
     const listDenyRole=await change({kind:'role',scope,name:'列表拒绝样本',policies:[listDenyId]});
     const listDenyBinding={scope,subject_kind:'user',subject:'detail-auditor',role:listDenyRole};
     await change({kind:'grant',...listDenyBinding});
     await call({collection:'policies',grant:primary.grant},403);
     await call({collection:'groups'},403);
+    await call({collection:'roles'},403);
+    await request(page,'/api/scoped/catalog-item',{workspace:{scope},kind:'role',id:primary.role});
     await request(page,'/api/scoped/group-item',{scope,group:scope+'/g-24'});
     assert.equal((await call({collection:'policy',grant:primary.grant,policy:scope+'/p-24'})).name,'策略 24');
     await change({kind:'revoke',...listDenyBinding});
@@ -139,7 +142,7 @@ const detailHref=(params={})=>iam.origin+'/users/permissions?'+new URLSearchPara
     await page.getByRole('option',{name:'15 条 / 页',exact:true}).click();
     await rolePager.getByText('第 1 页 · 本页 15 条',{exact:true}).waitFor();
     await rolePager.getByRole('button',{name:'下一页',exact:true}).click();
-    await rolePager.getByText('第 2 页 · 本页 10 条',{exact:true}).waitFor();
+    await rolePager.getByText('第 2 页 · 本页 12 条',{exact:true}).waitFor();
     await rolePanel.getByRole('button',{name:'上一页',exact:true}).click();
     await directRole.click();
     await page.waitForURL(u=>u.pathname==='/roles/actions');
@@ -179,8 +182,8 @@ const detailHref=(params={})=>iam.origin+'/users/permissions?'+new URLSearchPara
     await change({kind:'group_member',group:mix,user});
     await change({kind:'grant',scope,subject_kind:'group',subject:mix,role:primary.role});
     const overview=await all({collection:'roles',query:'角色 00',limit:1});
-    assert.equal(overview.returned.length,3);
-    assert.deepEqual(overview.returned.map(r=>r.grant.source_id),[user,...[scope+'/g-24',mix].sort()]);
+    assert.equal(overview.returned.length,4);
+    assert.deepEqual(overview.returned.map(r=>r.grant.source_id),[user,...[scope+'/g-01',scope+'/g-24',mix].sort()]);
     assert(overview.returned.every(r=>r.role===primary.role&&r.scope===scope));
     const combined={collection:'roles',query:'grantmix p-23 p-24'};
     const mixedRows=(await call(combined)).items;
@@ -189,8 +192,7 @@ const detailHref=(params={})=>iam.origin+'/users/permissions?'+new URLSearchPara
     const directDetail={...groupDetail,grant:primary.grant};
     assert.equal((await call(groupDetail)).name,'策略 24');
     const denial=await change({kind:'policy',scope,name:'隐藏搜索所需的另一条策略',document_json:JSON.stringify({
-      Version:'2012-10-17',Statement:[{Effect:'Deny',Action:'iam:GetPolicy',
-        Resource:'arn:acloud:iam::772345678901:project/7723456789012345/policy/p-23'}]
+      Version:'2012-10-17',Statement:[{Effect:'Deny',Action:'iam:ListPolicies',Resource:'*'}]
     })});
     const denyRole=await change({kind:'role',scope,name:'搜索策略拒绝样本',policies:[denial]});
     await change({kind:'grant',scope,subject_kind:'user',subject:'detail-auditor',role:denyRole});
