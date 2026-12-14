@@ -2,6 +2,7 @@ const {accountPerson}=require('./account-person-fixture.cjs');
 const assert=require('node:assert/strict');
 const {randomBytes}=require('node:crypto');
 const path=require('node:path');
+const fs=require('node:fs');
 const {chromium}=require(process.env.PLAYWRIGHT_MODULE||'playwright-core');
 const home=new URL(process.env.ACLOUD_IAM_TEST);
 const iam=new URL(home);iam.hostname='iam.acloud.example.test';
@@ -268,6 +269,25 @@ async function api(page,url,data){
     const links=await overview({tab:'role_policies',target:scopedRole,link_view:prod});
     assert.equal(links.items.length,4);
     const lastLink=links.items.at(-1);
+    const policyLog=process.env.ACLOUD_CONSOLE_POLICY_LOG;
+    async function measureExpansion(limit){
+      const offset=policyLog&&fs.statSync(policyLog).size;
+      const page=await overview({tab:'role_policies',target:scopedRole,link_view:prod,limit});
+      assert.equal(page.items.length,limit);
+      assert(!JSON.stringify(page).includes('DocumentMustNotAppearInGrantCatalog'));
+      if(!policyLog)return null;
+      await new Promise(resolve=>setTimeout(resolve,40));
+      const decisions=fs.readFileSync(policyLog).subarray(offset).toString().split('\n')
+        .filter(row=>row.startsWith('{')).map(JSON.parse)
+        .filter(row=>row.event==='policy_decision'&&row.username==='ops-admin');
+      const actions=decisions.map(row=>row.action).sort();
+      assert.equal(actions.filter(action=>action==='iam:ListPolicies').length,1);
+      assert(!actions.includes('iam:GetPolicy'));
+      return {actions,rpc:new Set(decisions.map(row=>row.policy_request_id)).size};
+    }
+    const oneExpansion=await measureExpansion(1), fullExpansion=await measureExpansion(4);
+    assert.deepEqual(oneExpansion,fullExpansion);
+    if(fullExpansion)console.log(JSON.stringify({entitlement_linked_policy_rows:[1,4],...fullExpansion}));
     const projectRows=(await api(admin,'/scoped/projects-page',{account,limit:15})).data.items;
     const qaId=projectRows.find(row=>row.id===qa).public_id;
     const prodId=projectRows.find(row=>row.id===prod).public_id;
@@ -288,12 +308,30 @@ async function api(page,url,data){
       [[prod,prod,3,true],[qa,qa,3,false]]);
     assert(relevant.every(row=>!row.links.some(link=>link.id===lastLink.id)));
     assert.deepEqual((await overview({query:lastLink.name})).items.map(row=>[row.scope.id,row.role.id]),[[prod,scopedRole]]);
-    for(const [scope,expected] of [[prod,[lastLink.id]],[qa,[]]]){
+    for(const scope of [prod,qa]){
       const filtered=await overview({query:'跨项目关联预览角色',filter_scope:scope});
       assert.deepEqual(filtered.items.map(row=>row.scope.id),[scope]);
       const expanded=await overview({tab:'role_policies',target:scopedRole,link_view:scope,query:lastLink.name});
-      assert.deepEqual(expanded.items.map(row=>row.id),expected);
+      assert.deepEqual(expanded.items.map(row=>row.id),[lastLink.id]);
     }
+    const policyItem=(scope)=>api(owner,'/scoped/catalog-item',{
+      workspace:{scope,all_projects:false},kind:'policy',id:lastLink.id,
+    });
+    assert.equal((await policyItem(qa)).status,403);
+    assert.equal((await policyItem(prod)).status,200);
+    const listDeny=await change({kind:'policy',scope:account,name:'拒绝该项目展开策略列表',
+      document_json:JSON.stringify({Version:'2012-10-17',Statement:[{
+        Effect:'Deny',Action:'iam:ListPolicies',Resource:'*',
+        Condition:{StringEquals:{'acloud:workspaceproject':prodId}},
+      }]})});
+    const listDenyRole=await change({kind:'role',scope:account,name:'仅阻止策略关系展开',policies:[listDeny]});
+    const listDenyGrant={scope:account,subject_kind:'user',subject:adminId,role:listDenyRole};
+    await change({kind:'grant',...listDenyGrant});
+    await overview({tab:'role_policies',target:scopedRole,link_view:prod},403);
+    assert.equal((await policyItem(prod)).status,200);
+    assert.equal((await overview({tab:'role_policies',target:scopedRole,link_view:qa})).items.length,4);
+    await change({kind:'revoke',...listDenyGrant});
+    assert.equal((await overview({tab:'role_policies',target:scopedRole,link_view:prod})).items.length,4);
     assert.deepEqual((await overview({filter_scope:elsewhere})).items,[]);
     const globalForeign=await api(admin,'/scoped/entitlements-page',{
       scope:'system',tab:'grants',limit:15,query:'销售内部角色',
@@ -352,7 +390,7 @@ async function api(page,url,data){
       const source=(await overview({tab:'policies',query:inverseName})).items;
       assert.deepEqual(source.map(row=>[row.id,row.links.map(link=>link.id),row.more_links]),[[inverse,expectedRoles,false]]);
       assert.deepEqual((await overview({tab:'policy_roles',target:inverse,limit:1})).items.map(row=>row.id),expectedRoles);
-      assert.deepEqual((await overview({tab:'role_policies',target:scopedPolicyRole})).items.map(row=>row.id),expectedLinks);
+      assert.deepEqual((await overview({tab:'role_policies',target:scopedPolicyRole})).items.map(row=>row.id),[inverse]);
       assert.deepEqual((await overview({tab:'roles',query:inverseName})).items.map(row=>row.id),expectedRoles);
     };
     await inspectChoice(prod,[],[]);

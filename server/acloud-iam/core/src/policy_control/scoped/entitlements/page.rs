@@ -352,23 +352,25 @@ impl<'a> Viewer<'a> {
         Ok(!self.policy_roles(policy,"","",1)?.0.is_empty())
     }
     fn role_policies(&mut self,role:&'a str,view:&'a str,after:&str,term:&str,limit:usize)->R<(Vec<NamedEntry<'a>>,bool)>{
-        let mut out=Vec::with_capacity(limit);
-        let mut more=false;
-        if let Some(links)=self.g.role_policies.get(role){
-            let candidates=links.range::<str,_>((Excluded(after),Unbounded)).filter_map(|id|{
-                let (entry,_)=self.g.policies.get(id)?;
-                let data=named_entry(self.g,IamKind::Policy,entry)?;
-                if !matches_entry(&data,term)||!self.g.can_reference(entry,view){return None;}
-                Some(Ok((data,read_batch::Check::entry(self.g,view,IamKind::Policy,entry))))
-            });
-            for row in read_batch::rows(self.g,self.actor,None,limit,candidates){
-                let data=row?;
-                if out.len()==limit{more=true;break;}
-                out.push(data);
-            }
+        let scope=self.g.scopes.get(view).ok_or_else(forbidden)?;
+        // The named role and its view have already been authorized. Only
+        // the collection permission governs linked summaries; a document
+        // still requires GetPolicy through its separate detail endpoint.
+        if !read_batch::collection_scope(self.g,self.actor,None,scope,"iam:ListPolicies")?{
+            return Err(forbidden());
         }
-        Ok((out,more))
+        let mut candidates=self.g.role_policies.get(role).into_iter()
+            .flat_map(|links|links.range::<str,_>((Excluded(after),Unbounded)))
+            .filter_map(|id|{
+                let (entry,_)=self.g.policies.get(id)?;
+                if !self.g.can_reference(entry,view){return None;}
+                let data=named_entry(self.g,IamKind::Policy,entry)?;
+                matches_entry(&data,term).then_some(data)
+            });
+        let out=candidates.by_ref().take(limit).collect();
+        Ok((out,candidates.next().is_some()))
     }
+
     fn policy_roles(&mut self,policy:&'a Entry,after:&str,term:&str,limit:usize)->R<(Vec<NamedEntry<'a>>,bool)>{
         let mut out=Vec::with_capacity(limit);
         let g=self.g;
