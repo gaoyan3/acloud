@@ -3,6 +3,7 @@ const {accountPerson}=require('./account-person-fixture.cjs');
 const assert=require('node:assert/strict');
 const crypto=require('node:crypto');
 const path=require('node:path');
+const fs=require('node:fs');
 const {chromium}=require(process.env.PLAYWRIGHT_MODULE||'playwright-core');
 const home=process.env.ACLOUD_IAM_TEST;
 const host=key=>{const url=new URL(home);url.hostname=key+'.acloud.example.test';return url.origin;};
@@ -294,7 +295,23 @@ const one='a/engineering',two='a/delivery';
       assert.equal(r.status,200,JSON.stringify(r));
       return r.data.accounts.map(a=>[a.id,a.status]);
     };
+    const policyLog=process.env.ACLOUD_CONSOLE_POLICY_LOG;
+    const offset=policyLog&&fs.statSync(policyLog).size;
     assert.deepEqual(await requested('portal-member'),[[two,'account'],[one,'account']]);
+    if(policyLog){
+      await new Promise(resolve=>setTimeout(resolve,40));
+      const decisions=fs.readFileSync(policyLog).subarray(offset).toString().split('\n')
+        .filter(line=>line.startsWith('{')).map(JSON.parse)
+        .filter(row=>row.event==='policy_decision'&&row.username==='gaoyan');
+      const relation=decisions.filter(row=>row.action==='iam:ViewMemberPermissions');
+      assert.equal(relation.length,2);
+      const ids=new Set(relation.map(row=>row.policy_request_id));
+      assert.equal(ids.size,1);
+      assert.deepEqual(decisions.filter(row=>ids.has(row.policy_request_id)).map(row=>row.action).sort(),[
+        'iam:GetAccount','iam:GetAccount','iam:GetUser','iam:GetUser','iam:ViewMemberPermissions','iam:ViewMemberPermissions'
+      ]);
+      console.log('Personal account relationships: two independent account proofs in one Policy request.');
+    }
     assert.deepEqual(await requested('portal-project-admin'),[[one,'projects']]);
     assert.equal((await api(admin,'/account/user-accounts-page',{user:'unknown-user',page:{limit:15}})).status,403);
     assert.equal((await api(admin,'/account/user-accounts-page',{user:'portal-member',page:{limit:15}},false)).status,403);
@@ -381,6 +398,19 @@ const one='a/engineering',two='a/delivery';
     assert.deepEqual(delegated.data.accounts,[]);
     assert(!JSON.stringify(delegated.data).includes('交付平台'));
 
+    const canInspectOne=await write({kind:'policy',scope:'system',name:'仅研发账号的人员关系读取',
+      document_json:JSON.stringify({Version:'2012-10-17',Statement:[
+        {Effect:'Allow',Action:'iam:ViewMemberPermissions',Resource:'*',
+          Condition:{StringEquals:{'acloud:workspaceaccount':info.data.scopes.find(s=>s.id===one).public_id}}}
+      ]})});
+    const relationshipRole=await write({kind:'role',scope:'system',name:'研发人员账号关系读取',policies:[canInspectOne.id]});
+    const relationshipBinding={scope:'system',subject_kind:'user',subject:delegateUser.id,role:relationshipRole.id};
+    await write({kind:'grant',...relationshipBinding});
+    const relational=async user=>(await api(delegate,'/account/user-accounts-page',{user,page:{limit:15}})).data.accounts;
+    assert.deepEqual((await relational('portal-project-admin')).map(row=>[row.id,row.status]),[[one,'projects']]);
+    assert.deepEqual(await relational('portal-member'),[],'proofs from two accounts cannot be combined');
+    await write({kind:'revoke',...relationshipBinding});
+    assert.deepEqual(await relational('portal-project-admin'),[]);
     console.log('Account user access panel: true account, project-only, disabled, removed, and denied delegated requests verified.');
     if(process.env.ACLOUD_TEST_ACCOUNT_USER_PAGING==='1'){
       const fixture=[];
