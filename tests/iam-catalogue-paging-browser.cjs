@@ -258,7 +258,7 @@ const [route,object]=['/scoped/catalog-page','/scoped/catalog-item'];
         .filter(event=>event.event==='policy_decision'&&event.username===username);
       const actions=events.map(event=>event.action).sort();
       assert(actions.includes('iam:ListRoleSubjects'));
-      assert(!actions.includes('iam:GetGroup')&&!actions.includes('iam:GetUser'));
+      assert(!actions.some(action=>['iam:GetGroup','iam:GetUser','iam:RevokeRole'].includes(action)));
       return {actions,rpc:new Set(events.map(event=>event.policy_request_id)).size};
     }
     const subjectsOne=await measureSubjects(1),subjectsTwo=await measureSubjects(2);

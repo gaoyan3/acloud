@@ -123,14 +123,25 @@ export function RolePolicyDetachAction({role,policy,revision,activeRole,submit,c
   </Modal>;
 }
 
-export function RoleSubjectRevokeAction({role,subject,subjectKind,change,revision,submit,close}){
+export function RoleSubjectRevokeAction({role,subject,subjectKind,change,revision,activeRole,submit,close}){
   const [busy,setBusy]=useState(false);
   const [error,setError]=useState('');
   const [recheck,setRecheck]=useState(false);
   const [uncertain,setUncertain]=useState(false);
   const scope=subject.scope_name||subject.scope;
+  const [check,setCheck]=useState(null);
+  const body=JSON.stringify({scope:change.scope??change.account,role:change.role,
+    all_projects:change.kind==='revoke_all_projects',active_role:activeRole??null});
+  const result=check?.body===body?check:null;
+  useEffect(()=>{
+    const abort=new AbortController();
+    api('/scoped/grant-revoke-capability',{method:'POST',body,signal:abort.signal})
+      .then(reply=>{if(!abort.signal.aborted)setCheck({body,allowed:reply.allowed===true,message:'没有撤销此授权的权限'});})
+      .catch(e=>{if(!abort.signal.aborted)setCheck({body,allowed:false,message:errorText(e)});});
+    return()=>abort.abort();
+  },[body]);
   async function revoke(){
-    if(busy||recheck||!revision)return;
+    if(busy||recheck||!revision||!result?.allowed)return;
     setBusy(true);setError('');
     try{
       await submit(change,revision,true,'已撤销授权');
@@ -143,13 +154,15 @@ export function RoleSubjectRevokeAction({role,subject,subjectKind,change,revisio
   }
   return <Modal title="撤销角色授权" visible focusLock maskClosable={false}
     onCancel={()=>{if(!busy)close(recheck);}} onOk={revoke} confirmLoading={busy}
-    okButtonProps={{status:'danger',disabled:recheck||!revision}} okText="确认撤销"
+    okButtonProps={{status:'danger',disabled:recheck||!revision||!result?.allowed}} okText="确认撤销"
     cancelText={recheck?'关闭并核对授权':'取消'}>
     <p>{subjectKind==='group'?'用户组':'用户'}：<strong>{subject.name}</strong></p>
     <p>角色：<strong>{role.name}</strong></p>
     {subjectKind==='group'&&groupOwnerLabel(subject)&&<p>用户组归属：{groupOwnerLabel(subject)}</p>}
     <p>生效范围：{subject.all_projects?'全部项目（*） · ':''}{scope}</p>
     <p>仅撤销这条授权，其他授权关系不变。</p>
+    {!result&&<p role="status">正在检查撤销权限…</p>}
+    {result&&!result.allowed&&<Alert type="warning" content={result.message}/>}
     {error&&<Alert type={uncertain?'warning':'error'} content={error}/>}
   </Modal>;
 }

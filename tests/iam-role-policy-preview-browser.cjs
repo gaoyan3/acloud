@@ -486,7 +486,11 @@ const mockRole={id:'preview-fixture-role',owner:account.id,owner_kind:'account',
       ]){
         await details.getByRole('tab',{name:tab,exact:true}).click();
         const button=details.getByRole('button',{name:'撤销授权 '+name,exact:true});
+        const preview=page.waitForResponse(r=>new URL(r.url()).pathname==='/api/scoped/grant-revoke-capability');
         await button.click();
+        const check=await preview;
+        assert.deepEqual(check.request().postDataJSON(),{scope,role,all_projects:false,active_role:null});
+        assert.equal((await check.json()).allowed,true);
         const revoke=page.getByRole('dialog',{name:'撤销角色授权',exact:true});
         await revoke.getByText(name,{exact:true}).waitFor();
         await revoke.getByText(roleName,{exact:true}).waitFor();

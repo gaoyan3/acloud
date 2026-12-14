@@ -1165,7 +1165,12 @@ def workflows(ports, unavailable, nodes, password, *, role_policy_details=True):
     selected_observer={"account":capability_scope,"role":observer}
     for relation in ("users","groups"):
         items=relation_rows(relation_role,relation,active=selected_observer)["items"]
-        fixture.need(len(items)==1 and not items[0]["can_revoke"],"exact role subject viewer not read-only")
+        fixture.need(len(items)==1 and "can_revoke" not in items[0],"role subject list evaluated a write")
+        preview,_=expect(request(iam,"/api/scoped/grant-revoke-capability",method="POST",cookie=operator,payload={
+            "scope":items[0]["scope"],"role":relation_role,"all_projects":items[0]["all_projects"],
+            "active_role":selected_observer,
+        }),{200},"on-demand role subject revoke check")
+        fixture.need(preview["allowed"] is False,"exact role subject viewer is not read-only")
     relation_rows(other_relation_role,"users",403,active=selected_observer)
     deny_observer=capability_role("Exact role list denied",[
         {"Effect":"Deny","Action":"iam:ListRoleSubjects","Resource":relation_arn}])
