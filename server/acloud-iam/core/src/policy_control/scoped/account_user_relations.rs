@@ -368,7 +368,11 @@ pub(super) fn preview_revoke(g:&Graph,viewer:&str,q:RevokeQuery)->R<Value>{
     let role=g.roles.get(&q.role).filter(|r|r.owner==scope).ok_or_else(forbidden)?;
     let change=Change::Revoke{scope:scope.into(),role:role.id.clone(),subject_kind:"user".into(),
         subject:subject.into()};
-    account_admin_change(g,viewer,&change)?;
+    // The resolved role and subject above restrict this preview to a direct
+    // system user binding. Preserve system access; the write still uses its
+    // own admission and exact authorization when submitted.
+    account_collection::Authority::require_product_witness(g,viewer)?;
+    if !g.access(viewer,scope){return Err(forbidden());}
     let subject_arn=g.user_arn(subject).ok_or_else(forbidden)?;
     default_roles::require(g,viewer,scope,"iam:ViewMemberPermissions",Some(subject_arn),None)?;
     if !g.iam_entry_refs_read_checked(viewer,scope,None,IamKind::Role,role)?{return Err(forbidden());}
