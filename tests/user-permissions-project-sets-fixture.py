@@ -86,7 +86,7 @@ def verify(backend,password,log,wait,grant_fixture,before):
         got=[]
         initial=payload
         first_items=None
-        expected_calls=(25,24,11) if before else (10,9,9)
+        expected_calls=(25,24,11) if before else (9,8,8)
         expected_named=(17,16,3) if before else (0,0,0)
         cursors=set()
         while True:
@@ -140,16 +140,22 @@ def verify(backend,password,log,wait,grant_fixture,before):
             rows=[r for r in trace(offset) if r.get("username")==viewer
                   and r.get("event") in {"policy_decision","workspace_project_projection"}]
             calls=len({r["policy_request_id"] for r in rows})
-            if calls < {"groups":7,"roles":8}[collection]:
+            if calls < ({"groups":7,"roles":8} if before else {"groups":6,"roles":7})[collection]:
                 raise OSError("waiting for Policy traces")
             return rows
         rows=wait(logged)
         calls=len({r["policy_request_id"] for r in rows})
         named=sum(r.get("action")=="iam:GetProject" and ":project/" in r.get("resource","") for r in rows)
         assert named==(36 if before else 0),(collection,named,calls)
-        assert calls=={"groups":7,"roles":8}[collection],(collection,calls)
+        assert calls==({"groups":7,"roles":8} if before else {"groups":6,"roles":7})[collection],(collection,calls)
         assert (36 if before else 0)==sum(r.get("action")=="iam:ViewMemberPermissions"
                 and r.get("resource")=="arn:acloud:iam:::user/gaoyan" for r in rows)-1
+        subject_arn="arn:acloud:iam:::user/gaoyan"
+        admission=[r for r in rows if r.get("resource")==subject_arn
+                   and r.get("action") in {"iam:ViewMemberPermissions","iam:GetUser"}]
+        if not before:
+            assert {r["action"] for r in admission}=={"iam:ViewMemberPermissions","iam:GetUser"},admission
+            assert len({r["policy_request_id"] for r in admission})==1,admission
         gathered=list(first["items"])
         cursor=first["next_cursor"]
         sizes=[len(gathered)]

@@ -90,8 +90,19 @@ impl<'a> View<'a> {
         if actor==viewer{
             default_roles::require_self(graph,viewer,"iam:ViewOwnPermissions")?;
         }else{
-            default_roles::require(graph,viewer,scope,"iam:ViewMemberPermissions",arn.clone(),active)?;
-            if !graph.iam_read_checked(viewer,scope,active,IamKind::User,arn.as_deref())?{
+            // Keep the member-inspection permission separate from the
+            // exact subject read, but resolve both on the same Policy call.
+            let target=arn.clone().or_else(||graph.scope_arn(&graph.scopes[scope]))
+                .or_else(||(scope=="system").then(||"arn:acloud:iam:::workspace/system".into()));
+            let checks=[
+                read_batch::Check::target(scope,"iam:ViewMemberPermissions",target),
+                read_batch::Check::one(scope,IamKind::User,arn.clone()),
+            ];
+            let decisions=read_batch::visibility(graph,viewer,active,&checks.iter().collect::<Vec<_>>())?;
+            let [view,subject]=decisions.as_slice()else{
+                return Err(Fault(StatusCode::SERVICE_UNAVAILABLE,"Policy 判定不完整"));
+            };
+            if !default_roles::check_outcome(&[*view])?||!default_roles::check_outcome(&[*subject])?{
                 return Err(forbidden());
             }
         }
