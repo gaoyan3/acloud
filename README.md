@@ -42,6 +42,16 @@ make test                  # 构建 Web；运行 Rust、Web 和本地烟测
 make images REGISTRY=registry.example.com/acloud TAG=0.4.0
 ```
 
+### 列表鉴权回归
+
+先运行 `make web` 和 `cargo build --locked --workspace`，并准备本机 MySQL 8.4 的 `mysqld` 与 Python 的 PyMySQL。脚本为每组用例创建临时 MySQL 数据目录，仅使用本机回环地址，不连接部署环境。
+
+```sh
+python3 tests/list-policy-regression-local.py --bin-dir target/debug --out "$(mktemp -d)"
+```
+
+默认运行六组 IAM 和账号详情用例，检查实际 Policy 请求数、分页结果及拒绝场景。用 `--case iam-role-policy-directories` 可以只跑指定用例；用 `--help` 查看其他可选值。输出目录包含每组日志与 `summary.json`；重跑时选一个新目录。若 `mysqld` 不在 PATH，可用 `ACLOUD_REVIEW_MYSQLD` 指定本机可执行文件。
+
 ## 管理账号和项目
 
 在 IAM 的「账号管理」创建和编辑账号，点击「查看项目」进入该账号的项目列表。账号和项目通过版本化的 `/api/scoped/changes` 写入 MySQL，修改记录写入 `scoped_audit`。部署文件只配置数据库连接和首位管理员引导，不初始化业务账号或项目。账号和项目 ID 分别由后端生成 16/18 位数字，API 以字符串传输；账号英文名在平台内唯一，项目英文名在同一账号下唯一；显示名称和说明可改，编号不变。已有账号和项目首次启动时补齐编号，不改已有权限绑定；只允许删除没有项目、成员、角色、策略、授权或资源的空工作区，不级联删除。
