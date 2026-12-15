@@ -78,6 +78,8 @@ pub(crate) enum PolicyFailureReason {
     SnapshotFingerprintMismatch,
     SnapshotWaitExpired,
     RevisionFloorAhead,
+    WorkspaceProjectComputeLimit,
+    WorkspaceProjectResponseLimit,
 }
 
 #[cfg(feature = "scoped-policy")]

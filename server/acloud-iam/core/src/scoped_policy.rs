@@ -474,9 +474,16 @@ async fn handler(State(s):State<Arc<Edge>>,req:Request)->Response {
         }
         if let (Some(collections),Some(compiler))=(&mut workspace_projects,&mut projects_compiler) {
             let result=compiler.compile(&check).ok();
-            if compiler.exhausted(){return StatusCode::SERVICE_UNAVAILABLE.into_response();}
             projects_nodes+=result.as_ref().map_or(0,WorkspaceProjectProof::nodes);
-            if projects_nodes>workspace_projects::MAX_RESPONSE_NODES{return StatusCode::SERVICE_UNAVAILABLE.into_response();}
+            let limit=if compiler.exhausted(){Some(PolicyFailureReason::WorkspaceProjectComputeLimit)}
+                else if projects_nodes>workspace_projects::MAX_RESPONSE_NODES{Some(PolicyFailureReason::WorkspaceProjectResponseLimit)}
+                else{None};
+            if let Some(reason)=limit{
+                let mut response=StatusCode::SERVICE_UNAVAILABLE.into_response();
+                response.extensions_mut().insert(unavailability_counts(Some(v.revision),q.revision,reason));
+                if let Some(details)=details{response.extensions_mut().insert(details);}
+                return response;
+            }
             collections.push(result);
             continue;
         }
@@ -927,6 +934,61 @@ mod reuse_tests{
         }
         assert_eq!(evaluate(Some(json!([0])),"bad-key",42).await.status(),StatusCode::UNAUTHORIZED);
         assert_eq!(evaluate(Some(json!([0])),"test-only-credential",41).await.status(),StatusCode::SERVICE_UNAVAILABLE);
+        drop(edge);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn workspace_project_budget_reasons_are_local_and_distinct() {
+        let action="iam:GetProject";
+        let owner="123456789012";
+        let base_id=1_000_000_000_000_000u64;
+        let uri=|n|format!("arn:acloud:iam::{owner}:project/{n}");
+        let allowed:Vec<_>=(0..48).map(|i|uri(base_id+i)).collect();
+        let target=uri(base_id);
+        let doc=json!({"Version":"2012-10-17","Statement":[
+            {"Effect":"Allow","Action":action,"Resource":allowed}]}).to_string();
+        let (installed,_)=built(Bundle{revision:51,registry:json!({"actions":{(action):{
+            "resource_types":{"project":"arn:acloud:iam::*:*"},"required_types":["project"]}}}),
+            policies:BTreeMap::from([("fixture/project".into(),doc)])},None);
+        let fingerprint=installed.fingerprint.clone();
+        let dir=std::env::temp_dir().join(format!("acloud-project-limits-unit-{}",std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (signal,_)=tokio::sync::watch::channel(51);
+        let edge=Arc::new(Edge{
+            active:ArcSwapOption::new(Some(Arc::new(installed))),key:"test-only-credential".into(),signal,
+            cache:Mutex::new(crate::sqlite_store::ScopedReviewCache::open_console_policy(&dir.join("policy.sqlite")).unwrap()),
+            detail_log:false,
+        });
+        let query=|count:usize,distinct:bool|{
+            let checks:Vec<_>=(0..count).map(|i|json!({
+                "action":action,"caller":{"kind":"user","id":format!("arn:aws:iam::{owner}:user/fixture"),
+                    "account":owner,"identity_scopes":["fixture/project"]},
+                "checks":[{"action":action,"resource":target,"resource_type":"project","resource_account":owner,
+                    "attributes":{"acloud:resourcearn":target,"acloud:workspaceaccount":owner,
+                        "acloud:workspaceproject":base_id.to_string(),"acloud:fixture":if distinct{i}else{0}}}]
+            })).collect();
+            let req=Request::builder().method(Method::POST).uri("/v1/scoped/evaluate")
+                .header(header::AUTHORIZATION,"Bearer test-only-credential")
+                .body(axum::body::Body::from(json!({"revision":51,"fingerprint":fingerprint,
+                    "workspace_projects":true,"checks":checks}).to_string())).unwrap();
+            handler(State(edge.clone()),req)
+        };
+        for (distinct,reason) in [(true,"workspace_project_compute_limit"),
+                                    (false,"workspace_project_response_limit")]{
+            let response=query(110,distinct).await;
+            assert_eq!(response.status(),StatusCode::SERVICE_UNAVAILABLE);
+            assert!(!response.headers().contains_key(ACTIVE_REVISION));
+            let log=serde_json::to_value(response.extensions().get::<DecisionCounts>().unwrap()).unwrap();
+            assert_eq!(log["policy_failure_reason"],reason);
+            assert_eq!(log["requested_revision"],51);
+            assert_eq!(log["revision"],51);
+            assert_eq!(log["allow"],0);
+            let line=log.to_string();
+            assert!(!line.contains(&fingerprint)&&!line.contains(&target)&&!line.contains("test-only-credential"));
+            assert!(to_bytes(response.into_body(),1024).await.unwrap().is_empty());
+        }
+        assert_eq!(query(1,false).await.status(),StatusCode::OK);
         drop(edge);
         std::fs::remove_dir_all(dir).unwrap();
     }

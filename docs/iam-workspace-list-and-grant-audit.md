@@ -50,6 +50,7 @@ IAM 用户目录以当前登录用户和账号或项目为范围，使用 `iam:L
 - `snapshot_fingerprint_mismatch`：修订号相同但快照内容不同，优先检查是否还有旧版 IAM Server 副本。
 - `snapshot_behind` / `no_active_snapshot`：快照还没追上或尚未加载，查看 Policy 同步日志；`snapshot_ahead`：Policy 比请求方更新。
 - `revision_floor_ahead`：某一项校验要求更高修订号；`snapshot_wait_expired`：等候已超时，记录时匹配快照刚到。
+- `workspace_project_compute_limit` / `workspace_project_response_limit`：已命中请求所需的策略版本，但项目集合计算量或返回体大小超限。先检查涉及的工作区范围和策略复杂度，不要按快照未同步处理。
 - 若请求根本未到达 Policy（例如连接失败），Policy 不会有这一行；应转查调用方与网络路径。
 
 这些字段只用于服务日志，不改变 503 响应、重试或鉴权结果。
