@@ -352,39 +352,52 @@ const tabs={users:'用户',projects:'项目',groups:'用户组',roles:'角色',p
       fixtures.push({id,code});
     }
     const readScale=extra=>api(observer,relations,{user:scaleSubject,tab:'roles',page:{limit:15,...extra}});
-    async function measureScale(expected) {
-      if(sourcePolicyLog)await new Promise(r=>setTimeout(r,100));
-      const offset=sourcePolicyLog&&fs.statSync(sourcePolicyLog).size;
-      const result=await readScale();
+    async function measureScale(tab,expected,extra={}) {
+      await new Promise(r=>setTimeout(r,100));
+      const offset=fs.statSync(sourcePolicyLog).size;
+      const result=await api(observer,relations,{user:scaleSubject,tab,page:{limit:15,...extra}});
       assert.equal(result.items.length,expected);
-      let requests=null;
-      if(sourcePolicyLog){
-        await new Promise(r=>setTimeout(r,100));
-        const events=fs.readFileSync(sourcePolicyLog).subarray(offset).toString().split('\n')
-          .filter(line=>line.startsWith('{')).map(JSON.parse);
-        const rowDecisions=events.filter(event=>event.event==='policy_decision'&&event.username===delegateUser);
-        assert.equal(rowDecisions.filter(event=>event.action.toLowerCase()==='iam:getgroup').length,0,
-          'a projected source set must not evaluate individual output groups');
-        const projections=events.filter(event=>event.event==='group_source_projection'&&event.username===delegateUser);
-        assert.equal(projections.length,1);
-        assert.equal(projections[0].status,200);
-        assert.equal(projections[0].evaluation_programs,1);
-        requests=new Set([...rowDecisions,...projections].map(e=>e.policy_request_id)).size;
-        assert(requests>0);
-      }
-      return {result,requests};
+      await new Promise(r=>setTimeout(r,100));
+      const events=fs.readFileSync(sourcePolicyLog).subarray(offset).toString().split('\n')
+        .filter(line=>line.startsWith('{')&&line.endsWith('}')).map(JSON.parse);
+      // Other browser tabs can refresh asynchronously. Correlate the observer's
+      // decisions and projection events to actual HTTP requests, not log row count.
+      const actorEvents=events.filter(event=>event.username===delegateUser&&event.policy_request_id!=null);
+      const requestIds=new Set(actorEvents.map(event=>event.policy_request_id));
+      const wire=events.filter(event=>event.event==='http_request'&&event.route==='/v1/scoped/evaluate'
+        &&event.method==='POST'&&requestIds.has(event.policy_request_id));
+      assert.equal(wire.length,requestIds.size);
+      const rowDecisions=actorEvents.filter(event=>event.event==='policy_decision');
+      assert.equal(rowDecisions.filter(event=>['iam:getgroup','iam:getrole'].includes(event.action.toLowerCase())).length,0,
+        'relationship lists must not evaluate individual group or role rows');
+      assert.equal(wire.length,tab==='roles'?5:3);
+      assert(wire.every(event=>event.status===200));
+      const projections=events.filter(event=>event.event==='group_source_projection'&&event.username===delegateUser);
+      assert.equal(projections.length,tab==='roles'?1:0);
+      assert(projections.every(event=>event.status===200&&event.evaluation_programs===1));
+      console.log('Personal '+tab+' list: '+expected+' rows, '+wire.length+' actual Policy HTTP.');
+      return {result,requests:wire.length};
     }
     await addScaleGroup(0);
-    const oneSource=await measureScale(1);
+    const oneSource=await measureScale('roles',1);
+    const oneGroup=await measureScale('groups',1);
     assert.equal(oneSource.result.items[0].source_id,fixtures[0].id);
     assert.equal(oneSource.result.next_cursor,null);
     for(let i=1;i<16;i++)await addScaleGroup(i);
-    const sixteenSources=await measureScale(15);
+    const sixteenSources=await measureScale('roles',15);
+    const sixteenGroups=await measureScale('groups',15);
     assert.ok(sixteenSources.result.next_cursor);
-    const remaining=await readScale({cursor:sixteenSources.result.next_cursor});
-    const actual=[...sixteenSources.result.items,...remaining.items];
+    assert.ok(sixteenGroups.result.next_cursor);
+    const remainingRoles=await measureScale('roles',1,{cursor:sixteenSources.result.next_cursor});
+    const remainingGroups=await measureScale('groups',1,{cursor:sixteenGroups.result.next_cursor});
+    assert.equal(remainingRoles.result.next_cursor,null);
+    assert.equal(remainingGroups.result.next_cursor,null);
+    const actual=[...sixteenSources.result.items,...remainingRoles.result.items];
     assert.deepEqual(actual.map(x=>x.source_id).sort(),fixtures.map(x=>x.id).sort());
-    if(sourcePolicyLog)assert.equal(sixteenSources.requests,oneSource.requests);
+    assert.deepEqual([...sixteenGroups.result.items,...remainingGroups.result.items].map(x=>x.id).sort(),
+      fixtures.map(x=>x.id).sort());
+    assert.equal(sixteenSources.requests,oneSource.requests);
+    assert.equal(sixteenGroups.requests,oneGroup.requests);
     const byId=new Map(fixtures.map(f=>[f.id,f]));
     const denyId=actual[3].source_id;
     const denyFixture=byId.get(denyId);
