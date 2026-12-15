@@ -38,10 +38,10 @@ fn filters(uri:&Uri,kind:Kind,list:bool)->R<Filters>{
 
 #[derive(Deserialize)]struct Checked{actor:String,revision:u64,items:Vec<Permission>}
 #[derive(Deserialize)]struct Permission{arn:String,scope:String,scope_owner:String,cordon:bool,uncordon:bool}
-async fn authorize(app:&App,headers:&HeaderMap,w:&Workspace,kind:Kind,resources:&[Target])->R<Checked>{
+async fn authorize(app:&App,headers:&HeaderMap,w:&Workspace,kind:Kind,target:Option<&Target>)->R<Checked>{
     let endpoint=app.iam.join("inventory-authorize").map_err(|_|unavailable())?;
     let response=app.http.post(endpoint).bearer_auth(&app.iam_token).header(header::COOKIE,cookie(headers)?.clone())
-        .json(&json!({"scope":w.scope,"role":w.role,"kind":kind,"resources":resources}))
+        .json(&json!({"scope":w.scope,"role":w.role,"kind":kind,"resources":target.as_slice()}))
         .send().await.map_err(|_|unavailable())?;
     match response.status(){
         StatusCode::OK=>response.json().await.map_err(|_|unavailable()),
@@ -147,12 +147,12 @@ pub(super) async fn scheduling(State(app):State<Arc<App>>,Path((cluster,id)):Pat
     cookie(&headers)?;
     let cluster_arn=format!("{CLUSTER_PREFIX}{cluster}");
     let Some(parent)=find_target(&app,&cluster_arn).await? else{
-        authorize(&app,&headers,&f.workspace,Kind::Node,&[]).await?;
+        authorize(&app,&headers,&f.workspace,Kind::Node,None).await?;
         return Err(forbidden());
     };
     let arn=kube_names::node_arn(&cluster,&id);
     let node=parent.clone().with_arn(arn.clone());
-    let grant=authorize(&app,&headers,&f.workspace,Kind::Node,&[node]).await?;
+    let grant=authorize(&app,&headers,&f.workspace,Kind::Node,Some(&node)).await?;
     if !grant.items.iter().any(|p|p.arn==arn&&parent.matches(&p.scope,&p.scope_owner)
         &&if input.unschedulable{p.cordon}else{p.uncordon}){return Err(forbidden());}
     let config=app.config.clone();

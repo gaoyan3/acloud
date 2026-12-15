@@ -103,9 +103,9 @@ fn read_rows(db:&Db,workspace:&str,after:Option<&str>,search:Option<&str>,batch:
     }
     Ok(out)
 }
-async fn authorize(app:&App,headers:&HeaderMap,w:&Workspace,resources:&[Target])->R<Authorization>{
+async fn authorize(app:&App,headers:&HeaderMap,w:&Workspace,target:Option<&Target>)->R<Authorization>{
     let resp=app.http.post(app.iam.clone()).bearer_auth(&app.iam_token).header(header::COOKIE,cookie(headers)?.clone())
-        .json(&json!({"scope":w.scope,"role":w.role,"resources":resources})).send().await.map_err(|_|unavailable())?;
+        .json(&json!({"scope":w.scope,"role":w.role,"resources":target.as_slice()})).send().await.map_err(|_|unavailable())?;
     match resp.status(){
         StatusCode::OK=>resp.json().await.map_err(|_|unavailable()),
         StatusCode::UNAUTHORIZED=>Err(Error(StatusCode::UNAUTHORIZED,"请先登录")),
@@ -215,10 +215,10 @@ async fn mutate(State(app):State<Arc<App>>,Path(id):Path<String>,req:Request)->R
     cookie(&headers)?;
     let arn=format!("{ARN_PREFIX}{id}");
     let Some(target)=find_target(&app,&arn).await? else{
-        authorize(&app,&headers,&w,&[]).await?;
+        authorize(&app,&headers,&w,None).await?;
         return Err(forbidden());
     };
-    let grant=authorize(&app,&headers,&w,std::slice::from_ref(&target)).await?;
+    let grant=authorize(&app,&headers,&w,Some(&target)).await?;
     if !grant.items.iter().any(|p|p.arn==arn&&target.matches(&p.scope,&p.scope_owner)
         &&if deleting{p.delete}else{p.update}){return Err(forbidden());}
     let config=app.config.clone();

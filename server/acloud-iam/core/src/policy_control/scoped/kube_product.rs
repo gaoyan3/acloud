@@ -9,7 +9,6 @@ use axum::http::{header, HeaderMap, StatusCode};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeSet;
 use subtle::ConstantTimeEq;
 
 const CLUSTER_ACTIONS: &[&str] = &[
@@ -168,55 +167,45 @@ fn flags(
     resource_type: &str,
     actions: &[&str],
 ) -> R<Vec<[bool; 3]>> {
-    if attestations.len() > 256 {
-        return Err(super::bad("Kubernetes 授权批次过大"));
-    }
+    // Lists are authorized using the collection projection before any rows
+    // are read. This endpoint is for exactly one mutation target, or for
+    // checking admission without a target when the product cannot find it.
+    let target = match attestations {
+        [] => None,
+        [record] if arn_is_valid(&record.arn) => Some(record),
+        [_] => return Err(super::bad("无效的 Kubernetes 资源名")),
+        _ => return Err(super::bad("Kubernetes 精确授权只接受一个资源")),
+    };
     if actions.iter().any(|action| !graph.registry_action(action)) {
         return Err(Fault(
             StatusCode::SERVICE_UNAVAILABLE,
             "Kubernetes 授权动作尚未配置",
         ));
     }
-    let mut seen = BTreeSet::new();
-    let mut evaluated = Vec::new();
-    let mut indexes = Vec::new();
-    for (index, record) in attestations.iter().enumerate() {
-        if !arn_is_valid(&record.arn) || !seen.insert(record.arn.as_str()) {
-            return Err(super::bad("无效或重复的 Kubernetes 资源名"));
-        }
-        if in_workspace(graph, actor, workspace, record) {
-            evaluated.push(Resource {
-                id: record.arn.clone(),
-                owner: record.scope.clone(),
-                name: String::new(),
-                resource_type: resource_type.to_owned(),
-            });
-            indexes.push(index);
-        }
-    }
-    let mut result = vec![[false; 3]; attestations.len()];
-    if evaluated.is_empty() {
-        // Empty/fully excluded requests must still validate the Policy revision.
+    let Some(record) = target.filter(|record| in_workspace(graph, actor, workspace, record)) else {
+        // Missing or out-of-scope targets still validate the Policy revision.
         graph.evaluate_batch(vec![])?;
-        return Ok(result);
-    }
-    let requests: Vec<_> = evaluated
-        .iter()
-        .flat_map(|resource| actions.iter().map(move |action| (*action, resource)))
-        .collect();
+        return Ok(vec![[false; 3]; attestations.len()]);
+    };
+    let resource = Resource {
+        id: record.arn.clone(),
+        owner: record.scope.clone(),
+        name: String::new(),
+        resource_type: resource_type.to_owned(),
+    };
+    let requests: Vec<_> = actions.iter().map(|action| (*action, &resource)).collect();
     let decisions = evaluate_scoped_many(graph, actor, &requests, workspace.selected.as_ref())?;
-    if decisions.len() != requests.len() || decisions.contains(&Decision::Indeterminate) {
+    if decisions.len() != actions.len() || decisions.contains(&Decision::Indeterminate) {
         return Err(Fault(
             StatusCode::SERVICE_UNAVAILABLE,
             "无法确认 Kubernetes 资源访问权限",
         ));
     }
-    for (index, decisions) in indexes.into_iter().zip(decisions.chunks_exact(actions.len())) {
-        for (flag, decision) in result[index].iter_mut().zip(decisions) {
-            *flag = *decision == Decision::Allow;
-        }
+    let mut permission = [false; 3];
+    for (flag, decision) in permission.iter_mut().zip(decisions) {
+        *flag = decision == Decision::Allow;
     }
-    Ok(result)
+    Ok(vec![permission])
 }
 
 pub(super) fn authorize(graph: &Graph, actor: &str, q: ClusterAuthorize) -> R<Value> {
@@ -361,24 +350,33 @@ mod tests {
             ],
         })).unwrap();
         let graph = wire.compile().unwrap();
-        let q: ClusterAuthorize = serde_json::from_value(json!({
-            "scope":account, "role":"r-allow",
-            "resources":[
-                {"arn":valid,"scope":project,"scope_owner":"1234567890123456"},
-                {"arn":other,"scope":project,"scope_owner":"1234567890123456"},
-                {"arn":stale,"scope":project,"scope_owner":"1234567890123458"},
-                {"arn":cross,"scope":foreign,"scope_owner":"123456789013"}
-            ],
-        })).unwrap();
-        let result = authorize(&graph,"fixture-user",q).unwrap();
-        assert_eq!(result["revision"],5);
-        let items=result["items"].as_array().unwrap();
-        assert_eq!(items.len(),4);
+        let targets = [
+            json!({"arn":valid,"scope":project,"scope_owner":"1234567890123456"}),
+            json!({"arn":other,"scope":project,"scope_owner":"1234567890123456"}),
+            json!({"arn":stale,"scope":project,"scope_owner":"1234567890123458"}),
+            json!({"arn":cross,"scope":foreign,"scope_owner":"123456789013"}),
+        ];
+        let request = |resources: &[Value]| json!({
+            "scope":account, "role":"r-allow", "resources":resources,
+        });
+        let q = serde_json::from_value(request(&targets[..2])).unwrap();
+        assert_eq!(authorize(&graph,"fixture-user",q).unwrap_err().0,StatusCode::BAD_REQUEST);
+        let mut node_request=request(&targets[..2]);
+        node_request["kind"]=json!("node");
+        let node=serde_json::from_value(node_request).unwrap();
+        assert_eq!(inventory(&graph,"fixture-user",node).unwrap_err().0,StatusCode::BAD_REQUEST);
+        let results: Vec<_> = targets.iter().map(|target| {
+            let q=serde_json::from_value(request(std::slice::from_ref(target))).unwrap();
+            let result=authorize(&graph,"fixture-user",q).unwrap();
+            assert_eq!(result["revision"],5);
+            assert_eq!(result["items"].as_array().unwrap().len(),1);
+            result["items"][0].clone()
+        }).collect();
         // The selected broad allow cannot suppress an applicable exact deny.
-        assert_eq!(items[0]["list"],true);
-        assert_eq!(items[0]["delete"],false);
-        assert_eq!(items[1]["delete"],true);
-        for excluded in &items[2..] {
+        assert_eq!(results[0]["list"],true);
+        assert_eq!(results[0]["delete"],false);
+        assert_eq!(results[1]["delete"],true);
+        for excluded in &results[2..] {
             assert_eq!(excluded["list"],false);
             assert_eq!(excluded["update"],false);
             assert_eq!(excluded["delete"],false);
