@@ -119,6 +119,21 @@ def run(binaries, out, mysqld, mysql):
             with unavailable("policy"):
                 all_reads(503)
             recovered = all_reads(200)
+            first = nodes["iam"].root("SELECT public_id FROM `acloud-iam`.scoped_workspace_number "
+                "WHERE scope_id='a/aa-entry-distractor-00';")
+            fixture.need(len(first)==1,"missing unrelated account")
+            account_number = first[0][0]
+            unrelated = f"arn:acloud:iam::{account_number}:account/{account_number}"
+            unknown = {"Effect":"Deny","Action":"iam:ViewAccountConsole","Resource":unrelated,
+                "Condition":{"StringEquals":{"aws:username":"${acloud:missing-test-value}"}}}
+            set_policy(rules+[allow,unknown])
+            still_available = all_reads(200)
+            set_policy(rules+[allow,blocked,unknown])
+            unresolved = all_reads(503)
+            set_policy(rules+[allow])
+            fixture.need(still_available==restored==all_reads(200),"unrelated unknown hid a verified allow")
+            fixture.need(unresolved==denied,"unknown fallback made an unexpected extra exact check")
+
             # Independent action denies must not be replaced by product admission.
             for action, endpoint in (("iam:ListRoles","directory"),("iam:GetRole","members"),
                     ("iam:ListRoleGrants","members"),("iam:GetUser","options"),
@@ -138,7 +153,9 @@ def run(binaries, out, mysqld, mysql):
                          "console witness must not create per-account Policy requests")
             fixture.need(denied=={kind:{"http":3 if kind=="preview" else 2,"view_console_named":1} for kind in success}, "deny checked role rows or ignored the witness")
             print(json.dumps({"before":before,"after_12":after,"denied":denied,"other_account":other_account,
-                "restored":restored,"recovered":recovered},sort_keys=True))
+                "restored":restored,"recovered":recovered,
+                "indeterminate_with_other_allow":still_available,
+                "indeterminate_without_allow":unresolved},sort_keys=True))
 
 
 
