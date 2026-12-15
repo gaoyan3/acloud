@@ -2,6 +2,7 @@
 import concurrent.futures
 import hashlib
 import json
+import os
 from pathlib import Path
 import runpy
 import statistics
@@ -40,6 +41,21 @@ def seed(cur):
         cur.execute("INSERT INTO scoped_policy VALUES (%s,%s,%s,FALSE,%s)",
                     (policy,scope,f"本地策略 {i:02}",body))
         cur.execute("INSERT INTO scoped_role_policy VALUES (%s,%s)",(scope+"/local-role",policy))
+
+    for i in range(int(os.environ.get("ACLOUD_OVERVIEW_UNLINKED_PROJECTS","0"))):
+        scope=f"{ACCOUNT}/unlinked-{i:03}"
+        public=f"76670123456{i:05}"
+        cur.execute("INSERT INTO scoped_scope VALUES (%s,%s,'project',%s,%s)",
+                    (scope,ACCOUNT,f"unlinked-{i:03}",f"Unlinked project {i:03}"))
+        cur.execute("INSERT INTO scoped_workspace_number VALUES (%s,%s)",(public,scope))
+        role=scope+"/local-inspector"
+        document=json.dumps({"Version":"2012-10-17","Statement":[
+            {"Effect":"Allow","Action":"iam:GetProject","Resource":f"arn:acloud:iam::{base['fixture']['NUMBER']}:project/{public}"},
+        ]})
+        cur.execute("INSERT INTO scoped_policy VALUES (%s,%s,%s,FALSE,%s)",(role,scope,"Separate policy",document))
+        cur.execute("INSERT INTO scoped_role VALUES (%s,%s,%s,FALSE)",(role,scope,"Local inspector"))
+        cur.execute("INSERT INTO scoped_role_policy VALUES (%s,%s)",(role,role))
+        cur.execute("INSERT INTO scoped_grant VALUES ('user',%s,%s,%s)",(USER,role,scope))
 
     # The parent's collection is excluded. Only a structural link from an
     # authorized descendant should reveal an account-owned policy summary.
@@ -168,6 +184,53 @@ def verify(backend,password,log,wait):
         return True
     wait(project_trace)
     print("Single-project policies page: 1 Policy RPC combining ViewEntitlements and ListRoles.",flush=True)
-    view(policy_args,"Overview policies")
+    if os.environ.get("ACLOUD_OVERVIEW_INVERSE_BURST")!="1":
+        view(policy_args,"Overview policies")
+    inverse={"scope":ACCOUNT,"tab":"policy_roles","target":LINKED_POLICY,"limit":15}
+    results=[]
+    current=inverse
+    first_inverse=None
+    while True:
+        time.sleep(.20)
+        offset=log.stat().st_size
+        response=get(current)
+        if first_inverse is None:
+            first_inverse=response
+        time.sleep(.20)
+        with log.open() as stream:
+            stream.seek(offset)
+            events=[json.loads(line) for line in stream if line.startswith("{") and line.rstrip().endswith("}")]
+        rpc=sum(e.get("event")=="http_request" and e.get("method")=="POST"
+                and e.get("route")=="/v1/scoped/evaluate" for e in events)
+        exact=[e for e in events if e.get("event")=="policy_decision" and e.get("username")==USER]
+        assert not any(e["action"].lower()=="iam:getrole" for e in exact), exact
+        expected_http=int(os.environ.get("ACLOUD_OVERVIEW_EXPECT_WIRE","4"))
+        assert rpc==expected_http,(rpc,expected_http)
+
+        results.extend(r["id"] for r in response["items"])
+        print(f"Overview reverse page: {len(response['items'])} rows, {rpc} actual Policy RPCs, "
+              f"{len(exact)} exact checks, {sum(e.get('event')=='workspace_project_projection' for e in events)} projection logs",
+              flush=True)
+        if not response["next_cursor"]:
+            break
+        assert len(results)<36
+        current=inverse|{"cursor":response["next_cursor"]}
+    expected=[scope+"/local-role" for i,(scope,_) in enumerate(PROJECTS) if i not in (0,1,3,4)]
+    assert results==expected,(results,expected)
+    print("Overview reverse ordered SHA256:",hashlib.sha256(json.dumps(results).encode()).hexdigest(),flush=True)
+    selected={"account":ACCOUNT,"role":ADMIN_ROLE}
+    assert get(inverse,active_role=selected)["items"]==first_inverse["items"]
+    if os.environ.get("ACLOUD_OVERVIEW_INVERSE_BURST")=="1":
+        def inverse_once(_):
+            started=time.perf_counter()
+            assert get(inverse)==first_inverse
+            return (time.perf_counter()-started)*1000
+        serial=[inverse_once(i) for i in range(20)]
+        with concurrent.futures.ThreadPoolExecutor(max_workers=16) as pool:
+            concurrent_ms=sorted(pool.map(inverse_once,range(160)))
+        print(f"Overview inverse load: 180/180 correct; serial P50 {statistics.median(serial):.2f} ms, "
+              f"concurrent P95 {concurrent_ms[151]:.2f} ms",flush=True)
+
+
     print("Overview collection scope, stable pagination and inverse search, independently denied detail, and descendant link boundary: passed",flush=True)
     return lambda status:call(ROUTE,policy_args,cookie,status)

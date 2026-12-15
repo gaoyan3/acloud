@@ -239,9 +239,12 @@ impl<'a> Authority<'a>{
         views:&[(&'a str,bool)])->R<Vec<(bool,bool)>>{
         let mut policy=Self{action:"iam:GetPolicy",resource_type:"policy",fixed_arn:Some(arn),..Self::new(g,actor,active)};
         let mut list=Self::for_collection(g,actor,active,"iam:ListRoles");
-        let (mut requests,mut bases)=policy.prepare(views.iter().filter(|(_,cached)|!*cached).map(|(id,_)|&g.scopes[*id]))?;
+        // Only these views consume either proof. Unrelated project-local
+        // policies must not use this request's work and response budgets.
+        let (mut requests,mut bases)=policy.prepare_with_scope_limit(
+            views.iter().filter(|(_,cached)|!*cached).map(|(id,_)|&g.scopes[*id]),true)?;
         let split=requests.len();
-        let (other,other_bases)=list.prepare(views.iter().map(|(id,_)|&g.scopes[*id]))?;
+        let (other,other_bases)=list.prepare_with_scope_limit(views.iter().map(|(id,_)|&g.scopes[*id]),true)?;
         requests.extend(other);
         bases.push_str(&other_bases);
         let mut rows=policy.evaluate(&requests,&bases)?;
