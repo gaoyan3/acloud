@@ -183,12 +183,16 @@ with tempfile.TemporaryDirectory(prefix="acloud-products-") as d,contextlib.Exit
         grant_scope_batch=os.environ.get("ACLOUD_TEST_GRANT_SCOPE_BATCH")=="1"
         user_inspection_sets=os.environ.get("ACLOUD_TEST_USER_INSPECTION_SETS")
         account_detail_user_sets=os.environ.get("ACLOUD_TEST_ACCOUNT_DETAIL_USER_SETS")
-        if grant_scope_batch or user_inspection_sets or account_detail_user_sets:
+        workspace_restore_sets=os.environ.get("ACLOUD_TEST_WORKSPACE_RESTORE_SETS")
+        if grant_scope_batch or user_inspection_sets or account_detail_user_sets or workspace_restore_sets:
             import runpy
             grant_scope_fixture=runpy.run_path(str(repo/"tests/grant-scope-batch-fixture.py"))
             with pymysql.connect(host="127.0.0.1",port=mysql_port,user="root",database=test_db,
                                  ssl_disabled=True,autocommit=True) as db,db.cursor() as cur:
                 grant_scope_fixture["seed"](cur)
+                if workspace_restore_sets:
+                    restore_fixture=runpy.run_path(str(repo/"tests/workspace-restore-sets-fixture.py"))
+                    restore_fixture["seed"](cur,grant_scope_fixture)
                 if user_inspection_sets:
                     inspection_fixture=runpy.run_path(str(repo/"tests/user-permissions-project-sets-fixture.py"))
                     inspection_fixture["seed"](cur,grant_scope_fixture)
@@ -536,6 +540,15 @@ with tempfile.TemporaryDirectory(prefix="acloud-products-") as d,contextlib.Exit
             assert wait(policy_ready)
             check(200)
             print("Account detail member sets: 200 before, 503 during, 200 after real Policy restart",flush=True)
+            sys.exit(0)
+        if workspace_restore_sets:
+            check=restore_fixture["verify"](backend,pw,tmp/"scoped-policy.log",wait,grant_scope_fixture,workspace_restore_sets=="baseline")
+            edge_child.terminate();edge_child.wait(timeout=8)
+            check(503)
+            spawn(edge_cmd,edge_env,label="scoped-policy-workspace-restore-restarted")
+            assert wait(policy_ready)
+            check(200)
+            print("Workspace restore: 200 before, 503 during, 200 after real Policy restart",flush=True)
             sys.exit(0)
         if user_inspection_sets:
             check=inspection_fixture["verify"](backend,pw,tmp/"scoped-policy.log",wait,grant_scope_fixture,user_inspection_sets=="baseline")

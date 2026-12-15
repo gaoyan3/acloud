@@ -173,6 +173,14 @@ impl<'a> Authority<'a>{
         Ok(())
     }
 
+    // All relevant placements are known for a single explicitly selected
+    // role. Do not compile unrelated project-local policy programs.
+    pub(super) fn compile_bindings(&mut self,scopes:impl Iterator<Item=&'a Scope>)->R<()>{
+        let (requests,bases)=self.prepare_with_scope_limit(scopes,true)?;
+        self.programs.extend(self.evaluate(&requests,&bases)?);
+        Ok(())
+    }
+
     // Compile both independent actions in the same Policy request, and
     // keep their proofs separate. A denied coverage check means the
     // associated role preview is not observable, even if List was unknown.

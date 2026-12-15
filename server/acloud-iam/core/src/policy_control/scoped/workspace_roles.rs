@@ -54,20 +54,30 @@ fn workspace<'a>(g:&'a Graph,actor:&str,q:&Query,
     }
     Err(forbidden())
 }
-pub(super) fn visible(g:&Graph,actor:&str,at:&Scope,role:&Entry,bindings:&BTreeSet<&str>,
-           scope_cache:&mut BTreeMap<String,bool>)->R<bool>{
-    for binding in bindings {
-        let scope=&g.scopes[*binding];
-        if at.kind=="project"&&!g.contains(binding,&at.id){continue;}
-        if !g.can_reference(role,binding){continue;}
-        let view=if let Some(view)=scope_cache.get(*binding){*view}else{
-            let view=read_scope(g,actor,scope)?;
-            scope_cache.insert(binding.to_string(),view);
-            view
-        };
-        // Own workspace discovery is independently authorized by the
-        // caller. GetRole controls a role's management detail, not an
-        // actual binding from the caller's own role selector.
+pub(super) fn visible<'a>(g:&'a Graph,actor:&'a str,at:&Scope,role:&Entry,
+    bindings:&BTreeSet<&'a str>,metadata:&BTreeMap<String,bool>)->R<bool>{
+    let eligible=||bindings.iter().copied().filter(|binding|
+        (at.kind!="project"||g.contains(binding,&at.id))&&g.can_reference(role,binding));
+    let sources=||eligible().filter(|id|!metadata.contains_key(*id))
+        .map(|id|&g.scopes[id]).filter(|s|s.kind=="project");
+    let many_projects=sources().nth(1).is_some();
+    let mut projects=None;
+    for binding in eligible(){
+        let scope=&g.scopes[binding];
+        let view=if let Some(view)=metadata.get(binding){*view}else if scope.kind=="project"{
+            // On multi-project bindings, decide metadata visibility as a
+            // scope set, just like the role picker. Preserve first-visible
+            // order; a placement that remains undecidable does not allow.
+            if many_projects{
+                if projects.is_none(){
+                    let mut authority=workspace_project_authority::Authority::new(g,actor,None);
+                    authority.compile_bindings(sources())?;
+                    projects=Some(authority);
+                }
+                projects.as_ref().unwrap().visible(scope)?
+            }else{read_scope(g,actor,scope)?}
+        }else{read_scope(g,actor,scope)?};
+        // GetRole controls management detail, not the caller's own binding.
         if view{return Ok(true);}
     }
     Ok(false)

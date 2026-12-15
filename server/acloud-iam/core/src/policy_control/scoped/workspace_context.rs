@@ -190,8 +190,8 @@ pub(super) fn read(g:&Graph,actor:&str,q:Query)->R<Value>{
                     if s.kind=="project"&&project_wildcard::roles(g,actor,s).any(|grant|grant==id){
                         bindings.insert(&s.id);
                     }
-                    let mut visible_scopes=BTreeMap::from([(s.id.clone(),direct)]);
-                    if workspace_roles::visible(g,actor,s,e,&bindings,&mut visible_scopes)?{
+                    let visible_scopes=BTreeMap::from([(s.id.clone(),direct),(a.id.clone(),read)]);
+                    if workspace_roles::visible(g,actor,s,e,&bindings,&visible_scopes)?{
                         selected_role=Some(json!({"id":id,"name":e.name}));
                     }
                 }
