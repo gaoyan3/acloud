@@ -5,7 +5,7 @@ use axum::http::{header, HeaderMap, StatusCode};
 use serde_json::json;
 use crate::{iam_runtime::kube_collection_projection::{Collection, Predicate, RuleSet, Term, MAX_CHECKS, MAX_RESPONSE_TERMS},kube_names};
 use serde::Deserialize;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap,BTreeSet};
 
 #[derive(Clone,Copy)]
 pub(super) enum Family { Cluster, Node, Pod }
@@ -92,7 +92,7 @@ impl Plan {
     fn predicates(&self,scope:&str,family:Family)->R<Vec<String>>{
         if self.revision==0||self.actor.is_empty()||self.owners.len()>MAX_CHECKS{return Err(unavailable());}
         let count=family.action_count();
-        let mut out=vec![Vec::new();count];
+        let mut out:Vec<BTreeMap<String,Vec<(&str,&str)>>>=vec![BTreeMap::new();count];
         let mut seen=BTreeSet::new();
         let workspace_depth=scope.split('/').count();
         let mut terms=0;
@@ -104,7 +104,6 @@ impl Plan {
                 ||!lifecycle::valid_scope_owner(&owner.scope,&owner.scope_owner){
                 return Err(unavailable());
             }
-            let owner_sql=format!("d.scope={} AND d.scope_owner={}",bin(&owner.scope),bin(&owner.scope_owner));
             if owner.actions[0].is_none(){return Err(unavailable());}
             for (policies,logical) in owner.actions.iter().zip(&mut out){
                 let Some(bases)=policies.as_ref() else{continue;};
@@ -114,10 +113,23 @@ impl Plan {
                     if terms>MAX_RESPONSE_TERMS{return Err(unavailable());}
                 }
                 let checks=bases.iter().map(|p|policy(family,p)).collect::<R<Vec<_>>>()?;
-                logical.push(format!("({owner_sql} AND {})",checks.join(" AND ")));
+                // Reuse only an identical SQL predicate for this action. Keep both
+                // scope and its canonical owner paired, and charge the original
+                // Policy term budget before grouping.
+                logical.entry(checks.join(" AND ")).or_default()
+                    .push((&owner.scope,&owner.scope_owner));
             }
         }
-        let out=out.into_iter().map(or).collect::<Vec<_>>();
+        let out=out.into_iter().map(|groups|or(groups.into_iter().map(|(filter,owners)|{
+            let range=if let [(scope,owner)]=owners.as_slice(){
+                format!("d.scope={} AND d.scope_owner={}",bin(scope),bin(owner))
+            }else{
+                let tuples=owners.into_iter().map(|(scope,owner)|format!("({},{})",bin(scope),bin(owner)))
+                    .collect::<Vec<_>>().join(",");
+                format!("(d.scope,d.scope_owner) IN ({tuples})")
+            };
+            format!("({range} AND {filter})")
+        }).collect())).collect::<Vec<_>>();
         if out.iter().map(String::len).sum::<usize>()>512*1024{return Err(unavailable());}
         Ok(out)
     }
@@ -142,6 +154,23 @@ pub(super) async fn authorize(app:&App,headers:&HeaderMap,w:&Workspace,family:Fa
 mod tests{
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn many_owners_share_only_identical_per_action_predicates() {
+        let allow=json!({"invert":false,"any":[{"cluster":{"kind":"exact","value":"common"},"namespace":null,"item":null}]});
+        let deny=json!({"invert":false,"any":[{"cluster":null,"namespace":null,"item":{"kind":"exact","value":"private-node"}}]});
+        let owners=(0..120).map(|i|json!({
+            "scope":format!("a/lab/project-{i:03}"),"scope_owner":format!("{}",1000000000000000u64+i),
+            "actions":[[{"allow":[allow],"deny":if i==0{vec![deny.clone()]}else{vec![]}}],null,null]
+        })).collect::<Vec<_>>();
+        let plan:Plan=serde_json::from_value(json!({"actor":"fixture","revision":1,"owners":owners})).unwrap();
+        let sql=plan.predicates("a/lab",Family::Node).unwrap();
+        assert_eq!(sql[0].matches("CAST(i.cluster_id AS BINARY)").count(),2);
+        assert_eq!(sql[0].matches(&bin("private-node")).count(),1);
+        assert!(sql[0].contains(&format!("d.scope={} AND d.scope_owner={}",bin("a/lab/project-000"),bin("1000000000000000"))));
+        assert!(sql[0].contains(&format!("({},{})",bin("a/lab/project-119"),bin("1000000000000119"))));
+        assert_eq!(sql[1..],["0","0"]);
+    }
 
     #[test]
     fn scoped_prefix_denies_lower_to_binary_sql_and_cannot_change_owners(){
