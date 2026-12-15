@@ -54,6 +54,14 @@ def seed(cur):
         cur.execute("INSERT INTO scoped_group VALUES (%s,%s,%s)",(group,group_scope,f"Inspect group {i:02}"))
         cur.execute("INSERT INTO scoped_group_member VALUES (%s,%s)",(group,"entry-access-subject"))
         subject="entry-access-subject"
+        direct=role(group_scope,f"inspect-direct-{i:02}",[rule("iam:GetRole")])
+        grant(subject,group_scope,direct)
+        inherited=role(group_scope,f"inspect-inherited-{i:02}",[rule("iam:GetRole")])
+        cur.execute("INSERT INTO scoped_grant VALUES ('group',%s,%s,%s)",(group,inherited,group_scope))
+        if i in (0,2,4,6):
+            reused=role(account,f"inspect-wildcard-{i:02}",[rule("iam:GetRole")])
+            cur.execute("UPDATE scoped_role SET reusable=TRUE WHERE id=%s",(reused,))
+            cur.execute("INSERT INTO scoped_project_wildcard_grant VALUES ('user',%s,%s,%s)",(subject,reused,account))
         if i%4==1:
             member(subject,project)
             grant(subject,project,role(project,"status-project",[rule("iam:GetProject")]))
@@ -100,8 +108,12 @@ def seed(cur):
     deny={"Effect":"Deny","Action":"iam:ViewMemberPermissions","Resource":"arn:acloud:iam:::user/entry-access-subject",
           "Condition":{"StringEquals":{"acloud:workspaceaccount":TENANTS[4][1]}}}
     grant("entry-access-viewer","system",role("system","entry-access-viewer-allow",[
-        rule(["iam:ListPersonalUsers","iam:GetUser","iam:GetAccount","iam:GetProject","iam:ListGroups","iam:ViewAccountConsole","iam:ViewMemberPermissions"]),
+        rule(["iam:ListPersonalUsers","iam:GetUser","iam:GetAccount","iam:GetProject","iam:ListGroups","iam:ListRoles","iam:GetGroup","iam:ViewAccountConsole","iam:ViewMemberPermissions"]),
         deny,
+        {"Effect":"Deny","Action":"iam:ListRoles","Resource":"*",
+         "Condition":{"StringEquals":{"acloud:workspaceaccount":TENANTS[12][1]}}},
+        {"Effect":"Deny","Action":"iam:GetGroup","Resource":"*",
+         "Condition":{"StringEquals":{"acloud:workspaceaccount":TENANTS[8][1]}}},
     ]))
     grant("entry-access-split","system",role("system","entry-access-split-allow",[
         rule(["iam:ListPersonalUsers","iam:GetUser","iam:ViewAccountConsole"]),
@@ -253,6 +265,56 @@ def verify(backend,account_backend,password,log):
         print(f"Inspected relations {case}: {len(expected)} rows, {requests} named Policy RPCs, "
               f"checks {dict(exact)}, projections {dict(projections)}, SHA256 {digest}",flush=True)
 
+    if os.environ.get("ACLOUD_TEST_INSPECTED_ROLES")=="1":
+        role_allowed=[i for i in allowed_ids if i!=12]
+        inherited_allowed=[i for i in role_allowed if i!=8]
+        expected_direct=role_allowed
+        wanted=[
+            ("direct-one","inspect-direct-00","direct",[0]),
+            ("direct-denied","inspect-direct-12","direct",[]),
+            ("direct-first","inspect-direct","direct",expected_direct[:15]),
+            ("direct-second","inspect-direct","direct",expected_direct[15:30]),
+            ("inherited-hidden","inspect-inherited-08","inherited",[]),
+            ("inherited-first","inspect-inherited","inherited",inherited_allowed[:15]),
+            ("inherited-second","inspect-inherited","inherited",inherited_allowed[15:30]),
+            ("wildcard","inspect-wildcard","wildcard",[0,2,6]),
+        ]
+        cursors={}
+        for case,search,kind,ids in wanted:
+            page={"query":search,"limit":15,"cursor":cursors.get(kind) if case.endswith("second") else None}
+            time.sleep(.15)
+            offset=log.stat().st_size
+            data=call(group_route,{"user":"entry-access-subject","tab":"roles","page":page},cookie=status_cookie)[0]
+            time.sleep(.15)
+            if case.endswith("first"):
+                assert data["next_cursor"],(case,data)
+                cursors[kind]=data["next_cursor"]
+            expected=[]
+            for i in ids:
+                account=TENANTS[i][0]
+                owner=account+("/default" if i%2 and kind!="wildcard" else "")
+                expected.append((owner+f"/inspect-{kind}-{i:02}",owner,"group" if kind=="inherited" else "user",
+                    kind=="wildcard",i%4==3))
+            assert [(r["id"],r["scope"],r["source"],r["all_projects"],r["suspended"]) for r in data["items"]]==expected,(case,data)
+            with log.open() as stream:
+                stream.seek(offset)
+                events=[json.loads(line) for line in stream if line.startswith("{") and line.rstrip().endswith("}")]
+            events=[e for e in events if e.get("username")=="entry-access-viewer"]
+            exact=Counter(e["action"] for e in events if e.get("event")=="policy_decision")
+            assert exact=={"iam:ListPersonalUsers":1,"iam:GetUser":1},(case,exact)
+            projections=Counter(e["event"] for e in events if e.get("event","").endswith("_projection"))
+            if case.startswith("inherited"):
+                assert projections["group_source_projection"]>=1,(case,projections)
+            else:
+                assert not projections["group_source_projection"],(case,projections)
+            if case in ("direct-one","direct-denied","wildcard"):
+                assert sum(projections.values())==1,(case,projections)
+            rpc_count=len({e["policy_request_id"] for e in events if e.get("event")=="policy_decision"})
+            print(f"Inspected role RPCs {case}: {rpc_count+sum(projections.values())} total, {rpc_count} named",flush=True)
+            digest=hashlib.sha256(json.dumps(data,sort_keys=True,separators=(",",":")).encode()).hexdigest()
+            print(f"Inspected roles {case}: {len(expected)} rows, checks {dict(exact)}, "
+                  f"projections {dict(projections)}, SHA256 {digest}",flush=True)
+
     summary,accounts,detail,owners=[ROUTE+part for part in
         ("summary","accounts-page","details-page","owner-options-page")]
     q={"limit":15,"query":"entry-proof"}
@@ -393,6 +455,14 @@ def verify(backend,account_backend,password,log):
                 TENANTS[i][0]+("/default" if i%2 else "")+"/inspect-group" for i in allowed_ids[:15]]
         else:
             assert "items" not in relations,relations
+        if os.environ.get("ACLOUD_TEST_INSPECTED_ROLES")=="1":
+            roles=call(group_route,{"user":"entry-access-subject","tab":"roles",
+                "page":{"query":"inspect-inherited","limit":15}},expected,status_cookie)[0]
+            if expected==200:
+                assert len(roles["items"])==15 and roles["next_cursor"],roles
+                assert all(row["source"]=="group" for row in roles["items"])
+            else:
+                assert "items" not in roles,roles
         for path,args in [(summary,None),(accounts,q)]:
             call(path,args,expected,cookies["last"])
     return outage

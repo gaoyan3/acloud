@@ -4,11 +4,11 @@ use super::*;
 use crate::iam_runtime::workspace_project_projection::{self as project, Visibility};
 use workspace_project_authority::ProjectAttachments;
 
-#[derive(Clone,Copy)]
-pub(super) enum Collection { Groups }
+#[derive(Clone,Copy,Eq,Ord,PartialEq,PartialOrd)]
+pub(super) enum Collection { Groups, Roles }
 impl Collection {
     pub(super) fn action(self)->&'static str{
-        match self{Self::Groups=>"iam:ListGroups"}
+        match self{Self::Groups=>"iam:ListGroups",Self::Roles=>"iam:ListRoles"}
     }
 }
 

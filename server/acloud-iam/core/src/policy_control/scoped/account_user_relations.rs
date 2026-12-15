@@ -1,6 +1,7 @@
 //! Read stored personal-user relations. A visible directory row never authorizes a relation.
 use super::*;
 use crate::iam_runtime::group_source_projection::{self as group_source,DecisionNode};
+use relation_authority::{Collection,Window};
 use std::ops::Bound::{Excluded,Included,Unbounded};
 
 #[derive(Deserialize,Serialize,Clone,Copy)]
@@ -18,7 +19,7 @@ enum Position { Group(String), Role(bool,String,bool,String,String) }
 
 struct View<'a>{
     g:&'a Graph,viewer:&'a str,subject:&'a str,user:&'a User,arn:Option<String>,
-    limit:usize,query:String,checked:BTreeMap<(String,Option<&'static str>),bool>,
+    limit:usize,query:String,
 }
 
 fn permitted(result:R<()>)->R<bool>{
@@ -68,46 +69,37 @@ fn group_source_plans(g:&Graph,viewer:&str,owners:BTreeSet<&str>)->R<BTreeMap<St
     }).collect()
 }
 
-impl View<'_>{
-    fn matches(&self,fields:&[&str])->bool{
-        self.query.is_empty()||fields.iter().any(|v|v.to_lowercase().contains(&self.query))
+// System has one fixed scope. Non-system candidates always use
+// collection proofs; invoking this helper never puts a row on the wire.
+fn system_visible(g:&Graph,viewer:&str,scope:&Scope,subject_arn:&str,collection:Option<Collection>)->R<bool>{
+    debug_assert_eq!(scope.kind,"system");
+    let mut checks=vec![
+        read_batch::Check::target(&scope.id,"iam:ViewMemberPermissions",Some(subject_arn.into())),
+        read_batch::Check::one(&scope.id,IamKind::User,Some(subject_arn.into())),
+    ];
+    if let Some(action)=collection{
+        checks.push(read_batch::Check::workspace(g,scope,action.action()));
     }
-    fn scope_visible(&mut self,scope:&str,collection:Option<&'static str>)->R<bool>{
-        let key=(scope.to_owned(),collection);
-        if let Some(value)=self.checked.get(&key){return Ok(*value);}
-        let g=self.g;
-        let Some(s)=g.scopes.get(scope).filter(|s|g.access(self.viewer,&s.id))else{return Ok(false);};
-        let kind=match s.kind.as_str(){
-            "system"=>None,
-            "account"=>Some(IamKind::Account),
-            "project"=>Some(IamKind::Project),
-            _=>return Ok(false),
-        };
-        // The list covers a real owner scope. It cannot substitute for the
-        // target-person relationship or for the workspace label being returned.
-        let Some(arn)=self.arn.as_ref() else{return Ok(false);};
-        let mut checks=vec![
-            read_batch::Check::target(&s.id,"iam:ViewMemberPermissions",Some(arn.clone())),
-            read_batch::Check::one(&s.id,IamKind::User,Some(arn.clone())),
-        ];
-        if let Some(kind)=kind{
-            checks.push(read_batch::Check::one(&s.id,kind,g.scope_arn(s)));
-        }
-        if let Some(action)=collection{
-            checks.push(read_batch::Check::workspace(g,s,action));
-        }
-        let decisions=read_batch::visibility(g,self.viewer,None,&checks.iter().collect::<Vec<_>>())?;
-        if decisions.len()!=checks.len(){return Err(Fault(StatusCode::SERVICE_UNAVAILABLE,"Policy 判定不完整"));}
-        let allowed=default_roles::check_outcome(&decisions)?;
-        self.checked.insert(key,allowed);
-        Ok(allowed)
-    }
-    fn group_visible(&mut self,group:&Entry,plans:&BTreeMap<String,GroupSourcePlan>)->R<bool>{
-        if !self.scope_visible(&group.owner,None)?{return Ok(false);}
+    let decisions=read_batch::visibility(g,viewer,None,&checks.iter().collect::<Vec<_>>())?;
+    if decisions.len()!=checks.len(){return Err(Fault(StatusCode::SERVICE_UNAVAILABLE,"Policy 判定不完整"));}
+    default_roles::check_outcome(&decisions)
+}
+
+fn visible_scope<'a>(g:&Graph,viewer:&str,arn:&str,window:&Window<'a>,known:&mut BTreeMap<&'a str,bool>,
+                        scope:&'a Scope,collection:Option<Collection>)->R<bool>{
+    if let Some(&allowed)=known.get(scope.id.as_str()){return Ok(allowed);}
+    let allowed=if !g.access(viewer,&scope.id){false}else if scope.kind=="system"{
+        system_visible(g,viewer,scope,arn,collection)?
+    }else{window.contains(scope)?};
+    known.insert(&scope.id,allowed);
+    Ok(allowed)
+}
+
+fn group_visible(g:&Graph,group:&Entry,plans:&BTreeMap<String,GroupSourcePlan>)->R<bool>{
         let Some(plan)=plans.get(&group.owner) else{return Ok(false);};
-        let Some(primary)=self.g.entry_arn(IamKind::Group,group)else{return Ok(false);};
-        let alias=if self.g.group_codes.contains_key(&group.id){
-            self.g.entry_arn_leaf(IamKind::Group,group,None).filter(|v|v!=&primary)
+        let Some(primary)=g.entry_arn(IamKind::Group,group)else{return Ok(false);};
+        let alias=if g.group_codes.contains_key(&group.id){
+            g.entry_arn_leaf(IamKind::Group,group,None).filter(|v|v!=&primary)
         }else{None};
         fn leaf(arn:&str)->Option<&str>{IamName::parse(arn).filter(|name|name.kind==IamKind::Group).map(|name|name.id)}
         let id=leaf(&primary).ok_or_else(sources_unavailable)?;
@@ -123,6 +115,16 @@ impl View<'_>{
         }else{None};
         group_source::visible_source(original,positive,id,alias).map_err(|_|sources_unavailable())
     }
+
+enum RoleEvent<'a>{
+    Source(&'a Entry,&'a Scope),
+    Grant {
+        subject:&'a str, group:Option<&'a Entry>, role:&'a Entry,
+        scope:&'a Scope, all:bool,
+    },
+}
+
+impl View<'_>{
     fn groups(&mut self,after:Option<Position>)->R<(Vec<Value>,Option<Position>)>{
         let after=match after{None=>None,Some(Position::Group(id))=>Some(id),_=>return Err(bad("分页位置无效"))};
         let g=self.g;
@@ -148,22 +150,10 @@ impl View<'_>{
             if batch.is_empty(){break;}
             let owners=batch.iter().map(|(_,_,scope)|scope.id.as_str())
                 .filter(|id|!known.contains_key(id)).collect();
-            let authority=relation_authority::Window::load(g,viewer,&subject_arn,Some(relation_authority::Collection::Groups),owners)?;
+            let collection=Some(Collection::Groups);
+            let authority=Window::load(g,viewer,&subject_arn,collection,owners)?;
             for (id,group,scope) in batch{
-                let allowed=if let Some(&value)=known.get(scope.id.as_str()){value}else{
-                    let allowed=if scope.kind=="system"{
-                        let checks=[
-                            read_batch::Check::target(&scope.id,"iam:ViewMemberPermissions",Some(subject_arn.clone())),
-                            read_batch::Check::one(&scope.id,IamKind::User,Some(subject_arn.clone())),
-                            read_batch::Check::workspace(g,scope,"iam:ListGroups"),
-                        ];
-                        let decisions=read_batch::visibility(g,viewer,None,&checks.iter().collect::<Vec<_>>())?;
-                        if decisions.len()!=checks.len(){return Err(Fault(StatusCode::SERVICE_UNAVAILABLE,"Policy 判定不完整"));}
-                        default_roles::check_outcome(&decisions)?
-                    }else{authority.contains(scope)?};
-                    known.insert(scope.id.as_str(),allowed);
-                    allowed
-                };
+                let allowed=visible_scope(g,viewer,&subject_arn,&authority,&mut known,scope,collection)?;
                 if !allowed{continue;}
                 if rows.len()==limit{return Ok((rows,last));}
                 rows.push(json!({"id":id,"name":group.name,"arn":g.entry_arn(IamKind::Group,group),
@@ -177,73 +167,88 @@ impl View<'_>{
     fn roles(&mut self,after:Option<Position>)->R<(Vec<Value>,Option<Position>)>{
         let after=match after{None=>None,Some(Position::Role(g,s,a,r,p))=>Some((g,s,a,r,p)),_=>return Err(bad("分页位置无效"))};
         let g=self.g;
-        let groups=g.user_groups.get(self.subject).into_iter().flat_map(|set|
-            set.range::<str,_>((after.as_ref().filter(|x|x.0).map_or(Unbounded,|x|Included(x.1.as_str())),Unbounded)));
+        let subject=self.subject;
         let viewer=self.viewer;
-        let mut source_owners=groups.clone().filter_map(|id|{
-            let group=g.groups.get(id)?;
-            let key=("group".to_owned(),id.clone());
-            let contributes=g.grants.get(&key).is_some_and(|rows|!rows.is_empty())
-                ||g.project_wildcards.get(&key).is_some_and(|rows|!rows.is_empty());
-            (contributes&&g.access(viewer,&group.owner)).then_some(group.owner.as_str())
-        });
-        let mut source_plans=BTreeMap::new();
-        let mut loaded_owners=BTreeSet::new();
-        let sources=std::iter::once((false,self.subject)).chain(groups.map(|id|(true,id.as_str())));
-        let mut rows=Vec::with_capacity(self.limit);
-        let mut last=None;
-        'source:for (inherited,source) in sources{
-            if after.as_ref().is_some_and(|k|inherited<k.0){continue;}
-            let key=(if inherited{"group"}else{"user"}.into(),source.into());
+        let Some(arn)=self.arn.as_deref()else{return Ok((Vec::new(),None));};
+        let groups=g.user_groups.get(subject).into_iter().flat_map(|set|
+            set.range::<str,_>((after.as_ref().filter(|x|x.0).map_or(Unbounded,|x|Included(x.1.as_str())),Unbounded)));
+        let sources=std::iter::once((false,subject)).chain(groups.map(|id|(true,id.as_str())));
+        let after=after.as_ref();
+        let search=self.query.as_str();
+        let mut events=sources.flat_map(|(inherited,source)|{
+            let group=inherited.then(||g.groups.get(source)).flatten();
+            let src=group.and_then(|e|g.scopes.get(&e.owner).filter(|s|g.access(viewer,&s.id)).map(|s|(e,s)));
+            let key=(if inherited{"group"}else{"user"}.into(),source.to_owned());
             let grants=g.grants.get(&key).map(Vec::as_slice).unwrap_or_default();
             let wildcard=g.project_wildcards.get(&key);
-            if grants.is_empty()&&wildcard.is_none(){continue;}
-            let offset=after.as_ref().filter(|k|k.0==inherited&&k.1==source);
+            let eligible=!after.is_some_and(|k|inherited<k.0)&&(!inherited||src.is_some())
+                &&(!grants.is_empty()||wildcard.is_some());
+            let offset=after.filter(|k|k.0==inherited&&k.1==source);
             let start=offset.map_or(0,|k|if k.2{grants.len()}else{
                 grants.partition_point(|(role,scope)|(role,scope)<=(&k.3,&k.4))
             });
-            let group=if inherited{
-                let Some(group)=g.groups.get(source)else{continue;};
-                Some(group)
-            }else{None};
-            // A role list is not permission to disclose a separate group
-            // name or membership. Consult its precompiled owner-scope set.
-            if let Some(group)=group{
-                if !g.access(self.viewer,&group.owner){continue 'source;}
-                if !loaded_owners.contains(group.owner.as_str()){
-                    // Compile owner scopes in bounded windows. The first
-                    // page must not depend on the user's total group or
-                    // project count. Cache empty/denied scopes too.
-                    let mut batch=BTreeSet::from([group.owner.as_str()]);
-                    while batch.len()<group_source::MAX_CHECKS/2{
-                        let Some(owner)=source_owners.next()else{break;};
-                        if !loaded_owners.contains(owner){batch.insert(owner);}
-                    }
-                    source_plans.extend(group_source_plans(g,self.viewer,batch.clone())?);
-                    loaded_owners.extend(batch);
-                }
-                if !self.group_visible(group,&source_plans)?{continue 'source;}
-            }
-            let subject=self.subject;
-            let limit=self.limit;
             let ordinary=grants[start..].iter().map(|(id,scope)|(id,scope,false));
             let all=wildcard.into_iter().flatten()
-                .filter(|(scope,id)|offset.is_none_or(|k|!k.2||(scope,id)>(&k.4,&k.3)))
+                .filter(move |(scope,id)|offset.is_none_or(|k|!k.2||(scope,id)>(&k.4,&k.3)))
                 .map(|(scope,id)|(id,scope,true));
-            let candidates=ordinary.chain(all).filter_map(|(id,scope_id,all)| (||->R<_>{
-                let (Some(role),Some(scope))=(g.roles.get(id),g.scopes.get(scope_id))else{return Ok(None);};
-                if !g.can_reference(role,scope_id)||!self.matches(&[id,&role.name,&scope.id,&scope.name,
-                    group.map_or("",|e|e.name.as_str()),if all{"全部项目 *"}else{""}])||!self.scope_visible(scope_id,Some("iam:ListRoles"))?{return Ok(None);}
-                Ok(Some((id,role,scope,scope_id,all)))
-            })().transpose());
-            for row in candidates{
-                let (id,role,scope,scope_id,all)=row?;
-                if rows.len()==limit{return Ok((rows,last));}
-                rows.push(json!({"id":id,"name":role.name,"arn":g.entry_arn(IamKind::Role,role),
-                    "source":if inherited{"group"}else{"user"},"source_id":source,
-                    "source_name":group.map(|e|&e.name),"all_projects":all,"scope":scope.id,"scope_name":scope.name,"scope_kind":scope.kind,
-                    "suspended":g.account_disabled(subject,scope_id)||group.is_some_and(|e|g.account_disabled(subject,&e.owner))}));
-                last=Some(Position::Role(inherited,source.into(),all,id.clone(),scope_id.clone()));
+            let candidates=ordinary.chain(all).filter_map(move |(id,scope_id,all)|{
+                let (role,scope)=(g.roles.get(id)?,g.scopes.get(scope_id)?);
+                if !g.can_reference(role,scope_id)||!g.access(viewer,scope_id){return None;}
+                if !search.is_empty()&&![id.as_str(),role.name.as_str(),scope.id.as_str(),scope.name.as_str(),
+                    group.map_or("",|e|e.name.as_str()),if all{"全部项目 *"}else{""}]
+                    .iter().any(|field|field.to_lowercase().contains(search)){return None;}
+                Some(RoleEvent::Grant{subject:source,group,role,scope,all})
+            });
+            let mut candidates=eligible.then_some(candidates).into_iter().flatten().peekable();
+            // The source is not being disclosed when none of its grants
+            // are candidates for this query/page. Avoid checking it then.
+            let source_gate=src.filter(|_|candidates.peek().is_some())
+                .map(|(entry,owner)|RoleEvent::Source(entry,owner));
+            source_gate.into_iter().chain(candidates)
+        });
+        let mut rows=Vec::with_capacity(self.limit);
+        let mut last=None;
+        let mut source_plans=BTreeMap::new();
+        let mut loaded_owners=BTreeSet::new();
+        let mut source_access=BTreeMap::new();
+        let mut grant_access=BTreeMap::new();
+        let mut inherited_visible=false;
+        loop{
+            let batch:Vec<_>=events.by_ref().take((self.limit+1-rows.len()).clamp(16,32)).collect();
+            if batch.is_empty(){break;}
+            let source_owners:BTreeSet<_>=batch.iter().filter_map(|event|match event{
+                RoleEvent::Source(_,scope) if !source_access.contains_key(scope.id.as_str())=>Some(scope.id.as_str()),
+                _=>None,
+            }).collect();
+            let grant_scopes=batch.iter().filter_map(|event|match event{
+                RoleEvent::Grant{scope,..} if !grant_access.contains_key(scope.id.as_str())=>Some(scope.id.as_str()),
+                _=>None,
+            }).collect();
+            let source_scope=Window::load(g,viewer,arn,None,source_owners.clone())?;
+            let roles=Some(Collection::Roles);
+            let grants=Window::load(g,viewer,arn,roles,grant_scopes)?;
+            let new_owner:BTreeSet<_>=source_owners.difference(&loaded_owners).copied().collect();
+            source_plans.extend(group_source_plans(g,viewer,new_owner.clone())?);
+            loaded_owners.extend(new_owner);
+            for event in batch{
+                match event{
+                    RoleEvent::Source(group,scope)=>{
+                        // The role collection may allow this role but does
+                        // not authorize disclosure of its separate source.
+                        inherited_visible=visible_scope(g,viewer,arn,&source_scope,&mut source_access,scope,None)?
+                            &&group_visible(g,group,&source_plans)?;
+                    }
+                    RoleEvent::Grant{subject:source,group,role,scope,all}=>{
+                        if group.is_some()&&!inherited_visible{continue;}
+                        if !visible_scope(g,viewer,arn,&grants,&mut grant_access,scope,roles)?{continue;}
+                        if rows.len()==self.limit{return Ok((rows,last));}
+                        rows.push(json!({"id":role.id,"name":role.name,"arn":g.entry_arn(IamKind::Role,role),
+                            "source":if group.is_some(){"group"}else{"user"},"source_id":source,
+                            "source_name":group.map(|e|&e.name),"all_projects":all,"scope":scope.id,"scope_name":scope.name,"scope_kind":scope.kind,
+                            "suspended":g.account_disabled(subject,&scope.id)||group.is_some_and(|e|g.account_disabled(subject,&e.owner))}));
+                        last=Some(Position::Role(group.is_some(),source.into(),all,role.id.clone(),scope.id.clone()));
+                    }
+                }
             }
         }
         Ok((rows,None))
@@ -263,7 +268,7 @@ pub(super) fn page(g:&Graph,viewer:&str,q:Query)->R<Value>{
         if key!=ctx{return Err(bad("分页位置无效"));}
         Ok(position)
     }).transpose()?;
-    let mut view=View{g,viewer,subject,user,arn:g.user_arn(subject),limit:q.page.limit,query,checked:BTreeMap::new()};
+    let mut view=View{g,viewer,subject,user,arn:g.user_arn(subject),limit:q.page.limit,query};
     let (items,next)=match q.tab{Tab::Roles=>view.roles(after)?,Tab::Groups=>view.groups(after)?};
     let cursor=next.map(|key|serde_json::to_vec(&(&ctx,key)).map(|bytes|URL_SAFE_NO_PAD.encode(bytes))
         .map_err(|_|bad("分页位置无效"))).transpose()?;
