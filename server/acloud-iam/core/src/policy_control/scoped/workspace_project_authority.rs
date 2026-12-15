@@ -215,6 +215,35 @@ impl<'a> Authority<'a>{
         }).collect()
     }
 
+    // All three exact, same-scope gates must succeed. Unlike role
+    // preview, any indeterminate gate makes this listing unavailable.
+    pub(super) fn grant_scopes(g:&'a Graph,actor:&'a str,active:Option<&'a ActiveRole>,
+        batch:&[&'a str])->R<Vec<bool>>{
+        let mut scope_grants=Self::for_collection(g,actor,active,"iam:ListScopeRoleGrants");
+        let mut role_grants=Self::for_collection(g,actor,active,"iam:ListRoleGrants");
+        let mut metadata=Self::new(g,actor,active);
+        let mut requests=Vec::new();
+        let mut bases=String::new();
+        let mut widths=Vec::new();
+        for authority in [&mut scope_grants,&mut role_grants,&mut metadata]{
+            let (prepared,labels)=authority.prepare(batch.iter().map(|&id|&g.scopes[id]))?;
+            widths.push(prepared.len());
+            requests.extend(prepared);
+            bases.push_str(&labels);
+        }
+        let mut results=metadata.evaluate(&requests,&bases)?.into_iter();
+        for (authority,width) in [&mut scope_grants,&mut role_grants,&mut metadata].into_iter().zip(widths){
+            authority.programs.extend(results.by_ref().take(width));
+        }
+        batch.iter().map(|&id|{
+            let scope=&g.scopes[id];
+            let can_see_scope=scope_grants.visible(scope)?;
+            let can_see_grants=role_grants.visible(scope)?;
+            let can_see_metadata=metadata.visible(scope)?;
+            Ok(can_see_scope&&can_see_grants&&can_see_metadata)
+        }).collect()
+    }
+
     pub(super) fn visible(&self,project:&Scope)->R<bool>{
         let Some(id)=project.public_id.as_deref().filter(|_|self.g.access(self.actor,&project.id))else{return Ok(false);};
         let Some(account)=self.accounts.get(project.parent.as_str())else{return Ok(false);};

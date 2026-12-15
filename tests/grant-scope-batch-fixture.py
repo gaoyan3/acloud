@@ -1,7 +1,7 @@
 """Defensive cross-project role binding regression through MySQL and real Policy."""
 import concurrent.futures
+import hashlib
 import json
-import os
 import statistics
 import time
 import urllib.error
@@ -81,7 +81,7 @@ def verify(backend, password, log, wait):
         return call("/api/login", {"username":username,"password":password})[1].split(";",1)[0]
     cookie = login(USER)
     defaults = {"scope":ACCOUNT,"all_projects":True,"limit":15,"query":"被授角色"}
-    expected = [p for p,_ in PROJECTS[4:]]
+    expected = [p for p,_ in PROJECTS[2:]]
     def page(**more):
         return call(ROUTE, defaults|more,cookie)[0]
     def grants(data):
@@ -103,6 +103,7 @@ def verify(backend, password, log, wait):
     expected_rows.append((PROJECTS[-1][0],"user",TOO_FEW,PROJECTS[-1][0]+"/local-role"))
     expected_rows.sort()
     assert seen == expected_rows, seen
+    print("Grant scope coverage SHA256",hashlib.sha256(json.dumps(seen,separators=(",",":")).encode()).hexdigest(),flush=True)
     assert grants(page(query="被授角色 35")) == expected_rows[-2:]
     call(ROUTE,defaults|{"scope":"a/no-access"},cookie,403)
     call(ROUTE,defaults|{"cursor":first["next_cursor"],"query":"其他搜索"},cookie,400)
@@ -115,6 +116,12 @@ def verify(backend, password, log, wait):
                     "all_projects":row["all_projects"],"active_role":active_role},cookie)[0]["allowed"]
     assert all(not can_revoke(r) for r in mine["items"])
     call(ROUTE,own|{"user":"gaoyan"},cookie,403)
+    # Selecting a role keeps ordinary account-wide requests at the account.
+    # The named group below exercises positive and negative role decisions
+    # against a real project without inheriting another role's permissions.
+    for active in (LIST_ROLE,ADMIN_ROLE):
+        selected=page(active_role={"account":ACCOUNT,"role":active})
+        assert grants(selected)==[] and selected["next_cursor"] is None
     for role,status in ((ADMIN_ROLE,200),(LIST_ROLE,403)):
         group = call(ROUTE,{"scope":PROJECTS[4][0],"group":GROUP,"limit":15,
             "active_role":{"account":ACCOUNT,"role":role}},cookie,status)[0]
@@ -130,19 +137,22 @@ def verify(backend, password, log, wait):
         start=time.perf_counter()
         assert grants(page())==first_rows
         records.append((time.perf_counter()-start)*1000)
-    baseline=os.getenv("ACLOUD_TEST_GRANT_SCOPE_BASELINE")=="1"
     def rpc_count():
         with log.open() as stream:
             stream.seek(offset)
             rows=[json.loads(line) for line in stream if line.startswith("{") and line.rstrip().endswith("}")]
-        rows=[r for r in rows if r.get("event")=="policy_decision" and r.get("username")==USER]
+        rows=[r for r in rows if r.get("event") in {"policy_decision","workspace_project_projection"} and r.get("username")==USER]
         if sum(r.get("action","").lower()=="iam:getaccount" for r in rows)<30:
             raise OSError("waiting for the last Policy log")
         calls={r["policy_request_id"] for r in rows}
         if len(calls)%30:
             raise OSError("waiting for the last Policy log")
         count=len(calls)//30
-        assert (count>=55 if baseline else 5<=count<=12), count
+        named=sum(r.get("action") in {"iam:ListRoleGrants","iam:ListScopeRoleGrants","iam:GetProject"}
+                  and ":project/" in r.get("resource","") for r in rows)
+        sets=sum(r.get("event")=="workspace_project_projection" for r in rows)
+        assert named==0 and sets==30 and count==2,(named,sets,count)
+        print(f"Grant scope raw: {named//30} named child verdicts, {sets//30} collection RPCs per page",flush=True)
         return count
     time.sleep(.15)  # Drain the nonblocking per-request Policy log.
     count=wait(rpc_count)
@@ -155,4 +165,10 @@ def verify(backend, password, log, wait):
     with concurrent.futures.ThreadPoolExecutor(max_workers=16) as pool:
         burst=list(pool.map(one,range(160)))
     print(f"Grant pages at 16 concurrent: {len(burst)}/160 correct, {perf(burst)}",flush=True)
-    print("Grant child ListScopeRoleGrants AND ListRoleGrants, object Deny, role narrowing, exact self, cross-account, cursor and search: passed",flush=True)
+    print("Grant child ListScopeRoleGrants AND ListRoleGrants, detail-only Deny, role narrowing, exact self, cross-account, cursor and search: passed",flush=True)
+
+    def check(status):
+        data,_=call(ROUTE,defaults,cookie,status)
+        if status==200:
+            assert grants(data)==first_rows
+    return check

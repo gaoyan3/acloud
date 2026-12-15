@@ -222,15 +222,23 @@ mod scoped_engine {
                 }
             }
         }
-        // Sum of path lengths bounds the number of trie nodes. Each
-        // node requires at most three representatives, independent of
-        // the projects stored in MySQL or returned on this page.
-        let nodes=1+boundaries.iter().map(String::len).sum::<usize>();
-        let cost=3*nodes.saturating_mul(width.max(1));
-        if cost>16384{return Err(());}
+        // Distinct prefixes bound the actual trie size. Summing the
+        // lengths would repeatedly count a shared account/project prefix
+        // and reject ordinary policies with several exact project ARNs.
+        // A node contributes at most three representatives.
+        let max_nodes=16_384/(3*width.max(1));
+        let mut prefixes=BTreeSet::new();
+        for id in &boundaries{
+            for n in 1..=id.len(){
+                prefixes.insert(&id.as_bytes()[..n]);
+                if prefixes.len()+1>max_nodes{return Err(());}
+            }
+            trie.insert(id.as_bytes());
+        }
+        let cost=3*(1+prefixes.len())*width.max(1);
+        if cost>16_384{return Err(());}
         *budget=budget.checked_add(cost).ok_or(())?;
         if *budget>MAX_TOTAL_WORK{return Err(());}
-        for x in boundaries{trie.insert(x.as_bytes());}
         Ok(Plan::compile(&trie,&mut Vec::new(),&mut |id|{
             let mut t=t.clone();
             let mut attrs=attrs.clone();
@@ -267,7 +275,7 @@ pub(crate) fn compile_scoped(plan:&super::Plan<'_>,budget:&mut usize)->Result<Pl
     let tuple=target.tuple;
     let fixed_policy=matches!((tuple.action.as_str(),tuple.resource_type.as_str()),("iam:getpolicy","policy"));
     let fixed_user=match (tuple.action.as_str(),tuple.resource_type.as_str()){
-        ("iam:getproject","project")|("iam:listgroups"|"iam:listroles"|"iam:listpolicies"|"iam:viewentitlements","iam-target")=>false,
+        ("iam:getproject","project")|("iam:listgroups"|"iam:listroles"|"iam:listpolicies"|"iam:viewentitlements"|"iam:listscoperolegrants"|"iam:listrolegrants","iam-target")=>false,
         ("iam:getuser","user")|("iam:viewmemberpermissions","iam-target")=>true,
         _ if fixed_policy=>false,
         _=>return Err(()),
@@ -331,7 +339,7 @@ pub(crate) fn compile_scoped(plan:&super::Plan<'_>,budget:&mut usize)->Result<Pl
         if group.kind!=KeyKind::Identity||!group.pages.is_empty(){return Err(());}
         for page in group.sources(plan.snapshot){
             let index=if fixed_user{&page.owner.fixed_user_account_rules}
-                else if fixed_policy||matches!(tuple.action.as_str(),"iam:listgroups"|"iam:listroles"|"iam:listpolicies"|"iam:viewentitlements"){&page.owner.relation_collection_rules}
+                else if fixed_policy||matches!(tuple.action.as_str(),"iam:listgroups"|"iam:listroles"|"iam:listpolicies"|"iam:viewentitlements"|"iam:listscoperolegrants"|"iam:listrolegrants"){&page.owner.relation_collection_rules}
                 else{&page.owner.workspace_project_rules};
             if let Some(ids)=index.as_ref().ok_or(())?.get(group.scope){
                 let attrs=Attributes::new();

@@ -188,26 +188,13 @@ pub(super) fn page(g:&Graph,actor:&str,q:Query)->R<Value>{
         if batch.is_empty(){return None;}
         // Child workspaces require both actions; neither project membership
         // nor a single successful gate grants visibility into their bindings.
-        let checks=batch.iter().flat_map(|target|{
-            let child=&g.scopes[*target];
-            [read_batch::Check::workspace(g,child,"iam:ListScopeRoleGrants"),
-                read_batch::Check::workspace(g,child,"iam:ListRoleGrants"),
-                read_batch::Check::one(target,IamKind::Project,g.scope_arn(child))]
-        }).collect::<Vec<_>>();
-        let verdicts=match read_batch::visibility(g,actor,active,&checks.iter().collect::<Vec<_>>()){
+        let verdicts=match workspace_project_authority::Authority::grant_scopes(g,actor,active,&batch){
             Ok(verdicts)=>verdicts,
             Err(e)=>return Some(Err(e)),
         };
-        let per_scope=3;
-        if verdicts.len()!=batch.len()*per_scope{
-            return Some(Err(Fault(StatusCode::SERVICE_UNAVAILABLE,"Policy 判定不完整")));
-        }
         let mut allowed=Vec::new();
-        for (target,decisions) in batch.into_iter().zip(verdicts.chunks_exact(per_scope)){
-            if decisions.iter().all(|d|*d==Decision::Allow){admitted.set(true);allowed.push(Some((target,true)));}
-            else if decisions.iter().any(|d|!matches!(d,Decision::Allow|Decision::ExplicitDeny|Decision::ImplicitDeny)){
-                return Some(Err(Fault(StatusCode::SERVICE_UNAVAILABLE,"Policy 未能完成权限判定")));
-            }
+        for (target,visible) in batch.into_iter().zip(verdicts){
+            if visible{admitted.set(true);allowed.push(Some((target,true)));}
         }
         pending=allowed.into_iter();
     });

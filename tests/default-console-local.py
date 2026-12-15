@@ -522,7 +522,14 @@ with tempfile.TemporaryDirectory(prefix="acloud-products-") as d,contextlib.Exit
         if project_batch:
             project_fixture["verify"](backend,pw,tmp/"scoped-policy.log",wait)
         elif grant_scope_batch:
-            grant_scope_fixture["verify"](backend,pw,tmp/"scoped-policy.log",wait)
+            check=grant_scope_fixture["verify"](backend,pw,tmp/"scoped-policy.log",wait)
+            edge_child.terminate();edge_child.wait(timeout=8)
+            check(503)
+            spawn(edge_cmd,edge_env,label="scoped-policy-grants-restarted")
+            assert wait(policy_ready)
+            check(200)
+            print("Grant project listing: 200 before, 503 during, 200 after real Policy restart",flush=True)
+            sys.exit(0)
         if entitlement_scope_batch:
             entitlement_scope_fixture["verify"](backend,pw,tmp/"scoped-policy.log",wait)
         elif options_batch:
