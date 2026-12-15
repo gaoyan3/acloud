@@ -31,6 +31,7 @@ pub(super) struct Authority<'a>{
     common:Option<usize>,
     programs:Vec<Option<AccountProof>>,
     system_entry:bool,
+    domain:Option<BTreeSet<&'a str>>,
 }
 
 impl<'a> Authority<'a>{
@@ -51,7 +52,16 @@ impl<'a> Authority<'a>{
         Self::load_for(g,actor,Purpose::WorkspaceMetadata)
     }
 
+    pub(super) fn subject_metadata(g:&'a Graph,viewer:&'a str,subject:&'a str,domain:BTreeSet<&'a str>)->R<Self>{
+        Self::load_for_requester(g,subject,viewer,Purpose::WorkspaceMetadata,Some(domain))
+    }
+
     fn load_for(g:&'a Graph,actor:&'a str,purpose:Purpose)->R<Self>{
+        Self::load_for_requester(g,actor,actor,purpose,None)
+    }
+
+    fn load_for_requester(g:&'a Graph,actor:&'a str,requester:&'a str,purpose:Purpose,
+                          domain:Option<BTreeSet<&'a str>>)->R<Self>{
         let actions=purpose.actions();
         let width=actions.len();
         let check_system=matches!(purpose,Purpose::Directory);
@@ -91,8 +101,13 @@ impl<'a> Authority<'a>{
                 Ok(Some(pos))
             };
             if !global.is_empty(){
-                if let Some(scope)=account_paging::account_candidates(g,actor,"")
-                    .filter_map(|key|g.scopes.get(key)).find(|s|g.access(actor,&s.id)&&s.public_id.is_some()){
+                let candidates:Box<dyn Iterator<Item=&str>>=if let Some(domain)=&domain{
+                    Box::new(domain.iter().copied())
+                }else{
+                    Box::new(account_paging::account_candidates(g,actor,"").map(String::as_str))
+                };
+                if let Some(scope)=candidates.filter_map(|key|g.scopes.get(key))
+                    .find(|s|g.access(actor,&s.id)&&s.public_id.is_some()){
                     common=add(scope,global.clone())?;
                 }
             }
@@ -102,7 +117,8 @@ impl<'a> Authority<'a>{
             // to account objects.
             let mut local=BTreeMap::<&str,BTreeSet<&str>>::new();
             for (role,scope) in g.bindings(actor){
-                if !g.account_catalog_ids.contains(scope)||!g.access(actor,scope){continue;}
+                if !g.account_catalog_ids.contains(scope)||!g.access(actor,scope)
+                    ||domain.as_ref().is_some_and(|ids|!ids.contains(scope)){continue;}
                 if let Some(role)=g.roles.get(role){
                     local.entry(scope).or_default().extend(g.linked_policy_ids(role));
                 }
@@ -120,10 +136,10 @@ impl<'a> Authority<'a>{
         if requests.is_empty()&&admission.is_empty()&&matches!(purpose,Purpose::WorkspaceMetadata){
             // Project-only actors need no account metadata proof. Their
             // separate self and child-project checks still use Policy.
-            return Ok(Self{g,actor,overrides,common,programs:Vec::new(),system_entry:false});
+            return Ok(Self{g,actor,overrides,common,programs:Vec::new(),system_entry:false,domain});
         }
         let bases="a".repeat(requests.len());
-        let (proof,system)=g.account_collection_plans(requests,admission,g.decision_log(actor,None,&bases))?;
+        let (proof,system)=g.account_collection_plans(requests,admission,g.decision_log(requester,None,&bases))?;
         let system_entry=default_roles::check_outcome(&system)?;
         if proof.len()%width!=0{return Err(unavailable());}
         let programs=if width==1{proof}else{
@@ -131,10 +147,11 @@ impl<'a> Authority<'a>{
                 pair[0].as_ref().zip(pair[1].as_ref()).map(|(metadata,admission)|metadata.then(admission)))
                 .collect()
         };
-        Ok(Self{g,actor,overrides,common,programs,system_entry})
+        Ok(Self{g,actor,overrides,common,programs,system_entry,domain})
     }
 
     pub(super) fn contains(&self,scope:&Scope)->R<bool>{
+        if self.domain.as_ref().is_some_and(|ids|!ids.contains(scope.id.as_str())){return Err(unavailable());}
         if !self.g.access(self.actor,&scope.id){return Ok(false);}
         let Some(number)=scope.public_id.as_deref() else{return Ok(false);};
         let Some(index)=self.overrides.get(scope.id.as_str()).copied().unwrap_or(self.common) else{return Ok(false);};

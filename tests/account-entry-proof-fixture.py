@@ -3,6 +3,7 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
+import os
 import statistics
 import time
 from urllib.error import HTTPError
@@ -36,7 +37,7 @@ def seed(cur):
     def member(user,scope):
         cur.execute("INSERT INTO scoped_member VALUES (%s,%s,FALSE)", (user,scope))
 
-    names=["split","mixed","project","system","first","last","none","nav-scale","project-labels"]
+    names=["split","mixed","project","system","first","last","none","nav-scale","project-labels","access-viewer","access-subject"]
     for code in names:
         id="entry-"+code
         add_identity_fixture(cur,id,id)
@@ -48,6 +49,16 @@ def seed(cur):
                     (account,account.rsplit("/",1)[1],f"Entry proof {i:02}",project,account))
         cur.execute("INSERT INTO scoped_workspace_number VALUES (%s,%s),(%s,%s)", (number,account,number+"1000",project))
         member("gaoyan",account)
+        subject="entry-access-subject"
+        if i%4==1:
+            member(subject,project)
+            grant(subject,project,role(project,"status-project",[rule("iam:GetProject")]))
+        else:
+            member(subject,account)
+            if i%4!=2:
+                grant(subject,account,role(account,"status-direct",[rule("iam:GetAccount")]))
+            if i%4==3:
+                cur.execute("INSERT INTO scoped_account_suspension VALUES (%s,%s)",(subject,account))
         cur.execute("INSERT INTO scoped_account_owner VALUES (%s,'gaoyan')", (account,))
         for subject in ("entry-first","entry-last","entry-none"):
             member(subject,account)
@@ -82,6 +93,12 @@ def seed(cur):
     cur.execute("INSERT INTO scoped_workspace_number VALUES (%s,%s),(%s,%s)",
                 (LEGACY_NUMBER,LEGACY,LEGACY_NUMBER+"01",legacy_default))
     grant("entry-nav-scale","system",role("system","entry-nav-scale-allow",[rule("iam:GetAccount")]))
+    deny={"Effect":"Deny","Action":"iam:ViewMemberPermissions","Resource":"arn:acloud:iam:::user/entry-access-subject",
+          "Condition":{"StringEquals":{"acloud:workspaceaccount":TENANTS[4][1]}}}
+    grant("entry-access-viewer","system",role("system","entry-access-viewer-allow",[
+        rule(["iam:ListPersonalUsers","iam:GetUser","iam:GetAccount","iam:ViewAccountConsole","iam:ViewMemberPermissions"]),
+        deny,
+    ]))
     grant("entry-project-labels","system",role("system","entry-project-labels-allow",[
         rule(["iam:GetAccount","iam:GetProject"]),
         rule("iam:GetAccount",f"arn:acloud:iam::{TENANTS[0][1]}:account/{TENANTS[0][1]}","Deny"),
@@ -143,6 +160,45 @@ def verify(backend,account_backend,password,log):
     wide=pick({"query":"entry-proof","limit":15},[None]+[f"Entry proof {i:02}" for i in range(1,15)],0)
     pick({"query":"entry-proof","limit":15,"cursor":wide["next_cursor"]},[f"Entry proof {i:02}" for i in range(15,30)],0)
     pick({"account":B,"query":"Entry proof 01","limit":1},["Entry proof 01"],1)
+
+    status_cookie=login("entry-access-viewer")
+    baseline=os.environ.get("ACLOUD_TEST_SUBJECT_ACCESS_BASELINE")=="1"
+    allowed_ids=[i for i in range(len(TENANTS)) if i!=4]
+    first=None
+    for case,query,expected in [("one","entry-proof-00",[0]),("none","entry-proof-04",[]),
+                                ("first","entry-proof",allowed_ids[:15]),("second","entry-proof",allowed_ids[15:30])]:
+        page={"query":query,"limit":15}
+        if case=="second": page.update(after=first["next_after"],revision=first["revision"])
+        time.sleep(.15)
+        offset=log.stat().st_size
+        info=call(ROUTE+"user-accounts-page",{"user":"entry-access-subject","page":page},cookie=status_cookie)[0]
+        time.sleep(.15)
+        if case=="first": first=info
+        if case=="second": assert info["next_after"]!=first["next_after"]
+        labels=("account","projects","restricted","suspended")
+        assert [(r["id"],r["status"]) for r in info["accounts"]]==[(TENANTS[i][0],labels[i%4]) for i in expected],info
+        with log.open() as stream:
+            stream.seek(offset)
+            events=[json.loads(line) for line in stream if line.startswith("{") and line.rstrip().endswith("}")]
+        events=[e for e in events if e.get("username")=="entry-access-viewer"]
+        subject_rows=[e for e in events if e.get("event")=="policy_decision"
+                      and (e.get("principal") or "").endswith("/entry-access-subject")]
+        subject_counts=Counter(e["action"] for e in subject_rows)
+        viewer_rows=[e for e in events if e.get("event")=="policy_decision"
+                      and (e.get("principal") or "").endswith("/entry-access-viewer")]
+        viewer_counts=Counter(e["action"] for e in viewer_rows)
+        proofs=Counter(e["event"] for e in events if e.get("event") in
+            {"account_collection_projection","workspace_project_projection"})
+        assert viewer_counts["iam:ViewMemberPermissions"]>=1,(case,viewer_counts)
+        if not baseline:
+            assert not subject_counts,(case,subject_counts)
+            if case in ("first","second"):
+                # A withheld row can require a second bounded lookahead batch.
+                assert 2<=sum(proofs.values())<=4,(case,proofs)
+            if case=="none": assert not proofs,(case,proofs)
+        digest=hashlib.sha256(json.dumps(info,sort_keys=True,separators=(",",":")).encode()).hexdigest()
+        print(f"Inspected account status {case}: {len(expected)} rows, viewer {dict(viewer_counts)}, "
+              f"subject {dict(subject_counts)}, proofs {dict(proofs)}, SHA256 {digest}",flush=True)
 
     summary,accounts,detail,owners=[ROUTE+part for part in
         ("summary","accounts-page","details-page","owner-options-page")]

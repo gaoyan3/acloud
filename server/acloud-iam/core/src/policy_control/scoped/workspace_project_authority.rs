@@ -87,13 +87,20 @@ struct Account<'a>{all:Basis<'a>,selected:Option<Basis<'a>>}
 pub(super) struct Authority<'a>{
     g:&'a Graph,
     actor:&'a str,
+    requester:&'a str,
     active:Option<&'a ActiveRole>,
     accounts:BTreeMap<&'a str,Account<'a>>,
     programs:Vec<Option<Plan>>,
 }
 impl<'a> Authority<'a>{
     pub(super) fn new(g:&'a Graph,actor:&'a str,active:Option<&'a ActiveRole>)->Self{
-        Self{g,actor,active,accounts:BTreeMap::new(),programs:Vec::new()}
+        Self::with_requester(g,actor,actor,active)
+    }
+    pub(super) fn for_inspected_subject(g:&'a Graph,requester:&'a str,subject:&'a str)->Self{
+        Self::with_requester(g,subject,requester,None)
+    }
+    fn with_requester(g:&'a Graph,actor:&'a str,requester:&'a str,active:Option<&'a ActiveRole>)->Self{
+        Self{g,actor,requester,active,accounts:BTreeMap::new(),programs:Vec::new()}
     }
 
     pub(super) fn compile(&mut self,scopes:impl Iterator<Item=&'a Scope>)->R<()>{
@@ -129,7 +136,7 @@ impl<'a> Authority<'a>{
         }
         for (i,chunk) in requests.chunks(workspace_project_projection::MAX_CHECKS).enumerate(){
             let start=i*workspace_project_projection::MAX_CHECKS;
-            let rows=g.workspace_project_plans(chunk.to_vec(),g.decision_log(self.actor,self.active,&bases[start..start+chunk.len()]))?;
+            let rows=g.workspace_project_plans(chunk.to_vec(),g.decision_log(self.requester,self.active,&bases[start..start+chunk.len()]))?;
             if rows.len()!=chunk.len(){return Err(unavailable());}
             self.programs.extend(rows);
         }

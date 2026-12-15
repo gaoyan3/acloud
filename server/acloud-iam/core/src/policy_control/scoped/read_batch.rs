@@ -21,7 +21,6 @@ impl<'a> RoleBindingContext<'a> {
 
 pub(super) struct Check<'a> {
     view: &'a str,
-    subject: Option<&'a str>,
     action: &'static str,
     resource_type: &'static str,
     arns: [Option<String>; 2],
@@ -30,7 +29,7 @@ pub(super) struct Check<'a> {
 
 impl<'a> Check<'a> {
     pub(super) fn one(view: &'a str, kind: IamKind, arn: Option<String>) -> Self {
-        Self { view, subject: None, binding: None, action: kind.action(), resource_type: kind.segment(), arns: [arn, None] }
+        Self { view, binding: None, action: kind.action(), resource_type: kind.segment(), arns: [arn, None] }
     }
 
     pub(super) fn with_binding(mut self, facts: RoleBindingContext<'a>) -> Self {
@@ -51,18 +50,11 @@ impl<'a> Check<'a> {
 
     pub(super) fn workspace(g: &Graph, view: &'a Scope, action: &'static str) -> Self {
         let arn = g.scope_arn(view).or_else(|| (view.id == "system").then(|| "arn:acloud:iam:::workspace/system".into()));
-        Self { view: &view.id, subject: None, binding: None, action, resource_type: "iam-target", arns: [arn, None] }
+        Self { view: &view.id, binding: None, action, resource_type: "iam-target", arns: [arn, None] }
     }
 
     pub(super) fn target(view: &'a str, action: &'static str, arn: Option<String>) -> Self {
-        Self { view, subject: None, binding: None, action, resource_type: "iam-target", arns: [arn, None] }
-    }
-
-    // Used only for server-derived status of rows the viewer can already
-    // read. Policy logs still identify the actual requester separately.
-    pub(super) fn for_subject(mut self, id: &'a str) -> Self {
-        self.subject = Some(id);
-        self
+        Self { view, binding: None, action, resource_type: "iam-target", arns: [arn, None] }
     }
 
     pub(super) fn entry(g: &Graph, view: &'a str, kind: IamKind, e: &Entry) -> Self {
@@ -70,7 +62,7 @@ impl<'a> Check<'a> {
         let legacy = if kind == IamKind::Group && g.group_codes.contains_key(&e.id) {
             g.entry_arn_leaf(kind, e, None).filter(|v| Some(v) != primary.as_ref())
         } else { None };
-        Self { view, subject: None, binding: None, action: kind.action(), resource_type: kind.segment(), arns: [primary, legacy] }
+        Self { view, binding: None, action: kind.action(), resource_type: kind.segment(), arns: [primary, legacy] }
     }
 }
 
@@ -115,17 +107,16 @@ fn pass(
     g: &Graph, actor: &str, active: Option<&ActiveRole>, selected: bool,
     checks: &[&Check<'_>],
 ) -> R<Vec<Decision>> {
-    let mut scopes = BTreeMap::<(&str,&str), (Vec<&str>, Option<Vec<&str>>)>::new();
+    let mut scopes = BTreeMap::<&str, (Vec<&str>, Option<Vec<&str>>)>::new();
     let mut initial = Vec::new();
     let mut positions = Vec::new();
     for (index, check) in checks.iter().enumerate() {
         if check.arns[0].is_none() || !g.registry_action(check.action) { continue; }
         // Role bindings and conditions are separate: bindings depend on
         // workspace, not on the object's ARN or kind.
-        let subject = check.subject.unwrap_or(actor);
-        let (all, _) = scopes.entry((subject,check.view)).or_insert_with(|| {
+        let (all, _) = scopes.entry(check.view).or_insert_with(|| {
             let target = Resource { id: String::new(), owner: check.view.into(), name: String::new(), resource_type: String::new() };
-            let all = g.resolve(subject, &target, if selected && check.subject.is_none() { active } else { None });
+            let all = g.resolve(actor, &target, if selected { active } else { None });
             let positive = all.iter().any(|id| g.not_resource_allows.contains(*id)).then(|| {
                 all.iter().copied().filter(|id| !g.not_resource_allows.contains(*id)).collect()
             });
@@ -134,7 +125,7 @@ fn pass(
         if all.is_empty() { continue; }
         for arn in check.arns.iter().flatten() {
             let resource = Resource { id: arn.clone(), owner: check.view.into(), name: String::new(), resource_type: check.resource_type.into() };
-            initial.push(check.input(g, subject, &resource, all));
+            initial.push(check.input(g, actor, &resource, all));
             positions.push((index, resource));
         }
     }
@@ -157,16 +148,16 @@ fn pass(
     let mut positive_positions = Vec::new();
     for (index, resource) in positions {
         if result[index] != Decision::Allow || checks[index].arns[1].is_none() { continue; }
-        if let Some(scopes) = scopes.get(&(checks[index].subject.unwrap_or(actor),checks[index].view)).and_then(|(_, p)| p.as_deref()) {
+        if let Some(scopes) = scopes.get(checks[index].view).and_then(|(_, p)| p.as_deref()) {
             if !scopes.is_empty() {
-                positive_inputs.push(checks[index].input(g, checks[index].subject.unwrap_or(actor), &resource, scopes));
+                positive_inputs.push(checks[index].input(g, actor, &resource, scopes));
                 positive_positions.push(index);
             }
         }
     }
     for (i, check) in checks.iter().enumerate() {
         if result[i] == Decision::Allow && check.arns[1].is_some()
-            && scopes.get(&(check.subject.unwrap_or(actor),check.view)).is_some_and(|(_, p)| p.is_some()) {
+            && scopes.get(check.view).is_some_and(|(_, p)| p.is_some()) {
             result[i] = Decision::ImplicitDeny;
         }
     }
@@ -180,7 +171,7 @@ pub(super) fn visibility(g: &Graph, actor: &str, active: Option<&ActiveRole>, ch
     let mut all = pass(g, actor, active, false, checks)?;
     if active.is_some() {
         let allowed: Vec<_> = all.iter().zip(checks).enumerate()
-            .filter_map(|(i, (d, check))| (*d == Decision::Allow && check.subject.is_none()).then_some((i, *check))).collect();
+            .filter_map(|(i, (d, check))| (*d == Decision::Allow).then_some((i, *check))).collect();
         let selected: Vec<_> = allowed.iter().map(|(_, check)| *check).collect();
         for ((index, _), decision) in allowed.into_iter().zip(pass(g, actor, active, true, &selected)?) {
             all[index] = decision;
