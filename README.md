@@ -44,13 +44,13 @@ make images REGISTRY=registry.example.com/acloud TAG=0.4.0
 
 ### 列表鉴权回归
 
-先运行 `make web` 和 `cargo build --locked --workspace`，并准备本机 MySQL 8.4 的 `mysqld` 与 Python 的 PyMySQL。脚本为每组用例创建临时 MySQL 数据目录，仅使用本机回环地址，不连接部署环境。
+先运行 `make web` 和 `cargo build --locked --workspace`，并准备本机 MySQL 8.4 的 `mysqld`、`mysql` 与 Python 的 PyMySQL。脚本为每组用例创建临时 MySQL 数据目录，仅使用本机回环地址，不连接部署环境。
 
 ```sh
 python3 tests/list-policy-regression-local.py --bin-dir target/debug --out "$(mktemp -d)"
 ```
 
-默认运行六组 IAM 和账号详情用例，检查实际 Policy 请求数、分页结果及拒绝场景。用 `--case iam-role-policy-directories` 可以只跑指定用例；用 `--help` 查看其他可选值。输出目录包含每组日志与 `summary.json`；重跑时选一个新目录。若 `mysqld` 不在 PATH，可用 `ACLOUD_REVIEW_MYSQLD` 指定本机可执行文件。
+默认运行七组 IAM 和账号用例，检查实际 Policy 请求数、分页结果及拒绝场景。系统角色用例会增加 12 个无关账号，验证列表、成员和授权选择器的调用次数保持不变。用 `--case iam-role-policy-directories` 可以只跑指定用例；用 `--help` 查看其他可选值。输出目录包含每组日志与 `summary.json`；重跑时选一个新目录。若 MySQL 工具不在 PATH，可通过 `ACLOUD_REVIEW_MYSQLD` 和 `ACLOUD_REVIEW_MYSQL` 指定本机可执行文件。
 
 ## 管理账号和项目
 

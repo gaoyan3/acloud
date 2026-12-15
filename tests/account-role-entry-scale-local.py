@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import runpy
 import secrets
+import shutil
 
 HERE = Path(__file__).resolve().parent
 console = runpy.run_path(str(HERE / "four-service-console-local.py"))
@@ -13,12 +14,11 @@ request = console["request"]
 expect = console["expect"]
 
 
-def run(binaries, out):
+def run(binaries, out, mysqld, mysql):
     password = secrets.token_urlsafe(24)
     actor = "account-entry-scale-reader"
     log = out / "policy.log"
-    with fixture.servers(mysqld=os.environ["ACLOUD_REVIEW_MYSQLD"],
-                         mysql=os.environ["ACLOUD_REVIEW_MYSQL"]) as nodes:
+    with fixture.servers(mysqld=mysqld, mysql=mysql) as nodes:
         credentials = fixture.bootstrap(nodes, admin_hash=fixture.fixture_argon2id(password))
         with console["serve"](binaries, nodes, credentials, out, fixture_password=password) as (ports, unavailable):
             iam, account = ports["iam"], ports["account"]
@@ -135,6 +135,10 @@ if __name__=="__main__":
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bin-dir",type=Path,required=True)
     parser.add_argument("--out",type=Path,required=True)
-    args=parser.parse_args()
+    parser.add_argument("--mysqld", default=os.environ.get("ACLOUD_REVIEW_MYSQLD") or shutil.which("mysqld"))
+    parser.add_argument("--mysql", default=os.environ.get("ACLOUD_REVIEW_MYSQL") or shutil.which("mysql"))
+    args = parser.parse_args()
+    if not args.mysqld or not args.mysql:
+        parser.error("mysqld and mysql must be on PATH or configured with --mysqld and --mysql")
     args.out.mkdir(parents=True,exist_ok=True)
-    run(args.bin_dir.resolve(),args.out.resolve())
+    run(args.bin_dir.resolve(), args.out.resolve(), args.mysqld, args.mysql)

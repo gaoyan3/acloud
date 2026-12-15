@@ -2,7 +2,7 @@
 """Check list Policy request budgets against disposable MySQL and local services.
 
 Example: python3 tests/list-policy-regression-local.py --bin-dir target/debug --out "$report"
-Uses local mysqld (or ACLOUD_REVIEW_MYSQLD). No external database is needed.
+Uses local mysqld and mysql. No external database is needed.
 """
 import argparse
 import json
@@ -13,6 +13,7 @@ import sys
 import time
 
 
+SYSTEM_ROLE_CASE = "account-system-role-admission"
 CASES = {
     "iam-groups": {
         "ACLOUD_TEST_CATALOG_RELATIONS_BATCH": "1",
@@ -41,6 +42,7 @@ CASES = {
         "ACLOUD_TEST_ACCOUNT_DETAIL_USER_SETS": "1",
         "ACLOUD_TEST_ACCOUNT_DETAIL_ADMISSION_BATCH": "1",
     },
+    SYSTEM_ROLE_CASE: {},
 }
 
 
@@ -72,9 +74,14 @@ def main():
     with handle as summary:
         for name in cases:
             start = time.monotonic()
+            if name == SYSTEM_ROLE_CASE:
+                args_for_case = [str(suite.with_name("account-role-entry-scale-local.py")),
+                                 "--bin-dir", str(bins), "--out", str(root / name)]
+            else:
+                args_for_case = [str(suite), str(bins / "acloud-iam-api"), str(root / name)]
             with (root / f"{name}.log").open("x", encoding="utf-8") as log:
                 code = subprocess.run(
-                    [sys.executable, "-u", str(suite), str(bins / "acloud-iam-api"), str(root / name)],
+                    [sys.executable, "-u", *args_for_case],
                     env=env | CASES[name], stdout=log, stderr=subprocess.STDOUT, check=False,
                 ).returncode
             report["cases"].append({"name": name, "passed": code == 0,
