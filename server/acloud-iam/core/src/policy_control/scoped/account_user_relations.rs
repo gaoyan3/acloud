@@ -277,9 +277,9 @@ pub(super) struct RoleOptionsQuery { user:String, page:Page }
 /// System-only grant options. The collection gate does not grant mutations.
 pub(super) fn role_options(g:&Graph,viewer:&str,q:RoleOptionsQuery)->R<Value>{
     if !matches!(q.page.limit,15|30|50)||q.page.query.len()>256{return Err(bad("分页或搜索参数无效"));}
-    // Match the Account mutation's product gate. The menu permission
-    // ListWorkspace is unrelated to reading and granting a specific role.
-    require_account_admin(g,viewer)?;
+    // Check product admission without probing each account. The selected
+    // user and grant options are authorized separately below.
+    account_collection::Authority::require_product_witness(g,viewer)?;
     let (subject,_)=account_paging::visible_person_for_role_options(g,viewer,&q.user)?;
     let search=q.page.query.trim().to_lowercase();
     let ctx=crate::scoped_policy::fingerprint(&serde_json::to_vec(&json!([
@@ -419,7 +419,7 @@ pub(super) fn members(g: &Graph, viewer: &str, q: RoleMembersQuery) -> R<Value> 
     if !matches!(q.limit, 15 | 30 | 50) || raw.len() > 256 || raw.chars().any(char::is_control) {
         return Err(bad("分页或搜索参数无效"));
     }
-    require_account_admin(g, viewer)?;
+    account_collection::Authority::require_product_witness(g,viewer)?;
     let role = g.roles.get(&q.role).filter(|r| r.owner == scope).ok_or_else(forbidden)?;
     let arn = g.entry_arn(IamKind::Role, role).ok_or_else(forbidden)?;
     let workspace = g.scopes.get(scope).ok_or_else(not_found)?;

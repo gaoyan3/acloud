@@ -1,4 +1,4 @@
-"""Measure Account system-role directory admission through a narrow account witness."""
+"""Measure Account system-role read admission through a narrow account witness."""
 import argparse
 import json
 import os
@@ -51,6 +51,8 @@ def run(binaries, out):
             # Account-local product entry is sufficient: metadata access
             # and permission to list system roles are independent decisions.
             rules = [
+                {"Effect":"Allow","Action":["iam:GetRole","iam:ListRoleGrants","iam:ListPersonalUsers",
+                    "iam:GetUser","iam:ListGrantOptions"],"Resource":"*"},
                 {"Effect":"Allow","Action":"iam:ListRoles","Resource":directory},
                 {"Effect":"Deny","Action":"iam:ViewAccountConsole","Resource":directory},
                 {"Effect":"Deny","Action":"iam:GetAccount","Resource":"*"},
@@ -64,10 +66,15 @@ def run(binaries, out):
             change({"kind":"grant","scope":"system","role":role,"subject_kind":"user","subject":owner})
             observer = login(actor)
 
-            def measure(status):
+            def measure(kind, status):
                 offset = log.stat().st_size
-                data, _ = expect(request(account,"/api/account/system-role-directory-page",method="POST",
-                    cookie=observer,intent="account-admin",payload={"limit":15,"query":name}), {status}, "system directory")
+                url,payload,expected = {
+                    "directory": ("system-role-directory-page", {"limit":15,"query":name}, [role]),
+                    "members": ("system-role-members-page", {"limit":15,"role":role}, [owner]),
+                    "options": ("system-role-options-page", {"user":"admin","page":{"limit":15,"query":name}}, [role]),
+                }[kind]
+                data, _ = expect(request(account,"/api/account/"+url,method="POST",
+                    cookie=observer,intent="account-admin",payload=payload), {status}, kind)
                 with log.open("rb") as stream:
                     stream.seek(offset)
                     events=[json.loads(line) for line in stream if line.startswith(b"{") and line.rstrip().endswith(b"}")]
@@ -78,34 +85,47 @@ def run(binaries, out):
                 # This fixture has no browser refresh or concurrent API user.
                 fixture.need(status==503 or {event.get("policy_request_id") for event in actual}>=ids, "missing Policy HTTP trace")
                 if status==200:
-                    fixture.need([item["id"] for item in data["items"]]==[role], "system directory result changed")
+                    fixture.need([item["id"] for item in data["items"]]==expected, f"{kind} result changed")
                 else:
                     fixture.need(set(data)=={"error"}, "rejection returned authorization data")
                 return {"http":len(actual),"view_console_named":sum(e["action"]=="iam:ViewAccountConsole" for e in decisions)}
 
-            before = measure(200)
+            def all_reads(status):
+                return {kind:measure(kind,status) for kind in ("directory","members","options")}
+
+            before = all_reads(200)
             for i in range(12):
                 change({"kind":"account","code":f"aa-entry-distractor-{i:02}","name":f"Other account {i:02}",
                     "owner_user":"admin"}, account_api=True)
-            after = measure(200)
+            after = all_reads(200)
             blocked = {"Effect":"Deny","Action":"iam:ViewAccountConsole","Resource":accepted}
             def set_policy(entries):
                 change({"kind":"edit_policy","policy":policy,"name":name,"description":"","document_json":doc(entries)})
             set_policy(rules+[allow,blocked])
-            denied = measure(403)
+            denied = all_reads(403)
             second = {"Effect":"Allow","Action":"iam:ViewAccountConsole","Resource":"*",
                 "Condition":{"StringEquals":{"acloud:workspaceaccount":"100000000000"}}}
             set_policy(rules+[allow,blocked,second])
-            other_account = measure(200)
+            other_account = all_reads(200)
             set_policy(rules+[allow])
-            restored = measure(200)
+            restored = all_reads(200)
             with unavailable("policy"):
-                measure(503)
-            recovered = measure(200)
-            success = {"http":3,"view_console_named":1}
+                all_reads(503)
+            recovered = all_reads(200)
+            # Independent action denies must not be replaced by product admission.
+            for action, endpoint in (("iam:ListRoles","directory"),("iam:GetRole","members"),
+                    ("iam:ListRoleGrants","members"),("iam:GetUser","options"),
+                    ("iam:ListPersonalUsers","options"),("iam:ListGrantOptions","options")):
+                set_policy(rules+[allow,{"Effect":"Deny","Action":action,"Resource":"*"}])
+                measure(endpoint,403)
+            set_policy(rules+[allow])
+            fixture.need(all_reads(200)==restored,"independent denies did not recover in the same session")
+
+            success = {kind:{"http":calls,"view_console_named":1}
+                for kind,calls in (("directory",3),("members",4),("options",3))}
             fixture.need(before==after==other_account==restored==recovered==success,
                          "console witness must not create per-account Policy requests")
-            fixture.need(denied=={"http":2,"view_console_named":1}, "deny checked role rows or ignored the witness")
+            fixture.need(denied=={kind:{"http":2,"view_console_named":1} for kind in success}, "deny checked role rows or ignored the witness")
             print(json.dumps({"before":before,"after_12":after,"denied":denied,"other_account":other_account,
                 "restored":restored,"recovered":recovered},sort_keys=True))
 
