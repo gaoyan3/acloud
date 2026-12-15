@@ -26,6 +26,12 @@ def seed(cur):
     subject="entitlement-scope-subject"
     add_identity_fixture(cur,subject,subject)
     cur.execute("INSERT INTO scoped_member VALUES (%s,%s,FALSE)",(subject,ACCOUNT))
+    inverse=os.environ.get("ACLOUD_TEST_ENTITLEMENT_INVERSE")=="1"
+    if inverse:
+        shared=ACCOUNT+"/reusable-linked-policy"
+        shared_arn=f"arn:acloud:iam::{NUMBER}:policy/reusable-linked-policy"
+        document=json.dumps({"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"iam:GetRole","Resource":"*"}]})
+        cur.execute("INSERT INTO scoped_policy VALUES (%s,%s,%s,TRUE,%s)",(shared,ACCOUNT,"Shared inverse fixture",document))
     for i, (project, public_id) in enumerate(PROJECTS):
         cur.execute("INSERT INTO scoped_scope VALUES (%s,%s,'project',%s,%s)", (project, ACCOUNT, f"p{i:02}", f"项目 {i:02}"))
         cur.execute("INSERT INTO scoped_workspace_number VALUES (%s,%s)", (public_id, project))
@@ -33,6 +39,8 @@ def seed(cur):
         document=json.dumps({"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"iam:GetRole","Resource":"*"}]})
         cur.execute("INSERT INTO scoped_policy VALUES (%s,%s,%s,FALSE,%s)",(project+"/local-policy",project,f"预览策略 {i:02}",document))
         cur.execute("INSERT INTO scoped_role_policy VALUES (%s,%s)",(project+"/local-role",project+"/local-policy"))
+        if inverse:
+            cur.execute("INSERT INTO scoped_role_policy VALUES (%s,%s)",(project+"/local-role",shared))
         cur.execute("INSERT INTO scoped_member VALUES (%s,%s,FALSE)",(subject,project))
         cur.execute("INSERT INTO scoped_grant VALUES ('user',%s,%s,%s)", (subject,project+"/local-role",project))
     for user in (USER, TOO_FEW):
@@ -61,6 +69,8 @@ def seed(cur):
         statement("Deny","iam:ListScopeRoleGrants",account_arn),
         statement("Deny","iam:ViewEntitlements",project_arn(6)),
         statement("Deny","iam:ListRoles",project_arn(8)),
+        *([statement("Deny","iam:GetPolicy",shared_arn) |
+            {"Condition":{"StringEquals":{"acloud:workspaceproject":PROJECTS[10][1]}}}] if inverse else []),
     ])
     role(LIST_ROLE,"仅查看绑定",[statement("Allow",["iam:GetRole","iam:GetGroup","iam:ListRoleGrants"])])
     cur.execute("INSERT INTO scoped_grant VALUES ('user',%s,%s,%s),('user',%s,%s,%s),('user',%s,%s,%s)",
@@ -144,7 +154,8 @@ def verify(backend, password, log, wait):
                 {"workspace_project_projection","policy_decision"}]
         per_project=sum(e.get("action") in {"iam:ViewEntitlements","iam:ListRoles"} and ":project/" in e.get("resource","") for e in events)
         assert not per_project,(idx,per_project)
-        assert len({r["policy_request_id"] for r in events})==4,(idx,events)
+        if os.environ.get("ACLOUD_TEST_ENTITLEMENT_INVERSE")!="1":
+            assert len({r["policy_request_id"] for r in events})==4,(idx,events)
 
         print(f"Entitlement preview page {idx}: {len(page['items'])} rows, {len({r['policy_request_id'] for r in events})} RPCs, "
               f"{per_project} named coverage/list verdicts, SHA256 "
@@ -153,3 +164,31 @@ def verify(backend, password, log, wait):
         if not cursor:break
     assert not cursor
     assert preview_scopes==[(p,i!=8) for i,(p,_) in enumerate(PROJECTS) if i!=6],preview_scopes
+
+
+    if os.environ.get("ACLOUD_TEST_ENTITLEMENT_INVERSE")!="1":
+        return
+    cursor=None
+    scopes=[]
+    for idx in range(4):
+        time.sleep(.16)
+        offset=log.stat().st_size
+        body={"scope":ACCOUNT,"tab":"policy_roles","target":ACCOUNT+"/reusable-linked-policy","limit":15,"cursor":cursor}
+        data=call(overview,body,cookie)[0]
+        time.sleep(.16)
+        scopes.extend(row["scope"]["id"] for row in data["items"])
+        with log.open() as stream:
+            stream.seek(offset)
+            events=[json.loads(line) for line in stream if line.startswith("{") and line.rstrip().endswith("}")]
+        rows=[r for r in events if r.get("username")==USER and
+              r.get("event") in {"policy_decision","workspace_project_projection"}]
+        assert sum(r.get("action")=="iam:GetPolicy" for r in rows)==1,(idx,rows)
+        assert not any(r.get("action")=="iam:ListRoles" for r in rows),(idx,rows)
+        print(f"Shared policy inverse page {idx}: {len(data['items'])} rows, "
+              f"{len({r['policy_request_id'] for r in rows})} Policy RPCs, "
+              f"{sum(r.get('action')=='iam:GetPolicy' for r in rows)} exact policy reads, "
+              f"{sum(r.get('action')=='iam:ListRoles' for r in rows)} named ListRoles verdicts, SHA256 "
+              +hashlib.sha256(json.dumps(data,sort_keys=True,separators=(",",":")).encode()).hexdigest(),flush=True)
+        cursor=data["next_cursor"]
+        if not cursor:break
+    assert not cursor and scopes==[p for i,(p,_) in enumerate(PROJECTS) if i not in {6,8,10}],scopes

@@ -91,6 +91,7 @@ pub(super) struct Authority<'a>{
     active:Option<&'a ActiveRole>,
     action:&'static str,
     resource_type:&'static str,
+    fixed_arn:Option<String>,
     accounts:BTreeMap<&'a str,Account<'a>>,
     programs:Vec<Option<Plan>>,
 }
@@ -102,7 +103,7 @@ impl<'a> Authority<'a>{
         Self::with_requester(g,subject,requester,None)
     }
     fn with_requester(g:&'a Graph,actor:&'a str,requester:&'a str,active:Option<&'a ActiveRole>)->Self{
-        Self{g,actor,requester,active,action:"iam:GetProject",resource_type:"project",accounts:BTreeMap::new(),programs:Vec::new()}
+        Self{g,actor,requester,active,action:"iam:GetProject",resource_type:"project",fixed_arn:None,accounts:BTreeMap::new(),programs:Vec::new()}
     }
 
     pub(super) fn for_collection(g:&'a Graph,actor:&'a str,active:Option<&'a ActiveRole>,action:&'static str)->Self{
@@ -121,7 +122,7 @@ impl<'a> Authority<'a>{
         let mut requests=Vec::new();
         let mut bases=String::new();
         for (account,scope) in seeds {
-            let Some(arn)=g.scope_arn(scope)else{continue;};
+            let Some(arn)=self.fixed_arn.clone().or_else(||g.scope_arn(scope))else{continue;};
             let mut basis=|selected:Option<&ActiveRole>|->R<Basis<'a>>{
                 if !g.registry_action(self.action){
                     return Ok(Basis{common:None,overrides:BTreeMap::new()});
@@ -188,6 +189,30 @@ impl<'a> Authority<'a>{
             previews.insert(id,allow&&list.visible(scope)?);
         }
         Ok(())
+    }
+
+    // The policy's canonical ARN (and thus resource/principal account)
+    // never changes. Only the independently resolved workspace varies.
+    pub(super) fn inverse_policy(g:&'a Graph,actor:&'a str,active:Option<&'a ActiveRole>,arn:String,
+        views:&[(&'a str,bool)])->R<Vec<(bool,bool)>>{
+        let mut policy=Self{action:"iam:GetPolicy",resource_type:"policy",fixed_arn:Some(arn),..Self::new(g,actor,active)};
+        let mut list=Self::for_collection(g,actor,active,"iam:ListRoles");
+        let (mut requests,mut bases)=policy.prepare(views.iter().filter(|(_,cached)|!*cached).map(|(id,_)|&g.scopes[*id]))?;
+        let split=requests.len();
+        let (other,other_bases)=list.prepare(views.iter().map(|(id,_)|&g.scopes[*id]))?;
+        requests.extend(other);
+        bases.push_str(&other_bases);
+        let mut rows=policy.evaluate(&requests,&bases)?;
+        list.programs=rows.split_off(split);
+        policy.programs=rows;
+        views.iter().map(|(id,cached)|{
+            let scope=&g.scopes[*id];
+            let can_read=*cached||policy.visible(scope)?;
+            // List is independent: keep the existing error behavior when
+            // it is indeterminate and GetPolicy newly evaluated to Deny.
+            let can_list=list.visible(scope)?;
+            Ok((can_read,can_list))
+        }).collect()
     }
 
     pub(super) fn visible(&self,project:&Scope)->R<bool>{

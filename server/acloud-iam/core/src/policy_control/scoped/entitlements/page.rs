@@ -324,11 +324,27 @@ impl<'a> Viewer<'a> {
         let policy_id=policy.id.as_str();
         let missing=views.filter(|&view|!self.policy_role_collections.contains_key(&(policy_id,view)))
             .collect::<BTreeSet<_>>().into_iter().collect::<Vec<_>>();
+        let arn=g.entry_arn(IamKind::Policy,policy).filter(|arn|
+            IamName::parse(arn).is_some_and(|name|name.kind==IamKind::Policy&&name.project.is_none()));
         for chunk in missing.chunks(32){
+            let projected:Vec<_>=chunk.iter().copied().filter_map(|view|{
+                let scope=&g.scopes[view];
+                (arn.is_some()&&scope.kind=="project"&&g.can_reference(policy,view)
+                    &&self.policy_reads.get(&(policy_id,view))!=Some(&false))
+                    .then_some((view,self.policy_reads.contains_key(&(policy_id,view))))
+            }).collect();
+            if projected.len()>1{
+                let views=workspace_project_authority::Authority::inverse_policy(g,self.actor,self.active,
+                    arn.clone().ok_or_else(forbidden)?,&projected)?;
+                for ((view,_),(can_read,can_list)) in projected.iter().copied().zip(views){
+                    self.policy_reads.insert((policy_id,view),can_read);
+                    self.policy_role_collections.insert((policy_id,view),can_read&&can_list);
+                }
+            }
             let mut checks=Vec::with_capacity(chunk.len()*2);
             let mut indexes=Vec::with_capacity(chunk.len());
             for &view in chunk{
-                if !g.can_reference(policy,view){continue;}
+                if self.policy_role_collections.contains_key(&(policy_id,view))||!g.can_reference(policy,view){continue;}
                 let key=(policy_id,view);
                 let policy_check=match self.policy_reads.get(&key){
                     Some(false)=>continue,
@@ -345,7 +361,7 @@ impl<'a> Viewer<'a> {
             }
             let decisions=read_batch::visibility(g,self.actor,self.active,&checks.iter().collect::<Vec<_>>())?;
             if decisions.len()!=checks.len(){return Err(Fault(StatusCode::SERVICE_UNAVAILABLE,"Policy 判定不完整"));}
-            for &view in chunk{self.policy_role_collections.insert((policy_id,view),false);}
+            for &view in chunk{self.policy_role_collections.entry((policy_id,view)).or_insert(false);}
             for (view,policy_check,list_check) in indexes{
                 let can_read=if let Some(i)=policy_check{
                     let allow=default_roles::check_outcome(&decisions[i..=i])?;
