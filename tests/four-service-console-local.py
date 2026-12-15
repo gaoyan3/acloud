@@ -772,6 +772,36 @@ def workflows(ports, unavailable, nodes, password, *, policy_log, role_policy_de
     change(dict(read_grant, kind="grant"))
     audit = "/api/scoped/grant-audit-page"
 
+    audit_request_budgets={}
+
+    def audited_list(label, read, actions):
+        """Measure a completed local list request, not the number of rows it returned."""
+        offset=policy_log.stat().st_size
+        value=read()
+        time.sleep(.05)
+        deadline=time.monotonic()+5
+        while time.monotonic()<deadline:
+            with policy_log.open() as stream:
+                stream.seek(offset)
+                events=[json.loads(line) for line in stream
+                        if line.startswith("{") and line.rstrip().endswith("}")]
+            calls=[row for row in events if row.get("event")=="http_request"
+                   and row.get("method")=="POST" and row.get("route")=="/v1/scoped/evaluate"]
+            decisions=[row for row in events if row.get("event")=="policy_decision"
+                       and row.get("username")=="admin"]
+            if calls and len(decisions)>=len(actions):
+                observed=sorted(row["action"] for row in decisions)
+                batches={row.get("policy_request_id") for row in decisions}
+                fixture.need(len(calls)==1 and calls[0].get("status")==200
+                             and batches=={calls[0].get("policy_request_id")} and None not in batches
+                             and observed==sorted(actions) and all(r.get("decision")=="allow" for r in decisions),
+                             f"audit list {label}: expected one Policy RPC and {actions}, got {len(calls)} and {observed}")
+                audit_request_budgets[label]={"rows":len(value["items"]),"policy_rpcs":1,"actions":observed}
+                return value
+            time.sleep(.05)
+        raise AssertionError(f"audit list did not log a complete Policy decision: {actions}")
+
+
     def by_actor(value, *, operation="grant", at=scope, who=admin, active_role=None, statuses=frozenset({200})):
         payload = {"scope": at, "operation": operation, "limit": 3, "filter": {"field": "actor", "value": value}}
         if active_role:
@@ -780,11 +810,13 @@ def workflows(ports, unavailable, nodes, password, *, policy_log, role_policy_de
                         "exact actor grant audit")
         return doc
 
-    events = by_actor("  admin  ")["items"]
+    events = audited_list("grants_nonempty", lambda: by_actor("  admin  "), ["iam:ListGrantAudit"])["items"]
     fixture.need(any(event["subject"] == member_id for event in events)
                  and all(event["scope"] == scope and event["actor_username"] == "admin"
                          and event["operation"] == "grant" for event in events), "exact filtered grant missing")
-    for name in ("ADMIN", "管理员", "fixture-absent"):
+    fixture.need(audited_list("grants_empty", lambda: by_actor("fixture-absent"), ["iam:ListGrantAudit"])["items"]==[],
+                 "empty grant history still needs the collection permission")
+    for name in ("ADMIN", "管理员"):
         fixture.need(by_actor(name)["items"] == [], "actor matching lost exact byte semantics")
     fixture.need(by_actor("admin", at=project)["items"] == [], "audit inherited another scope's events")
     by_actor("admin", active_role=selected, statuses={403})
@@ -1106,7 +1138,8 @@ def workflows(ports, unavailable, nodes, password, *, policy_log, role_policy_de
     history({"limit": 31}, status=400)
     history(who=reader, status=403)
     history(who=member, status=403)
-    first = history()
+    history_actions=["iam:GetRole","iam:ListRolePolicyAudit"]
+    first = audited_list("role_policy_first", history, history_actions)
     fixture.need(first["available"] == role_policy_details and first["scope"] == project
                  and first["role"] == role_id, "history must report only the exact queried role")
     if role_policy_details:
@@ -1115,7 +1148,7 @@ def workflows(ports, unavailable, nodes, password, *, policy_log, role_policy_de
                      and all(event["actor"] == actor_id and event["created_at_ms"] > 0 for event in first["items"]),
                      "history page mismatched committed deltas")
         cursor = first["next_cursor"]
-        parsed = history({"cursor": cursor})
+        parsed = audited_list("role_policy_continuation", lambda: history({"cursor": cursor}), history_actions)
         fixture.need([event["revision"] for event in parsed["items"]] == [created] and not parsed["next_cursor"],
                      "history continuation started at the wrong revision")
         history({"cursor": "invalid"}, status=400)
@@ -1884,6 +1917,7 @@ def workflows(ports, unavailable, nodes, password, *, policy_log, role_policy_de
             "role_policy_audit_details": ("exact create/detach/attach; no-op omitted; audit failure rolls back"
                                           if role_policy_details else "legacy schema keeps generic audit"),
             "role_policy_audit_page": "permission, scope, cursor and reference boundary verified",
+            "audit_list_policy_budget": audit_request_budgets,
             "selected_grant_object_policy": True, "role_binding_policy_context": True, "group_picker_exact_policy": True, "member_relation_policy_read": True, "binding_authorization_parity": True, "real_owner_persistence": True, "same_session_revoke": "passed",
             "membership_without_implicit_roles": "account/project joins denied resource reads; explicit grant and revoke verified",
             "default_account_owned_role": "editable, grants to user and group, scoped and revocable",
