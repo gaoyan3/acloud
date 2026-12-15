@@ -71,15 +71,10 @@ type EffectiveRole<'a>=(&'a str,&'a str); // (grant scope, role id)
 /// One collection decision per effective workspace. A grant summary is
 /// not a read of the underlying role, account identity, or policy document.
 fn workspace_coverage(g:&Graph,actor:&str,active:Option<&ActiveRole>,ids:&[&str])->R<Vec<bool>>{
-    let checks=ids.iter().map(|id|
-        read_batch::Check::workspace(g,&g.scopes[*id],"iam:ViewEntitlements")).collect::<Vec<_>>();
-    let results=read_batch::visibility(g,actor,active,&checks.iter().collect::<Vec<_>>())?;
-    if results.len()!=ids.len(){return Err(Fault(StatusCode::SERVICE_UNAVAILABLE,"Policy 判定不完整"));}
-    results.into_iter().map(|verdict|match verdict{
-        Decision::Allow=>Ok(true),
-        Decision::ExplicitDeny|Decision::ImplicitDeny=>Ok(false),
-        _=>Err(Fault(StatusCode::SERVICE_UNAVAILABLE,"Policy 未能完成权限判定")),
-    }).collect()
+    let owners=ids.iter().map(|&id|(id,Some(&g.scopes[id])));
+    let admitted=read_batch::collection_owners(g,actor,active,ids.len(),"iam:ViewEntitlements",owners)
+        .collect::<R<BTreeSet<_>>>()?;
+    Ok(ids.iter().map(|id|admitted.contains(id)).collect())
 }
 
 fn covered_grant_scopes<'a>(

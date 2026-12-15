@@ -187,6 +187,13 @@ with tempfile.TemporaryDirectory(prefix="acloud-products-") as d,contextlib.Exit
             with pymysql.connect(host="127.0.0.1",port=mysql_port,user="root",database=test_db,
                                  ssl_disabled=True,autocommit=True) as db,db.cursor() as cur:
                 grant_scope_fixture["seed"](cur)
+        entitlement_scope_batch=os.environ.get("ACLOUD_TEST_ENTITLEMENT_SCOPE_BATCH")=="1"
+        if entitlement_scope_batch:
+            import runpy
+            entitlement_scope_fixture=runpy.run_path(str(repo/"tests/entitlement-scope-fixture.py"))
+            with pymysql.connect(host="127.0.0.1",port=mysql_port,user="root",database=test_db,
+                                 ssl_disabled=True,autocommit=True) as db,db.cursor() as cur:
+                entitlement_scope_fixture["seed"](cur)
         if options_batch:
             with pymysql.connect(host="127.0.0.1",port=mysql_port,user="root",database=test_db,
                                  ssl_disabled=True,autocommit=True) as db,db.cursor() as cur:
@@ -516,6 +523,8 @@ with tempfile.TemporaryDirectory(prefix="acloud-products-") as d,contextlib.Exit
             project_fixture["verify"](backend,pw,tmp/"scoped-policy.log",wait)
         elif grant_scope_batch:
             grant_scope_fixture["verify"](backend,pw,tmp/"scoped-policy.log",wait)
+        if entitlement_scope_batch:
+            entitlement_scope_fixture["verify"](backend,pw,tmp/"scoped-policy.log",wait)
         elif options_batch:
             options_fixture["verify"](backend,pw,tmp/"scoped-policy.log",wait,options_fault)
         elif account_entry_proof:

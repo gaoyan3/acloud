@@ -3042,7 +3042,7 @@ impl Snapshot {
             }
             #[cfg(feature="scoped-policy")]
             if let Some(groups)=relation_scope_rules.as_mut(){
-                if identity_groups[g]&&["iam:listgroups","iam:listroles","iam:listpolicies"].iter()
+                if identity_groups[g]&&["iam:listgroups","iam:listroles","iam:listpolicies","iam:viewentitlements"].iter()
                     .any(|action|r.action.matches(action,&Attributes::new())==Some(true)){
                     groups.entry(g).or_default().push(i);
                 }
