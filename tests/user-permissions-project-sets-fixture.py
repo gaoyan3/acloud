@@ -35,6 +35,13 @@ def seed(cur, grant_fixture):
         cur.execute("INSERT INTO scoped_group VALUES (%s,%s,%s)",(group,scope,f"Inspection probe {i:02}"))
         cur.execute("INSERT INTO scoped_group_member VALUES (%s,'gaoyan'),(%s,%s)",(group,group,viewer))
         cur.execute("INSERT INTO scoped_grant VALUES ('user',%s,%s,%s)",(viewer,scope+"/local-role",scope))
+        if os.environ.get("ACLOUD_INSPECTION_DISTINCT")=="1":
+            policy=scope+"/distinct-inspection"
+            document={"Version":"2012-10-17","Statement":[{"Effect":"Deny","Action":"iam:ListUsers",
+                      "Resource":f'arn:acloud:iam::{grant_fixture["NUMBER"]}:project/{projects[i][1]}'}]}
+            cur.execute("INSERT INTO scoped_policy VALUES (%s,%s,%s,FALSE,%s)",
+                        (policy,scope,"Distinct test policy",json.dumps(document)))
+            cur.execute("INSERT INTO scoped_role_policy VALUES (%s,%s)",(scope+"/local-role",policy))
         if POLICY_SEARCH:
             policy=scope+"/projection-label"
             doc=json.dumps({"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"iam:GetProject","Resource":"*"}]})
@@ -130,6 +137,12 @@ def verify(backend,password,log,wait,grant_fixture,before):
                 assert result["items"]==first_items
         return check_search
 
+    if before:
+        expected_rpc={"groups":7,"roles":8}
+    elif os.environ.get("ACLOUD_INSPECTION_DISTINCT")=="1":
+        expected_rpc={"groups":6,"roles":7}
+    else:
+        expected_rpc={"groups":4,"roles":5}
     for collection,payload in queries.items():
         time.sleep(.2)
         offset=log.stat().st_size
@@ -140,14 +153,22 @@ def verify(backend,password,log,wait,grant_fixture,before):
             rows=[r for r in trace(offset) if r.get("username")==viewer
                   and r.get("event") in {"policy_decision","workspace_project_projection"}]
             calls=len({r["policy_request_id"] for r in rows})
-            if calls < ({"groups":7,"roles":8} if before else {"groups":6,"roles":7})[collection]:
+            if calls < expected_rpc[collection]:
                 raise OSError("waiting for Policy traces")
             return rows
         rows=wait(logged)
         calls=len({r["policy_request_id"] for r in rows})
+        events=trace(offset)
+        http=sum(e.get("event")=="http_request" and e.get("method")=="POST"
+                 and e.get("route")=="/v1/scoped/evaluate" for e in events)
+        assert http==expected_rpc[collection],(collection,http,expected_rpc)
+        projections=[e for e in events if e.get("event")=="workspace_project_projection"]
+        print(f"Inspection measured {collection}: HTTP calls {http}, projection logs {len(projections)}, "
+              f"decisions {sum(e.get('event')=='policy_decision' for e in events)}",flush=True)
+
         named=sum(r.get("action")=="iam:GetProject" and ":project/" in r.get("resource","") for r in rows)
         assert named==(36 if before else 0),(collection,named,calls)
-        assert calls==({"groups":7,"roles":8} if before else {"groups":6,"roles":7})[collection],(collection,calls)
+        assert calls==expected_rpc[collection],(collection,calls)
         assert (36 if before else 0)==sum(r.get("action")=="iam:ViewMemberPermissions"
                 and r.get("resource")=="arn:acloud:iam:::user/gaoyan" for r in rows)-1
         subject_arn="arn:acloud:iam:::user/gaoyan"

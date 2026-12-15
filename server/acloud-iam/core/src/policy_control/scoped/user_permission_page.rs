@@ -126,7 +126,10 @@ impl<'a> View<'a> {
             };
             let targets:Vec<_>=targets.into_iter().collect();
             let subject=if actor==viewer{None}else{Some(arn.as_deref().ok_or_else(forbidden)?)};
-            for batch in targets.chunks(16){
+            // Related projects with a small number of distinct programs can
+            // share the same compiled proof without changing the three gates.
+            let window=workspace_project_authority::Authority::inspection_window(graph,viewer,active,scope,targets.len());
+            for batch in targets.chunks(window){
                 let verdicts=workspace_project_authority::Authority::inspected_user_scopes(graph,viewer,active,subject,batch)?;
                 for (&project,allowed) in batch.iter().zip(verdicts){
                     if allowed{projects.insert(project);}

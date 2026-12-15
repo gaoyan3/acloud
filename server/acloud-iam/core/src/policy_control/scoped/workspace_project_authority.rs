@@ -274,6 +274,17 @@ impl<'a> Authority<'a>{
         }).collect()
     }
 
+    pub(super) fn inspection_window(g:&'a Graph,viewer:&'a str,active:Option<&'a ActiveRole>,
+        account:&'a str,count:usize)->usize{
+        const DEFAULT:usize=16;
+        const REUSED:usize=128;
+        if count>DEFAULT
+            &&ProjectAttachments::load(g,viewer,account,None).reusable_for_picker()
+            &&active.is_none_or(|r|ProjectAttachments::load(g,viewer,account,Some(r)).reusable_for_picker()){
+            REUSED
+        }else{DEFAULT}
+    }
+
     // The target user is fixed; the same viewer, selected role and workspace
     // basis are independently resolved for each of the three existing gates.
     pub(super) fn inspected_user_scopes(g:&'a Graph,viewer:&'a str,active:Option<&'a ActiveRole>,
