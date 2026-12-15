@@ -7,13 +7,15 @@ const CONSOLE:&str="iam:ViewAccountConsole";
 const METADATA:&str="iam:GetAccount";
 
 #[derive(Clone,Copy)]
-enum Purpose<'a>{Directory,ConsoleWitness,WorkspaceMetadata,ViewerRelation(&'a str)}
+enum Purpose<'a>{Directory,ConsoleWitness,WorkspaceMetadata,ViewerRelation(&'a str),InspectedRelation(&'a str,Option<super::relation_authority::Collection>)}
 impl Purpose<'_>{
     fn actions(self)->&'static [(&'static str,&'static str)]{
         match self{
             Self::Directory|Self::ConsoleWitness=> &[(METADATA,"account"),(CONSOLE,"iam-target")],
             Self::WorkspaceMetadata=> &[(METADATA,"account")],
-            Self::ViewerRelation(_)=> &[(METADATA,"account"),("iam:GetUser","user"),("iam:ViewMemberPermissions","iam-target")],
+            Self::ViewerRelation(_)|Self::InspectedRelation(_,None)=> &[(METADATA,"account"),("iam:GetUser","user"),("iam:ViewMemberPermissions","iam-target")],
+            Self::InspectedRelation(_,Some(super::relation_authority::Collection::Groups))=>
+                &[(METADATA,"account"),("iam:GetUser","user"),("iam:ViewMemberPermissions","iam-target"),("iam:ListGroups","iam-target")],
         }
     }
 }
@@ -61,6 +63,11 @@ impl<'a> Authority<'a>{
         Self::load_for_requester(g,viewer,viewer,Purpose::ViewerRelation(subject_arn),Some(domain))
     }
 
+    pub(super) fn inspected_relation(g:&'a Graph,viewer:&'a str,subject_arn:&str,
+                        collection:Option<super::relation_authority::Collection>,domain:BTreeSet<&'a str>)->R<Self>{
+        Self::load_for_requester(g,viewer,viewer,Purpose::InspectedRelation(subject_arn,collection),Some(domain))
+    }
+
     fn load_for(g:&'a Graph,actor:&'a str,purpose:Purpose<'_>)->R<Self>{
         Self::load_for_requester(g,actor,actor,purpose,None)
     }
@@ -80,7 +87,12 @@ impl<'a> Authority<'a>{
         let mut documents=BTreeMap::<&str,usize>::new();
         let mut requests=Vec::new();
         let mut common=None;
-        if actions.iter().all(|(action,_)|g.registry_action(action)){
+        let strict=matches!(purpose,Purpose::InspectedRelation(..));
+        let enabled:Vec<_>=actions.iter().copied().filter(|(action,_)|g.registry_action(action)).collect();
+        let missing_action=enabled.len()!=width;
+        let use_actions=if strict { enabled.as_slice() } else { actions };
+        let width=use_actions.len();
+        if width>0&&(strict||!missing_action){
             let mut add=|scope:&Scope,scopes:Vec<&'a str>|->R<Option<usize>>{
                 if scopes.is_empty(){return Ok(None);}
                 // Document identity, not policy name, determines which
@@ -99,9 +111,10 @@ impl<'a> Authority<'a>{
                 // row candidate and the edge does not return its verdict.
                 let arn=g.scope_arn(scope).ok_or_else(unavailable)?;
                 let pos=requests.len()/width;
-                for &(action,kind) in actions{
+                for &(action,kind) in use_actions{
                     let resource=match purpose{
-                        Purpose::ViewerRelation(user) if action!=METADATA=>user.to_owned(),
+                        Purpose::ViewerRelation(user)|Purpose::InspectedRelation(user,_)
+                            if matches!(action,"iam:GetUser"|"iam:ViewMemberPermissions")=>user.to_owned(),
                         _=>arn.clone(),
                     };
                     requests.push(attachment_input(g,actor,action,&target(scope,resource,kind),&scopes));
@@ -142,7 +155,7 @@ impl<'a> Authority<'a>{
                 }
             }
         }
-        if requests.is_empty()&&admission.is_empty()&&matches!(purpose,Purpose::WorkspaceMetadata|Purpose::ViewerRelation(_)){
+        if requests.is_empty()&&admission.is_empty()&&matches!(purpose,Purpose::WorkspaceMetadata|Purpose::ViewerRelation(_)|Purpose::InspectedRelation(..)){
             // Project-only actors need no account metadata proof. Their
             // separate self and child-project checks still use Policy.
             return Ok(Self{g,actor,overrides,common,programs:Vec::new(),system_entry:false,domain});
@@ -151,7 +164,14 @@ impl<'a> Authority<'a>{
         let (proof,system)=g.account_collection_plans(requests,admission,g.decision_log(requester,None,&bases))?;
         let system_entry=default_roles::check_outcome(&system)?;
         if proof.len()%width!=0{return Err(unavailable());}
-        let programs=if width==1{proof}else if matches!(purpose,Purpose::ViewerRelation(_)){
+        let programs=if strict{
+            proof.chunks_exact(width).map(|p|{
+                let mut checks=p.iter();
+                let first=checks.next()?.as_ref()?.clone();
+                let combined=checks.try_fold(first,|acc,scope|Some(acc.all_known(scope.as_ref()?)))?;
+                Some(if missing_action{combined.with_missing_action()}else{combined})
+            }).collect()
+        }else if width==1{proof}else if matches!(purpose,Purpose::ViewerRelation(_)){
             proof.chunks_exact(3).map(|p|p[0].as_ref().map(|metadata|
                 metadata.then_optional(p[1].as_ref()).then_optional(p[2].as_ref()))).collect()
         }else{

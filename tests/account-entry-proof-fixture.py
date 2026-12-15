@@ -49,6 +49,10 @@ def seed(cur):
                     (account,account.rsplit("/",1)[1],f"Entry proof {i:02}",project,account))
         cur.execute("INSERT INTO scoped_workspace_number VALUES (%s,%s),(%s,%s)", (number,account,number+"1000",project))
         member("gaoyan",account)
+        group_scope=project if i%2 else account
+        group=group_scope+"/inspect-group"
+        cur.execute("INSERT INTO scoped_group VALUES (%s,%s,%s)",(group,group_scope,f"Inspect group {i:02}"))
+        cur.execute("INSERT INTO scoped_group_member VALUES (%s,%s)",(group,"entry-access-subject"))
         subject="entry-access-subject"
         if i%4==1:
             member(subject,project)
@@ -96,7 +100,7 @@ def seed(cur):
     deny={"Effect":"Deny","Action":"iam:ViewMemberPermissions","Resource":"arn:acloud:iam:::user/entry-access-subject",
           "Condition":{"StringEquals":{"acloud:workspaceaccount":TENANTS[4][1]}}}
     grant("entry-access-viewer","system",role("system","entry-access-viewer-allow",[
-        rule(["iam:ListPersonalUsers","iam:GetUser","iam:GetAccount","iam:ViewAccountConsole","iam:ViewMemberPermissions"]),
+        rule(["iam:ListPersonalUsers","iam:GetUser","iam:GetAccount","iam:GetProject","iam:ListGroups","iam:ViewAccountConsole","iam:ViewMemberPermissions"]),
         deny,
     ]))
     grant("entry-access-split","system",role("system","entry-access-split-allow",[
@@ -218,6 +222,36 @@ def verify(backend,account_backend,password,log):
         digest=hashlib.sha256(json.dumps(info,sort_keys=True,separators=(",",":")).encode()).hexdigest()
         print(f"Inspected account status {case}: {len(expected)} rows, viewer {dict(viewer_counts)}, "
               f"subject {dict(subject_counts)}, proofs {dict(proofs)}, SHA256 {digest}",flush=True)
+
+    group_route=ROUTE+"user-relations-page"
+    group_cursor=None
+    for case,query,indices in [("one","Inspect group 00",[0]),("none","Inspect group 04",[]),
+                               ("first","Inspect group",allowed_ids[:15]),("second","Inspect group",allowed_ids[15:30])]:
+        page={"query":query,"limit":15,"cursor":group_cursor if case=="second" else None}
+        time.sleep(.15)
+        offset=log.stat().st_size
+        data=call(group_route,{"user":"entry-access-subject","tab":"groups","page":page},cookie=status_cookie)[0]
+        time.sleep(.15)
+        if case=="first":
+            group_cursor=data["next_cursor"]
+            assert group_cursor
+        expected=[(TENANTS[i][0]+("/default" if i%2 else "")+"/inspect-group",i%4==3) for i in indices]
+        assert [(row["id"],row["suspended"]) for row in data["items"]]==expected,(case,data)
+        with log.open() as stream:
+            stream.seek(offset)
+            events=[json.loads(line) for line in stream if line.startswith("{") and line.rstrip().endswith("}")]
+        decisions=[e for e in events if e.get("event")=="policy_decision" and e.get("username")=="entry-access-viewer"]
+        requests=len({e["policy_request_id"] for e in decisions})
+        exact=Counter(e["action"] for e in decisions)
+        projections=Counter(e["event"] for e in events if e.get("username")=="entry-access-viewer"
+                            and e.get("event") in {"account_collection_projection","workspace_project_projection"})
+        assert exact=={"iam:ListPersonalUsers":1,"iam:GetUser":1},(case,exact)
+        if case in ("first","second"):
+            assert set(projections)=={"account_collection_projection","workspace_project_projection"},(case,projections)
+        assert 1<=sum(projections.values())<=6,(case,projections)
+        digest=hashlib.sha256(json.dumps(data,sort_keys=True,separators=(",",":")).encode()).hexdigest()
+        print(f"Inspected relations {case}: {len(expected)} rows, {requests} named Policy RPCs, "
+              f"checks {dict(exact)}, projections {dict(projections)}, SHA256 {digest}",flush=True)
 
     summary,accounts,detail,owners=[ROUTE+part for part in
         ("summary","accounts-page","details-page","owner-options-page")]
@@ -352,6 +386,13 @@ def verify(backend,account_backend,password,log):
             assert [r["account_name"] for r in result["items"]]==[None]+[f"Entry proof {i:02}" for i in range(1,15)]
         else:
             assert "items" not in result,result
+        relations=call(group_route,{"user":"entry-access-subject","tab":"groups",
+            "page":{"query":"Inspect group","limit":15}},expected,status_cookie)[0]
+        if expected==200:
+            assert [e["id"] for e in relations["items"]]==[
+                TENANTS[i][0]+("/default" if i%2 else "")+"/inspect-group" for i in allowed_ids[:15]]
+        else:
+            assert "items" not in relations,relations
         for path,args in [(summary,None),(accounts,q)]:
             call(path,args,expected,cookies["last"])
     return outage

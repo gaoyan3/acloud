@@ -302,6 +302,19 @@ mod tests{
     }
 
     #[test]
+    fn relation_checks_cannot_hide_uncertainty_behind_another_deny(){
+        let yes=AccountProof{allow:AccountSet::whole(),indeterminate:AccountSet::empty()};
+        let partial=AccountProof{allow:AccountSet::one(account(A)),indeterminate:AccountSet::one(account(B))};
+        let deny=AccountProof{allow:AccountSet::empty(),indeterminate:AccountSet::empty()};
+        assert_eq!(yes.all_known(&partial).admits(A),Ok(true));
+        for result in [deny.all_known(&partial),partial.all_known(&deny),partial.with_missing_action()]{
+            assert_eq!(result.admits(A),Ok(false));
+            assert_eq!(result.admits(B),Err(()));
+            assert_eq!(result.admits(C),Ok(false));
+        }
+    }
+
+    #[test]
     fn account_permissions_cannot_be_borrowed_across_accounts(){
         let a=AccountSet::one(account(A));
         let b=AccountSet::one(account(B));
@@ -333,6 +346,16 @@ impl AccountProof {
     pub(crate) fn then_optional(&self,next:Option<&Self>)->Self{
         next.map_or_else(||Self{allow:AccountSet::empty(),indeterminate:self.indeterminate.union(&self.allow)},
             |next|self.then(next))
+    }
+    // Relation lists evaluate all required actions in the same scope.
+    // An unknown action remains unknown even if another action denied.
+    pub(crate) fn all_known(&self,next:&Self)->Self{
+        Self{allow:self.allow.intersect(&next.allow),
+             indeterminate:self.indeterminate.union(&next.indeterminate)}
+    }
+    pub(crate) fn with_missing_action(mut self)->Self{
+        self.allow=AccountSet::empty();
+        self
     }
     pub(crate) fn admits(&self,number:&str)->Result<bool,()>{
         let account=AccountId::parse(number).ok_or(())?;
@@ -463,7 +486,7 @@ mod proof {
             return Ok(Target::FixedUser);
         }
         if !matches!((t.action.as_str(),t.resource_type.as_str()),
-            ("iam:getaccount","account")|("iam:viewaccountconsole","iam-target")){return Err(());}
+            ("iam:getaccount","account")|("iam:viewaccountconsole"|"iam:listgroups"|"iam:listroles","iam-target")){return Err(());}
         let (public,repeated)=t.resource.strip_prefix(PREFIX).and_then(|s|s.split_once(":account/")).ok_or(())?;
         let id=AccountId::parse(public).ok_or(())?;
         let account=if id.legacy(){"111111111111"}else{public};
@@ -534,6 +557,8 @@ mod proof {
             if group.kind!=KeyKind::Identity||!group.pages.is_empty(){return Err(());}
             for page in group.sources(plan.snapshot){
                 let scopes=match mode{
+                    Target::Account(_) if matches!(target.tuple.action.as_str(),"iam:listgroups"|"iam:listroles")=>
+                        page.owner.relation_collection_rules.as_ref(),
                     Target::Account(_)=>page.owner.account_collection_rules.as_ref(),
                     Target::FixedUser=>page.owner.fixed_user_account_rules.as_ref(),
                 }.ok_or(())?;

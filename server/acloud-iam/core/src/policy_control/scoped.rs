@@ -11,6 +11,7 @@ mod default_roles;
 mod workspace_members;
 mod account_detail;
 mod account_user_relations;
+mod relation_authority;
 mod account_collection;
 mod account_paging;
 mod catalog_page;

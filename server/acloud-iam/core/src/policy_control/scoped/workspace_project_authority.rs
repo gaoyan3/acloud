@@ -3,13 +3,13 @@ use super::*;
 use crate::iam_runtime::workspace_project_projection::{self,Plan,Visibility};
 type PolicyIds<'a> = BTreeSet<&'a str>;
 
-struct ProjectAttachments<'a>{
+pub(super) struct ProjectAttachments<'a>{
     common:PolicyIds<'a>,
     local:BTreeMap<&'a str,PolicyIds<'a>>,
 }
 
 impl<'a> ProjectAttachments<'a>{
-    fn load(g:&'a Graph,actor:&'a str,account:&'a str,selected:Option<&ActiveRole>)->Self{
+    pub(super) fn load(g:&'a Graph,actor:&'a str,account:&'a str,selected:Option<&ActiveRole>)->Self{
         let mut attachments=Self{common:BTreeSet::new(),local:BTreeMap::new()};
         if g.account_disabled(actor,account)||selected.is_some_and(|r|r.account!=account){
             return attachments;
@@ -33,7 +33,7 @@ impl<'a> ProjectAttachments<'a>{
         attachments
     }
 
-    fn input_classes(&self,g:&Graph)->R<(Option<usize>,BTreeMap<&'a str,Option<usize>>,Vec<Vec<&'a str>>)>{
+    pub(super) fn input_classes(&self,g:&Graph)->R<(Option<usize>,BTreeMap<&'a str,Option<usize>>,Vec<Vec<&'a str>>)>{
         // Actual Policy evaluation indexes semantic documents. If distinct
         // IDs hold identical policies, all and selected must still compare
         // behavioral equality; duplicates must not grow the wire.

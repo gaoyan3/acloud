@@ -130,21 +130,47 @@ impl View<'_>{
         let mut last=None;
         let subject=self.subject;
         let limit=self.limit;
-        let candidates=g.user_groups.get(subject).into_iter().flat_map(|set|
-            set.range::<str,_>((after.as_deref().map_or(Unbounded,Excluded),Unbounded))).filter_map(|id| (||->R<_>{
-            let Some(group)=g.groups.get(id) else{return Ok(None);};
-            let Some(scope)=g.scopes.get(&group.owner) else{return Ok(None);};
-            if !self.matches(&[&group.id,&group.name,&scope.id,&scope.name])
-                ||!self.scope_visible(&group.owner,Some("iam:ListGroups"))?{return Ok(None);}
-            Ok(Some((id,group,scope)))
-        })().transpose());
-        for row in candidates{
-            let (id,group,scope)=row?;
-            if rows.len()==limit{return Ok((rows,last));}
-            rows.push(json!({"id":id,"name":group.name,"arn":g.entry_arn(IamKind::Group,group),
-                "scope":scope.id,"scope_name":scope.name,"scope_kind":scope.kind,
-                "suspended":g.account_disabled(subject,&scope.id)}));
-            last=Some(Position::Group(id.clone()));
+        let viewer=self.viewer;
+        let query=self.query.as_str();
+        let mut candidates=g.user_groups.get(subject).into_iter().flat_map(|set|
+            set.range::<str,_>((after.as_deref().map_or(Unbounded,Excluded),Unbounded))).filter_map(|id| {
+            let group=g.groups.get(id)?;
+            let scope=g.scopes.get(&group.owner)?;
+            (g.access(viewer,&scope.id)&&(query.is_empty()||[&group.id,&group.name,&scope.id,&scope.name]
+                .iter().any(|field|field.to_lowercase().contains(query)))).then_some((id,group,scope))
+        });
+        let Some(subject_arn)=self.arn.clone()else{return Ok((rows,None));};
+        // Collection owner proofs are bounded by the requested page, not
+        // every relation of the subject. Apply each verdict in seek order.
+        let mut known=BTreeMap::new();
+        loop{
+            let batch:Vec<_>=candidates.by_ref().take((limit+1-rows.len()).clamp(16,32)).collect();
+            if batch.is_empty(){break;}
+            let owners=batch.iter().map(|(_,_,scope)|scope.id.as_str())
+                .filter(|id|!known.contains_key(id)).collect();
+            let authority=relation_authority::Window::load(g,viewer,&subject_arn,Some(relation_authority::Collection::Groups),owners)?;
+            for (id,group,scope) in batch{
+                let allowed=if let Some(&value)=known.get(scope.id.as_str()){value}else{
+                    let allowed=if scope.kind=="system"{
+                        let checks=[
+                            read_batch::Check::target(&scope.id,"iam:ViewMemberPermissions",Some(subject_arn.clone())),
+                            read_batch::Check::one(&scope.id,IamKind::User,Some(subject_arn.clone())),
+                            read_batch::Check::workspace(g,scope,"iam:ListGroups"),
+                        ];
+                        let decisions=read_batch::visibility(g,viewer,None,&checks.iter().collect::<Vec<_>>())?;
+                        if decisions.len()!=checks.len(){return Err(Fault(StatusCode::SERVICE_UNAVAILABLE,"Policy 判定不完整"));}
+                        default_roles::check_outcome(&decisions)?
+                    }else{authority.contains(scope)?};
+                    known.insert(scope.id.as_str(),allowed);
+                    allowed
+                };
+                if !allowed{continue;}
+                if rows.len()==limit{return Ok((rows,last));}
+                rows.push(json!({"id":id,"name":group.name,"arn":g.entry_arn(IamKind::Group,group),
+                    "scope":scope.id,"scope_name":scope.name,"scope_kind":scope.kind,
+                    "suspended":g.account_disabled(subject,&scope.id)}));
+                last=Some(Position::Group(id.clone()));
+            }
         }
         Ok((rows,None))
     }

@@ -146,7 +146,7 @@ mod scoped_engine {
     use super::super::{Attributes,Caller,Effect,EvalMemo,Pattern,Rule,Subject,Tuple,Value,WorkStats};
     use crate::aws::AccountClauseAtoms;
 
-    const PROJECT:&str="acloud:workspaceproject";
+    pub(super) const PROJECT:&str="acloud:workspaceproject";
     const RESOURCE:&str="acloud:resourcearn";
 
     fn leaf(value:&str,exact:bool)->Result<Option<&str>,()>{
@@ -182,8 +182,8 @@ mod scoped_engine {
         leaf(s,false)
     }
 
-    pub(super) fn project(family:&str,t:&Tuple,attrs:&Attributes,caller:&Caller,rules:&[&Rule],budget:&mut usize)->Result<Plan,()>{
-        if t.action!="iam:getproject"||t.resource_type!="project"{return Err(());}
+    pub(super) fn project(family:Option<&str>,t:&Tuple,attrs:&Attributes,caller:&Caller,rules:&[&Rule],budget:&mut usize)->Result<Plan,()>{
+        let varied:&[&str]=if family.is_some(){&[RESOURCE,PROJECT]}else{&[PROJECT]};
         let mut trie=Trie::default();
         let mut boundaries=BTreeSet::new();
         let mut width=0usize;
@@ -197,14 +197,18 @@ mod scoped_engine {
                     Pattern::Simple(s,_)|Pattern::Exact(s)=>s,
                     Pattern::Template(t)=>&t.source,
                 };
-                if let Some(x)=resource_boundary(source,family)?{boundaries.insert(x.to_owned());}
+                if let Some(family)=family{
+                    if let Some(x)=resource_boundary(source,family)?{boundaries.insert(x.to_owned());}
+                }else if matches!(pattern,Pattern::Template(t) if t.reads_key(PROJECT)){
+                    return Err(());
+                }
             }
             for clause in rule.conditions.iter(){
-                match clause.account_clause_atoms(&[RESOURCE,PROJECT])?{
+                match clause.account_clause_atoms(varied)?{
                     AccountClauseAtoms::Invariant=>{},
                     AccountClauseAtoms::Exact(atoms)=>{
                         for atom in atoms{
-                            let value=if clause.key==RESOURCE{let Some(s)=atom.strip_prefix(family) else{continue;};s}
+                            let value=if clause.key==RESOURCE{let Some(s)=atom.strip_prefix(family.ok_or(())?) else{continue;};s}
                                 else{atom.as_str()};
                             if let Some(x)=leaf(value,true)?{boundaries.insert(x.to_owned());}
                         }
@@ -212,7 +216,7 @@ mod scoped_engine {
                     AccountClauseAtoms::Arn(atoms)=>{
                         if clause.key!=RESOURCE{return Err(());}
                         for atom in atoms {
-                            if let Some(x)=resource_boundary(&atom,family)?{boundaries.insert(x.to_owned());}
+                            if let Some(x)=resource_boundary(&atom,family.ok_or(())?)?{boundaries.insert(x.to_owned());}
                         }
                     }
                 }
@@ -229,10 +233,12 @@ mod scoped_engine {
         for x in boundaries{trie.insert(x.as_bytes());}
         Ok(Plan::compile(&trie,&mut Vec::new(),&mut |id|{
             let mut t=t.clone();
-            t.resource=format!("{family}{id}");
             let mut attrs=attrs.clone();
             attrs.insert(PROJECT.into(),Value::Text(id.into()));
-            attrs.insert(RESOURCE.into(),Value::Text(t.resource.clone()));
+            if let Some(family)=family{
+                t.resource=format!("{family}{id}");
+                attrs.insert(RESOURCE.into(),Value::Text(t.resource.clone()));
+            }
             let (mut allow,mut unknown_allow,mut unknown_deny)=(false,false,false);
             let mut memo=EvalMemo::default();
             let mut work=WorkStats::default();
@@ -256,38 +262,73 @@ mod scoped_engine {
 // identity-policy Evaluation mode. Snapshot overlays may change actions or
 // resource policy context and are not projected by this compiler.
 pub(crate) fn compile_scoped(plan:&super::Plan<'_>,budget:&mut usize)->Result<Plan,()>{
-    use super::{AccessMode,CallerKind,KeyKind,Pattern,Value};
+    use super::{AccessMode,Attributes,CallerKind,KeyKind,Pattern,Value};
     let [target]=plan.tuples.as_slice()else{return Err(());};
     let tuple=target.tuple;
-    if tuple.action!="iam:getproject"||tuple.resource_type!="project"||target.mode!=AccessMode::Union
-        ||plan.overlay.is_some()||plan.caller.kind!=CallerKind::User||plan.caller.role_arn.is_some(){return Err(());}
-    let (owner,id)=tuple.resource.strip_prefix("arn:acloud:iam::")
-        .and_then(|s|s.split_once(":project/")).ok_or(())?;
+    let fixed_user=match (tuple.action.as_str(),tuple.resource_type.as_str()){
+        ("iam:getproject","project")|("iam:listgroups"|"iam:listroles","iam-target")=>false,
+        ("iam:getuser","user")|("iam:viewmemberpermissions","iam-target")=>true,
+        _=>return Err(()),
+    };
+    if target.mode!=AccessMode::Union||plan.overlay.is_some()
+        ||plan.caller.kind!=CallerKind::User||plan.caller.role_arn.is_some(){return Err(());}
+    let text=|key|match target.attrs.get(key){Some(Value::Text(v))=>Ok(v.as_str()),_=>Err(())};
+    let project_key=scoped_engine::PROJECT;
+    let (owner,id,family)=if fixed_user{
+        let user=tuple.resource.strip_prefix("arn:acloud:iam:::user/").ok_or(())?;
+        if user.is_empty()||!user.bytes().all(|b|b.is_ascii_alphanumeric()||b"-_.@+".contains(&b)){return Err(());}
+        (text("acloud:workspaceaccount")?,text(project_key)?,None)
+    }else{
+        let (owner,id)=tuple.resource.strip_prefix("arn:acloud:iam::")
+            .and_then(|s|s.split_once(":project/")).ok_or(())?;
+        (owner,id,Some(&tuple.resource[..tuple.resource.len()-id.len()]))
+    };
     if !matches!(owner.len(),12|16)||owner.starts_with('0')||!owner.bytes().all(|c|c.is_ascii_digit())
         ||!valid(id.as_bytes()){return Err(());}
-    let account=if owner.len()==12{owner}else{"111111111111"};
+    let account=if fixed_user||owner.len()==16{"111111111111"}else{owner};
     if tuple.resource_account.as_deref()!=Some(account)||plan.caller.account.as_deref()!=Some(account){
         return Err(());
     }
+    if fixed_user{
+        let prefix=format!("arn:aws:iam::{account}:user/");
+        let viewer=plan.caller.id.strip_prefix(&prefix).ok_or(())?;
+        if viewer.is_empty()||viewer.contains('/'){return Err(());}
+        for (key,want) in [("aws:principalaccount",account),("aws:resourceaccount",account),
+                            ("aws:principalarn",plan.caller.id.as_str())]{
+            if text(key)?!=want{return Err(());}
+        }
+    }
     for (key,want) in [("acloud:resourcearn",tuple.resource.as_str()),
-                        ("acloud:workspaceaccount",owner),("acloud:workspaceproject",id)]{
-        if !matches!(target.attrs.get(key),Some(Value::Text(value)) if value==want){return Err(());}
+                        ("acloud:workspaceaccount",owner),(project_key,id)]{
+        if text(key)?!=want{return Err(());}
     }
     let registry=plan.snapshot.actions.get(&tuple.action).and_then(|a|a.resource_types.get(&tuple.resource_type)).ok_or(())?;
-    let pattern=match registry{Pattern::Simple(s,_)|Pattern::Exact(s)=>s,Pattern::Template(t)=>&t.source};
-    if !matches!(pattern.as_str(),"*"|"arn:acloud:iam::*:*"){return Err(());}
+    if fixed_user{
+        if matches!(registry,Pattern::Template(t) if t.reads_key(project_key))
+            ||registry.matches(&tuple.resource,&target.attrs)!=Some(true){return Err(());}
+    }else{
+        let pattern=match registry{Pattern::Simple(s,_)|Pattern::Exact(s)=>s,Pattern::Template(t)=>&t.source};
+        if !matches!(pattern.as_str(),"*"|"arn:acloud:iam::*:*"|"arn:acloud:iam:*:*:*"){return Err(());}
+    }
     let mut rules=Vec::new();
     for group in &target.groups {
         if group.kind!=KeyKind::Identity||!group.pages.is_empty(){return Err(());}
         for page in group.sources(plan.snapshot){
-            let index=page.owner.workspace_project_rules.as_ref().ok_or(())?;
-            if let Some(ids)=index.get(group.scope){
-                if rules.len()+ids.len()>4096{return Err(());}
-                rules.extend(ids.iter().map(|&id|&page.owner.rules[id]));
+            let index=if fixed_user{&page.owner.fixed_user_account_rules}
+                else if matches!(tuple.action.as_str(),"iam:listgroups"|"iam:listroles"){&page.owner.relation_collection_rules}
+                else{&page.owner.workspace_project_rules};
+            if let Some(ids)=index.as_ref().ok_or(())?.get(group.scope){
+                let attrs=Attributes::new();
+                for &id in ids{
+                    let rule=&page.owner.rules[id];
+                    if rule.action.matches(&tuple.action,&attrs)==Some(true){
+                        if rules.len()>=4096{return Err(());}
+                        rules.push(rule);
+                    }
+                }
             }
         }
     }
-    let family=&tuple.resource[..tuple.resource.len()-id.len()];
     scoped_engine::project(family,tuple,&target.attrs,plan.caller,&rules,budget)
 }
 
@@ -341,4 +382,78 @@ fn project_leaf_and_arn_conditions_are_checked_against_the_real_policy(){
             assert_eq!(program.lookup(&id),Some(want),"{id}");
         }
     }
+}
+
+#[cfg(feature="scoped-policy")]
+#[test]
+fn relation_projection_keeps_the_inspected_user_and_distinguishes_project_lists(){
+    use super::{Decision,Request,Snapshot};
+    use serde_json::json;
+    const OWNER:&str="100000000000";
+    const ENGINE:&str="111111111111";
+    const SUBJECT:&str="arn:acloud:iam:::user/inspected";
+    const OTHER:&str="arn:acloud:iam:::user/other";
+    const A:&str="1000000000000000";
+    const B:&str="1000000000000001";
+    const C:&str="100000000000000002";
+    const D:&str="100000000000000003";
+    let uri=|id:&str|format!("arn:acloud:iam::{OWNER}:project/{id}");
+    let actions=[("iam:GetUser","user"),("iam:ViewMemberPermissions","iam-target"),
+        ("iam:ListGroups","iam-target"),("iam:ListRoles","iam-target")];
+    let mut catalog=json!({"revision":7,"actions":{}});
+    for (action,kind) in actions{
+        catalog["actions"][action]=json!({"resource_types":{(kind):if kind=="user"{"arn:acloud:iam:::user/*"}else{"arn:acloud:iam:*:*:*"}},
+            "required_types":[kind]});
+    }
+    let statements=json!([
+        {"Effect":"Allow","Action":"iam:GetUser","Resource":SUBJECT,
+            "Condition":{"StringEquals":{"aws:principalaccount":ENGINE}}},
+        {"Effect":"Allow","Action":"iam:ViewMemberPermissions","Resource":SUBJECT,
+            "Condition":{"StringNotEquals":{"acloud:workspaceproject":B}}},
+        {"Effect":"Deny","Action":"iam:GetUser","Resource":SUBJECT,
+            "Condition":{"StringEquals":{"acloud:workspaceproject":C}}},
+        {"Effect":"Deny","Action":"iam:ViewMemberPermissions","Resource":OTHER},
+        {"Effect":"Allow","Action":"iam:ListGroups","Resource":format!("arn:acloud:iam::{OWNER}:project/*")},
+        {"Effect":"Deny","Action":"iam:ListGroups","Resource":uri(D)},
+        {"Effect":"Allow","Action":"iam:ListRoles","Resource":[uri(A),uri(B)]},
+    ]);
+    let policy=json!({"Version":"2012-10-17","Statement":statements}).to_string();
+    let docs=BTreeMap::from([("relations".to_owned(),policy)]);
+    let snapshot=Snapshot::load_scoped_sharded(catalog.clone(),&docs,None).unwrap();
+    let make=|action:&str, kind:&str, id:&str, subject:&str|->Request{
+        let fixed=matches!(action,"iam:GetUser"|"iam:ViewMemberPermissions");
+        let engine=if fixed{ENGINE}else{OWNER};
+        let arn=if fixed{subject.to_owned()}else{uri(id)};
+        serde_json::from_value(json!({"action":action,
+            "caller":{"kind":"user","id":format!("arn:aws:iam::{engine}:user/viewer"),"account":engine,"identity_scopes":["relations"]},
+            "checks":[{"action":action,"resource":arn,"resource_type":kind,"resource_account":engine,
+                "attributes":{"acloud:resourcearn":arn,"acloud:workspaceaccount":OWNER,"acloud:workspaceproject":id}}]
+        })).unwrap()
+    };
+    for (action,kind) in actions{
+        for subject in [SUBJECT,OTHER]{
+            let mut request=make(action,kind,A,subject);
+            let base=snapshot.prepare_scoped_at(&mut request,7).unwrap();
+            let plan=compile_scoped(&base,&mut 0).unwrap();
+            for id in [A,B,C,D,"2000000000000000","300000000000000001"]{
+                let mut request=make(action,kind,id,subject);
+                let direct=snapshot.prepare_scoped_at(&mut request,7).unwrap().evaluate().decision;
+                assert_eq!(plan.lookup(id),Some(match direct{
+                    Decision::Allow=>Visibility::Allow,
+                    Decision::ImplicitDeny|Decision::ExplicitDeny=>Visibility::Deny,
+                    Decision::Indeterminate=>Visibility::Unknown,
+                    d=>panic!("unexpected decision {d:?}"),
+                }),"{action} {subject} {id}");
+            }
+        }
+    }
+    let policy=json!({"Version":"2012-10-17","Statement":[
+        {"Effect":"Allow","Action":"iam:ViewMemberPermissions","Resource":SUBJECT},
+        {"Effect":"Deny","Action":"iam:ViewMemberPermissions","Resource":SUBJECT,
+            "Condition":{"StringLike":{"acloud:workspaceproject":"100*"}}}
+    ]}).to_string();
+    let snapshot=Snapshot::load_scoped_sharded(catalog,&BTreeMap::from([("relations".into(),policy)]),None).unwrap();
+    let mut request=make("iam:ViewMemberPermissions","iam-target",A,SUBJECT);
+    let base=snapshot.prepare_scoped_at(&mut request,7).unwrap();
+    assert!(compile_scoped(&base,&mut 0).is_err());
 }
