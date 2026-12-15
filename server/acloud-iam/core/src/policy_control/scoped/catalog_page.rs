@@ -196,10 +196,23 @@ pub(super) fn page(g:&Graph,actor:&str,q:Query)->R<Value>{
                 ||!g.catalog_index.entries(kind).contains_key(id))||!g.access(actor,id){return None;}
             if active.is_some_and(|role|g.selected_at(actor,role,id).is_err()){return None;}
             let p=g.scopes.get(id).filter(|p|p.kind=="project"&&p.parent==scope)?;
+            if local&&!search.is_empty(){
+                // The account list already admitted the request. Only candidate
+                // projects with a matching entry need their collection scope resolved.
+                // Nothing from this structural prefilter is returned before Policy.
+                let ids=g.catalog_index.entries(kind).get(id)?;
+                let after=bounds.filter(|key|id==key.0&&id==key.1).map_or("",|key|key.2.as_str());
+                if scan.candidates(id,id,ids,after).next().is_none(){return None;}
+            }
             Some((id,Some(p)))
         });
         let projects={
-            let mut rows=read_batch::collection_owners(g,actor,active,q.limit,kind.list(),children).peekable();
+            let rows:Box<dyn Iterator<Item=R<&str>>>=if local&&q.workspace.all_projects{
+                Box::new(read_batch::windowed_collection_owners(g,actor,active,q.limit,kind.list(),children))
+            }else{
+                Box::new(read_batch::collection_owners(g,actor,active,q.limit,kind.list(),children))
+            };
+            let mut rows=rows.peekable();
             if !local{
                 match rows.peek(){None=>return Err(forbidden()),Some(Err(error))=>return Err(Fault(error.0,error.1)),_=>()}
             }

@@ -43,11 +43,15 @@ def seed(cur):
     groups_mode=os.getenv("ACLOUD_TEST_GROUP_DIRECTORY_WINDOW")=="1"
     if groups_mode:
         allow.append("iam:ListGroups")
+    catalog_mode=os.getenv("ACLOUD_TEST_CATALOG_DIRECTORY_WINDOW")=="1"
+    if catalog_mode:
+        allow.extend(["iam:ListRoles","iam:ListPolicies"])
     arn=lambda i: f"arn:acloud:iam::{NUMBER}:project/{PROJECTS[i][1]}"
     policy(observer,[
         {"Effect":"Allow","Action":allow,"Resource":"*"},
         {"Effect":"Deny","Action":"iam:ListUsers","Resource":arn(1)},
         *([{"Effect":"Deny","Action":"iam:ListGroups","Resource":arn(9)}] if groups_mode else []),
+        *([{"Effect":"Deny","Action":["iam:ListRoles","iam:ListPolicies"],"Resource":arn(9)}] if catalog_mode else []),
         *([{"Effect":"Deny","Action":"iam:ListRoles","Resource":arn(9)}] if noise else []),
         {"Effect":"Deny","Action":"iam:ListRoleSubjects","Resource":f"arn:acloud:iam::{NUMBER}:role/shared-role",
              "Condition":{"StringEquals":{"acloud:workspaceproject":PROJECTS[5][1]}}},
@@ -73,17 +77,21 @@ def seed(cur):
         cur.execute("INSERT INTO scoped_scope VALUES (%s,%s,'project',%s,%s)", (project,ACCOUNT,f"p{i:02}",f"Project {i:02}"))
         cur.execute("INSERT INTO scoped_workspace_number VALUES (%s,%s)", (public_id,project))
         cur.execute("INSERT INTO scoped_role VALUES (%s,%s,%s,FALSE)", (role,project,f"Local role {i:02}"))
+        if catalog_mode:
+            cur.execute("INSERT INTO scoped_policy VALUES (%s,%s,%s,FALSE,%s)",(
+                project+"/local-policy",project,f"Local policy {i:02}",
+                json.dumps({"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"docs:Get","Resource":"*"}]})))
         cur.execute("INSERT INTO scoped_group VALUES (%s,%s,%s)", (group,project,f"Group {i:02}"))
         cur.execute("INSERT INTO scoped_role_policy VALUES (%s,%s)", (role,POLICY))
         cur.execute("INSERT INTO scoped_grant VALUES ('user','gaoyan',%s,%s),('group',%s,%s,%s)", (ROLE,project,group,ROLE,project))
 
-    if noise:
+    if noise or catalog_mode:
         fallback=VIEWER+"-fallback"
         deny_role=ACCOUNT+"/deny-account-list-roles"
         add_identity_fixture(cur,fallback,fallback)
         cur.execute("INSERT INTO scoped_user_login VALUES (%s,%s)",(fallback,fallback))
         cur.execute("INSERT INTO scoped_member (user_id,scope_id) VALUES (%s,%s)",(fallback,ACCOUNT))
-        policy(deny_role,[{"Effect":"Deny","Action":"iam:ListRoles",
+        policy(deny_role,[{"Effect":"Deny","Action":["iam:ListRoles","iam:ListPolicies"] if catalog_mode else "iam:ListRoles",
              "Resource":f"arn:acloud:iam::{NUMBER}:account/{NUMBER}"}])
         cur.execute("INSERT INTO scoped_role VALUES (%s,%s,%s,FALSE)",
                     (deny_role,ACCOUNT,"Account list denied"))
@@ -134,6 +142,61 @@ def verify(backend,password,log,wait):
         assert [row["scope"] for page in pages for row in page["items"]]==[
             p for i,(p,_) in enumerate(PROJECTS) if i not in omitted]
         return pages
+
+    if os.getenv("ACLOUD_TEST_CATALOG_DIRECTORY_WINDOW")=="1":
+        route="/api/scoped/catalog-page"
+        fallback=call("/api/login",{"username":VIEWER+"-fallback","password":password})[1].split(";",1)[0]
+        for kind in ("role","policy"):
+            query={"workspace":workspace,"kind":kind,"limit":15,"search":"local-"+kind}
+            def fetch(**kw):
+                return call(route,query|kw,cookie)[0]
+            pages=[fetch()]
+            while cursor:=pages[-1]["next_cursor"]:
+                pages.append(fetch(cursor=cursor))
+                assert len(pages)<=3
+            assert [len(p["items"]) for p in pages]==[15,15,5]
+            assert [r["owner"] for p in pages for r in p["items"]]==[p for i,(p,_) in enumerate(PROJECTS) if i!=9]
+            assert fetch(search=f"Local {kind} 09")["items"]==[]
+            assert fetch(search=f"Local {kind} 35")["items"]==pages[-1]["items"][-1:]
+            selected={"account":ACCOUNT,"role":ACCOUNT+"/auditor"}
+            assert fetch(workspace=workspace|{"active_role":selected})["items"]==pages[0]["items"]
+            assert fetch(limit=1)["items"]==pages[0]["items"][:1]
+            assert fetch(limit=30)["items"]==pages[0]["items"]+pages[1]["items"]
+            assert fetch(search="")["items"]
+            assert fetch(search="no-matching-entry")["items"]==[]
+            assert call(route,query,fallback)[0]["items"]==pages[0]["items"]
+            assert call(route,query|{"search":"no-matching-entry"},fallback)[0]["items"]==[]
+            call(route,query|{"workspace":workspace|{"all_projects":False}},fallback,403)
+            print(kind+" selected-role, account-denied fallback, empty and unfiltered pages: passed",flush=True)
+            print(kind+" directory ordered SHA256:",hashlib.sha256(
+                json.dumps(pages,sort_keys=True,separators=(",",":")).encode()).hexdigest(),flush=True)
+            for n,p in enumerate(pages):
+                args={"cursor":pages[n-1]["next_cursor"]} if n else {}
+                time.sleep(.15)
+                offset=log.stat().st_size
+                for _ in range(10):
+                    assert fetch(**args)==p
+                time.sleep(.2)
+                with log.open() as stream:
+                    stream.seek(offset)
+                    events=[json.loads(line) for line in stream if line.startswith("{") and line.rstrip().endswith("}")]
+                rpc=sum(e.get("event")=="http_request" and e.get("method")=="POST" and e.get("route")=="/v1/scoped/evaluate" for e in events)
+                programs=sum(e["evaluation_programs"] for e in events if e.get("event")=="workspace_project_projection" and e.get("username")==VIEWER)
+                want=int(os.getenv("ACLOUD_CATALOG_DIRECTORY_EXPECT_PROGRAMS","1"))
+                assert rpc==20 and programs==want*10,(rpc,programs,want)
+                assert not any(e.get("event")=="policy_decision" and e.get("username")==VIEWER and e.get("action","").lower() in {"iam:getrole","iam:getpolicy"} for e in events)
+                print(f"{kind} directory page {n+1}: {rpc//10} Policy HTTP, {programs//10} compiled programs",flush=True)
+            def one(_):
+                start=time.perf_counter()
+                assert fetch()==pages[0]
+                return (time.perf_counter()-start)*1000
+            with ThreadPoolExecutor(max_workers=16) as pool:
+                burst=list(pool.map(one,range(160)))
+            print(f"{kind} directory at 16 concurrent: {len(burst)}/160 correct, P95 {sorted(burst)[151]:.2f} ms",flush=True)
+        def check_outage(status):
+            for kind in ("role","policy"):
+                call(route,{"workspace":workspace,"kind":kind,"limit":15,"search":"local-"+kind},cookie,status)
+        return check_outage
 
     if os.getenv("ACLOUD_TEST_GROUP_DIRECTORY_WINDOW")=="1":
         route="/api/scoped/groups-page"
