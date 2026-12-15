@@ -1,6 +1,7 @@
 """Account detail member sets through disposable MySQL and real Policy."""
 import hashlib
 import json
+import os
 import time
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
@@ -76,6 +77,7 @@ def verify(backend,password,log,wait,grant_fixture,before,account_origin):
     first_payload=payload
     first_items=None
     all_rows=[]
+    batched=os.environ.get('ACLOUD_TEST_ACCOUNT_DETAIL_ADMISSION_BATCH')=='1'
     for i,length in enumerate((15,15,6)):
         time.sleep(.2)
         offset=log.stat().st_size
@@ -90,7 +92,12 @@ def verify(backend,password,log,wait,grant_fixture,before,account_origin):
               and r.get("event") in {"policy_decision","workspace_project_projection"}]
         named=sum(r.get("action")=="iam:ListUsers" and ":project/" in r.get("resource","") for r in rows)
         calls=len({r["policy_request_id"] for r in rows})
-        assert named==((14,16,7)[i] if before else 0) and calls==4,(i,named,calls)
+        assert named==((14,16,7)[i] if before else 0) and calls==(2 if batched else 4),(i,named,calls)
+        admission_actions={"iam:GetAccount","iam:ViewAccountConsole","iam:ListUsers"}
+        account_arn=f'arn:acloud:iam::{grant_fixture["NUMBER"]}:account/{grant_fixture["NUMBER"]}'
+        admission=[r for r in rows if r.get("resource")==account_arn and r.get("action") in admission_actions]
+        assert {r["action"] for r in admission}==admission_actions,admission
+        assert len({r["policy_request_id"] for r in admission})==(1 if batched else 3),admission
         digest=hashlib.sha256(json.dumps(page["items"],separators=(",",":"),sort_keys=True).encode()).hexdigest()
         print(f"Account detail users page {i+1}: {length} rows, {named} named ListUsers verdicts, {calls} HTTP calls; SHA256 {digest}",flush=True)
         all_rows.extend(page["items"])
@@ -100,6 +107,7 @@ def verify(backend,password,log,wait,grant_fixture,before,account_origin):
     assert [row["username"] for row in all_rows if row["scope_kind"]=="account"]==["account-detail-bench-05","account-detail-bench-06"]
     denied=request("/api/login",{"username":"account-detail-list-denied","password":password})[1].split(";",1)[0]
     request(route,first_payload,denied,account_origin,403)
+    request(route,first_payload|{"cursor":"invalid"},denied,account_origin,400)
     request(route,first_payload|{"account":"a/not-allowed"},cookie,account_origin,403)
     request(route,first_payload,None,account_origin,401)
     print("Account member set: direct-member precedence, project Deny, no unauthorized directory, and account ListUsers Deny passed",flush=True)

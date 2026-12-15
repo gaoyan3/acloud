@@ -32,14 +32,38 @@ fn cursor(raw:Option<&str>,context:&str)->R<Option<Key>>{
 }
 
 impl Tab {
-    fn collection_action(self)->Option<&'static str>{
+    fn collection_action(self)->&'static str{
         match self{
-            Self::Groups=>Some("iam:ListGroups"),
-            Self::Roles=>Some("iam:ListRoles"),
-            Self::Policies=>Some("iam:ListPolicies"),
-            Self::Users|Self::Projects=>None,
+            Self::Users=>"iam:ListUsers",
+            Self::Projects=>"iam:ListProjects",
+            Self::Groups=>"iam:ListGroups",
+            Self::Roles=>"iam:ListRoles",
+            Self::Policies=>"iam:ListPolicies",
         }
     }
+}
+
+fn require_outcome(decision:Decision)->R<()>{
+    if default_roles::check_outcome(&[decision])?{Ok(())}else{Err(forbidden())}
+}
+
+fn admission(g:&Graph,actor:&str,scope:&Scope,action:&'static str)->R<Decision>{
+    if !g.access(actor,&scope.id){return Err(forbidden());}
+    let arn=g.scope_arn(scope).ok_or_else(forbidden)?;
+    let checks=[
+        read_batch::Check::one(&scope.id,IamKind::Account,Some(arn)),
+        read_batch::Check::workspace(g,scope,"iam:ViewAccountConsole"),
+        read_batch::Check::workspace(g,scope,action),
+    ];
+    let decisions=read_batch::visibility(g,actor,None,&checks.iter().collect::<Vec<_>>())?;
+    let [account,console,tab]=decisions.as_slice()else{
+        return Err(Fault(StatusCode::SERVICE_UNAVAILABLE,"Policy 判定不完整"));
+    };
+    // Keep ordered admission: a later optional read cannot turn the
+    // rejection of an earlier gate into success or take precedence.
+    require_outcome(*account)?;
+    require_outcome(*console)?;
+    Ok(*tab)
 }
 
 fn objects(g:&Graph,actor:&str,q:&Query,action:&'static str,search:&str,after:Option<&Key>,items:&mut Vec<Value>)->R<Option<Key>>{
@@ -96,7 +120,6 @@ fn users(g:&Graph,actor:&str,q:&Query,search:&str,after:Option<&Key>,items:&mut 
     let mut extra=index.account_extra.get(account).into_iter().flat_map(|set|set.range::<str,_>((Excluded(from),Unbounded))).peekable();
     let mut projects=BTreeMap::<&str,bool>::new();
     let mut last=None;
-    default_roles::require(g,actor,account,"iam:ListUsers",None,None)?;
     let prefix=format!("{account}/");
     let mut candidates=std::iter::from_fn(move || match (direct.peek(),extra.peek()){
         (Some(d),Some(e)) if d==e=>{extra.next();direct.next()},
@@ -164,17 +187,14 @@ impl<'a> AccountProjectView<'a>{
 pub(super) fn page(g:&Graph,actor:&str,q:Query)->R<Value>{
     if !matches!(q.limit,15|30|50)||q.query.len()>256{return Err(bad("分页或搜索参数无效"));}
     let scope=g.scopes.get(&q.account).filter(|s|s.kind=="account").ok_or_else(forbidden)?;
-    if !account_paging::can_view(g,actor,scope)?{return Err(forbidden());}
+    let action=q.tab.collection_action();
+    let tab_decision=admission(g,actor,scope,action)?;
     let account=workspace_context::row(g,scope,true);
+    if !matches!(q.tab,Tab::Users){require_outcome(tab_decision)?;}
     if matches!(q.tab,Tab::Projects){
-        default_roles::require(g,actor,&scope.id,"iam:ListProjects",None,None)?;
         let mut result=project_page::account_page(AccountProjectView{g,actor,scope},q.query,q.limit,q.cursor)?;
         result["account"]=account;
         return Ok(result);
-    }
-    let action=q.tab.collection_action();
-    if let Some(action)=action{
-        default_roles::require(g,actor,&scope.id,action,None,None)?;
     }
     let search=q.query.trim().to_lowercase();
     let context=crate::scoped_policy::fingerprint(&serde_json::to_vec(
@@ -182,8 +202,12 @@ pub(super) fn page(g:&Graph,actor:&str,q:Query)->R<Value>{
         .map_err(|_|bad("分页参数无效"))?);
     let after=cursor(q.cursor.as_deref(),&context)?;
     let mut items=Vec::with_capacity(q.limit);
-    let next=if let Some(action)=action{objects(g,actor,&q,action,&search,after.as_ref(),&mut items)?}
-        else{users(g,actor,&q,&search,after.as_ref(),&mut items)?};
+    let next=if matches!(q.tab,Tab::Users){
+        // The users tab historically validates its cursor before consuming
+        // the ListUsers verdict; keep the same externally visible ordering.
+        require_outcome(tab_decision)?;
+        users(g,actor,&q,&search,after.as_ref(),&mut items)?
+    }else{objects(g,actor,&q,action,&search,after.as_ref(),&mut items)?};
     let next_cursor=next.map(|key|serde_json::to_vec(&(&context,key)).map(|bytes|URL_SAFE_NO_PAD.encode(bytes))
         .map_err(|_|bad("分页位置无效"))).transpose()?;
     Ok(json!({"account":account,"revision":g.revision,"items":items,"next_cursor":next_cursor}))
