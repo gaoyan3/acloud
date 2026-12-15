@@ -294,6 +294,19 @@ const tabs={users:'用户',projects:'项目',groups:'用户组',roles:'角色',p
     await api(outside,'/account/users-page',{limit:15,query:subject},403);
     const relations='/account/user-relations-page';
     const query=(tab,extra={})=>({user:subject,tab,page:{limit:15,...extra}});
+    const unknown=await api(observer,relations,{...query('groups'),user:'no-such-detail-person'},403);
+    for(const action of ['iam:ListPersonalUsers','iam:GetUser']){
+      const target=directory.users.find(row=>row.username===subject);
+      const resource=action==='iam:GetUser'?'arn:acloud:iam:::user/'+target.id:'arn:acloud:iam:::workspace/system';
+      const rule=await policy('system','入口独立拒绝 '+action,[{Effect:'Deny',Action:action,Resource:resource}]);
+      const deniedRole=await create({kind:'role',scope:'system',name:'入口独立拒绝 '+action,policies:[rule]});
+      const binding={role:deniedRole,scope:'system',subject_kind:'user',subject:delegateUser};
+      await create({kind:'grant',...binding});
+      assert.deepEqual(await api(observer,relations,query('roles'),403),unknown);
+      assert.deepEqual(await api(observer,relations,query('groups'),403),unknown);
+      await create({kind:'revoke',...binding});
+      assert.ok((await api(observer,relations,query('roles'))).items.length);
+    }
     const firstRoles=await api(observer,relations,query('roles'));
     assert.ok(firstRoles.next_cursor);
     const secondRoles=await api(observer,relations,query('roles',{cursor:firstRoles.next_cursor}));
@@ -370,7 +383,12 @@ const tabs={users:'用户',projects:'项目',groups:'用户组',roles:'角色',p
       const rowDecisions=actorEvents.filter(event=>event.event==='policy_decision');
       assert.equal(rowDecisions.filter(event=>['iam:getgroup','iam:getrole'].includes(event.action.toLowerCase())).length,0,
         'relationship lists must not evaluate individual group or role rows');
-      assert.equal(wire.length,tab==='roles'?5:3);
+      assert.equal(wire.length,tab==='roles'?4:2);
+      const directory=rowDecisions.filter(event=>event.action==='iam:ListPersonalUsers');
+      const exact=rowDecisions.filter(event=>event.action==='iam:GetUser');
+      assert.equal(directory.length,1);
+      assert.equal(exact.length,1);
+      assert.equal(directory[0].policy_request_id,exact[0].policy_request_id);
       assert(wire.every(event=>event.status===200));
       const projections=events.filter(event=>event.event==='group_source_projection'&&event.username===delegateUser);
       assert.equal(projections.length,tab==='roles'?1:0);

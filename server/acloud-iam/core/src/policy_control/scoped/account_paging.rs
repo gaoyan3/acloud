@@ -140,9 +140,30 @@ pub(super) struct UserAccessPage{
     page:Page,
 }
 pub(super) fn visible_person<'a>(g:&'a Graph,viewer:&str,user:&str)->R<(&'a str,&'a User)>{
-    default_roles::require(g,viewer,"system","iam:ListPersonalUsers",None,None)?;
-    let subject=g.user_id(user).ok_or_else(forbidden)?;
-    if !g.iam_read_checked(viewer,"system",None,IamKind::User,g.user_arn(subject).as_deref())?{return Err(forbidden());}
+    let scope=g.scopes.get("system").ok_or_else(not_found)?;
+    if !g.access(viewer,&scope.id){return Err(forbidden());}
+    let directory=Resource{
+        id:g.scope_arn(scope).unwrap_or_else(||"arn:acloud:iam:::workspace/system".into()),
+        owner:scope.id.clone(),name:String::new(),resource_type:"iam-target".into(),
+    };
+    let attachments=g.resolve(viewer,&directory,None);
+    // The directory check still goes to Policy when the subject is unknown
+    // or an accessible workspace has no attachments. Never fabricate a user ARN.
+    let subject=g.user_id(user);
+    let mut inputs=vec![attachment_input(g,viewer,"iam:ListPersonalUsers",&directory,&attachments)];
+    if !attachments.is_empty()&&g.registry_action(IamKind::User.action()){
+        if let Some(id)=subject.and_then(|id|g.user_arn(id)){
+            let target=Resource{id,owner:scope.id.clone(),name:String::new(),resource_type:IamKind::User.segment().into()};
+            inputs.push(attachment_input(g,viewer,IamKind::User.action(),&target,&attachments));
+        }
+    }
+    let decisions=read_batch::run(g,viewer,None,'a',inputs)?;
+    // Preserve ordered admission even when both decisions arrive together.
+    let (gate,exact)=decisions.split_first()
+        .ok_or_else(||Fault(StatusCode::SERVICE_UNAVAILABLE,"Policy 判定不完整"))?;
+    if !default_roles::check_outcome(std::slice::from_ref(gate))?{return Err(forbidden());}
+    let subject=subject.ok_or_else(forbidden)?;
+    if !default_roles::check_outcome(exact)?{return Err(forbidden());}
     Ok((subject,&g.users[subject]))
 }
 fn direct_project_candidates<'a,'b>(

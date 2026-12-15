@@ -490,6 +490,8 @@ def workflows(ports, unavailable, nodes, password, *, policy_log, role_policy_de
                    {404}, "retired unpaged personal directory")
 
     account_reads = (("/users-page", {"limit":15}), ("/user-accounts-page", {"user":"admin","page":{"limit":15}}),
+                     *(("/user-relations-page", {"user":"admin","tab":tab,"page":{"limit":15}})
+                       for tab in ("roles","groups")),
                      ("/system-role-options-page", {"user":"admin","page":{"limit":15}}),
                      ("/system-role-directory-page", {"limit":15}),
                      ("/system-role-members-page", {"role":"system/builtin-project-reader","limit":15}),
