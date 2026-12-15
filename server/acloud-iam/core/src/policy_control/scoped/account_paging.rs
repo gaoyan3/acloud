@@ -144,6 +144,14 @@ pub(super) fn visible_person<'a>(g:&'a Graph,viewer:&str,user:&str)->R<(&'a str,
 }
 
 pub(super) fn visible_person_id<'a>(g:&'a Graph,viewer:&str,subject:Option<&'a str>)->R<(&'a str,&'a User)>{
+    person_admission(g,viewer,subject,false)
+}
+
+pub(super) fn visible_person_for_role_options<'a>(g:&'a Graph,viewer:&str,user:&str)->R<(&'a str,&'a User)>{
+    person_admission(g,viewer,g.user_id(user),true)
+}
+
+fn person_admission<'a>(g:&'a Graph,viewer:&str,subject:Option<&'a str>,role_options:bool)->R<(&'a str,&'a User)>{
     let scope=g.scopes.get("system").ok_or_else(not_found)?;
     if !g.access(viewer,&scope.id){return Err(forbidden());}
     let directory=Resource{
@@ -158,6 +166,9 @@ pub(super) fn visible_person_id<'a>(g:&'a Graph,viewer:&str,subject:Option<&'a s
         if let Some(id)=subject.and_then(|id|g.user_arn(id)){
             let target=Resource{id,owner:scope.id.clone(),name:String::new(),resource_type:IamKind::User.segment().into()};
             inputs.push(attachment_input(g,viewer,IamKind::User.action(),&target,&attachments));
+            if role_options{
+                inputs.push(attachment_input(g,viewer,"iam:ListGrantOptions",&directory,&attachments));
+            }
         }
     }
     let decisions=read_batch::run(g,viewer,None,'a',inputs)?;
@@ -166,7 +177,9 @@ pub(super) fn visible_person_id<'a>(g:&'a Graph,viewer:&str,subject:Option<&'a s
         .ok_or_else(||Fault(StatusCode::SERVICE_UNAVAILABLE,"Policy 判定不完整"))?;
     if !default_roles::check_outcome(std::slice::from_ref(gate))?{return Err(forbidden());}
     let subject=subject.ok_or_else(forbidden)?;
-    if !default_roles::check_outcome(exact)?{return Err(forbidden());}
+    let (user_decision,options)=exact.split_first().ok_or_else(forbidden)?;
+    if !default_roles::check_outcome(std::slice::from_ref(user_decision))?{return Err(forbidden());}
+    if role_options&&!default_roles::check_outcome(options)?{return Err(forbidden());}
     Ok((subject,&g.users[subject]))
 }
 fn direct_project_candidates<'a,'b>(

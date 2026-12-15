@@ -286,8 +286,7 @@ pub(super) fn role_options(g:&Graph,viewer:&str,q:RoleOptionsQuery)->R<Value>{
     // Match the Account mutation's product gate. The menu permission
     // ListWorkspace is unrelated to reading and granting a specific role.
     require_account_admin(g,viewer)?;
-    let (subject,_)=account_paging::visible_person(g,viewer,&q.user)?;
-    grant_options_page::require_targets(g,viewer,&["system"],None)?;
+    let (subject,_)=account_paging::visible_person_for_role_options(g,viewer,&q.user)?;
     let search=q.page.query.trim().to_lowercase();
     let ctx=crate::scoped_policy::fingerprint(&serde_json::to_vec(&json!([
         "account_system_role_options",viewer,subject,&search,

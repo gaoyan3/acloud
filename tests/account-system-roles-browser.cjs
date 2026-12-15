@@ -395,6 +395,36 @@ const password=process.env.ACLOUD_CONSOLE_BROWSER_PASSWORD;
     const optionsPath='/account/system-role-options-page';
     const optionRequest=(user=alice)=>post(optionsPath,{user,page:{query:pickerPrefix.trim(),limit:15}},delegate);
     assert.equal((await optionRequest(bob)).status(),403,'target must be visible');
+    const optionsLog=process.env.ACLOUD_SCOPE_POLICY_LOG;
+    // Use the same signed-in request client as the picker, with no active tab
+    // requesting options behind this sample. Count transport requests via IDs.
+    for(const [search,expected] of [[selectableName,1],[pickerPrefix.trim(),3]]){
+      const offset=fs.statSync(optionsLog).size;
+      const reply=await post(optionsPath,{user:alice,page:{query:search,limit:15}},delegate);
+      assert.equal(reply.status(),200,await reply.text());
+      assert.equal((await reply.json()).items.length,expected);
+      const events=fs.readFileSync(optionsLog).subarray(offset).toString().split('\n')
+        .filter(line=>line.startsWith('{')&&line.endsWith('}')).map(JSON.parse);
+      const decisions=events.filter(e=>e.event==='policy_decision'&&e.username===delegateName);
+      assert.deepEqual(decisions.map(e=>e.action).sort(),
+        ['iam:GetUser','iam:ListGrantOptions','iam:ListPersonalUsers','iam:ViewAccountConsole']);
+      const ids=new Set(decisions.map(e=>e.policy_request_id));
+      assert.equal(ids.size,2);
+      assert.equal(new Set(decisions.filter(e=>e.action!=='iam:ViewAccountConsole').map(e=>e.policy_request_id)).size,1);
+      assert.equal(events.filter(e=>e.event==='http_request'&&e.route==='/v1/scoped/evaluate'
+        &&e.method==='POST'&&e.status===200&&ids.has(e.policy_request_id)).length,2);
+    }
+    const noOptions={Effect:'Deny',Action:'iam:ListGrantOptions',Resource:'arn:acloud:iam:::workspace/system'};
+    const setPickerPolicy=rules=>change({kind:'edit_policy',policy:exactPolicy,name:exactName,description:'',
+      document_json:document(rules)});
+    await setPickerPolicy([...statements,noOptions]);
+    assert.equal((await optionRequest()).status(),403,'ListGrantOptions independently denies the picker');
+    assert.equal((await post('/account/users-page',{user:alice,limit:15},delegate)).status(),200,
+      'ListGrantOptions denial does not change exact person visibility');
+    await setPickerPolicy(statements);
+    assert.equal((await optionRequest()).status(),200);
+    console.log('System role choices: 1 and 3 rows each used 2 real Policy HTTP requests; grant-options denial and recovery verified.');
+
     const candidatesForDelegate=()=>post('/account/users-page',{query:'system-role-fixture-',limit:15},delegate);
     const eligible=await candidatesForDelegate();
     assert.equal(eligible.status(),200,await eligible.text());
