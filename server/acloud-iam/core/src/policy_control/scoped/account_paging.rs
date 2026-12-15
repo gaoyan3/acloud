@@ -186,24 +186,13 @@ pub(super) fn user_access(g:&Graph,viewer:&str,request:UserAccessPage)->R<Value>
     'pages:loop{
         let chunk:Vec<_>=candidates.by_ref().take((q.limit-rows.len()+1).clamp(16,64)).collect();
         if chunk.is_empty(){break;}
-        // Join the viewer's proofs inside the same account. A directory
-        // read and a relation Allow in different accounts cannot qualify a row.
-        let checks:Vec<_>=chunk.iter().flat_map(|&(id,scope)|[
-            read_batch::Check::one(id,IamKind::Account,g.scope_arn(scope)),
-            read_batch::Check::one(id,IamKind::User,subject_arn.clone()),
-            read_batch::Check::target(id,"iam:ViewMemberPermissions",subject_arn.clone()),
-        ]).collect();
-        let decisions=read_batch::visibility(g,viewer,None,&checks.iter().collect::<Vec<_>>())?;
-        if decisions.len()!=checks.len(){return Err(Fault(StatusCode::SERVICE_UNAVAILABLE,"Policy 判定不完整"));}
+        // The three viewer actions must allow the same scope for the
+        // same inspected user. Only that visible set is used for status.
+        let viewer_proof=account_collection::Authority::viewer_relation(g,viewer,
+            subject_arn.as_deref().ok_or_else(forbidden)?,chunk.iter().map(|(id,_)|*id).collect())?;
         let mut visible=Vec::new();
-        for (row,proof) in chunk.into_iter().zip(decisions.chunks_exact(3)){
-            // Preserve the old admission order: a denied metadata read
-            // doesn't require the remaining (unexposed) results to succeed.
-            let mut allowed=true;
-            for result in proof{
-                if !default_roles::check_outcome(std::slice::from_ref(result))?{allowed=false;break;}
-            }
-            if allowed{visible.push(row);}
+        for (id,scope) in chunk{
+            if viewer_proof.contains(scope)?{visible.push((id,scope));}
         }
         // Determine effective access independently as the subject. Viewer
         // authority to inspect the relationship is not authority for the subject.

@@ -2387,6 +2387,8 @@ pub struct Snapshot {
     #[cfg(feature="scoped-policy")]
     account_collection_rules: Option<HashMap<String,Vec<Id>>>,
     #[cfg(feature="scoped-policy")]
+    fixed_user_account_rules: Option<HashMap<String,Vec<Id>>>,
+    #[cfg(feature="scoped-policy")]
     group_source_projection_rules: Option<HashMap<String,Vec<Id>>>,
     #[cfg(feature="scoped-policy")]
     workspace_project_rules: Option<HashMap<String,Vec<Id>>>,
@@ -2890,6 +2892,8 @@ impl Snapshot {
         let mut account_group_rules = matches!(&source, BindingInput::Scoped { .. })
             .then(HashMap::<usize,Vec<Id>>::new);
         #[cfg(feature="scoped-policy")]
+        let mut fixed_user_group_rules=matches!(&source,BindingInput::Scoped{..}).then(HashMap::<usize,Vec<Id>>::new);
+        #[cfg(feature="scoped-policy")]
         let mut group_source_rules=matches!(&source,BindingInput::Scoped{..}).then(HashMap::<usize,Vec<Id>>::new);
         #[cfg(feature="scoped-policy")]
         let mut workspace_project_rules=matches!(&source,BindingInput::Scoped{..}).then(HashMap::<usize,Vec<Id>>::new);
@@ -3011,6 +3015,12 @@ impl Snapshot {
             #[cfg(feature="scoped-policy")]
             if let Some(groups)=account_group_rules.as_mut() {
                 if identity_groups[g]&&account_collection_projection::relevant_rule(r){
+                    groups.entry(g).or_default().push(i);
+                }
+            }
+            #[cfg(feature="scoped-policy")]
+            if let Some(groups)=fixed_user_group_rules.as_mut(){
+                if identity_groups[g]&&account_collection_projection::relevant_fixed_user_rule(r){
                     groups.entry(g).or_default().push(i);
                 }
             }
@@ -3201,6 +3211,8 @@ impl Snapshot {
         #[cfg(feature="scoped-policy")]
         let mut account_collection_rules=account_group_rules.as_ref().map(|_|HashMap::new());
         #[cfg(feature="scoped-policy")]
+        let mut fixed_user_account_rules=fixed_user_group_rules.as_ref().map(|_|HashMap::new());
+        #[cfg(feature="scoped-policy")]
         let mut group_source_projection_rules=group_source_rules.as_ref().map(|_|HashMap::new());
         #[cfg(feature="scoped-policy")]
         let mut project_projection=workspace_project_rules.as_ref().map(|_|HashMap::new());
@@ -3215,6 +3227,10 @@ impl Snapshot {
             }
             #[cfg(feature="scoped-policy")]
             if let Some((rows,index))=account_group_rules.as_mut().zip(account_collection_rules.as_mut()){
+                if let Some(ids)=rows.remove(&i){index.insert(name.clone(),ids);}
+            }
+            #[cfg(feature="scoped-policy")]
+            if let Some((rows,index))=fixed_user_group_rules.as_mut().zip(fixed_user_account_rules.as_mut()){
                 if let Some(ids)=rows.remove(&i){index.insert(name.clone(),ids);}
             }
             #[cfg(feature="scoped-policy")]
@@ -3259,6 +3275,8 @@ impl Snapshot {
             kube_collection_rules,
             #[cfg(feature="scoped-policy")]
             account_collection_rules,
+            #[cfg(feature="scoped-policy")]
+            fixed_user_account_rules,
             #[cfg(feature="scoped-policy")]
             group_source_projection_rules,
             #[cfg(feature="scoped-policy")]

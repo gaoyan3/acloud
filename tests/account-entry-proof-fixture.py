@@ -37,7 +37,7 @@ def seed(cur):
     def member(user,scope):
         cur.execute("INSERT INTO scoped_member VALUES (%s,%s,FALSE)", (user,scope))
 
-    names=["split","mixed","project","system","first","last","none","nav-scale","project-labels","access-viewer","access-subject"]
+    names=["split","mixed","project","system","first","last","none","nav-scale","project-labels","access-viewer","access-subject","access-split"]
     for code in names:
         id="entry-"+code
         add_identity_fixture(cur,id,id)
@@ -98,6 +98,13 @@ def seed(cur):
     grant("entry-access-viewer","system",role("system","entry-access-viewer-allow",[
         rule(["iam:ListPersonalUsers","iam:GetUser","iam:GetAccount","iam:ViewAccountConsole","iam:ViewMemberPermissions"]),
         deny,
+    ]))
+    grant("entry-access-split","system",role("system","entry-access-split-allow",[
+        rule(["iam:ListPersonalUsers","iam:GetUser","iam:ViewAccountConsole"]),
+        {"Effect":"Allow","Action":"iam:GetAccount","Resource":"*",
+          "Condition":{"StringEquals":{"acloud:workspaceaccount":TENANTS[0][1]}}},
+        {"Effect":"Allow","Action":"iam:ViewMemberPermissions","Resource":"arn:acloud:iam:::user/entry-access-subject",
+          "Condition":{"StringEquals":{"acloud:workspaceaccount":TENANTS[1][1]}}},
     ]))
     grant("entry-project-labels","system",role("system","entry-project-labels-allow",[
         rule(["iam:GetAccount","iam:GetProject"]),
@@ -163,6 +170,11 @@ def verify(backend,account_backend,password,log):
 
     status_cookie=login("entry-access-viewer")
     baseline=os.environ.get("ACLOUD_TEST_SUBJECT_ACCESS_BASELINE")=="1"
+    viewer_baseline=baseline or os.environ.get("ACLOUD_TEST_VIEWER_RELATION_BASELINE")=="1"
+    split_cookie=login("entry-access-split")
+    split=call(ROUTE+"user-accounts-page",{"user":"entry-access-subject",
+        "page":{"query":"entry-proof","limit":15}},cookie=split_cookie)[0]
+    assert not split["accounts"],split
     allowed_ids=[i for i in range(len(TENANTS)) if i!=4]
     first=None
     for case,query,expected in [("one","entry-proof-00",[0]),("none","entry-proof-04",[]),
@@ -189,13 +201,20 @@ def verify(backend,account_backend,password,log):
         viewer_counts=Counter(e["action"] for e in viewer_rows)
         proofs=Counter(e["event"] for e in events if e.get("event") in
             {"account_collection_projection","workspace_project_projection"})
-        assert viewer_counts["iam:ViewMemberPermissions"]>=1,(case,viewer_counts)
+        if viewer_baseline:
+            assert viewer_counts["iam:ViewMemberPermissions"]>=1,(case,viewer_counts)
+        else:
+            # Only the one system-level inspected-user gate is indivisible.
+            assert viewer_counts=={"iam:ListPersonalUsers":1,"iam:GetUser":1},(case,viewer_counts)
+            if case=="none": assert proofs=={"account_collection_projection":1},(case,proofs)
+            if case=="one": assert proofs=={"account_collection_projection":2},(case,proofs)
         if not baseline:
             assert not subject_counts,(case,subject_counts)
             if case in ("first","second"):
                 # A withheld row can require a second bounded lookahead batch.
-                assert 2<=sum(proofs.values())<=4,(case,proofs)
-            if case=="none": assert not proofs,(case,proofs)
+                lo,hi=(2,4) if viewer_baseline else (3,6)
+                assert lo<=sum(proofs.values())<=hi,(case,proofs)
+            if viewer_baseline and case=="none": assert not proofs,(case,proofs)
         digest=hashlib.sha256(json.dumps(info,sort_keys=True,separators=(",",":")).encode()).hexdigest()
         print(f"Inspected account status {case}: {len(expected)} rows, viewer {dict(viewer_counts)}, "
               f"subject {dict(subject_counts)}, proofs {dict(proofs)}, SHA256 {digest}",flush=True)

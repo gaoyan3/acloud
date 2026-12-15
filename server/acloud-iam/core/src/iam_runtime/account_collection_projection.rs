@@ -328,6 +328,12 @@ impl AccountProof {
         Self{allow:self.allow.intersect(&entry.allow),
             indeterminate:self.indeterminate.union(&self.allow.intersect(&entry.indeterminate))}
     }
+    // An unavailable subsequent action affects only accounts that passed
+    // the previous one; denied accounts need not prove later actions.
+    pub(crate) fn then_optional(&self,next:Option<&Self>)->Self{
+        next.map_or_else(||Self{allow:AccountSet::empty(),indeterminate:self.indeterminate.union(&self.allow)},
+            |next|self.then(next))
+    }
     pub(crate) fn admits(&self,number:&str)->Result<bool,()>{
         let account=AccountId::parse(number).ok_or(())?;
         if self.indeterminate.contains(account){return Err(());}
@@ -339,6 +345,11 @@ impl AccountProof {
 pub(super) fn relevant_rule(rule:&super::Rule)->bool{
     let attrs=super::Attributes::new();
     ["iam:getaccount","iam:viewaccountconsole"].iter().any(|action|rule.action.matches(action,&attrs)==Some(true))
+}
+
+pub(super) fn relevant_fixed_user_rule(rule:&super::Rule)->bool{
+    let attrs=super::Attributes::new();
+    ["iam:getuser","iam:viewmemberpermissions"].iter().any(|action|rule.action.matches(action,&attrs)==Some(true))
 }
 
 pub(crate) const MAX_CHECKS:usize=512;
@@ -401,14 +412,58 @@ mod proof {
         Ok(if selector.inverted{set.complement()}else{set})
     }
 
-    fn validate<'a>(plan:&'a Plan<'_>,target:&TuplePlan<'_>)->Result<&'a str,()>{
+    const WORKSPACE_ACCOUNT:&str="acloud:workspaceaccount";
+    const FIXED_USER_ARN_PREFIX:&str="arn:acloud:iam:::user/";
+    const SYSTEM_ENGINE_ACCOUNT:&str="111111111111";
+
+    #[derive(Clone,Copy)]
+    enum Target<'a>{ Account(&'a str), FixedUser }
+
+    fn is_fixed_user_rule(action:&str,kind:&str)->bool{
+        matches!((action,kind),("iam:getuser","user")|("iam:viewmemberpermissions","iam-target"))
+    }
+
+    fn reads_workspace_account(pattern:&Pattern)->bool{
+        matches!(pattern,Pattern::Template(template) if template.reads_key(WORKSPACE_ACCOUNT))
+    }
+
+    fn validate_fixed_user(plan:&Plan<'_>,target:&TuplePlan<'_>)->Result<(),()>{
         let t=target.tuple;
-        if !(matches!((t.action.as_str(),t.resource_type.as_str()),
-            ("iam:getaccount","account")|("iam:viewaccountconsole","iam-target")))
-            ||target.mode!=AccessMode::Union||plan.overlay.is_some()
+        let user=t.resource.strip_prefix(FIXED_USER_ARN_PREFIX).ok_or(())?;
+        if user.is_empty()||!user.bytes().all(|b|b.is_ascii_alphanumeric()||b"-_.@+".contains(&b)){
+            return Err(());
+        }
+        let engine=SYSTEM_ENGINE_ACCOUNT;
+        let requester_prefix=format!("arn:aws:iam::{engine}:user/");
+        let requester=plan.caller.id.strip_prefix(&requester_prefix).ok_or(())?;
+        if requester.is_empty()||requester.contains('/')||plan.caller.account.as_deref()!=Some(engine)
+            ||t.resource_account.as_deref()!=Some(engine)||target.attrs.contains_key("acloud:workspaceproject"){
+            return Err(());
+        }
+        if !matches!(target.attrs.get(WORKSPACE_ACCOUNT),Some(Value::Text(number)) if AccountId::parse(number).is_some()){
+            return Err(());
+        }
+        for (key,value) in [("acloud:resourcearn",t.resource.as_str()),
+            ("aws:principalaccount",engine),("aws:resourceaccount",engine),("aws:principalarn",plan.caller.id.as_str())]{
+            if !matches!(target.attrs.get(key),Some(Value::Text(actual)) if actual==value){return Err(());}
+        }
+        let registry=plan.snapshot.actions.get(&t.action).and_then(|a|a.resource_types.get(&t.resource_type)).ok_or(())?;
+        if reads_workspace_account(registry)||registry.matches(&t.resource,&target.attrs)!=Some(true){return Err(());}
+        Ok(())
+    }
+
+    fn validate<'a>(plan:&'a Plan<'_>,target:&TuplePlan<'_>)->Result<Target<'a>,()>{
+        let t=target.tuple;
+        if target.mode!=AccessMode::Union||plan.overlay.is_some()
             ||plan.caller.kind!=CallerKind::User||plan.caller.role_arn.is_some(){
             return Err(());
         }
+        if is_fixed_user_rule(&t.action,&t.resource_type){
+            validate_fixed_user(plan,target)?;
+            return Ok(Target::FixedUser);
+        }
+        if !matches!((t.action.as_str(),t.resource_type.as_str()),
+            ("iam:getaccount","account")|("iam:viewaccountconsole","iam-target")){return Err(());}
         let (public,repeated)=t.resource.strip_prefix(PREFIX).and_then(|s|s.split_once(":account/")).ok_or(())?;
         let id=AccountId::parse(public).ok_or(())?;
         let account=if id.legacy(){"111111111111"}else{public};
@@ -423,22 +478,42 @@ mod proof {
             ("aws:principalaccount",account),("aws:resourceaccount",account),("aws:principalarn",&plan.caller.id)]{
             if !matches!(target.attrs.get(key),Some(Value::Text(actual)) if actual==value){return Err(());}
         }
-        Ok(user)
+        Ok(Target::Account(user))
     }
 
-    fn decision(rule:&Rule,caller:&Caller,target:&TuplePlan<'_>,user:&str,id:AccountId)->Option<bool>{
-        let public=id.0.to_string();
-        let account=if id.legacy(){"111111111111"}else{public.as_str()};
-        let mut tuple=target.tuple.clone();
-        tuple.resource=arn(&public);
-        tuple.resource_account=Some(account.into());
-        let mut attrs=target.attrs.clone();
-        attrs.insert("acloud:resourcearn".into(),Value::Text(tuple.resource.clone()));
-        attrs.insert("aws:principalarn".into(),Value::Text(format!("arn:aws:iam::{account}:user/{user}")));
-        for key in ["aws:principalaccount","aws:resourceaccount"]{
-            attrs.insert(key.into(),Value::Text(account.into()));
+    fn fixed_user_resource(rule:&Rule,target:&TuplePlan<'_>)->Result<AccountSet,()>{
+        let resource=rule.resource.as_ref().ok_or(())?;
+        if resource.items.len()>MAX_BOUNDARIES||resource.items.iter().any(reads_workspace_account){return Err(());}
+        Ok(if resource.matches(&target.tuple.resource,&target.attrs)==Some(false){
+            AccountSet::empty()
+        }else{AccountSet::whole()})
+    }
+
+    fn fixed_user_boundaries(clause:&crate::aws::Clause)->Result<BTreeSet<AccountId>,()>{
+        match clause.account_clause_atoms(&[WORKSPACE_ACCOUNT])?{
+            crate::aws::AccountClauseAtoms::Invariant=>Ok(BTreeSet::new()),
+            crate::aws::AccountClauseAtoms::Exact(atoms)=>Ok(atoms.iter().filter_map(|v|AccountId::parse(v)).collect()),
+            crate::aws::AccountClauseAtoms::Arn(_)=>Err(()),
         }
-        attrs.insert("acloud:workspaceaccount".into(),Value::Text(public));
+    }
+
+    fn decision(rule:&Rule,caller:&Caller,target:&TuplePlan<'_>,mode:Target<'_>,id:AccountId)->Option<bool>{
+        let public=id.0.to_string();
+        let mut tuple=target.tuple.clone();
+        let mut attrs=target.attrs.clone();
+        if let Target::Account(user)=mode{
+            let account=if id.legacy(){SYSTEM_ENGINE_ACCOUNT}else{public.as_str()};
+            tuple.resource=arn(&public);
+            tuple.resource_account=Some(account.into());
+            attrs.insert("acloud:resourcearn".into(),Value::Text(tuple.resource.clone()));
+            attrs.insert("aws:principalarn".into(),Value::Text(format!("arn:aws:iam::{account}:user/{user}")));
+            for key in ["aws:principalaccount","aws:resourceaccount"]{
+                attrs.insert(key.into(),Value::Text(account.into()));
+            }
+        }
+        // An inspected user stays the same resource, with the same engine
+        // identity, across every account. Only its authorization scope varies.
+        attrs.insert(WORKSPACE_ACCOUNT.into(),Value::Text(public));
         // Every accepted rule is identity-only and has no principal clause;
         // the synthetic caller's variable-bearing attributes are above.
         rule.applies(&Subject{caller},&tuple,&attrs,&mut EvalMemo::default(),None,&mut WorkStats::default()).0
@@ -451,14 +526,17 @@ mod proof {
 
     pub(crate) fn plan_account(plan:&Plan<'_>,budget:&mut Budget)->Result<AccountProof,()>{
         let [target]=plan.tuples.as_slice() else{return Err(());};
-        let user=validate(plan,target)?;
+        let mode=validate(plan,target)?;
         let mut coverage=Coverage::default();
         let mut visited=0;
         let mut work=0;
         for group in &target.groups{
             if group.kind!=KeyKind::Identity||!group.pages.is_empty(){return Err(());}
             for page in group.sources(plan.snapshot){
-                let scopes=page.owner.account_collection_rules.as_ref().ok_or(())?;
+                let scopes=match mode{
+                    Target::Account(_)=>page.owner.account_collection_rules.as_ref(),
+                    Target::FixedUser=>page.owner.fixed_user_account_rules.as_ref(),
+                }.ok_or(())?;
                 let Some(ids)=scopes.get(group.scope) else{continue;};
                 budget.consume(ids.len())?;
                 visited+=ids.len();
@@ -467,12 +545,15 @@ mod proof {
                     let rule=&page.owner.rules[id];
                     if rule.action.matches(&target.tuple.action,&target.attrs)!=Some(true){continue;}
                     if rule.principal.is_some(){return Err(());}
-                    let set=prove_resource(rule)?;
+                    let set=match mode{Target::Account(_)=>prove_resource(rule)?,Target::FixedUser=>fixed_user_resource(rule,target)?};
                     if set==AccountSet::empty(){continue;}
                     let mut boundaries=set.flips.clone();
                     if boundaries.len()>MAX_BOUNDARIES{return Err(());}
                     for clause in rule.conditions.iter(){
-                        boundaries.extend(clause_boundaries(clause,user)?);
+                        boundaries.extend(match mode{
+                            Target::Account(user)=>clause_boundaries(clause,user)?,
+                            Target::FixedUser=>fixed_user_boundaries(clause)?,
+                        });
                         if boundaries.len()>MAX_BOUNDARIES{return Err(());}
                     }
                     let cost=(boundaries.len()+2)*(1+rule.conditions.len()+rule.resource.as_ref().map_or(0,|r|r.items.len()));
@@ -482,13 +563,13 @@ mod proof {
                     let outside=|start|{
                         let id=(0..=boundaries.len()).map(|i|AccountId(start+i as u64))
                             .find(|id|!boundaries.contains(id)).ok_or(())?;
-                        Ok::<_,()>(decision(rule,plan.caller,target,user,id))
+                        Ok::<_,()>(decision(rule,plan.caller,target,mode,id))
                     };
                     let (native,legacy)=(outside(100_000_000_000)?,outside(LEGACY_MIN)?);
                     let mut certain=AccountSet{outside:native==Some(true),outside_legacy:legacy==Some(true),flips:BTreeSet::new()};
                     let mut maybe=AccountSet{outside:native.is_none(),outside_legacy:legacy.is_none(),flips:BTreeSet::new()};
                     for id in boundaries{
-                        let matches=decision(rule,plan.caller,target,user,id);
+                        let matches=decision(rule,plan.caller,target,mode,id);
                         if (matches==Some(true))!=certain.outside_for(id){certain.flips.insert(id);}
                         if matches.is_none()!=maybe.outside_for(id){maybe.flips.insert(id);}
                     }
@@ -532,6 +613,79 @@ mod proof {
                 (META):{"resource_types":{"account":"arn:acloud:iam::*:account/*"},"required_types":["account"]},
                 (CONSOLE):{"resource_types":{"iam-target":"arn:acloud:iam:*:*:*"},"required_types":["iam-target"]}
             }})
+        }
+
+        const GET_USER:&str="iam:GetUser";
+        const VIEW_MEMBER:&str="iam:ViewMemberPermissions";
+        const INSPECTED:&str="arn:acloud:iam:::user/inspected";
+        const OTHER:&str="arn:acloud:iam:::user/other";
+
+        fn fixed_request(action:&str,account:&str,arn:&str,attachments:&[&str])->Request{
+            let engine=SYSTEM_ENGINE_ACCOUNT;
+            serde_json::from_value(json!({"action":action,"caller":{"kind":"user",
+                "id":format!("arn:aws:iam::{engine}:user/viewer"),"account":engine,"identity_scopes":attachments
+            },"checks":[{"action":action,"resource":arn,"resource_account":engine,
+                "resource_type":if action==GET_USER{"user"}else{"iam-target"},
+                "attributes":{"acloud:workspaceaccount":account,"acloud:resourcearn":arn}}]})).unwrap()
+        }
+
+        fn fixed_header()->serde_json::Value{
+            let mut h=header();
+            h["actions"][GET_USER]=json!({"resource_types":{"user":"arn:acloud:iam:::user/*"},"required_types":["user"]});
+            h["actions"][VIEW_MEMBER]=json!({"resource_types":{"iam-target":"arn:acloud:iam:*:*:*"},"required_types":["iam-target"]});
+            h
+        }
+
+        #[test]
+        fn fixed_user_proof_preserves_identity_where_only_the_account_scope_changes(){
+            let docs=BTreeMap::from([
+                ("viewer".to_owned(),json!({"Version":"2012-10-17","Statement":[
+                    {"Effect":"Allow","Action":GET_USER,"Resource":INSPECTED,
+                      "Condition":{"StringEquals":{"aws:principalaccount":SYSTEM_ENGINE_ACCOUNT}}},
+                    {"Effect":"Allow","Action":VIEW_MEMBER,"Resource":INSPECTED},
+                    {"Effect":"Deny","Action":VIEW_MEMBER,"Resource":INSPECTED,
+                      "Condition":{"StringEquals":{"acloud:workspaceaccount":B}}},
+                    {"Effect":"Deny","Action":GET_USER,"Resource":INSPECTED,
+                      "Condition":{"StringEquals":{"acloud:workspaceaccount":C}}},
+                    {"Effect":"Deny","Action":VIEW_MEMBER,"Resource":OTHER},
+                ]}).to_string()),
+            ]);
+            for snapshot in [
+                Snapshot::load_scoped_cached(fixed_header(),&docs,true,None).unwrap(),
+                Snapshot::load_scoped_sharded(fixed_header(),&docs,None).unwrap(),
+            ]{
+                for subject in [INSPECTED,OTHER]{
+                    let mut proofs=Vec::new();
+                    for action in [GET_USER,VIEW_MEMBER]{
+                        let mut sample=fixed_request(action,A,subject,&["viewer"]);
+                        let p=plan_account(&snapshot.prepare_scoped_at(&mut sample,1).unwrap(),&mut Budget::default()).unwrap();
+                        for account in [A,B,C,D,"1000000000000001"]{
+                            let mut exact=fixed_request(action,account,subject,&["viewer"]);
+                            let result=snapshot.prepare_scoped_at(&mut exact,1).unwrap().evaluate().decision;
+                            assert_eq!(p.admits(account),match result{
+                                Decision::Indeterminate=>Err(()),
+                                _=>Ok(result==Decision::Allow),
+                            },"{action}/{account}/{subject}");
+                        }
+                        proofs.push(p);
+                    }
+                    let both=proofs[0].then(&proofs[1]);
+                    assert_eq!(both.admits(A),Ok(subject==INSPECTED));
+                    for account in [B,C]{assert_eq!(both.admits(account),Ok(false));}
+                }
+            }
+        }
+
+        #[test]
+        fn fixed_user_proof_refuses_unsupported_account_prefix(){
+            let docs=BTreeMap::from([("viewer".to_owned(),json!({"Version":"2012-10-17","Statement":[
+                {"Effect":"Allow","Action":VIEW_MEMBER,"Resource":INSPECTED},
+                {"Effect":"Deny","Action":VIEW_MEMBER,"Resource":INSPECTED,
+                  "Condition":{"StringLike":{"acloud:workspaceaccount":"1000*"}}},
+            ]}).to_string())]);
+            let snapshot=Snapshot::load_scoped_sharded(fixed_header(),&docs,None).unwrap();
+            let mut sample=fixed_request(VIEW_MEMBER,A,INSPECTED,&["viewer"]);
+            assert!(plan_account(&snapshot.prepare_scoped_at(&mut sample,1).unwrap(),&mut Budget::default()).is_err());
         }
 
         #[test]

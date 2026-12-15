@@ -7,12 +7,13 @@ const CONSOLE:&str="iam:ViewAccountConsole";
 const METADATA:&str="iam:GetAccount";
 
 #[derive(Clone,Copy)]
-enum Purpose{Directory,ConsoleWitness,WorkspaceMetadata}
-impl Purpose{
+enum Purpose<'a>{Directory,ConsoleWitness,WorkspaceMetadata,ViewerRelation(&'a str)}
+impl Purpose<'_>{
     fn actions(self)->&'static [(&'static str,&'static str)]{
         match self{
             Self::Directory|Self::ConsoleWitness=> &[(METADATA,"account"),(CONSOLE,"iam-target")],
             Self::WorkspaceMetadata=> &[(METADATA,"account")],
+            Self::ViewerRelation(_)=> &[(METADATA,"account"),("iam:GetUser","user"),("iam:ViewMemberPermissions","iam-target")],
         }
     }
 }
@@ -56,11 +57,15 @@ impl<'a> Authority<'a>{
         Self::load_for_requester(g,subject,viewer,Purpose::WorkspaceMetadata,Some(domain))
     }
 
-    fn load_for(g:&'a Graph,actor:&'a str,purpose:Purpose)->R<Self>{
+    pub(super) fn viewer_relation(g:&'a Graph,viewer:&'a str,subject_arn:&str,domain:BTreeSet<&'a str>)->R<Self>{
+        Self::load_for_requester(g,viewer,viewer,Purpose::ViewerRelation(subject_arn),Some(domain))
+    }
+
+    fn load_for(g:&'a Graph,actor:&'a str,purpose:Purpose<'_>)->R<Self>{
         Self::load_for_requester(g,actor,actor,purpose,None)
     }
 
-    fn load_for_requester(g:&'a Graph,actor:&'a str,requester:&'a str,purpose:Purpose,
+    fn load_for_requester(g:&'a Graph,actor:&'a str,requester:&'a str,purpose:Purpose<'_>,
                           domain:Option<BTreeSet<&'a str>>)->R<Self>{
         let actions=purpose.actions();
         let width=actions.len();
@@ -95,7 +100,11 @@ impl<'a> Authority<'a>{
                 let arn=g.scope_arn(scope).ok_or_else(unavailable)?;
                 let pos=requests.len()/width;
                 for &(action,kind) in actions{
-                    requests.push(attachment_input(g,actor,action,&target(scope,arn.clone(),kind),&scopes));
+                    let resource=match purpose{
+                        Purpose::ViewerRelation(user) if action!=METADATA=>user.to_owned(),
+                        _=>arn.clone(),
+                    };
+                    requests.push(attachment_input(g,actor,action,&target(scope,resource,kind),&scopes));
                 }
                 programs.insert(signature,pos);
                 Ok(Some(pos))
@@ -133,7 +142,7 @@ impl<'a> Authority<'a>{
                 }
             }
         }
-        if requests.is_empty()&&admission.is_empty()&&matches!(purpose,Purpose::WorkspaceMetadata){
+        if requests.is_empty()&&admission.is_empty()&&matches!(purpose,Purpose::WorkspaceMetadata|Purpose::ViewerRelation(_)){
             // Project-only actors need no account metadata proof. Their
             // separate self and child-project checks still use Policy.
             return Ok(Self{g,actor,overrides,common,programs:Vec::new(),system_entry:false,domain});
@@ -142,7 +151,10 @@ impl<'a> Authority<'a>{
         let (proof,system)=g.account_collection_plans(requests,admission,g.decision_log(requester,None,&bases))?;
         let system_entry=default_roles::check_outcome(&system)?;
         if proof.len()%width!=0{return Err(unavailable());}
-        let programs=if width==1{proof}else{
+        let programs=if width==1{proof}else if matches!(purpose,Purpose::ViewerRelation(_)){
+            proof.chunks_exact(3).map(|p|p[0].as_ref().map(|metadata|
+                metadata.then_optional(p[1].as_ref()).then_optional(p[2].as_ref()))).collect()
+        }else{
             proof.chunks_exact(2).map(|pair|
                 pair[0].as_ref().zip(pair[1].as_ref()).map(|(metadata,admission)|metadata.then(admission)))
                 .collect()
