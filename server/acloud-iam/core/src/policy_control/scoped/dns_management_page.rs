@@ -98,15 +98,29 @@ fn preferred_scope<'a>(g:&'a Graph,actor:&'a str,active:Option<&'a ActiveRole>,a
         let proof=ProjectChoices::load(g,actor,active,account_projects(g,account))?;
         return preferred_project(g,actor,active,account,&proof);
     }
-    let scopes=candidates(g,active.map(|r|r.account.as_str()),"");
+    // Unpinned startup has no selected-role account. Resolve direct
+    // account visibility and project navigation independently, warming
+    // each proof only on reaching that kind in the original order.
+    if active.is_some(){return Err(forbidden());}
+    let scopes=||candidates(g,None,"");
+    let mut accounts=None;
+    let mut projects=None;
     let (mut account,mut project)=(None,None);
-    for scope in scopes{
+    for scope in scopes(){
         match scope.kind.as_str(){
-            "account" if account.is_none()=>{
-                if let Some(metadata)=visible(g,actor,active,scope)?{account=Some((scope,metadata));}
+            "account" if account.is_none()&&g.access(actor,&scope.id)=>{
+                if accounts.is_none(){
+                    let ids=scopes().filter(|s|s.kind=="account").map(|s|s.id.as_str()).collect();
+                    accounts=Some(account_collection::Authority::dns_choices(g,actor,ids)?);
+                }
+                let (dns,iam)=accounts.as_ref().unwrap();
+                if dns.contains(scope)?{account=Some((scope,iam.contains(scope)?));}
             }
-            "project" if scope.is_default_project()||project.is_none()=>{
-                let Some(metadata)=visible(g,actor,active,scope)? else{continue;};
+            "project" if (scope.is_default_project()||project.is_none())&&g.access(actor,&scope.id)=>{
+                if projects.is_none(){
+                    projects=Some(ProjectChoices::load(g,actor,None,scopes().filter(|s|s.kind=="project"))?);
+                }
+                let Some(metadata)=projects.as_ref().unwrap().visible(g,actor,None,scope)?else{continue;};
                 if scope.is_default_project(){return Ok(Some((scope,metadata)));}
                 project=Some((scope,metadata));
             }
@@ -176,13 +190,13 @@ pub(super) fn read(g:&Graph,actor:&str,scope:Option<&str>,role:Option<String>,re
                 }
                 Ok(id)
             }).transpose()?.unwrap_or_default();
-            let project_proof=if kind==Some(DirectoryKind::Projects){
+            let project_proof=if kind!=Some(DirectoryKind::Accounts){
                 Some(ProjectChoices::load(g,actor,active,candidates(g,account_filter,&after)
                     .filter(|scope|scope.kind=="project"&&matches_search(scope,&query,true)))?)
             }else{None};
             let account_search=||candidates(g,None,&after).filter(|scope|
                 scope.kind=="account"&&matches_search(scope,&query,true));
-            let account_proof=if kind==Some(DirectoryKind::Accounts){
+            let account_proof=if active.is_none()&&kind!=Some(DirectoryKind::Projects){
                 let ids=account_search().map(|scope|scope.id.as_str()).collect();
                 Some(account_collection::Authority::dns_choices(g,actor,ids)?)
             }else{None};
@@ -191,6 +205,9 @@ pub(super) fn read(g:&Graph,actor:&str,scope:Option<&str>,role:Option<String>,re
             let mut next_cursor=None;
             let mut last=None;
             for scope in candidates(g,account_filter,&after){
+                // DNS exposes only accounts and projects. In a mixed page
+                // the graph's system entry is not an account-proof candidate.
+                if !matches!(scope.kind.as_str(),"account"|"project"){continue;}
                 if kind==Some(DirectoryKind::Accounts)&&scope.kind!="account"{continue;}
                 if kind==Some(DirectoryKind::Projects)&&scope.kind=="account"&&!query.is_empty(){continue;}
                 if !matches_search(scope,&query,true){continue;}
@@ -203,7 +220,7 @@ pub(super) fn read(g:&Graph,actor:&str,scope:Option<&str>,role:Option<String>,re
                     Some(metadata)=>metadata,
                     // Discovering an account through a usable child is navigation
                     // only. It neither grants account access nor exposes its metadata.
-                    None if account_proof.is_some()&&matches_search(scope,&query,false)=>{
+                    None if kind==Some(DirectoryKind::Accounts)&&matches_search(scope,&query,false)=>{
                         if witnesses.is_none(){
                             let projects=account_search().filter(|a|matches_search(a,&query,false))
                                 .flat_map(|a|account_projects(g,&a.id));

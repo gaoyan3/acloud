@@ -186,12 +186,16 @@ with tempfile.TemporaryDirectory(prefix="acloud-products-") as d,contextlib.Exit
         workspace_restore_sets=os.environ.get("ACLOUD_TEST_WORKSPACE_RESTORE_SETS")
         dns_project_picker_sets=os.environ.get("ACLOUD_TEST_DNS_PROJECT_PICKER_SETS")
         dns_account_picker_sets=os.environ.get("ACLOUD_TEST_DNS_ACCOUNT_PICKER_SETS")
-        if dns_account_picker_sets:
+        dns_default_sets=os.environ.get("ACLOUD_TEST_DNS_DEFAULT_SETS")
+        if dns_account_picker_sets or dns_default_sets:
             import runpy
             dns_account_fixture=runpy.run_path(str(repo/"tests/dns-account-picker-sets-fixture.py"))
             with pymysql.connect(host="127.0.0.1",port=mysql_port,user="root",database=test_db,
                                  ssl_disabled=True,autocommit=True) as db,db.cursor() as cur:
                 dns_account_fixture["seed"](cur)
+                if dns_default_sets:
+                    dns_default_fixture=runpy.run_path(str(repo/"tests/dns-default-sets-fixture.py"))
+                    dns_default_fixture["seed"](cur)
         if grant_scope_batch or user_inspection_sets or account_detail_user_sets or workspace_restore_sets or dns_project_picker_sets:
             import runpy
             grant_scope_fixture=runpy.run_path(str(repo/"tests/grant-scope-batch-fixture.py"))
@@ -551,6 +555,16 @@ with tempfile.TemporaryDirectory(prefix="acloud-products-") as d,contextlib.Exit
             assert wait(policy_ready)
             check(200)
             print("Account detail member sets: 200 before, 503 during, 200 after real Policy restart",flush=True)
+            sys.exit(0)
+        if dns_default_sets:
+            check=dns_default_fixture["verify"](backend,dns_env["PORTAL_DNS_BACKEND_URL"],pw,
+                tmp/"scoped-policy.log",dns_default_sets=="baseline")
+            edge_child.terminate();edge_child.wait(timeout=8)
+            check(503)
+            spawn(edge_cmd,edge_env,label="scoped-policy-dns-default-restarted")
+            assert wait(policy_ready)
+            check(200)
+            print("DNS startup: 200 before, 503 during, 200 after real Policy restart",flush=True)
             sys.exit(0)
         if dns_account_picker_sets:
             check=dns_account_fixture["verify"](backend,dns_env["PORTAL_DNS_BACKEND_URL"],pw,
