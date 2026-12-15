@@ -113,7 +113,9 @@ def verify(backend,password,log,wait):
             if sum(r["action"].lower()=="iam:viewentitlements" and
                    ":account/" in r["resource"] for r in details)<30:
                 raise OSError("waiting for complete Policy request log")
-            rpc=len({r["policy_request_id"] for r in details})
+            # Collection projection requests may have no per-target decision logs.
+            rpc=sum(r.get("event")=="http_request" and r.get("method")=="POST"
+                    and r.get("route")=="/v1/scoped/evaluate" for r in events)
             if rpc%30:
                 raise OSError("waiting for complete Policy request log")
             rpc//=30
@@ -121,9 +123,13 @@ def verify(backend,password,log,wait):
                 assert rpc==2,rpc
                 assert all(r["action"].lower()=="iam:viewentitlements" for r in details),details[:5]
             else:
-                assert 2<=rpc<=4,rpc
+                projections=[r for r in events if r.get("event")=="workspace_project_projection"
+                             and r.get("username")==USER]
+                if len(projections)<60:
+                    raise OSError("waiting for collection projections")
+                assert rpc==4 and len(projections)==60,(rpc,len(projections))
                 assert {r["action"].lower() for r in details}=={
-                    "iam:viewentitlements","iam:listroles","iam:getpolicy"},details[:8]
+                    "iam:viewentitlements","iam:getpolicy"},details[:8]
                 assert all(r["resource"].endswith("/shared-policy-0")
                            for r in details if r["action"].lower()=="iam:getpolicy"),details[:8]
             return rpc

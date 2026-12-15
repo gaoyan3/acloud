@@ -71,10 +71,23 @@ type EffectiveRole<'a>=(&'a str,&'a str); // (grant scope, role id)
 /// One collection decision per effective workspace. A grant summary is
 /// not a read of the underlying role, account identity, or policy document.
 fn workspace_coverage(g:&Graph,actor:&str,active:Option<&ActiveRole>,ids:&[&str])->R<Vec<bool>>{
-    let owners=ids.iter().map(|&id|(id,Some(&g.scopes[id])));
-    let admitted=read_batch::collection_owners(g,actor,active,ids.len(),"iam:ViewEntitlements",owners)
-        .collect::<R<BTreeSet<_>>>()?;
-    Ok(ids.iter().map(|id|admitted.contains(id)).collect())
+    const ACTION:&str="iam:ViewEntitlements";
+    let mut results=Vec::with_capacity(ids.len());
+    // The consumer supplied a finite window. Unlike a streaming directory,
+    // it never needs project overrides belonging to later windows.
+    let project=|id:&str|g.scopes[id].kind=="project";
+    for run in ids.chunk_by(|a,b|project(a)==project(b)){
+        if project(run[0]){
+            let decisions=workspace_project_authority::Authority::project_collection_window(g,actor,active,ACTION,run)?;
+            for decision in decisions{results.push(decision?);}
+        }else{
+            let owners=run.iter().map(|&id|(id,Some(&g.scopes[id])));
+            let admitted=read_batch::collection_owners(g,actor,active,run.len(),ACTION,owners)
+                .collect::<R<BTreeSet<_>>>()?;
+            results.extend(run.iter().map(|id|admitted.contains(id)));
+        }
+    }
+    Ok(results)
 }
 
 fn covered_grant_scopes<'a>(
