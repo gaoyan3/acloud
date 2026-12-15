@@ -232,21 +232,7 @@ impl<'a> Authority<'a>{
         let mut scope_grants=Self::for_collection(g,actor,active,"iam:ListScopeRoleGrants");
         let mut role_grants=Self::for_collection(g,actor,active,"iam:ListRoleGrants");
         let mut metadata=Self::new(g,actor,active);
-        let mut requests=Vec::new();
-        let mut bases=String::new();
-        let mut widths=Vec::new();
-        for authority in [&mut scope_grants,&mut role_grants,&mut metadata]{
-            // In this path the exact prepared batch is the only consumer.
-            // Navigation callers can intentionally compile a wider account.
-            let (prepared,labels)=authority.prepare_with_scope_limit(batch.iter().map(|&id|&g.scopes[id]),true)?;
-            widths.push(prepared.len());
-            requests.extend(prepared);
-            bases.push_str(&labels);
-        }
-        let mut results=metadata.evaluate(&requests,&bases)?.into_iter();
-        for (authority,width) in [&mut scope_grants,&mut role_grants,&mut metadata].into_iter().zip(widths){
-            authority.programs.extend(results.by_ref().take(width));
-        }
+        Self::compile_window(&mut [&mut scope_grants,&mut role_grants,&mut metadata],batch)?;
         batch.iter().map(|&id|{
             let scope=&g.scopes[id];
             let can_see_scope=scope_grants.visible(scope)?;
@@ -254,6 +240,51 @@ impl<'a> Authority<'a>{
             let can_see_metadata=metadata.visible(scope)?;
             Ok(can_see_scope&&can_see_grants&&can_see_metadata)
         }).collect()
+    }
+
+    // The target user is fixed; the same viewer, selected role and workspace
+    // basis are independently resolved for each of the three existing gates.
+    pub(super) fn inspected_user_scopes(g:&'a Graph,viewer:&'a str,active:Option<&'a ActiveRole>,
+        subject_arn:Option<&str>,batch:&[&'a str])->R<Vec<bool>>{
+        let mut metadata=Self::new(g,viewer,active);
+        let mut members=subject_arn.map(|arn|Self{action:"iam:ViewMemberPermissions",
+            resource_type:"iam-target",fixed_arn:Some(arn.into()),..Self::new(g,viewer,active)});
+        let mut user=subject_arn.map(|arn|Self{action:"iam:GetUser",
+            resource_type:"user",fixed_arn:Some(arn.into()),..Self::new(g,viewer,active)});
+        let mut scopes=vec![&mut metadata];
+        scopes.extend(members.iter_mut());
+        scopes.extend(user.iter_mut());
+        Self::compile_window(&mut scopes,batch)?;
+        batch.iter().map(|&id|{
+            // Do not short-circuit an indeterminate gate just because a
+            // different gate denies the project.
+            let scope=&g.scopes[id];
+            let metadata=metadata.visible(scope)?;
+            let member=members.as_ref().map(|x|x.visible(scope)).transpose()?.unwrap_or(true);
+            let user=user.as_ref().map(|x|x.visible(scope)).transpose()?.unwrap_or(true);
+            Ok(metadata&&member&&user)
+        }).collect()
+    }
+
+    fn compile_window(authorities:&mut [&mut Self],batch:&[&'a str])->R<()>{
+        let Some(first)=authorities.first()else{return Ok(());};
+        let g=first.g;
+        let mut requests=Vec::new();
+        let mut bases=String::new();
+        let mut widths=Vec::new();
+        for authority in authorities.iter_mut(){
+            // In this path the exact prepared batch is the only consumer.
+            // Navigation callers can intentionally compile a wider account.
+            let (prepared,labels)=authority.prepare_with_scope_limit(batch.iter().map(|&id|&g.scopes[id]),true)?;
+            widths.push(prepared.len());
+            requests.extend(prepared);
+            bases.push_str(&labels);
+        }
+        let mut results=authorities[0].evaluate(&requests,&bases)?.into_iter();
+        for (authority,width) in authorities.iter_mut().zip(widths){
+            authority.programs.extend(results.by_ref().take(width));
+        }
+        Ok(())
     }
 
     pub(super) fn visible(&self,project:&Scope)->R<bool>{

@@ -181,12 +181,16 @@ with tempfile.TemporaryDirectory(prefix="acloud-products-") as d,contextlib.Exit
                                  ssl_disabled=True,autocommit=True) as db,db.cursor() as cur:
                 relations_fixture["seed"](cur)
         grant_scope_batch=os.environ.get("ACLOUD_TEST_GRANT_SCOPE_BATCH")=="1"
-        if grant_scope_batch:
+        user_inspection_sets=os.environ.get("ACLOUD_TEST_USER_INSPECTION_SETS")
+        if grant_scope_batch or user_inspection_sets:
             import runpy
             grant_scope_fixture=runpy.run_path(str(repo/"tests/grant-scope-batch-fixture.py"))
             with pymysql.connect(host="127.0.0.1",port=mysql_port,user="root",database=test_db,
                                  ssl_disabled=True,autocommit=True) as db,db.cursor() as cur:
                 grant_scope_fixture["seed"](cur)
+                if user_inspection_sets:
+                    inspection_fixture=runpy.run_path(str(repo/"tests/user-permissions-project-sets-fixture.py"))
+                    inspection_fixture["seed"](cur,grant_scope_fixture)
         entitlement_scope_batch=os.environ.get("ACLOUD_TEST_ENTITLEMENT_SCOPE_BATCH")=="1"
         if entitlement_scope_batch:
             import runpy
@@ -518,6 +522,15 @@ with tempfile.TemporaryDirectory(prefix="acloud-products-") as d,contextlib.Exit
             assert wait(policy_ready)
             check_collection(200)
             print("Collection/item verification: an actual Policy restart returns 200 / 503 / 200",flush=True)
+            sys.exit(0)
+        if user_inspection_sets:
+            check=inspection_fixture["verify"](backend,pw,tmp/"scoped-policy.log",wait,grant_scope_fixture,user_inspection_sets=="baseline")
+            edge_child.terminate();edge_child.wait(timeout=8)
+            check(503)
+            spawn(edge_cmd,edge_env,label="scoped-policy-user-inspection-restarted")
+            assert wait(policy_ready)
+            check(200)
+            print("User inspection sets: 200 before, 503 during, 200 after real Policy restart",flush=True)
             sys.exit(0)
         if project_batch:
             project_fixture["verify"](backend,pw,tmp/"scoped-policy.log",wait)

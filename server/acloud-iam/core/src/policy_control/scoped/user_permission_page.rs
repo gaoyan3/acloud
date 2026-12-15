@@ -114,25 +114,11 @@ impl<'a> View<'a> {
                     .map(|(_,bound)|bound.as_str()).filter(|bound|target_allowed(bound)).collect()
             };
             let targets:Vec<_>=targets.into_iter().collect();
+            let subject=if actor==viewer{None}else{Some(arn.as_deref().ok_or_else(forbidden)?)};
             for batch in targets.chunks(16){
-                let checks:Vec<_>=batch.iter().flat_map(|&target|{
-                    let project=&graph.scopes[target];
-                    let metadata=read_batch::Check::one(target,IamKind::Project,graph.scope_arn(project));
-                    std::iter::once(metadata).chain((actor!=viewer).then(||[
-                        read_batch::Check::target(target,"iam:ViewMemberPermissions",arn.clone()),
-                        read_batch::Check::one(target,IamKind::User,arn.clone()),
-                    ]).into_iter().flatten())
-                }).collect();
-                let verdicts=read_batch::visibility(graph,viewer,active,&checks.iter().collect::<Vec<_>>())?;
-                let count=if actor==viewer{1}else{3};
-                if verdicts.len()!=batch.len()*count{
-                    return Err(Fault(StatusCode::SERVICE_UNAVAILABLE,"Policy 判定不完整"));
-                }
-                for (&project,results) in batch.iter().zip(verdicts.chunks_exact(count)){
-                    if results.iter().all(|d|*d==Decision::Allow){projects.insert(project);}
-                    else if results.iter().any(|d|!matches!(d,Decision::Allow|Decision::ExplicitDeny|Decision::ImplicitDeny)){
-                        return Err(Fault(StatusCode::SERVICE_UNAVAILABLE,"Policy 未能完成权限判定"));
-                    }
+                let verdicts=workspace_project_authority::Authority::inspected_user_scopes(graph,viewer,active,subject,batch)?;
+                for (&project,allowed) in batch.iter().zip(verdicts){
+                    if allowed{projects.insert(project);}
                 }
             }
         }
