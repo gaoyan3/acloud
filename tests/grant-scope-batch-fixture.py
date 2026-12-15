@@ -2,6 +2,7 @@
 import concurrent.futures
 import hashlib
 import json
+import os
 import statistics
 import time
 import urllib.error
@@ -16,6 +17,7 @@ ADMIN_ROLE = ACCOUNT + "/manager"
 LIST_ROLE = ACCOUNT + "/auditor"
 GROUP = PROJECTS[4][0] + "/reader-group"
 ROUTE = "/api/scoped/grants-page"
+HETEROGENEOUS = os.environ.get("ACLOUD_TEST_GRANT_SCOPE_HETEROGENEOUS") == "1"
 
 
 from console_split_fixture import add_identity_fixture
@@ -39,9 +41,9 @@ def seed(cur):
     account_arn = f"arn:acloud:iam::{NUMBER}:account/{NUMBER}"
     def statement(effect, action, resource="*"):
         return {"Effect":effect,"Action":action,"Resource":resource}
-    def role(id, label, rules):
-        cur.execute("INSERT INTO scoped_role VALUES (%s,%s,%s,FALSE)",(id,ACCOUNT,label))
-        cur.execute("INSERT INTO scoped_policy VALUES (%s,%s,%s,FALSE,%s)",(id,ACCOUNT,label,json.dumps({
+    def role(id, label, rules, owner=ACCOUNT):
+        cur.execute("INSERT INTO scoped_role VALUES (%s,%s,%s,FALSE)",(id,owner,label))
+        cur.execute("INSERT INTO scoped_policy VALUES (%s,%s,%s,FALSE,%s)",(id,owner,label,json.dumps({
             "Version":"2012-10-17","Statement":rules
         })))
         cur.execute("INSERT INTO scoped_role_policy VALUES (%s,%s)",(id,id))
@@ -63,6 +65,24 @@ def seed(cur):
                 (GROUP,PROJECTS[4][0]+"/local-role",PROJECTS[4][0],TOO_FEW,PROJECTS[-1][0]+"/local-role",PROJECTS[-1][0]))
 
 
+    if HETEROGENEOUS:
+        # One local override that matters on the first page, and independent
+        # roles in projects after the page. Only the former needs a program.
+        project, _ = PROJECTS[6]
+        local = f"{project}/local-deny"
+        role(local,"局部拒绝",[statement("Deny","iam:ListScopeRoleGrants",project_arn(6))],project)
+        cur.execute("INSERT INTO scoped_grant VALUES ('user',%s,%s,%s)",(USER,local,project))
+        for i in range(16):
+            slug = f"z{i:03}"
+            project, number = f"{ACCOUNT}/{slug}", f"7667880000000{i:03}"
+            cur.execute("INSERT INTO scoped_scope VALUES (%s,%s,'project',%s,%s)",
+                        (project,ACCOUNT,slug,f"页外项目 {i:03}"))
+            cur.execute("INSERT INTO scoped_workspace_number VALUES (%s,%s)",(number,project))
+            local=f"{project}/local-reader"
+            role(local,"页外项目角色",[statement("Allow","iam:GetProject",f"arn:acloud:iam::{NUMBER}:project/{number}")],project)
+            cur.execute("INSERT INTO scoped_grant VALUES ('user',%s,%s,%s)",(USER,local,project))
+
+
 def verify(backend, password, log, wait):
     def call(route, payload, cookie=None, status=200):
         headers = {"Content-Type":"application/json"}
@@ -81,14 +101,38 @@ def verify(backend, password, log, wait):
         return call("/api/login", {"username":username,"password":password})[1].split(";",1)[0]
     cookie = login(USER)
     defaults = {"scope":ACCOUNT,"all_projects":True,"limit":15,"query":"被授角色"}
-    expected = [p for p,_ in PROJECTS[2:]]
+    expected = [p for i,(p,_) in enumerate(PROJECTS) if i>=2 and not (HETEROGENEOUS and i==6)]
+    expected_rows = [(p,"user","gaoyan",p+"/local-role") for p in expected]
+    expected_rows.append((PROJECTS[4][0],"group",GROUP,PROJECTS[4][0]+"/local-role"))
+    expected_rows.append((PROJECTS[-1][0],"user",TOO_FEW,PROJECTS[-1][0]+"/local-role"))
+    expected_rows.sort()
     def page(**more):
         return call(ROUTE, defaults|more,cookie)[0]
     def grants(data):
         return [(r["scope"],r["kind"],r["subject"],r["role"]) for r in data["items"]]
+    offset=log.stat().st_size
     first = page()
     first_rows = grants(first)
-    assert len(first_rows) == 15 and first["next_cursor"]
+    assert first_rows==expected_rows[:15] and first["next_cursor"],first_rows
+
+    if HETEROGENEOUS:
+        def projection():
+            with log.open() as stream:
+                stream.seek(offset)
+                events=[json.loads(line) for line in stream if line.startswith("{") and line.rstrip().endswith("}")]
+            rows=[r["evaluation_programs"] for r in events
+                  if r.get("event")=="workspace_project_projection" and r.get("username")==USER]
+            if not rows:
+                raise OSError("waiting for projection log")
+            return rows
+        assert wait(projection)==[6]
+        print("Grant heterogeneous first page: 15 exact rows, local Deny preserved, 6 programs with 16 off-page attached policies",flush=True)
+        def check(status):
+            data,_=call(ROUTE,defaults,cookie,status)
+            if status==200:
+                assert grants(data)==first_rows
+        return check
+
     seen = list(first_rows)
     cursor = first["next_cursor"]
     for _ in range(3):
@@ -98,10 +142,6 @@ def verify(backend, password, log, wait):
         if not cursor:
             break
     assert cursor is None
-    expected_rows = [(p, "user","gaoyan",p+"/local-role") for p in expected]
-    expected_rows.insert(0,(PROJECTS[4][0],"group",GROUP,PROJECTS[4][0]+"/local-role"))
-    expected_rows.append((PROJECTS[-1][0],"user",TOO_FEW,PROJECTS[-1][0]+"/local-role"))
-    expected_rows.sort()
     assert seen == expected_rows, seen
     print("Grant scope coverage SHA256",hashlib.sha256(json.dumps(seen,separators=(",",":")).encode()).hexdigest(),flush=True)
     assert grants(page(query="被授角色 35")) == expected_rows[-2:]

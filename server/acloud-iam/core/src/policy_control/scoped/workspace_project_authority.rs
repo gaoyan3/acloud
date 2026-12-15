@@ -34,6 +34,10 @@ impl<'a> ProjectAttachments<'a>{
     }
 
     pub(super) fn input_classes(&self,g:&Graph)->R<(Option<usize>,BTreeMap<&'a str,Option<usize>>,Vec<Vec<&'a str>>)>{
+        self.input_classes_for_projects(g,None)
+    }
+
+    fn input_classes_for_projects(&self,g:&Graph,project_subset:Option<&BTreeSet<&str>>)->R<(Option<usize>,BTreeMap<&'a str,Option<usize>>,Vec<Vec<&'a str>>)>{
         // Actual Policy evaluation indexes semantic documents. If distinct
         // IDs hold identical policies, all and selected must still compare
         // behavioral equality; duplicates must not grow the wire.
@@ -60,6 +64,7 @@ impl<'a> ProjectAttachments<'a>{
         let common=register(&self.common)?;
         let mut overrides=BTreeMap::new();
         for (&id,local) in &self.local{
+            if project_subset.is_some_and(|needed|!needed.contains(id)){continue;}
             let all:PolicyIds=self.common.union(local).copied().collect();
             let program=register(&all)?;
             if program!=common{overrides.insert(id,program);}
@@ -111,23 +116,28 @@ impl<'a> Authority<'a>{
     }
 
     fn prepare(&mut self,scopes:impl Iterator<Item=&'a Scope>)->R<(Vec<Value>,String)>{
+        self.prepare_with_scope_limit(scopes,false)
+    }
+
+    fn prepare_with_scope_limit(&mut self,scopes:impl Iterator<Item=&'a Scope>,limit:bool)->R<(Vec<Value>,String)>{
         let g=self.g;
-        let mut seeds=BTreeMap::<&str,&Scope>::new();
+        let mut seeds=BTreeMap::<&str,(&Scope,Option<BTreeSet<&str>>)>::new();
         for project in scopes{
             if self.accounts.contains_key(project.parent.as_str())||project.public_id.is_none()
                 ||!g.access(self.actor,&project.id){continue;}
-            seeds.entry(&project.parent).or_insert(project);
+            let (_,subset)=seeds.entry(&project.parent).or_insert_with(||(project,limit.then(BTreeSet::new)));
+            if let Some(ids)=subset{ids.insert(project.id.as_str());}
         }
         if seeds.is_empty(){return Ok((Vec::new(),String::new()));}
         let mut requests=Vec::new();
         let mut bases=String::new();
-        for (account,scope) in seeds {
+        for (account,(scope,subset)) in seeds {
             let Some(arn)=self.fixed_arn.clone().or_else(||g.scope_arn(scope))else{continue;};
             let mut basis=|selected:Option<&ActiveRole>|->R<Basis<'a>>{
                 if !g.registry_action(self.action){
                     return Ok(Basis{common:None,overrides:BTreeMap::new()});
                 }
-                let (common,mut overrides,programs)=ProjectAttachments::load(g,self.actor,account,selected).input_classes(g)?;
+                let (common,mut overrides,programs)=ProjectAttachments::load(g,self.actor,account,selected).input_classes_for_projects(g,subset.as_ref())?;
                 let start=self.programs.len()+requests.len();
                 let resource=Resource{id:arn.clone(),owner:scope.id.clone(),name:String::new(),resource_type:self.resource_type.into()};
                 for policies in programs{
@@ -226,7 +236,9 @@ impl<'a> Authority<'a>{
         let mut bases=String::new();
         let mut widths=Vec::new();
         for authority in [&mut scope_grants,&mut role_grants,&mut metadata]{
-            let (prepared,labels)=authority.prepare(batch.iter().map(|&id|&g.scopes[id]))?;
+            // In this path the exact prepared batch is the only consumer.
+            // Navigation callers can intentionally compile a wider account.
+            let (prepared,labels)=authority.prepare_with_scope_limit(batch.iter().map(|&id|&g.scopes[id]),true)?;
             widths.push(prepared.len());
             requests.extend(prepared);
             bases.push_str(&labels);
