@@ -341,6 +341,16 @@ fn unavailability_counts(active_revision:Option<u64>,requested_revision:u64,poli
     DecisionCounts{revision:active_revision,policy_failure:Some(PolicyFailure{requested_revision,policy_failure_reason}),..Default::default()}
 }
 
+// This reason is local log metadata, not part of the HTTP body or headers.
+fn kubernetes_collection_limit_response(exhausted:bool,terms:usize,active:u64,requested:u64)->Option<Response>{
+    let reason=if exhausted{PolicyFailureReason::KubernetesCollectionComputeLimit}
+        else if terms>kube_collection_projection::MAX_RESPONSE_TERMS{PolicyFailureReason::KubernetesCollectionResponseLimit}
+        else{return None;};
+    let mut response=StatusCode::SERVICE_UNAVAILABLE.into_response();
+    response.extensions_mut().insert(unavailability_counts(Some(active),requested,reason));
+    Some(response)
+}
+
 async fn handler(State(s):State<Arc<Edge>>,req:Request)->Response {
     if req.method()==Method::GET&&req.uri().path()=="/ready"&&req.uri().query().is_none(){
         return match s.active.load().as_ref(){
@@ -450,10 +460,11 @@ async fn handler(State(s):State<Arc<Edge>>,req:Request)->Response {
         let Ok(check)=v.snapshot.prepare_scoped_at(check,v.revision) else{return StatusCode::BAD_REQUEST.into_response()};
         if let (Some(collections),Some(compiler))=(&mut kube_collections,&mut kube_compiler) {
             let result=kube_collection_projection::project_plan(&check,&mut kube_budget,compiler).ok();
-            if kube_budget.exhausted(){return StatusCode::SERVICE_UNAVAILABLE.into_response();}
             kube_terms+=result.as_ref().map_or(0,|plan| plan.allow.iter().chain(&plan.deny)
                 .map(|rule|1+rule.any.len()).sum::<usize>());
-            if kube_terms>kube_collection_projection::MAX_RESPONSE_TERMS {return StatusCode::SERVICE_UNAVAILABLE.into_response();}
+            if let Some(response)=kubernetes_collection_limit_response(kube_budget.exhausted(),kube_terms,v.revision,q.revision){
+                return response;
+            }
             collections.push(result);
             continue;
         }
@@ -937,6 +948,25 @@ mod reuse_tests{
         assert_eq!(evaluate(Some(json!([0])),"test-only-credential",41).await.status(),StatusCode::SERVICE_UNAVAILABLE);
         drop(edge);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn kubernetes_collection_budget_reasons_are_local_and_distinct(){
+        let cap=kube_collection_projection::MAX_RESPONSE_TERMS;
+        assert!(kubernetes_collection_limit_response(false,cap,51,51).is_none());
+        for (exhausted,terms,reason) in [
+            (true,0,"kubernetes_collection_compute_limit"),
+            (true,cap+1,"kubernetes_collection_compute_limit"),
+            (false,cap+1,"kubernetes_collection_response_limit")
+        ]{
+            let response=kubernetes_collection_limit_response(exhausted,terms,51,51).unwrap();
+            assert_eq!(response.status(),StatusCode::SERVICE_UNAVAILABLE);
+            assert!(!response.headers().contains_key(ACTIVE_REVISION));
+            let log=serde_json::to_value(response.extensions().get::<DecisionCounts>().unwrap()).unwrap();
+            assert_eq!(log,json!({"revision":51,"requested_revision":51,"policy_failure_reason":reason,
+                "allow":0,"implicit_deny":0,"explicit_deny":0,"indeterminate":0}));
+            assert!(to_bytes(response.into_body(),1024).await.unwrap().is_empty());
+        }
     }
 
     #[tokio::test]

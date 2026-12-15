@@ -80,6 +80,8 @@ pub(crate) enum PolicyFailureReason {
     RevisionFloorAhead,
     WorkspaceProjectComputeLimit,
     WorkspaceProjectResponseLimit,
+    KubernetesCollectionComputeLimit,
+    KubernetesCollectionResponseLimit,
 }
 
 #[cfg(feature = "scoped-policy")]
