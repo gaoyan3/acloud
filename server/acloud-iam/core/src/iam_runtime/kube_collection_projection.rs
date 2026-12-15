@@ -1,10 +1,10 @@
 //! Compile the exact set allowed by identity policies for one Kubernetes
 //! family in one authoritative owner scope. The plan consumes installed
 //! rules, never resource rows. Product SQL evaluates the resulting terms.
-use super::{AccessMode, Attributes, Effect, KeyKind, Pattern, Plan, Rule, Value};
+use super::{AccessMode, Attributes, Effect, KeyKind, Pattern, Plan, Rule, Snapshot, Value};
 use crate::kube_names::{self, collection::{project, Family, Field, Selector}};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap,BTreeSet};
 
 const ARN_ATTR: &str = "acloud:resourcearn";
 const MAX_RULES: usize = 8192;
@@ -141,7 +141,37 @@ fn compile_rule(rule: &Rule, attrs: &Attributes, family: Family) -> Result<Optio
     Ok(Some(RuleSet{invert:selector.inverted,any}))
 }
 
-pub(crate) fn allow_plan(plan: &Plan<'_>,budget:&mut Budget) -> Result<Collection, ()> {
+// Stores only attribute-independent selector compilation for the current
+// immutable snapshot and request. Never reuses a final authorization result.
+pub(crate) struct Compiler<'a> {
+    snapshot: &'a Snapshot,
+    static_rules: [BTreeMap<usize,Result<Option<RuleSet>,()>>;3],
+}
+impl<'a> Compiler<'a> {
+    pub(crate) fn new(snapshot:&'a Snapshot)->Self {
+        Self{snapshot,static_rules:Default::default()}
+    }
+    fn compile(&mut self,rule:&Rule,attrs:&Attributes,family:Family)->Result<Option<RuleSet>,()> {
+        if !rule.conditions.is_empty(){return compile_rule(rule,attrs,family);}
+        let index=match family{Family::Cluster=>0,Family::Node=>1,Family::Pod=>2};
+        let cache=&mut self.static_rules[index];
+        // All rules come from the same borrowed immutable Snapshot. An address
+        // is only an identity key, never dereferenced or stored beyond the request.
+        let key=rule as *const Rule as usize;
+        if let Some(compiled)=cache.get(&key){return compiled.clone();}
+        let compiled=compile_rule(rule,attrs,family);
+        if cache.len()<128 && rule.resource.as_ref().is_some_and(|s|s.items.len()<=32){
+            cache.insert(key,compiled.clone());
+        }
+        compiled
+    }
+}
+#[cfg(test)]
+fn allow_plan(plan:&Plan<'_>,budget:&mut Budget)->Result<Collection,()>{
+    project_plan(plan,budget,&mut Compiler::new(plan.snapshot))
+}
+pub(crate) fn project_plan(plan: &Plan<'_>,budget:&mut Budget,compiler:&mut Compiler<'_>) -> Result<Collection, ()> {
+    if !std::ptr::eq(plan.snapshot,compiler.snapshot){return Err(());}
     let [target]=plan.tuples.as_slice() else{return Err(());};
     let t=target.tuple;
     let family=family(&t.action,&t.resource_type).ok_or(())?;
@@ -173,7 +203,7 @@ pub(crate) fn allow_plan(plan: &Plan<'_>,budget:&mut Budget) -> Result<Collectio
                 budget.consume(work)?;
                 terms+=work;
                 if terms>MAX_TERMS {return Err(());}
-                let Some(set)=compile_rule(rule,&target.attrs,family)? else{continue;};
+                let Some(set)=compiler.compile(rule,&target.attrs,family)? else{continue;};
                 match rule.effect {
                     Effect::Allow=>result.allow.insert(set),
                     Effect::Deny=>result.deny.insert(set),
@@ -256,6 +286,45 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn request_compiler_reuses_static_selectors_but_keeps_project_conditions_and_budgets() {
+        let prefix=kube_names::CLUSTER_PREFIX;
+        let documents=[("test",json!({"Version":"2012-10-17","Statement":[
+            {"Effect":"Allow","Action":[PODS,NODES],"Resource":format!("{prefix}fixture-00/*")},
+            {"Effect":"Deny","Action":PODS,"Resource":"*",
+             "Condition":{"StringEquals":{"acloud:workspaceproject":PROJECT}}}
+        ]}))];
+        for sharded in [false,true]{
+            let snap=snapshot(&documents,sharded);
+            let different=snapshot(&documents,sharded);
+            let mut compiler=Compiler::new(&snap);
+            let mut expected_budget=Budget::default();
+            let mut actual_budget=Budget::default();
+            for i in 0..4 {
+                for (action,kind,arn) in [
+                    (PODS,"pod",kube_names::pod_arn("fixture-00","default","p1")),
+                    (NODES,"node",kube_names::node_arn("fixture-00","n1"))
+                ]{
+                    let mut q=request(action,kind,&arn,&["test"]);
+                    q.checks[0].attributes.insert("acloud:workspaceproject".into(),
+                        Value::Text(format!("{}",1000000000000000u64+(i%2))));
+                    let plan=snap.prepare_scoped_at(&mut q,1).unwrap();
+                    let baseline=allow_plan(&plan,&mut expected_budget).unwrap();
+                    let actual=project_plan(&plan,&mut actual_budget,&mut compiler).unwrap();
+                    assert_eq!(baseline,actual);
+                    assert_eq!(admits(&actual,"fixture-00","default",if kind=="pod"{"p1"}else{"n1"}),
+                        action!=PODS||i%2==1);
+                }
+            }
+            assert_eq!(actual_budget.0,expected_budget.0);
+            assert_eq!(compiler.static_rules[1].len(),1);
+            assert_eq!(compiler.static_rules[2].len(),1);
+            let mut q=request(PODS,"pod",&kube_names::pod_arn("fixture-00","default","p1"),&["test"]);
+            let different_plan=different.prepare_scoped_at(&mut q,1).unwrap();
+            assert!(project_plan(&different_plan,&mut actual_budget,&mut compiler).is_err());
         }
     }
 

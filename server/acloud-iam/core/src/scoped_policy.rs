@@ -430,6 +430,7 @@ async fn handler(State(s):State<Arc<Edge>>,req:Request)->Response {
     let mut kube_collections=q.kube_collections.then(||Vec::with_capacity(q.checks.len()));
     let mut kube_terms=0usize;
     let mut kube_budget=kube_collection_projection::Budget::default();
+    let mut kube_compiler=q.kube_collections.then(||kube_collection_projection::Compiler::new(&v.snapshot));
     let mut account_collections=q.account_collections.then(||Vec::with_capacity(q.checks.len()));
     let mut group_sources=q.group_sources.then(||Vec::with_capacity(q.checks.len()));
     let mut groups_work=0usize;
@@ -447,8 +448,8 @@ async fn handler(State(s):State<Arc<Edge>>,req:Request)->Response {
             return response;
         }
         let Ok(check)=v.snapshot.prepare_scoped_at(check,v.revision) else{return StatusCode::BAD_REQUEST.into_response()};
-        if let Some(collections)=&mut kube_collections {
-            let result=kube_collection_projection::allow_plan(&check,&mut kube_budget).ok();
+        if let (Some(collections),Some(compiler))=(&mut kube_collections,&mut kube_compiler) {
+            let result=kube_collection_projection::project_plan(&check,&mut kube_budget,compiler).ok();
             if kube_budget.exhausted(){return StatusCode::SERVICE_UNAVAILABLE.into_response();}
             kube_terms+=result.as_ref().map_or(0,|plan| plan.allow.iter().chain(&plan.deny)
                 .map(|rule|1+rule.any.len()).sum::<usize>());
