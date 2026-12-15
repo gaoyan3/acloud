@@ -288,6 +288,12 @@ impl<'a> Authority<'a>{
         Ok(batch.iter().map(|&id|policy.visible(&g.scopes[id])).collect())
     }
 
+    pub(super) fn dns_picker_window(
+        navigation:&mut Self, metadata:&mut Self, batch:&[&'a str],
+    )->R<()>{
+        Self::compile_window(&mut [navigation,metadata],batch)
+    }
+
     fn compile_window(authorities:&mut [&mut Self],batch:&[&'a str])->R<()>{
         let Some(first)=authorities.first()else{return Ok(());};
         let g=first.g;

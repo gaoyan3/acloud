@@ -70,7 +70,7 @@ def verify(iam,dns,password,log,fixture,before):
         calls=len({r["policy_request_id"] for r in rows})
         assert bool(named)==before,(limit,calls,named)
         if not before:
-            assert calls==3,(limit,calls)
+            assert calls==2,(limit,calls)
         print(f"DNS project choices limit {limit}: {len(want)} rows, {len(named)} named project checks, {calls} Policy calls",flush=True)
         if limit==1:
             cursor=result["next_cursor"]

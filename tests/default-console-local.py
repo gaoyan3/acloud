@@ -187,6 +187,13 @@ with tempfile.TemporaryDirectory(prefix="acloud-products-") as d,contextlib.Exit
         dns_project_picker_sets=os.environ.get("ACLOUD_TEST_DNS_PROJECT_PICKER_SETS")
         dns_account_picker_sets=os.environ.get("ACLOUD_TEST_DNS_ACCOUNT_PICKER_SETS")
         dns_default_sets=os.environ.get("ACLOUD_TEST_DNS_DEFAULT_SETS")
+        dns_window_scale=int(os.environ.get("ACLOUD_TEST_DNS_PICKER_WINDOW_SCALE","0"))
+        if dns_window_scale:
+            import runpy
+            dns_window_fixture=runpy.run_path(str(repo/"tests/dns-picker-window-stress-fixture.py"))
+            with pymysql.connect(host="127.0.0.1",port=mysql_port,user="root",database=test_db,
+                                 ssl_disabled=True,autocommit=True) as db,db.cursor() as cur:
+                dns_window_fixture["seed"](cur,dns_window_scale)
         if dns_account_picker_sets or dns_default_sets:
             import runpy
             dns_account_fixture=runpy.run_path(str(repo/"tests/dns-account-picker-sets-fixture.py"))
@@ -555,6 +562,9 @@ with tempfile.TemporaryDirectory(prefix="acloud-products-") as d,contextlib.Exit
             assert wait(policy_ready)
             check(200)
             print("Account detail member sets: 200 before, 503 during, 200 after real Policy restart",flush=True)
+            sys.exit(0)
+        if dns_window_scale:
+            dns_window_fixture["verify"](backend,dns_env["PORTAL_DNS_BACKEND_URL"],pw,tmp/"scoped-policy.log",dns_window_scale)
             sys.exit(0)
         if dns_default_sets:
             check=dns_default_fixture["verify"](backend,dns_env["PORTAL_DNS_BACKEND_URL"],pw,

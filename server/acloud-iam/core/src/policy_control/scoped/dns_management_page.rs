@@ -65,6 +65,15 @@ impl<'a> ProjectChoices<'a>{
         Ok(Self{navigation,metadata})
     }
 
+    fn window(g:&'a Graph,actor:&'a str,active:Option<&'a ActiveRole>,projects:&[&'a Scope])->R<Self>{
+        let eligible:Vec<_>=projects.iter().copied().filter(|s|dns_resource(g,actor,s,active).is_some())
+            .map(|s|s.id.as_str()).collect();
+        let mut navigation=workspace_project_authority::Authority::for_dns(g,actor,active);
+        let mut metadata=workspace_project_authority::Authority::new(g,actor,active);
+        workspace_project_authority::Authority::dns_picker_window(&mut navigation,&mut metadata,&eligible)?;
+        Ok(Self{navigation,metadata})
+    }
+
     fn visible(&self,g:&Graph,actor:&str,active:Option<&ActiveRole>,scope:&Scope)->R<Option<bool>>{
         // Use the same structural eligibility as an explicitly named DNS
         // scope; project and account-wide bindings are not interchangeable.
@@ -190,10 +199,12 @@ pub(super) fn read(g:&Graph,actor:&str,scope:Option<&str>,role:Option<String>,re
                 }
                 Ok(id)
             }).transpose()?.unwrap_or_default();
-            let project_proof=if kind!=Some(DirectoryKind::Accounts){
-                Some(ProjectChoices::load(g,actor,active,candidates(g,account_filter,&after)
-                    .filter(|scope|scope.kind=="project"&&matches_search(scope,&query,true)))?)
-            }else{None};
+            // The cursor/page select an ordered window before compiling
+            // attachment programs. Off-page local policies cannot consume
+            // the current window's budget or reject a complete earlier page.
+            let mut project_rows=candidates(g,account_filter,&after)
+                .filter(|scope|scope.kind=="project"&&matches_search(scope,&query,true));
+            let mut project_window:Option<(&str,ProjectChoices<'_>)>=None;
             let account_search=||candidates(g,None,&after).filter(|scope|
                 scope.kind=="account"&&matches_search(scope,&query,true));
             let account_proof=if active.is_none()&&kind!=Some(DirectoryKind::Projects){
@@ -211,8 +222,14 @@ pub(super) fn read(g:&Graph,actor:&str,scope:Option<&str>,role:Option<String>,re
                 if kind==Some(DirectoryKind::Accounts)&&scope.kind!="account"{continue;}
                 if kind==Some(DirectoryKind::Projects)&&scope.kind=="account"&&!query.is_empty(){continue;}
                 if !matches_search(scope,&query,true){continue;}
-                let access=if let Some(proof)=project_proof.as_ref().filter(|_|scope.kind=="project"){
-                    proof.visible(g,actor,active,scope)?
+                let access=if scope.kind=="project"{
+                    if project_window.as_ref().is_none_or(|(last,_)|scope.id.as_str()>*last){
+                        let lookahead=(limit-items.len()).saturating_add(8).clamp(16,64);
+                        let next:Vec<_>=project_rows.by_ref().take(lookahead).collect();
+                        let last=next.last().ok_or_else(||Fault(StatusCode::SERVICE_UNAVAILABLE,"无法确认 DNS 项目分页范围"))?;
+                        project_window=Some((last.id.as_str(),ProjectChoices::window(g,actor,active,&next)?));
+                    }
+                    project_window.as_ref().unwrap().1.visible(g,actor,active,scope)?
                 }else if let Some((dns,iam))=&account_proof{
                     if dns.contains(scope)?{Some(iam.contains(scope)?)}else{None}
                 }else{visible(g,actor,active,scope)?};
