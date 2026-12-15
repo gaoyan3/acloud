@@ -17,7 +17,8 @@ ADMIN_ROLE = ACCOUNT + "/manager"
 LIST_ROLE = ACCOUNT + "/auditor"
 GROUP = PROJECTS[4][0] + "/reader-group"
 ROUTE = "/api/scoped/grants-page"
-HETEROGENEOUS = os.environ.get("ACLOUD_TEST_GRANT_SCOPE_HETEROGENEOUS") == "1"
+VARIANT = os.environ.get("ACLOUD_TEST_GRANT_SCOPE_HETEROGENEOUS", "")
+HETEROGENEOUS = VARIANT in {"1", "in-window"}
 
 
 from console_split_fixture import add_identity_fixture
@@ -72,6 +73,15 @@ def seed(cur):
         local = f"{project}/local-deny"
         role(local,"局部拒绝",[statement("Deny","iam:ListScopeRoleGrants",project_arn(6))],project)
         cur.execute("INSERT INTO scoped_grant VALUES ('user',%s,%s,%s)",(USER,local,project))
+        if VARIANT == "in-window":
+            # Separate project-local GetProject rules must not require
+            # recompiling semantically identical List authorization.
+            for project, number in PROJECTS[2:18]:
+                local = f"{project}/independent-reader"
+                role(local, "项目读取", [statement("Allow", "iam:GetProject",
+                     f"arn:acloud:iam::{NUMBER}:project/{number}")], project)
+                cur.execute("INSERT INTO scoped_grant VALUES ('user',%s,%s,%s)", (USER,local,project))
+            return
         for i in range(16):
             slug = f"z{i:03}"
             project, number = f"{ACCOUNT}/{slug}", f"7667880000000{i:03}"
@@ -125,8 +135,12 @@ def verify(backend, password, log, wait):
             if not rows:
                 raise OSError("waiting for projection log")
             return rows
-        assert wait(projection)==[6]
-        print("Grant heterogeneous first page: 15 exact rows, local Deny preserved, 6 programs with 16 off-page attached policies",flush=True)
+        if VARIANT == "in-window":
+            assert wait(projection) == [51]
+            print("Grant in-window first page: 15 exact rows, local Deny preserved, 16 independent projects", flush=True)
+        else:
+            assert wait(projection) == [6]
+            print("Grant heterogeneous first page: 15 exact rows, local Deny preserved, 6 programs with 16 off-page attached policies", flush=True)
         def check(status):
             data,_=call(ROUTE,defaults,cookie,status)
             if status==200:

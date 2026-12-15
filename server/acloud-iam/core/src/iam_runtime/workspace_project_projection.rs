@@ -71,7 +71,7 @@ fn every_project_cell_is_covered_by_a_valid_representative(){
 #[derive(Clone,Copy,Debug,PartialEq,Eq,Serialize,Deserialize)]
 #[serde(rename_all="snake_case")]
 pub(crate) enum Visibility{Allow,Deny,Unknown}
-#[derive(Serialize,Deserialize)]
+#[derive(Clone,Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Plan{
     exact:Option<Visibility>,
@@ -266,10 +266,54 @@ mod scoped_engine {
     }
 }
 
+#[cfg(feature="scoped-policy")]
+#[derive(PartialEq,Eq,Hash)]
+struct ProgramKey {
+    caller_id:String,
+    caller_account:Option<String>,
+    action:String,
+    resource:String,
+    resource_type:String,
+    resource_account:Option<String>,
+    attrs:Vec<(String,super::Value)>,
+    rules:Vec<usize>,
+}
+
+// Reuse is confined to one request against an immutable snapshot. All
+// membership, tuple-shape and rule support checks precede cache lookup.
+// The cache never replaces ordered response-node accounting in the handler.
+#[cfg(feature="scoped-policy")]
+pub(crate) struct Compiler<'a> {
+    snapshot:&'a super::Snapshot,
+    programs:std::collections::HashMap<ProgramKey,Plan>,
+    work:usize,
+}
+
+#[cfg(feature="scoped-policy")]
+impl<'a> Compiler<'a> {
+    pub(crate) fn new(snapshot:&'a super::Snapshot)->Self{
+        Self{snapshot,programs:std::collections::HashMap::new(),work:0}
+    }
+
+    pub(crate) fn exhausted(&self)->bool{self.work>MAX_TOTAL_WORK}
+
+    pub(crate) fn compile(&mut self,plan:&super::Plan<'_>)->Result<Plan,()>{
+        if self.exhausted()||!std::ptr::eq(self.snapshot,plan.snapshot){return Err(());}
+        compile_project(plan,&mut self.work,Some(&mut self.programs))
+    }
+}
+
+#[cfg(all(feature="scoped-policy",test))]
+fn compile_scoped(plan:&super::Plan<'_>,budget:&mut usize)->Result<Plan,()>{
+    compile_project(plan,budget,None)
+}
+
 // Accept only a single native project scope in the trusted account and
 // identity-policy Evaluation mode. Snapshot overlays may change actions or
 // resource policy context and are not projected by this compiler.
-pub(crate) fn compile_scoped(plan:&super::Plan<'_>,budget:&mut usize)->Result<Plan,()>{
+#[cfg(feature="scoped-policy")]
+fn compile_project(plan:&super::Plan<'_>,budget:&mut usize,
+    cache:Option<&mut std::collections::HashMap<ProgramKey,Plan>>)->Result<Plan,()>{
     use super::{AccessMode,Attributes,CallerKind,KeyKind,Pattern,Value};
     let [target]=plan.tuples.as_slice()else{return Err(());};
     let tuple=target.tuple;
@@ -353,7 +397,25 @@ pub(crate) fn compile_scoped(plan:&super::Plan<'_>,budget:&mut usize)->Result<Pl
             }
         }
     }
-    scoped_engine::project(family,tuple,&target.attrs,plan.caller,&rules,budget)
+    if let Some(cache)=cache {
+        // Rule::applies reads the prepared attributes and action/resource.
+        // Principal-sensitive rules are not supported by this projection.
+        if rules.iter().any(|rule|rule.principal.is_some()){return Err(());}
+        let mut attrs:Vec<_>=target.attrs.iter().map(|(k,v)|(k.clone(),v.clone())).collect();
+        attrs.sort_unstable_by(|a,b|a.0.cmp(&b.0));
+        let key=ProgramKey{caller_id:plan.caller.id.clone(),caller_account:plan.caller.account.clone(),
+            action:tuple.action.clone(),resource:tuple.resource.clone(),resource_type:tuple.resource_type.clone(),
+            resource_account:tuple.resource_account.clone(),attrs,
+            // These are identities of immutable compiled rules, not dereferenced
+            // pointers, and cannot escape this snapshot and request.
+            rules:rules.iter().map(|&r|r as *const super::Rule as usize).collect()};
+        if let Some(compiled)=cache.get(&key){return Ok(compiled.clone());}
+        let compiled=scoped_engine::project(family,tuple,&target.attrs,plan.caller,&rules,budget)?;
+        cache.insert(key,compiled.clone());
+        Ok(compiled)
+    }else{
+        scoped_engine::project(family,tuple,&target.attrs,plan.caller,&rules,budget)
+    }
 }
 
 #[cfg(feature="scoped-policy")]
@@ -521,6 +583,61 @@ fn shared_policy_project_projection_preserves_the_fixed_resource_account(){
                 let mut other=req(p0,"300000000000",&policy);
                 assert!(compile_scoped(&snapshot.prepare_scoped_at(&mut other,7).unwrap(),&mut 0).is_err());
             }
+        }
+    }
+}
+
+#[cfg(all(feature="scoped-policy",test))]
+#[test]
+fn project_program_reuse_requires_the_same_rules_and_request_context(){
+    use super::{Decision,Request,Snapshot};
+    use serde_json::json;
+    const ACCOUNT:&str="100000000000";
+    const A:&str="1000000000000000";
+    const B:&str="1000000000000001";
+    const ACTION:&str="iam:ListScopeRoleGrants";
+    let uri=|id:&str|format!("arn:acloud:iam::{ACCOUNT}:project/{id}");
+    let header=json!({"revision":7,"actions":{(ACTION):{
+        "resource_types":{"iam-target":"arn:acloud:iam::*:*"},"required_types":["iam-target"]},
+        "iam:GetProject":{"resource_types":{"project":"arn:acloud:iam::*:*"},"required_types":["project"]}}});
+    let docs=BTreeMap::from([
+        ("common".into(),json!({"Version":"2012-10-17","Statement":[
+            {"Effect":"Allow","Action":ACTION,"Resource":"*",
+             "Condition":{"StringEquals":{"aws:principaltag/team":"allowed"}}}]}).to_string()),
+        ("irrelevant".into(),json!({"Version":"2012-10-17","Statement":[
+            {"Effect":"Allow","Action":"iam:GetProject","Resource":uri(A)}]}).to_string()),
+        ("local".into(),json!({"Version":"2012-10-17","Statement":[
+            {"Effect":"Deny","Action":ACTION,"Resource":uri(B)}]}).to_string()),
+    ]);
+    let snapshot=Snapshot::load_scoped_sharded(header,&docs,None).unwrap();
+    let request=|scopes:&[&str],username:&str,project:&str|->Request{
+        let arn=uri(project);
+        serde_json::from_value(json!({"action":ACTION,"caller":{
+            "kind":"user","id":format!("arn:aws:iam::{ACCOUNT}:user/engineer"),"account":ACCOUNT,
+            "identity_scopes":scopes,"attributes":{"aws:principaltag/team":username}
+        },"checks":[{"action":ACTION,"resource":arn,"resource_type":"iam-target","resource_account":ACCOUNT,
+            "attributes":{"acloud:resourcearn":arn,"acloud:workspaceaccount":ACCOUNT,"acloud:workspaceproject":project}}]})).unwrap()
+    };
+    let mut compiler=Compiler::new(&snapshot);
+    let cases=[
+        (&["common"][..],"allowed",[Visibility::Allow,Visibility::Allow],1),
+        (&["common","irrelevant"][..],"allowed",[Visibility::Allow,Visibility::Allow],1),
+        (&["common"][..],"other",[Visibility::Deny,Visibility::Deny],2),
+        (&["common","local"][..],"allowed",[Visibility::Allow,Visibility::Deny],3),
+    ];
+    for (scopes,username,expected,unique) in cases {
+        let mut seed=request(scopes,username,A);
+        let projected=compiler.compile(&snapshot.prepare_scoped_at(&mut seed,7).unwrap()).unwrap();
+        assert_eq!(compiler.programs.len(),unique);
+        for (project,want) in [A,B].into_iter().zip(expected){
+            let mut exact=request(scopes,username,project);
+            let decision=snapshot.prepare_scoped_at(&mut exact,7).unwrap().evaluate().decision;
+            assert_eq!(Some(want),projected.lookup(project));
+            assert_eq!(want,match decision{
+                Decision::Allow=>Visibility::Allow,
+                Decision::ExplicitDeny|Decision::ImplicitDeny=>Visibility::Deny,
+                other=>panic!("unexpected Decision: {other:?}"),
+            });
         }
     }
 }

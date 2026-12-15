@@ -435,7 +435,8 @@ async fn handler(State(s):State<Arc<Edge>>,req:Request)->Response {
     let mut groups_work=0usize;
     let mut groups_nodes=0usize;
     let mut workspace_projects=q.workspace_projects.then(||Vec::with_capacity(q.checks.len()));
-    let (mut projects_work,mut projects_nodes)=(0usize,0usize);
+    let mut projects_compiler=q.workspace_projects.then(||workspace_projects::Compiler::new(&v.snapshot));
+    let mut projects_nodes=0usize;
     let mut account_terms=0usize;
     let mut account_budget=account_collection_projection::Budget::default();
     for (index,check) in q.checks.iter_mut().enumerate(){
@@ -471,9 +472,9 @@ async fn handler(State(s):State<Arc<Edge>>,req:Request)->Response {
             collections.push(result);
             continue;
         }
-        if let Some(collections)=&mut workspace_projects {
-            let result=workspace_projects::compile_scoped(&check,&mut projects_work).ok();
-            if projects_work>workspace_projects::MAX_TOTAL_WORK{return StatusCode::SERVICE_UNAVAILABLE.into_response();}
+        if let (Some(collections),Some(compiler))=(&mut workspace_projects,&mut projects_compiler) {
+            let result=compiler.compile(&check).ok();
+            if compiler.exhausted(){return StatusCode::SERVICE_UNAVAILABLE.into_response();}
             projects_nodes+=result.as_ref().map_or(0,WorkspaceProjectProof::nodes);
             if projects_nodes>workspace_projects::MAX_RESPONSE_NODES{return StatusCode::SERVICE_UNAVAILABLE.into_response();}
             collections.push(result);
