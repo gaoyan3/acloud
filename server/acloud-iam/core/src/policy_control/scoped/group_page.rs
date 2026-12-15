@@ -89,7 +89,12 @@ pub(super) fn page(g:&Graph,actor:&str,q:Query)->R<Value>{
     let cursor=after.as_ref();
     let eligible=scopes.into_iter().filter(|(owner,_)|!local
         ||(cursor.is_none_or(|k|*owner>=k.0.as_str())&&g.catalog_index.groups_in(owner).is_some()));
-    let mut owners=read_batch::collection_owners(g,actor,active,q.limit,"iam:ListGroups",eligible).peekable();
+    let owners:Box<dyn Iterator<Item=R<&str>>>=if local&&q.all_projects{
+        Box::new(read_batch::windowed_collection_owners(g,actor,active,q.limit,"iam:ListGroups",eligible))
+    }else{
+        Box::new(read_batch::collection_owners(g,actor,active,q.limit,"iam:ListGroups",eligible))
+    };
+    let mut owners=owners.peekable();
     if !local{
         match owners.peek(){None=>return Err(forbidden()),Some(Err(error))=>return Err(Fault(error.0,error.1)),_=>()}
     }

@@ -256,9 +256,27 @@ pub(super) fn collection_owners<'a>(
     g: &'a Graph, actor: &'a str, active: Option<&'a ActiveRole>, page_size: usize,
     action: &'static str, owners: impl Iterator<Item = (&'a str, Option<&'a Scope>)> + 'a,
 ) -> impl Iterator<Item = R<&'a str>> + 'a {
-    let batch_size = page_size.saturating_add(1).clamp(16, 64);
+    collection_owners_impl(g,actor,active,page_size,action,owners,false)
+}
+
+/// For an admitted directory, avoid compiling overrides for projects beyond
+/// the current structural window; share low-variance plans across windows.
+pub(super) fn windowed_collection_owners<'a>(
+    g: &'a Graph, actor: &'a str, active: Option<&'a ActiveRole>, page_size: usize,
+    action: &'static str, owners: impl Iterator<Item = (&'a str, Option<&'a Scope>)> + 'a,
+) -> impl Iterator<Item = R<&'a str>> + 'a {
+    collection_owners_impl(g,actor,active,page_size,action,owners,true)
+}
+
+fn collection_owners_impl<'a>(
+    g: &'a Graph, actor: &'a str, active: Option<&'a ActiveRole>, page_size: usize,
+    action: &'static str, owners: impl Iterator<Item = (&'a str, Option<&'a Scope>)> + 'a,
+    windowed:bool,
+) -> impl Iterator<Item = R<&'a str>> + 'a {
+    let batch_size = page_size.saturating_add(1).clamp(if windowed{32}else{16}, 64);
     let mut owners = owners.peekable();
     let mut authority=workspace_project_authority::Authority::for_collection(g,actor,active,action);
+    let mut reusable=BTreeMap::new();
     let mut pending = Vec::new().into_iter();
     std::iter::from_fn(move || loop {
         if let Some(item) = pending.next() { return Some(Ok(item)); }
@@ -275,8 +293,15 @@ pub(super) fn collection_owners<'a>(
         }
         if chunk.is_empty(){return None;}
         let result=if projects{
-            authority.compile(chunk.iter().map(|&(_,p)|p)).and_then(|()|{
-                chunk.into_iter().filter_map(|(id,scope)|match authority.visible(scope){
+            let mut bounded=workspace_project_authority::Authority::for_collection(g,actor,active,action);
+            let compiled=if windowed{
+                let scopes=chunk.iter().map(|&(_,scope)|scope).collect::<Vec<_>>();
+                workspace_project_authority::Authority::picker_window(&mut authority,&mut bounded,&scopes,&mut reusable)
+            }else{authority.compile(chunk.iter().map(|&(_,p)|p))};
+            compiled.and_then(|()|{
+                chunk.into_iter().filter_map(|(id,scope)|match
+                    if reusable.get(scope.parent.as_str())==Some(&false){bounded.visible(scope)}
+                    else{authority.visible(scope)}{
                     Ok(true)=>Some(Ok(id)),Ok(false)=>None,Err(error)=>Some(Err(error)),
                 }).collect::<R<Vec<_>>>()
             })

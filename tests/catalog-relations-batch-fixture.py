@@ -40,10 +40,14 @@ def seed(cur):
     noise=int(os.getenv("ACLOUD_CATALOG_POLICY_ROLES_NOISE","0"))
     if noise:
         allow.append("iam:ListRoles")
+    groups_mode=os.getenv("ACLOUD_TEST_GROUP_DIRECTORY_WINDOW")=="1"
+    if groups_mode:
+        allow.append("iam:ListGroups")
     arn=lambda i: f"arn:acloud:iam::{NUMBER}:project/{PROJECTS[i][1]}"
     policy(observer,[
         {"Effect":"Allow","Action":allow,"Resource":"*"},
         {"Effect":"Deny","Action":"iam:ListUsers","Resource":arn(1)},
+        *([{"Effect":"Deny","Action":"iam:ListGroups","Resource":arn(9)}] if groups_mode else []),
         *([{"Effect":"Deny","Action":"iam:ListRoles","Resource":arn(9)}] if noise else []),
         {"Effect":"Deny","Action":"iam:ListRoleSubjects","Resource":f"arn:acloud:iam::{NUMBER}:role/shared-role",
              "Condition":{"StringEquals":{"acloud:workspaceproject":PROJECTS[5][1]}}},
@@ -95,7 +99,7 @@ def seed(cur):
         cur.execute("INSERT INTO scoped_workspace_number VALUES (%s,%s)",(public_id,project))
         role=project+"/project-reader"
         cur.execute("INSERT INTO scoped_role VALUES (%s,%s,%s,FALSE)",(role,project,"Project reader"))
-        policy(role,[{"Effect":"Allow","Action":"iam:ListRoles",
+        policy(role,[{"Effect":"Allow","Action":"iam:ListGroups" if groups_mode else "iam:ListRoles",
                  "Resource":f"arn:acloud:iam::{NUMBER}:project/{public_id}"}])
         cur.execute("INSERT INTO scoped_role_policy VALUES (%s,%s)",(role,role))
         cur.execute("INSERT INTO scoped_grant VALUES ('user',%s,%s,%s)",(VIEWER,role,project))
@@ -130,6 +134,51 @@ def verify(backend,password,log,wait):
         assert [row["scope"] for page in pages for row in page["items"]]==[
             p for i,(p,_) in enumerate(PROJECTS) if i not in omitted]
         return pages
+
+    if os.getenv("ACLOUD_TEST_GROUP_DIRECTORY_WINDOW")=="1":
+        route="/api/scoped/groups-page"
+        query=workspace|{"limit":15}
+        def group_page(**kw):
+            return call(route,query|kw,cookie)[0]
+        pages=[group_page()]
+        while cursor:=pages[-1]["next_cursor"]:
+            pages.append(group_page(cursor=cursor))
+            assert len(pages)<=3
+        assert [len(p["items"]) for p in pages]==[15,15,5]
+        assert [r["owner"] for p in pages for r in p["items"]]==[p for i,(p,_) in enumerate(PROJECTS) if i!=9]
+        assert group_page(query="Group 09")["items"]==[]
+        assert group_page(query="Group 35")["items"]==pages[-1]["items"][-1:]
+        selected={"account":ACCOUNT,"role":ACCOUNT+"/auditor"}
+        assert group_page(active_role=selected)["items"]==pages[0]["items"]
+        call(route,query|{"active_role":selected,"cursor":pages[0]["next_cursor"]},cookie,400)
+        assert group_page(limit=1)["items"]==pages[0]["items"][:1]
+        assert group_page(limit=30)["items"]==pages[0]["items"]+pages[1]["items"]
+        print("Group directory ordered SHA256:",hashlib.sha256(
+            json.dumps(pages,sort_keys=True,separators=(",",":")).encode()).hexdigest(),flush=True)
+        for n,p in enumerate(pages):
+            args={"cursor":pages[n-1]["next_cursor"]} if n else {}
+            time.sleep(.15)
+            offset=log.stat().st_size
+            for _ in range(10):
+                assert group_page(**args)==p
+            time.sleep(.2)
+            with log.open() as stream:
+                stream.seek(offset)
+                events=[json.loads(line) for line in stream if line.startswith("{") and line.rstrip().endswith("}")]
+            rpc=sum(e.get("event")=="http_request" and e.get("method")=="POST" and e.get("route")=="/v1/scoped/evaluate" for e in events)
+            programs=sum(e["evaluation_programs"] for e in events if e.get("event")=="workspace_project_projection" and e.get("username")==VIEWER)
+            want=int(os.getenv("ACLOUD_GROUP_DIRECTORY_EXPECT_PROGRAMS","1"))
+            assert rpc==20 and programs==want*10,(rpc,programs,want)
+            assert not any(e.get("event")=="policy_decision" and e.get("username")==VIEWER and e.get("action","").lower()=="iam:getgroup" for e in events)
+            print(f"Group directory page {n+1}: {rpc//10} Policy HTTP, {programs//10} compiled programs",flush=True)
+        def request(_):
+            start=time.perf_counter()
+            assert group_page()==pages[0]
+            return (time.perf_counter()-start)*1000
+        with ThreadPoolExecutor(max_workers=16) as pool:
+            burst=list(pool.map(request,range(160)))
+        print(f"Group directory at 16 concurrent: {len(burst)}/160 correct, P95 {sorted(burst)[151]:.2f} ms",flush=True)
+        return lambda status:call(route,query,cookie,status)
 
     if int(os.getenv("ACLOUD_CATALOG_POLICY_ROLES_NOISE","0")):
         reverse=base|{"kind":"policy","id":POLICY,"relation":"roles"}
