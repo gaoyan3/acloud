@@ -36,10 +36,17 @@ def seed(cur):
     narrow=ACCOUNT+"/narrow"
     allow=["iam:GetAccount","iam:GetProject","iam:GetRole","iam:GetPolicy","iam:GetUser","iam:GetGroup",
         "iam:ListWorkspace","iam:ListRoleSubjects","iam:ListRoleGrants","iam:ListUsers"]
+    # The optional workload covers the reverse edge on Policy Details, not Overview.
+    noise=int(os.getenv("ACLOUD_CATALOG_POLICY_ROLES_NOISE","0"))
+    if noise:
+        allow.append("iam:ListRoles")
     arn=lambda i: f"arn:acloud:iam::{NUMBER}:project/{PROJECTS[i][1]}"
     policy(observer,[
         {"Effect":"Allow","Action":allow,"Resource":"*"},
         {"Effect":"Deny","Action":"iam:ListUsers","Resource":arn(1)},
+        *([{"Effect":"Deny","Action":"iam:ListRoles","Resource":arn(9)}] if noise else []),
+        {"Effect":"Deny","Action":"iam:ListRoleSubjects","Resource":f"arn:acloud:iam::{NUMBER}:role/shared-role",
+             "Condition":{"StringEquals":{"acloud:workspaceproject":PROJECTS[5][1]}}},
         {"Effect":"Deny","Action":"iam:GetUser","Resource":"arn:acloud:iam:::user/gaoyan",
              "Condition":{"StringEquals":{"acloud:workspaceproject":PROJECTS[3][1]}}},
         {"Effect":"Deny","Action":"iam:GetProject","Resource":arn(2)},
@@ -66,6 +73,33 @@ def seed(cur):
         cur.execute("INSERT INTO scoped_role_policy VALUES (%s,%s)", (role,POLICY))
         cur.execute("INSERT INTO scoped_grant VALUES ('user','gaoyan',%s,%s),('group',%s,%s,%s)", (ROLE,project,group,ROLE,project))
 
+    if noise:
+        fallback=VIEWER+"-fallback"
+        deny_role=ACCOUNT+"/deny-account-list-roles"
+        add_identity_fixture(cur,fallback,fallback)
+        cur.execute("INSERT INTO scoped_user_login VALUES (%s,%s)",(fallback,fallback))
+        cur.execute("INSERT INTO scoped_member (user_id,scope_id) VALUES (%s,%s)",(fallback,ACCOUNT))
+        policy(deny_role,[{"Effect":"Deny","Action":"iam:ListRoles",
+             "Resource":f"arn:acloud:iam::{NUMBER}:account/{NUMBER}"}])
+        cur.execute("INSERT INTO scoped_role VALUES (%s,%s,%s,FALSE)",
+                    (deny_role,ACCOUNT,"Account list denied"))
+        cur.execute("INSERT INTO scoped_role_policy VALUES (%s,%s)",(deny_role,deny_role))
+        cur.execute("INSERT INTO scoped_grant VALUES ('user',%s,%s,%s),('user',%s,%s,%s),"
+                    "('user',%s,'system/personal-self-service','system')",
+                    (fallback,observer,ACCOUNT,fallback,deny_role,ACCOUNT,fallback))
+    for i in range(noise):
+        project=ACCOUNT+f"/unlinked-{i:03}"
+        public_id=f"778810000000{i:04}"
+        cur.execute("INSERT INTO scoped_scope VALUES (%s,%s,'project',%s,%s)",
+                    (project,ACCOUNT,project.rsplit("/",1)[1],f"Unlinked {i}"))
+        cur.execute("INSERT INTO scoped_workspace_number VALUES (%s,%s)",(public_id,project))
+        role=project+"/project-reader"
+        cur.execute("INSERT INTO scoped_role VALUES (%s,%s,%s,FALSE)",(role,project,"Project reader"))
+        policy(role,[{"Effect":"Allow","Action":"iam:ListRoles",
+                 "Resource":f"arn:acloud:iam::{NUMBER}:project/{public_id}"}])
+        cur.execute("INSERT INTO scoped_role_policy VALUES (%s,%s)",(role,role))
+        cur.execute("INSERT INTO scoped_grant VALUES ('user',%s,%s,%s)",(VIEWER,role,project))
+
 
 def verify(backend,password,log,wait):
     def call(route, args, cookie=None, status=200):
@@ -83,7 +117,6 @@ def verify(backend,password,log,wait):
     cookie=call("/api/login",{"username":VIEWER,"password":password})[1].split(";",1)[0]
     workspace={"scope":ACCOUNT,"all_projects":True}
     base={"workspace":workspace,"kind":"role","id":ROLE,"relation":"users","limit":15}
-    baseline=os.getenv("ACLOUD_TEST_CATALOG_RELATIONS_BASELINE")=="1"
 
     def read(payload,status=200,**changes):
         return call(ENDPOINT,payload|changes,cookie,status)[0]
@@ -98,10 +131,59 @@ def verify(backend,password,log,wait):
             p for i,(p,_) in enumerate(PROJECTS) if i not in omitted]
         return pages
 
+    if int(os.getenv("ACLOUD_CATALOG_POLICY_ROLES_NOISE","0")):
+        reverse=base|{"kind":"policy","id":POLICY,"relation":"roles"}
+        pages=walk(reverse,{9})
+        assert [len(p["items"]) for p in pages]==[15,15,5]
+        selected=reverse|{"workspace":workspace|{"active_role":{"account":ACCOUNT,"role":ACCOUNT+"/auditor"}}}
+        # The selected role intentionally changes the signed cursor, not the visible rows.
+        assert [p['items'] for p in walk(selected,{9})]==[p['items'] for p in pages]
+        assert read(reverse,query="Project 09")["items"]==[]
+        assert read(reverse,query="Project 35")["items"]==pages[-1]["items"][-1:]
+        fallback=call("/api/login",{"username":VIEWER+"-fallback","password":password})[1].split(";",1)[0]
+        assert call(ENDPOINT,reverse,fallback)[0]["items"]==pages[0]["items"]
+        call(ENDPOINT,reverse|{"workspace":workspace|{"all_projects":False}},fallback,403)
+        isolated=reverse|{"workspace":{"scope":PROJECTS[4][0]}}
+        assert read(isolated)["items"]==[x for p in pages for x in p["items"] if x["scope"]==PROJECTS[4][0]]
+        print("Policy Details reverse account-denied fallback and exact project scope: passed",flush=True)
+        print("Policy Details reverse ordered SHA256:",
+              hashlib.sha256(json.dumps(pages,sort_keys=True,separators=(",",":")).encode()).hexdigest(),flush=True)
+        time.sleep(.15)
+        offset=log.stat().st_size
+        def fetch_page(_):
+            start=time.perf_counter()
+            assert read(reverse)==pages[0]
+            return (time.perf_counter()-start)*1000
+        for i in range(20):
+            fetch_page(i)
+        def trace():
+            with log.open() as stream:
+                stream.seek(offset)
+                events=[json.loads(line) for line in stream if line.startswith("{") and line.rstrip().endswith("}")]
+            wire=sum(r.get("event")=="http_request" and r.get("method")=="POST"
+                and r.get("route")=="/v1/scoped/evaluate" for r in events)
+            projections=[e["evaluation_programs"] for e in events
+                if e.get("event")=="workspace_project_projection" and e.get("username")==VIEWER]
+            if wire<20 or any(x%20 for x in (wire,len(projections),sum(projections))) or not projections:
+                raise OSError("waiting for complete Policy request trace")
+            assert all(r.get("action","").lower()!="iam:getrole"
+                for r in events if r.get("event")=="policy_decision" and r.get("username")==VIEWER)
+            assert wire==80 and len(projections)==40,(wire,len(projections))
+            expected=int(os.getenv("ACLOUD_CATALOG_POLICY_ROLES_EXPECT_PROGRAMS","2"))
+            assert sum(projections)==20*expected,(sum(projections),expected)
+            print(f"Policy Details reverse per page: {wire//20} HTTP, "
+                  f"{len(projections)//20} projections, {sum(projections)//20} compiled programs",flush=True)
+            return True
+        wait(trace)
+        with ThreadPoolExecutor(max_workers=16) as pool:
+            burst=list(pool.map(fetch_page,range(160)))
+        print(f"Policy Details reverse at 16 concurrent: {len(burst)}/160 correct, "
+              f"P95 {sorted(burst)[151]:.2f} ms",flush=True)
+        return lambda status:read(reverse,status)
+
     for relation,kind,id,omit,omit_selected in (
-        ("users","role",ROLE,{1,3},{1,3,6}),
-        ("groups","role",ROLE,set(),{6}),
-        ("roles","policy",POLICY,{2,4},{2,4,7}),
+        ("users","role",ROLE,{5},{5,6}),
+        ("groups","role",ROLE,{5},{5,6}),
     ):
         payload=base|{"kind":kind,"id":id,"relation":relation}
         pages=walk(payload,omit)
@@ -129,14 +211,31 @@ def verify(backend,password,log,wait):
                 events=[json.loads(line) for line in stream if line.startswith("{") and line.rstrip().endswith("}")]
             rows=[r for r in events if r.get("event")=="policy_decision" and r.get("username")==VIEWER]
             counts=Counter(r["action"].lower() for r in rows)
-            requests=len({r["policy_request_id"] for r in rows})
-            if counts["iam:getaccount"]!=n or requests%n or any(v%n for v in counts.values()):
+            requests=sum(r.get("event")=="http_request" and r.get("method")=="POST" and r.get("route")=="/v1/scoped/evaluate" for r in events)
+            if counts["iam:listrolesubjects"]<n or requests%n or any(v%n for v in counts.values()):
                 raise OSError("waiting for complete Policy log")
             return requests//n, {k:v//n for k,v in sorted(counts.items())}
         rpc,checks=wait(count)
-        assert (rpc>=30 if baseline else rpc<=18),(relation,rpc,checks)
+        assert rpc==int(os.getenv("ACLOUD_ROLES_EXPECT_RPC","2")),(relation,rpc,checks)
+        assert checks.get("iam:getuser",0)==0 and checks.get("iam:getgroup",0)==0,(relation,rpc,checks)
+        time.sleep(.12)
+        start_burst=log.stat().st_size
+        burst_start=time.perf_counter()
         with ThreadPoolExecutor(max_workers=16) as pool:
             burst=list(pool.map(one,range(160)))
+        elapsed=(time.perf_counter()-burst_start)*1000
+        def policy_burst():
+            with log.open() as stream:
+                stream.seek(start_burst)
+                events=[json.loads(line) for line in stream if line.startswith("{") and line.rstrip().endswith("}")]
+            durations=sorted(e["duration_us"]/1000 for e in events
+                if e.get("event")=="http_request" and e.get("method")=="POST" and e.get("route")=="/v1/scoped/evaluate")
+            if len(durations)!=rpc*160:
+                raise OSError("waiting for complete burst RPC logs")
+            return durations
+        durations=wait(policy_burst)
+        print(f"{relation} diagnostics: burst {elapsed:.2f} ms, Policy RPC total {sum(durations):.2f} ms, "
+              f"Policy RPC P95 {durations[(len(durations)*95+99)//100-1]:.2f} ms",flush=True)
         print(f"Catalogue {relation}: 36 projects, {rpc} RPCs, {sum(checks.values())} checks {checks}, "
               f"180/180 exact, serial P50 {statistics.median(serial):.2f} ms, "
               f"concurrent P95 {sorted(burst)[151]:.2f} ms",flush=True)

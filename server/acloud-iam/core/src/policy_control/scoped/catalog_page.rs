@@ -423,9 +423,14 @@ pub(super) fn relations(g:&Graph,actor:&str,q:RelationQuery)->R<Value>{
                 let missing:BTreeSet<_>=stripe.iter().filter_map(|(_,_,_,_,child)|child.map(|p|p.id.as_str()))
                     .filter(|id|local&&!owner_gates.contains_key(id)).collect();
                 if !missing.is_empty(){
-                    let allowed=read_batch::collection_owners(g,actor,active,width,Kind::Role.list(),missing.iter()
-                        .map(|&id|(id,Some(&g.scopes[id])))).collect::<R<BTreeSet<_>>>()?;
-                    owner_gates.extend(missing.iter().map(|&id|(id,allowed.contains(id))));
+                    // This stripe has a finite set of owning projects. Compile only
+                    // its overrides; the streaming admission above has different needs.
+                    let projects:Vec<_>=missing.into_iter().collect();
+                    let allowed=workspace_project_authority::Authority::project_collection_window(
+                        g,actor,active,Kind::Role.list(),&projects)?;
+                    for (id,decision) in projects.into_iter().zip(allowed){
+                        owner_gates.insert(id,decision?);
+                    }
                 }
                 for (id,role,owner,arn,_) in stripe.into_iter().filter(|(_,_,_,_,child)|
                     child.is_none_or(|p|owner_gates.get(p.id.as_str())==Some(&true))){
