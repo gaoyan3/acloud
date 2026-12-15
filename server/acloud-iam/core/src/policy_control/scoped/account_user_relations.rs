@@ -381,16 +381,24 @@ pub(super) fn preview_revoke(g:&Graph,viewer:&str,q:RevokeQuery)->R<Value>{
     Ok(json!({"revision":g.revision}))
 }
 
-fn member_capability(g:&Graph,viewer:&str,role:&Entry,revoke:bool)->R<bool>{
-    let checks=match default_roles::binding_checks(g,viewer,"system",role,revoke,false,None){
-        Ok(checks)=>checks,
-        Err(Fault(StatusCode::FORBIDDEN|StatusCode::NOT_FOUND,_))=>return Ok(false),
-        Err(error)=>return Err(error),
-    };
-    let refs=checks.iter().collect::<Vec<_>>();
+fn member_capabilities(g:&Graph,viewer:&str,role:&Entry,person_picker:bool)->R<[bool;2]>{
+    let mut checks=Vec::with_capacity(2);
+    for (index,revoke) in [false,true].into_iter().enumerate(){
+        if !revoke&&!person_picker{continue;}
+        match default_roles::binding_check(g,viewer,"system",role,revoke,false,None){
+            Ok(check)=>checks.push((index,check)),
+            Err(Fault(StatusCode::FORBIDDEN|StatusCode::NOT_FOUND,_))=>(),
+            Err(error)=>return Err(error),
+        }
+    }
+    let refs=checks.iter().map(|(_,check)|check).collect::<Vec<_>>();
     let decisions=read_batch::visibility(g,viewer,None,&refs)?;
     if decisions.len()!=checks.len(){return Err(Fault(StatusCode::SERVICE_UNAVAILABLE,"Policy 判定不完整"));}
-    default_roles::check_outcome(&decisions)
+    let mut allowed=[false;2];
+    for ((index,_),decision) in checks.into_iter().zip(decisions){
+        allowed[index]=default_roles::check_outcome(&[decision])?;
+    }
+    Ok(allowed)
 }
 
 #[derive(Deserialize)]
@@ -428,9 +436,8 @@ pub(super) fn members(g: &Graph, viewer: &str, q: RoleMembersQuery) -> R<Value> 
         if !default_roles::check_outcome(std::slice::from_ref(required))?{return Err(forbidden());}
     }
     // Directory access affects the grant button, not the existing members.
-    let can_grant=default_roles::check_outcome(std::slice::from_ref(person_picker))?
-        &&member_capability(g,viewer,role,false)?;
-    let can_revoke=member_capability(g,viewer,role,true)?;
+    let can_pick=default_roles::check_outcome(std::slice::from_ref(person_picker))?;
+    let [can_grant,can_revoke]=member_capabilities(g,viewer,role,can_pick)?;
     let search = raw.trim().to_lowercase();
     let key = crate::scoped_policy::fingerprint(
         &json!(["system_role_members", viewer, &role.id, &search]).to_string().into_bytes());

@@ -134,13 +134,16 @@ const password=process.env.ACLOUD_CONSOLE_BROWSER_PASSWORD;
       assert.deepEqual(gates.map(e=>e.action).sort(),['iam:GetRole','iam:ListPersonalUsers','iam:ListRoleGrants']);
       assert.equal(new Set(gates.map(e=>e.policy_request_id)).size,1);
       assert(!decisions.some(e=>e.action.toLowerCase()==='iam:getuser'));
+      const bindingDecisions=decisions.filter(e=>['iam:GrantRole','iam:RevokeRole'].includes(e.action));
+      assert.deepEqual(bindingDecisions.map(e=>e.action).sort(),['iam:GrantRole','iam:RevokeRole']);
+      assert.equal(new Set(bindingDecisions.map(e=>e.policy_request_id)).size,1);
       const ids=new Set(decisions.map(e=>e.policy_request_id));
       const wire=events.filter(e=>e.event==='http_request'&&e.route==='/v1/scoped/evaluate'
         &&e.method==='POST'&&e.status===200&&ids.has(e.policy_request_id));
       assert.equal(wire.length,ids.size);
       memberBudgets.push(wire.length);
     }
-    assert.equal(memberBudgets[0],memberBudgets[1]);
+    assert.deepEqual(memberBudgets,[3,3]);
     const secondRoleResponse=await post('/account/system-role-directory-page',{query:secondName,limit:15},reader);
     assert.equal(secondRoleResponse.status(),200);
     const secondEntry=(await secondRoleResponse.json()).items.find(row=>row.id===second);
@@ -153,7 +156,19 @@ const password=process.env.ACLOUD_CONSOLE_BROWSER_PASSWORD;
     const stillVisible=await post(membersPath,{role:second,limit:15},reader);
     assert.equal(stillVisible.status(),200);
     assert.deepEqual((await stillVisible.json()).items.map(row=>row.id),[alice]);
+    const bindingAllow={Effect:'Allow',Action:['iam:GrantRole','iam:RevokeRole'],Resource:secondEntry.arn,
+      Condition:{StringEquals:{'acloud:roleownerkind':'system','acloud:bindingtargetkind':'system','acloud:bindingmode':'direct'}}};
+    for(const denied of ['iam:GrantRole','iam:RevokeRole']){
+      await setReader([...readerStatements,bindingAllow,{Effect:'Deny',Action:denied,Resource:secondEntry.arn}]);
+      const response=await post(membersPath,{role:second,limit:15},reader);
+      assert.equal(response.status(),200);
+      const data=await response.json();
+      assert.equal(data.can_grant,denied!=='iam:GrantRole');
+      assert.equal(data.can_revoke,denied!=='iam:RevokeRole');
+      assert.deepEqual(data.items.map(row=>row.id),[alice]);
+    }
     await setReader(readerStatements);
+    console.log('System role buttons: independent grant and revoke decisions share one Policy HTTP.');
     console.log('System role members: 0 and 1 rows each used '+memberBudgets[0]+
       ' Policy HTTP requests; role, member list and picker decisions share one batch.');
     await reader.goto(origin+'/account/admins');
