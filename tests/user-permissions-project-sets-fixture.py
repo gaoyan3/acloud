@@ -1,11 +1,13 @@
 """IAM user-detail project sets through disposable MySQL and real Policy."""
 import hashlib
 import json
+import os
 import time
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 ROUTE = "/api/scoped/user-permissions-page"
+POLICY_SEARCH = os.environ.get("ACLOUD_TEST_USER_ROLE_POLICY_SEARCH") == "1"
 
 
 def seed(cur, grant_fixture):
@@ -21,12 +23,24 @@ def seed(cur, grant_fixture):
         {"Effect":"Deny","Action":"iam:GetProject","Resource":
          f'arn:acloud:iam::{grant_fixture["NUMBER"]}:project/{projects[1][1]}'},
     ]
+    if POLICY_SEARCH:
+        document["Statement"] += [
+            {"Effect":"Allow","Action":"iam:ListPolicies","Resource":"*"},
+            {"Effect":"Deny","Action":"iam:ListPolicies","Resource":
+             f'arn:acloud:iam::{grant_fixture["NUMBER"]}:project/{projects[6][1]}'},
+        ]
     cur.execute("UPDATE scoped_policy SET doc=%s WHERE id=%s",(json.dumps(document),role))
     for i,(scope,_) in enumerate(projects):
         group=scope+"/inspection-probe"
         cur.execute("INSERT INTO scoped_group VALUES (%s,%s,%s)",(group,scope,f"Inspection probe {i:02}"))
         cur.execute("INSERT INTO scoped_group_member VALUES (%s,'gaoyan'),(%s,%s)",(group,group,viewer))
         cur.execute("INSERT INTO scoped_grant VALUES ('user',%s,%s,%s)",(viewer,scope+"/local-role",scope))
+        if POLICY_SEARCH:
+            policy=scope+"/projection-label"
+            doc=json.dumps({"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"iam:GetProject","Resource":"*"}]})
+            cur.execute("INSERT INTO scoped_policy VALUES (%s,%s,%s,FALSE,%s)",(policy,scope,"Collection proof label",doc))
+            cur.execute("INSERT INTO scoped_role_policy VALUES (%s,%s)",(scope+"/local-role",policy))
+
 
 
 def verify(backend,password,log,wait,grant_fixture,before):
@@ -65,6 +79,56 @@ def verify(backend,password,log,wait,grant_fixture,before):
         with log.open() as f:
             f.seek(offset)
             return [json.loads(line) for line in f if line.startswith("{") and line.rstrip().endswith("}")]
+
+    if POLICY_SEARCH:
+        payload={"scope":account,"user":"gaoyan","collection":"roles","all_projects":True,"limit":15,"query":"Collection proof label"}
+        expected=[scope for i,(scope,_) in enumerate(projects) if i not in (1,3,6)]
+        got=[]
+        initial=payload
+        first_items=None
+        expected_calls=(25,24,11) if before else (10,9,9)
+        expected_named=(17,16,3) if before else (0,0,0)
+        cursors=set()
+        while True:
+            time.sleep(.2)
+            offset=log.stat().st_size
+            page=request(ROUTE,payload,cookie)[0]
+            time.sleep(.2)
+            with log.open() as f:
+                f.seek(offset)
+                events=[json.loads(line) for line in f if line.startswith("{") and line.rstrip().endswith("}")]
+            rows=[r for r in events if r.get("username")==viewer
+                  and r.get("event") in {"policy_decision","workspace_project_projection"}]
+            named=sum(r.get("action")=="iam:ListPolicies" and ":project/" in r.get("resource","") for r in rows)
+            calls=len({r["policy_request_id"] for r in rows})
+            index=len(cursors)
+            assert calls==expected_calls[index] and named==expected_named[index],(index,calls,named)
+            if first_items is None: first_items=page["items"]
+            digest=hashlib.sha256(json.dumps(page["items"],separators=(",",":"),sort_keys=True).encode()).hexdigest()
+            print(f"Policy label page {len(cursors)+1}: {len(page['items'])} rows, {named} named policy-list verdicts, {calls} HTTP calls; SHA256 {digest}",flush=True)
+            got.extend(x["scope"] for x in page["items"])
+            cursor=page["next_cursor"]
+            if not cursor:
+                break
+            assert cursor not in cursors
+            cursors.add(cursor)
+            payload=payload|{"cursor":cursor}
+        assert got==expected and len(cursors)==2,got
+        normal=request(ROUTE,{"scope":account,"user":"gaoyan","collection":"roles","all_projects":True,
+           "limit":50,"query":"被授角色"},cookie)[0]
+        assert projects[6][0] in {row["scope"] for row in normal["items"]}
+
+        active={"account":account,"role":admin_role}
+        assert request(ROUTE,initial|{"active_role":active},cookie)[0]["items"]==first_items
+        request(ROUTE,initial|{"active_role":{"account":account,"role":read_role}},cookie,403)
+        request(ROUTE,initial|{"scope":"a/not-allowed"},cookie,403)
+        first_again=request(ROUTE,initial,cookie)[0]
+        request(ROUTE,initial|{"cursor":first_again["next_cursor"],"query":"different"},cookie,400)
+        def check_search(status):
+            result=request(ROUTE,initial,cookie,status)[0]
+            if status==200:
+                assert result["items"]==first_items
+        return check_search
 
     for collection,payload in queries.items():
         time.sleep(.2)

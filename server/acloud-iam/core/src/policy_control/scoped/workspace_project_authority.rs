@@ -266,6 +266,13 @@ impl<'a> Authority<'a>{
         }).collect()
     }
 
+    pub(super) fn project_collection_window(g:&'a Graph,actor:&'a str,active:Option<&'a ActiveRole>,
+        action:&'static str,batch:&[&'a str])->R<Vec<R<bool>>>{
+        let mut policy=Self::for_collection(g,actor,active,action);
+        Self::compile_window(&mut [&mut policy],batch)?;
+        Ok(batch.iter().map(|&id|policy.visible(&g.scopes[id])).collect())
+    }
+
     fn compile_window(authorities:&mut [&mut Self],batch:&[&'a str])->R<()>{
         let Some(first)=authorities.first()else{return Ok(());};
         let g=first.g;

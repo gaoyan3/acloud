@@ -264,14 +264,37 @@ impl<'a> View<'a> {
         // The relationship list includes role/source summaries within each
         // admitted view. Search may also use linked policy labels, but only
         // where the caller can list policies, never by reading each document.
-        let mut policy_lists=BTreeMap::new();
-        for row in candidates{
+        let mut candidates=candidates;
+        let mut pending=std::collections::VecDeque::new();
+        let mut local_policy_list=None;
+        let mut project_policy_lists=BTreeMap::new();
+        while let Some(row)=pending.pop_front().or_else(||candidates.next()){
             if !row.missing.is_empty(){
                 let view=self.role_view(row.bound);
-                let allowed=match policy_lists.entry(view){
-                    std::collections::btree_map::Entry::Occupied(entry)=>*entry.get(),
-                    std::collections::btree_map::Entry::Vacant(entry)=>*entry.insert(
-                        read_batch::collection_scope(graph,self.viewer,active,&graph.scopes[view],"iam:ListPolicies")?),
+                let allowed=if view==q.scope{
+                    if let Some(allowed)=local_policy_list{allowed}else{
+                        let allowed=read_batch::collection_scope(graph,self.viewer,active,&graph.scopes[view],"iam:ListPolicies")?;
+                        local_policy_list=Some(allowed);
+                        allowed
+                    }
+                }else{
+                    if let Some(role)=active{graph.selected_at(self.viewer,role,view)?;}
+                    if !project_policy_lists.contains_key(view){
+                        // Only policy-label fallback candidates need proofs.
+                        // Keep speculative per-scope errors pending until used.
+                        let window=limit.saturating_add(1).clamp(16,32);
+                        pending.extend(candidates.by_ref().take(window.saturating_sub(1+pending.len())));
+                        let mut views=BTreeSet::from([view]);
+                        views.extend(pending.iter().filter(|other|!other.missing.is_empty()).map(|other|self.role_view(other.bound))
+                            .filter(|other|*other!=q.scope&&!project_policy_lists.contains_key(other)));
+                        let views:Vec<_>=views.into_iter().collect();
+                        let proofs=workspace_project_authority::Authority::project_collection_window(
+                            graph,self.viewer,active,"iam:ListPolicies",&views)?;
+                        project_policy_lists.extend(views.into_iter().zip(proofs));
+                    }
+                    match project_policy_lists.get(view).ok_or_else(||Fault(StatusCode::SERVICE_UNAVAILABLE,"Policy 判定不完整"))?{
+                        Ok(allowed)=>*allowed,Err(error)=>return Err(Fault(error.0,error.1)),
+                    }
                 };
                 if !allowed||!self.policy_labels_match(row.missing,row.role,view){continue;}
             }
