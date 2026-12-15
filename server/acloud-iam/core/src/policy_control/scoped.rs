@@ -1754,40 +1754,23 @@ fn dns_allowed(g:&Graph,actor:&str,scope:&Scope,selection:Option<&ActiveRole>,ac
     Ok(evaluate_scoped_resource(g,actor,action,&resource,selection)?==Decision::Allow)
 }
 
-fn scoped_dns_targets(g:&Graph,actor:&str,scope:&Scope,selection:Option<&ActiveRole>,action:&str,
-    targets:&[DnsTarget])->R<Vec<(String,Decision)>>{
+// A write names exactly one target. A record still inherits applicable DNS
+// permissions from its zone and workspace; all contexts use one Policy RPC.
+fn scoped_dns_target(g:&Graph,actor:&str,scope:&Scope,selection:Option<&ActiveRole>,action:&str,
+    target:&DnsTarget)->R<Decision>{
     let base=dns_resource(g,actor,scope,selection).ok_or_else(forbidden)?;
-    let mut resources=vec![base.clone()];
-    let mut paths=BTreeMap::new();
-    for target in targets{
-        let path=target.path(action)?;
-        let parent=match target{
-            DnsTarget::Record{zone,..}=>Some(format!("zone/{zone}")),
-            _=>None,
-        };
-        for path in parent.iter().chain(std::iter::once(&path)){
-            if !paths.contains_key(path){
-                paths.insert(path.clone(),resources.len());
-                resources.push(Resource{id:format!("{}/{path}",base.id),..base.clone()});
-            }
-        }
-    }
-    let requests:Vec<_>=resources.iter().map(|r|(action,r)).collect();
-    let verdict=evaluate_scoped_many(g,actor,&requests,selection)?;
-    let combine=|decisions:&[Decision]|{
-        if decisions.contains(&Decision::ExplicitDeny){Decision::ExplicitDeny}
-        else if decisions.iter().any(|d|matches!(d,Decision::Indeterminate|Decision::Stale|Decision::Cancelled)){Decision::Indeterminate}
-        else if decisions.contains(&Decision::Allow){Decision::Allow}
-        else{Decision::ImplicitDeny}
+    let path=target.path(action)?;
+    let exact=Resource{id:format!("{}/{path}",base.id),..base.clone()};
+    let parent=match target {
+        DnsTarget::Record{zone,..}=>Some(Resource{id:format!("{}/zone/{zone}",base.id),..base.clone()}),
+        _=>None,
     };
-    let mut results=vec![(base.id,verdict[0])];
-    for target in targets{
-        let idx=paths[&target.path(action)?];
-        let mut decisions=vec![verdict[0],verdict[idx]];
-        if let DnsTarget::Record{zone,..}=target{decisions.push(verdict[paths[&format!("zone/{zone}")]]);}
-        results.push((resources[idx].id.clone(),combine(&decisions)));
-    }
-    Ok(results)
+    let mut requests=vec![(action,&base)];
+    if let Some(parent)=parent.as_ref(){requests.push((action,parent));}
+    requests.push((action,&exact));
+    let decisions=evaluate_scoped_many(g,actor,&requests,selection)?;
+    if decisions.len()!=requests.len(){return Ok(Decision::Indeterminate);}
+    Ok(combine_dns_allow(decisions))
 }
 
 fn combine_dns_allow(decisions:impl IntoIterator<Item=Decision>)->Decision{
@@ -1878,8 +1861,7 @@ fn dns_check(g:&Graph,actor:&str,q:DnsCheck)->R<Value>{
             if q.collection{
                 dns_list_collection(g,actor,view,active.as_ref(),a,q.target)
             }else if let Some(target)=q.target{
-                let decisions=scoped_dns_targets(g,actor,view,active.as_ref(),a,&[target])?;
-                if decisions[1].1!=Decision::Allow{return Err(forbidden());}
+                if scoped_dns_target(g,actor,view,active.as_ref(),a,&target)?!=Decision::Allow{return Err(forbidden());}
                 Ok(json!({"revision":g.revision,"owner":view.public_id}))
             }else{
                 if a!="dns:ListZones"{return Err(bad("DNS 操作缺少资源目标"));}
