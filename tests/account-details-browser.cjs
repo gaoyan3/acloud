@@ -294,9 +294,31 @@ const tabs={users:'用户',projects:'项目',groups:'用户组',roles:'角色',p
     await api(outside,'/account/users-page',{limit:15,query:subject},403);
     const relations='/account/user-relations-page';
     const query=(tab,extra={})=>({user:subject,tab,page:{limit:15,...extra}});
+    const target=directory.users.find(row=>row.username===subject);
+    const profileRoute='/account/users-page';
+    const profileInput={user:target.id,limit:15};
+    const profilePolicyLog=process.env.ACLOUD_CONSOLE_POLICY_LOG;
+    await observer.goto(host('account')+'/users?edit='+encodeURIComponent(target.id),{waitUntil:'commit'});
+    await observer.getByTestId('form-person').getByRole('textbox',{name:'英文登录名'}).waitFor();
+    assert.equal(await observer.getByTestId('form-person').getByRole('textbox',{name:'英文登录名'}).inputValue(),subject);
+    const offset=fs.statSync(profilePolicyLog).size;
+    const editorProfile=await api(observer,profileRoute,profileInput);
+    assert.deepEqual(editorProfile.users.map(row=>row.id),[target.id]);
+    const evidence=fs.readFileSync(profilePolicyLog).subarray(offset).toString().split('\n')
+      .filter(line=>line.startsWith('{')&&line.endsWith('}')).map(JSON.parse);
+    const checks=evidence.filter(event=>event.event==='policy_decision'&&event.username===delegateUser);
+    assert.deepEqual(checks.map(x=>x.action).sort(),['iam:GetUser','iam:ListPersonalUsers']);
+    const ids=new Set(checks.map(x=>x.policy_request_id));
+    assert.equal(ids.size,1);
+    assert.equal(evidence.filter(x=>x.event==='http_request'&&x.route==='/v1/scoped/evaluate'&&x.method==='POST'
+      &&ids.has(x.policy_request_id)&&x.status===200).length,1);
+    const unknownProfile=await api(observer,profileRoute,{user:'no-such-detail-person',limit:15},403);
+    assert.deepEqual(await api(observer,profileRoute,{user:subject,limit:15},403),unknownProfile);
+    await api(observer,profileRoute,{...profileInput,query:subject},400);
+    await api(observer,profileRoute,{...profileInput,after:'a',revision:0},409);
+    await observer.goto(host('account')+'/users');
     const unknown=await api(observer,relations,{...query('groups'),user:'no-such-detail-person'},403);
     for(const action of ['iam:ListPersonalUsers','iam:GetUser']){
-      const target=directory.users.find(row=>row.username===subject);
       const resource=action==='iam:GetUser'?'arn:acloud:iam:::user/'+target.id:'arn:acloud:iam:::workspace/system';
       const rule=await policy('system','入口独立拒绝 '+action,[{Effect:'Deny',Action:action,Resource:resource}]);
       const deniedRole=await create({kind:'role',scope:'system',name:'入口独立拒绝 '+action,policies:[rule]});
@@ -304,9 +326,12 @@ const tabs={users:'用户',projects:'项目',groups:'用户组',roles:'角色',p
       await create({kind:'grant',...binding});
       assert.deepEqual(await api(observer,relations,query('roles'),403),unknown);
       assert.deepEqual(await api(observer,relations,query('groups'),403),unknown);
+      assert.deepEqual(await api(observer,profileRoute,profileInput,403),unknownProfile);
+      if(action==='iam:ListPersonalUsers')await api(observer,profileRoute,{...profileInput,query:subject},403);
       await create({kind:'revoke',...binding});
       assert.ok((await api(observer,relations,query('roles'))).items.length);
     }
+    console.log('Personal editor profile: one Policy HTTP, both independent decisions, ID-only lookup, invalid-query and Deny boundaries verified.');
     const firstRoles=await api(observer,relations,query('roles'));
     assert.ok(firstRoles.next_cursor);
     const secondRoles=await api(observer,relations,query('roles',{cursor:firstRoles.next_cursor}));

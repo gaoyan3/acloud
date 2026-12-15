@@ -140,6 +140,10 @@ pub(super) struct UserAccessPage{
     page:Page,
 }
 pub(super) fn visible_person<'a>(g:&'a Graph,viewer:&str,user:&str)->R<(&'a str,&'a User)>{
+    visible_person_id(g,viewer,g.user_id(user))
+}
+
+pub(super) fn visible_person_id<'a>(g:&'a Graph,viewer:&str,subject:Option<&'a str>)->R<(&'a str,&'a User)>{
     let scope=g.scopes.get("system").ok_or_else(not_found)?;
     if !g.access(viewer,&scope.id){return Err(forbidden());}
     let directory=Resource{
@@ -149,7 +153,6 @@ pub(super) fn visible_person<'a>(g:&'a Graph,viewer:&str,user:&str)->R<(&'a str,
     let attachments=g.resolve(viewer,&directory,None);
     // The directory check still goes to Policy when the subject is unknown
     // or an accessible workspace has no attachments. Never fabricate a user ARN.
-    let subject=g.user_id(user);
     let mut inputs=vec![attachment_input(g,viewer,"iam:ListPersonalUsers",&directory,&attachments)];
     if !attachments.is_empty()&&g.registry_action(IamKind::User.action()){
         if let Some(id)=subject.and_then(|id|g.user_arn(id)){

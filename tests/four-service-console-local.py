@@ -504,6 +504,9 @@ def workflows(ports, unavailable, nodes, password, *, policy_log, role_policy_de
     fixture.need(any(user["username"]=="admin" for user in people["users"])
                  and all("platform_admin" not in user for user in people["users"]),
                  "a person listing must not infer an administrator badge from unrelated management privileges")
+    admin_row = next(user for user in people["users"] if user["username"] == "admin")
+    account_reads += (("/users-page", {"user":admin_row["id"],"limit":15}),)
+    expect(account_read(*account_reads[-1], None), {401}, "anonymous personal editor profile")
 
     def change(payload, statuses=frozenset({201}), *, account_api=False, actor=admin, active_role=None):
         doc, _ = expect(request(iam, "/api/session", cookie=admin), {200}, "IAM session revision")

@@ -826,18 +826,26 @@ struct AccountUsersPage {
 }
 fn account_users_page(g:&Graph,actor:&str,q:AccountUsersPage)->R<Value>{
     use std::ops::Bound::{Excluded,Unbounded};
+    let validation=(||{
+        if !matches!(q.limit,15|30|50)||q.query.len()>256{return Err(bad("分页或搜索参数无效"));}
+        if q.after.as_deref().is_some_and(|name|!slug(name))||q.after.is_some()!=q.revision.is_some(){
+            return Err(bad("分页位置无效"));
+        }
+        if q.revision.is_some_and(|rev|rev!=g.revision){return Err(conflict());}
+        if q.user.is_some()&&(!q.query.is_empty()||q.after.is_some()){
+            return Err(bad("个人用户查询不能与列表筛选同时使用"));
+        }
+        Ok(())
+    })();
+    if let (Ok(()),Some(id))=(&validation,q.user.as_deref()){
+        // Editing accepts the immutable row ID only. Do not resolve a login alias.
+        let subject=g.users.get_key_value(id).map(|(key,_)|key.as_str());
+        let (id,user)=account_paging::visible_person_id(g,actor,subject)?;
+        return Ok(json!({"revision":g.revision,"users":[account_person_row(g,id,user)],"next_after":null}));
+    }
+    // Invalid queries still require admission before returning validation details.
     default_roles::require(g,actor,"system","iam:ListPersonalUsers",None,None)?;
-    if !matches!(q.limit,15|30|50)||q.query.len()>256{return Err(bad("分页或搜索参数无效"));}
-    if q.after.as_deref().is_some_and(|name|!slug(name))||q.after.is_some()!=q.revision.is_some(){
-        return Err(bad("分页位置无效"));
-    }
-    if q.revision.is_some_and(|rev|rev!=g.revision){return Err(conflict());}
-    if let Some(id)=q.user.as_deref(){
-        if !q.query.is_empty()||q.after.is_some(){return Err(bad("个人用户查询不能与列表筛选同时使用"));}
-        let u=g.users.get(id).ok_or_else(forbidden)?;
-        if !g.iam_read_checked(actor,"system",None,IamKind::User,g.user_arn(id).as_deref())?{return Err(forbidden());}
-        return Ok(json!({"revision":g.revision,"users":[account_person_row(g,id,u)],"next_after":null}));
-    }
+    validation?;
     let query=q.query.trim().to_lowercase();
     let after=q.after.as_deref().unwrap_or("");
     let mut users=Vec::with_capacity(q.limit);
