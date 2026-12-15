@@ -7,12 +7,13 @@ const CONSOLE:&str="iam:ViewAccountConsole";
 const METADATA:&str="iam:GetAccount";
 
 #[derive(Clone,Copy)]
-enum Purpose<'a>{Directory,ConsoleWitness,WorkspaceMetadata,ViewerRelation(&'a str),InspectedRelation(&'a str,Option<super::relation_authority::Collection>)}
+enum Purpose<'a>{Directory,ConsoleWitness,WorkspaceMetadata,DnsNavigation,ViewerRelation(&'a str),InspectedRelation(&'a str,Option<super::relation_authority::Collection>)}
 impl Purpose<'_>{
     fn actions(self)->&'static [(&'static str,&'static str)]{
         match self{
             Self::Directory|Self::ConsoleWitness=> &[(METADATA,"account"),(CONSOLE,"iam-target")],
             Self::WorkspaceMetadata=> &[(METADATA,"account")],
+            Self::DnsNavigation=> &[("dns:ListZones","dns-scope")],
             Self::ViewerRelation(_)|Self::InspectedRelation(_,None)=> &[(METADATA,"account"),("iam:GetUser","user"),("iam:ViewMemberPermissions","iam-target")],
             Self::InspectedRelation(_,Some(super::relation_authority::Collection::Groups))=>
                 &[(METADATA,"account"),("iam:GetUser","user"),("iam:ViewMemberPermissions","iam-target"),("iam:ListGroups","iam-target")],
@@ -55,6 +56,12 @@ impl<'a> Authority<'a>{
 
     pub(super) fn workspace_metadata(g:&'a Graph,actor:&'a str)->R<Self>{
         Self::load_for(g,actor,Purpose::WorkspaceMetadata)
+    }
+
+    pub(super) fn dns_choices(g:&'a Graph,actor:&'a str,domain:BTreeSet<&'a str>)->R<(Self,Self)>{
+        let navigation=Self::load_for_requester(g,actor,actor,Purpose::DnsNavigation,Some(domain.clone()))?;
+        let metadata=Self::load_for_requester(g,actor,actor,Purpose::WorkspaceMetadata,Some(domain))?;
+        Ok((navigation,metadata))
     }
 
     pub(super) fn subject_metadata(g:&'a Graph,viewer:&'a str,subject:&'a str,domain:BTreeSet<&'a str>)->R<Self>{
@@ -115,6 +122,7 @@ impl<'a> Authority<'a>{
                 let pos=requests.len()/width;
                 for &(action,kind) in use_actions{
                     let resource=match purpose{
+                        Purpose::DnsNavigation=>dns_resource(g,actor,scope,None).ok_or_else(unavailable)?.id,
                         Purpose::ViewerRelation(user)|Purpose::InspectedRelation(user,_)
                             if matches!(action,"iam:GetUser"|"iam:ViewMemberPermissions")=>user.to_owned(),
                         _=>arn.clone(),
@@ -157,7 +165,7 @@ impl<'a> Authority<'a>{
                 }
             }
         }
-        if requests.is_empty()&&admission.is_empty()&&matches!(purpose,Purpose::WorkspaceMetadata|Purpose::ViewerRelation(_)|Purpose::InspectedRelation(..)){
+        if requests.is_empty()&&admission.is_empty()&&matches!(purpose,Purpose::WorkspaceMetadata|Purpose::DnsNavigation|Purpose::ViewerRelation(_)|Purpose::InspectedRelation(..)){
             // Project-only actors need no account metadata proof. Their
             // separate self and child-project checks still use Policy.
             return Ok(Self{g,actor,overrides,common,programs:Vec::new(),system_entry:false,domain});

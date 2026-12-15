@@ -91,6 +91,21 @@ impl AccountSet {
 }
 
 const PREFIX:&str="arn:acloud:iam::";
+#[derive(Clone,Copy)]
+enum AccountFamily { Iam, Dns }
+impl AccountFamily {
+    fn fields(self)->(&'static str,&'static str,&'static str){
+        match self{
+            Self::Iam=>(PREFIX,"arn:acloud:iam:*:","account/"),
+            Self::Dns=>("arn:acloud:dns::","arn:acloud:dns:*:","scope/account/"),
+        }
+    }
+    fn arn(self,id:&str)->String{
+        let (prefix,_,stem)=self.fields();
+        format!("{prefix}{id}:{stem}{id}")
+    }
+}
+
 fn field(s:&str) -> Result<AccountSet,()> {
     if s=="*" {return Ok(AccountSet::whole());}
     if s.contains(['*','?','$']) {return Err(());}
@@ -100,25 +115,29 @@ fn field(s:&str) -> Result<AccountSet,()> {
 // A directory account's ARN repeats the immutable public ID. The two
 // fields must describe the same ID, so AND their predicates. Only exact
 // account fields and a whole-field wildcard are recognized in this draft.
-fn resource(selector:&str)->Result<AccountSet,()> {
+#[cfg(test)]
+fn resource(selector:&str)->Result<AccountSet,()>{resource_for(selector,AccountFamily::Iam)}
+
+fn resource_for(selector:&str,family:AccountFamily)->Result<AccountSet,()>{
+    let (prefix,wild_region,stem)=family.fields();
     if selector=="*" {return Ok(AccountSet::whole());}
     let i=selector.find(['*','?','$']).unwrap_or(selector.len());
     let anchor=&selector[..i];
-    if !PREFIX.starts_with(anchor)&&!anchor.starts_with(PREFIX){
+    if !prefix.starts_with(anchor)&&!anchor.starts_with(prefix){
         return Ok(AccountSet::empty());
     }
-    let s=selector.strip_prefix(PREFIX).or_else(||selector.strip_prefix("arn:acloud:iam:*:")).ok_or(())?;
+    let s=selector.strip_prefix(prefix).or_else(||selector.strip_prefix(wild_region)).ok_or(())?;
     let Some((authority,object))=s.split_once(':') else {
         return if s.contains(['*','?','$']) {Err(())} else {Ok(AccountSet::empty())};
     };
     let owner=field(authority)?;
     if owner==AccountSet::empty(){return Ok(owner);}
-    if object=="*" {return Ok(owner);}
-    let Some(id)=object.strip_prefix("account/") else {
+    if object=="*"||matches!(family,AccountFamily::Dns)&&object=="scope/*" {return Ok(owner);}
+    let Some(id)=object.strip_prefix(stem) else {
         let anchor=&object[..object.find(['*','?','$']).unwrap_or(object.len())];
         // The canonical resource component always starts with account/.
         // In particular arn:...:*:role/* can never match this directory.
-        if !anchor.starts_with("account/")&&!"account/".starts_with(anchor){
+        if !anchor.starts_with(stem)&&!stem.starts_with(anchor){
             return Ok(AccountSet::empty());
         }
         return if object.contains(['*','?','$']){Err(())}else{Ok(AccountSet::empty())};
@@ -126,18 +145,22 @@ fn resource(selector:&str)->Result<AccountSet,()> {
     Ok(owner.intersect(&field(id)?))
 }
 
-fn compiled_resource(pattern:&Pattern)->Result<AccountSet,()>{
+#[cfg(test)]
+fn compiled_resource(pattern:&Pattern)->Result<AccountSet,()>{compiled_resource_for(pattern,AccountFamily::Iam)}
+
+fn compiled_resource_for(pattern:&Pattern,family:AccountFamily)->Result<AccountSet,()>{
+    let (prefix,_,_)=family.fields();
     match pattern {
-        Pattern::Exact(value)|Pattern::Simple(value,_)=>resource(value),
+        Pattern::Exact(value)|Pattern::Simple(value,_)=>resource_for(value,family),
         Pattern::Template(template)=>{
-            if !PREFIX.starts_with(&template.prefix)&&!template.prefix.starts_with(PREFIX){
+            if !prefix.starts_with(&template.prefix)&&!template.prefix.starts_with(prefix){
                 return Ok(AccountSet::empty());
             }
             // Static ARN templates may have wildcard account fields.
             // Substituted bytes are literals in the real engine and must
             // never be interpreted as wildcard characters by projection.
             if template.source.contains("${"){return Err(());}
-            resource(&template.source)
+            resource_for(&template.source,family)
         }
     }
 }
@@ -184,14 +207,20 @@ fn principal_pattern(text:&str, user:&str)->Result<AccountSet,()>{
 }
 
 #[cfg(feature="scoped-policy")]
+#[cfg(test)]
 fn clause_boundaries(clause:&crate::aws::Clause,user:&str)->Result<BTreeSet<AccountId>,()>{
+    clause_boundaries_for(clause,user,AccountFamily::Iam)
+}
+#[cfg(feature="scoped-policy")]
+fn clause_boundaries_for(clause:&crate::aws::Clause,user:&str,family:AccountFamily)->Result<BTreeSet<AccountId>,()>{
+    let (prefix,_,stem)=family.fields();
     use crate::aws::AccountClauseAtoms;
     let mut keys=BTreeSet::new();
     match clause.account_clause_atoms(ACCOUNT_CONTEXT)?{
         AccountClauseAtoms::Invariant=>{},
         AccountClauseAtoms::Exact(values)=>{
             keys.extend(values.iter().filter_map(|value|match clause.key.as_str(){
-                "acloud:resourcearn"=>exact_arn_id(value,PREFIX,|id,resource|resource.strip_prefix("account/")==Some(id)),
+                "acloud:resourcearn"=>exact_arn_id(value,prefix,|id,resource|resource.strip_prefix(stem)==Some(id)),
                 "aws:principalarn"=>exact_arn_id(value,"arn:aws:iam::",|_,resource|resource.strip_prefix("user/")==Some(user)),
                 _=>AccountId::parse(value),
             }));
@@ -199,7 +228,7 @@ fn clause_boundaries(clause:&crate::aws::Clause,user:&str)->Result<BTreeSet<Acco
         AccountClauseAtoms::Arn(values)=>{
             for value in values{
                 let set=match clause.key.as_str(){
-                    "acloud:resourcearn"=>resource(&value)?,
+                    "acloud:resourcearn"=>resource_for(&value,family)?,
                     "aws:principalarn"=>principal_pattern(&value,user)?,
                     // ARN operations on scalar account-number text aren't
                     // projected until their unknown behaviour is tested.
@@ -367,7 +396,7 @@ impl AccountProof {
 
 pub(super) fn relevant_rule(rule:&super::Rule)->bool{
     let attrs=super::Attributes::new();
-    ["iam:getaccount","iam:viewaccountconsole"].iter().any(|action|rule.action.matches(action,&attrs)==Some(true))
+    ["iam:getaccount","iam:viewaccountconsole","dns:listzones"].iter().any(|action|rule.action.matches(action,&attrs)==Some(true))
 }
 
 pub(super) fn relevant_fixed_user_rule(rule:&super::Rule)->bool{
@@ -417,15 +446,16 @@ mod proof {
             (known_allow,unknown)
         }
     }
-    fn arn(id:&str)->String{format!("{PREFIX}{id}:account/{id}")}
+    #[cfg(test)]
+    fn arn(id:&str)->String{AccountFamily::Iam.arn(id)}
 
-    fn prove_resource(rule:&Rule)->Result<AccountSet,()>{
+    fn prove_resource(rule:&Rule,family:AccountFamily)->Result<AccountSet,()>{
         let selector=rule.resource.as_ref().ok_or(())?;
         if selector.items.len()>MAX_BOUNDARIES{return Err(());}
         let mut set=AccountSet::empty();
         let mut unsupported=false;
         for pattern in &selector.items{
-            match compiled_resource(pattern){
+            match compiled_resource_for(pattern,family){
                 Ok(proof)=>set=set.union(&proof),
                 Err(())=>unsupported=true,
             }
@@ -440,7 +470,7 @@ mod proof {
     const SYSTEM_ENGINE_ACCOUNT:&str="111111111111";
 
     #[derive(Clone,Copy)]
-    enum Target<'a>{ Account(&'a str), FixedUser }
+    enum Target<'a>{ Account(&'a str,AccountFamily), FixedUser }
 
     fn is_fixed_user_rule(action:&str,kind:&str)->bool{
         matches!((action,kind),("iam:getuser","user")|("iam:viewmemberpermissions","iam-target"))
@@ -485,9 +515,14 @@ mod proof {
             validate_fixed_user(plan,target)?;
             return Ok(Target::FixedUser);
         }
-        if !matches!((t.action.as_str(),t.resource_type.as_str()),
-            ("iam:getaccount","account")|("iam:viewaccountconsole"|"iam:listgroups"|"iam:listroles","iam-target")){return Err(());}
-        let (public,repeated)=t.resource.strip_prefix(PREFIX).and_then(|s|s.split_once(":account/")).ok_or(())?;
+        let family=match (t.action.as_str(),t.resource_type.as_str()){
+            ("iam:getaccount","account")|("iam:viewaccountconsole"|"iam:listgroups"|"iam:listroles","iam-target")=>AccountFamily::Iam,
+            ("dns:listzones","dns-scope") if !target.attrs.contains_key("acloud:workspaceproject")=>AccountFamily::Dns,
+            _=>return Err(()),
+        };
+        let (prefix,_,stem)=family.fields();
+        let (public,object)=t.resource.strip_prefix(prefix).and_then(|s|s.split_once(':')).ok_or(())?;
+        let repeated=object.strip_prefix(stem).ok_or(())?;
         let id=AccountId::parse(public).ok_or(())?;
         let account=if id.legacy(){"111111111111"}else{public};
         let user=plan.caller.id.strip_prefix(&format!("arn:aws:iam::{account}:user/")).ok_or(())?;
@@ -496,12 +531,12 @@ mod proof {
             return Err(());
         }
         let registry=plan.snapshot.actions.get(&t.action).and_then(|a|a.resource_types.get(&t.resource_type)).ok_or(())?;
-        if compiled_resource(registry)?!=AccountSet::whole(){return Err(());}
+        if compiled_resource_for(registry,family)?!=AccountSet::whole(){return Err(());}
         for (key,value) in [("acloud:workspaceaccount",public),("acloud:resourcearn",&t.resource),
             ("aws:principalaccount",account),("aws:resourceaccount",account),("aws:principalarn",&plan.caller.id)]{
             if !matches!(target.attrs.get(key),Some(Value::Text(actual)) if actual==value){return Err(());}
         }
-        Ok(Target::Account(user))
+        Ok(Target::Account(user,family))
     }
 
     fn fixed_user_resource(rule:&Rule,target:&TuplePlan<'_>)->Result<AccountSet,()>{
@@ -524,9 +559,9 @@ mod proof {
         let public=id.0.to_string();
         let mut tuple=target.tuple.clone();
         let mut attrs=target.attrs.clone();
-        if let Target::Account(user)=mode{
+        if let Target::Account(user,family)=mode{
             let account=if id.legacy(){SYSTEM_ENGINE_ACCOUNT}else{public.as_str()};
-            tuple.resource=arn(&public);
+            tuple.resource=family.arn(&public);
             tuple.resource_account=Some(account.into());
             attrs.insert("acloud:resourcearn".into(),Value::Text(tuple.resource.clone()));
             attrs.insert("aws:principalarn".into(),Value::Text(format!("arn:aws:iam::{account}:user/{user}")));
@@ -557,9 +592,9 @@ mod proof {
             if group.kind!=KeyKind::Identity||!group.pages.is_empty(){return Err(());}
             for page in group.sources(plan.snapshot){
                 let scopes=match mode{
-                    Target::Account(_) if matches!(target.tuple.action.as_str(),"iam:listgroups"|"iam:listroles")=>
+                    Target::Account(..) if matches!(target.tuple.action.as_str(),"iam:listgroups"|"iam:listroles")=>
                         page.owner.relation_collection_rules.as_ref(),
-                    Target::Account(_)=>page.owner.account_collection_rules.as_ref(),
+                    Target::Account(..)=>page.owner.account_collection_rules.as_ref(),
                     Target::FixedUser=>page.owner.fixed_user_account_rules.as_ref(),
                 }.ok_or(())?;
                 let Some(ids)=scopes.get(group.scope) else{continue;};
@@ -570,13 +605,13 @@ mod proof {
                     let rule=&page.owner.rules[id];
                     if rule.action.matches(&target.tuple.action,&target.attrs)!=Some(true){continue;}
                     if rule.principal.is_some(){return Err(());}
-                    let set=match mode{Target::Account(_)=>prove_resource(rule)?,Target::FixedUser=>fixed_user_resource(rule,target)?};
+                    let set=match mode{Target::Account(_,family)=>prove_resource(rule,family)?,Target::FixedUser=>fixed_user_resource(rule,target)?};
                     if set==AccountSet::empty(){continue;}
                     let mut boundaries=set.flips.clone();
                     if boundaries.len()>MAX_BOUNDARIES{return Err(());}
                     for clause in rule.conditions.iter(){
                         boundaries.extend(match mode{
-                            Target::Account(user)=>clause_boundaries(clause,user)?,
+                            Target::Account(user,family)=>clause_boundaries_for(clause,user,family)?,
                             Target::FixedUser=>fixed_user_boundaries(clause)?,
                         });
                         if boundaries.len()>MAX_BOUNDARIES{return Err(());}
@@ -638,6 +673,42 @@ mod proof {
                 (META):{"resource_types":{"account":"arn:acloud:iam::*:account/*"},"required_types":["account"]},
                 (CONSOLE):{"resource_types":{"iam-target":"arn:acloud:iam:*:*:*"},"required_types":["iam-target"]}
             }})
+        }
+
+        #[test]
+        fn dns_account_proof_is_separate_from_dns_project_and_iam_permissions(){
+            const ACTION:&str="dns:ListZones";
+            const LEGACY:&str="1000000000000000";
+            let mut header=header();
+            header["actions"][ACTION]=json!({"resource_types":{"dns-scope":"arn:acloud:dns::*:scope/*"},"required_types":["dns-scope"]});
+            let doc=json!({"Version":"2012-10-17","Statement":[
+                {"Effect":"Allow","Action":ACTION,"Resource":"arn:acloud:dns::*:scope/*"},
+                {"Effect":"Deny","Action":ACTION,"Resource":"arn:acloud:dns::*:scope/project/*"},
+                {"Effect":"Deny","Action":ACTION,"Resource":"*","Condition":{"ArnEquals":{
+                    "acloud:resourcearn":AccountFamily::Dns.arn(B)}}},
+                {"Effect":"Deny","Action":ACTION,"Resource":"*","Condition":{"StringEquals":{
+                    "aws:principalaccount":C}}},
+                {"Effect":"Deny","Action":META,"Resource":"*"}
+            ]});
+            let snap=Snapshot::load_scoped(header,&BTreeMap::from([("dns".to_owned(),doc.to_string())])).unwrap();
+            let request=|public:&str,resource:String|->Request{
+                let engine=if public.len()==16{SYSTEM_ENGINE_ACCOUNT}else{public};
+                serde_json::from_value(json!({"action":ACTION,"caller":{
+                    "kind":"user","id":format!("arn:aws:iam::{engine}:user/fixture"),"account":engine,"identity_scopes":["dns"]
+                },"checks":[{"action":ACTION,"resource":resource,"resource_type":"dns-scope","resource_account":engine,
+                    "attributes":{"acloud:resourcearn":resource,"acloud:workspaceaccount":public}}]})).unwrap()
+            };
+            let mut seed=request(A,AccountFamily::Dns.arn(A));
+            let proof=plan_account(&snap.prepare_scoped_at(&mut seed,1).unwrap(),&mut Budget::default()).unwrap();
+            for (account,want) in [(A,true),(B,false),(C,false),(D,true),(LEGACY,true)] {
+                let mut q=request(account,AccountFamily::Dns.arn(account));
+                assert_eq!(snap.prepare_scoped_at(&mut q,1).unwrap().evaluate().decision==Decision::Allow,want);
+                assert_eq!(proof.admits(account),Ok(want));
+            }
+            for id in [format!("arn:acloud:dns::{A}:scope/account/{B}"),format!("arn:acloud:dns::{A}:scope/project/{LEGACY}")]{
+                let mut q=request(A,id);
+                assert!(plan_account(&snap.prepare_scoped_at(&mut q,1).unwrap(),&mut Budget::default()).is_err());
+            }
         }
 
         const GET_USER:&str="iam:GetUser";

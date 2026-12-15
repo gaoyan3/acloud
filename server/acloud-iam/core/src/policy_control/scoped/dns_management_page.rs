@@ -76,19 +76,27 @@ impl<'a> ProjectChoices<'a>{
     }
 }
 
+fn account_projects<'a>(g:&'a Graph,account:&str)->impl Iterator<Item=&'a Scope>+'a{
+    g.catalog_index.projects_in(account).into_iter().flatten().filter_map(|id|g.scopes.get(id))
+}
+
+fn preferred_project<'a>(g:&'a Graph,actor:&str,active:Option<&ActiveRole>,account:&str,
+                         proof:&ProjectChoices<'_>)->R<Option<(&'a Scope,bool)>>{
+    let mut first=None;
+    for project in account_projects(g,account){
+        if first.is_some()&&!project.is_default_project(){continue;}
+        let Some(metadata)=proof.visible(g,actor,active,project)?else{continue;};
+        if project.is_default_project(){return Ok(Some((project,metadata)));}
+        first=Some((project,metadata));
+    }
+    Ok(first)
+}
+
 fn preferred_scope<'a>(g:&'a Graph,actor:&'a str,active:Option<&'a ActiveRole>,account:Option<&str>)
     ->R<Option<(&'a Scope,bool)>>{
     if let Some(account)=account{
-        let projects=||g.catalog_index.projects_in(account).into_iter().flatten().filter_map(|id|g.scopes.get(id));
-        let proof=ProjectChoices::load(g,actor,active,projects())?;
-        let mut first=None;
-        for project in projects(){
-            if first.is_some()&&!project.is_default_project(){continue;}
-            let Some(metadata)=proof.visible(g,actor,active,project)?else{continue;};
-            if project.is_default_project(){return Ok(Some((project,metadata)));}
-            first=Some((project,metadata));
-        }
-        return Ok(first);
+        let proof=ProjectChoices::load(g,actor,active,account_projects(g,account))?;
+        return preferred_project(g,actor,active,account,&proof);
     }
     let scopes=candidates(g,active.map(|r|r.account.as_str()),"");
     let (mut account,mut project)=(None,None);
@@ -172,6 +180,13 @@ pub(super) fn read(g:&Graph,actor:&str,scope:Option<&str>,role:Option<String>,re
                 Some(ProjectChoices::load(g,actor,active,candidates(g,account_filter,&after)
                     .filter(|scope|scope.kind=="project"&&matches_search(scope,&query,true)))?)
             }else{None};
+            let account_search=||candidates(g,None,&after).filter(|scope|
+                scope.kind=="account"&&matches_search(scope,&query,true));
+            let account_proof=if kind==Some(DirectoryKind::Accounts){
+                let ids=account_search().map(|scope|scope.id.as_str()).collect();
+                Some(account_collection::Authority::dns_choices(g,actor,ids)?)
+            }else{None};
+            let mut witnesses=None;
             let mut items=Vec::with_capacity(limit);
             let mut next_cursor=None;
             let mut last=None;
@@ -181,13 +196,22 @@ pub(super) fn read(g:&Graph,actor:&str,scope:Option<&str>,role:Option<String>,re
                 if !matches_search(scope,&query,true){continue;}
                 let access=if let Some(proof)=project_proof.as_ref().filter(|_|scope.kind=="project"){
                     proof.visible(g,actor,active,scope)?
+                }else if let Some((dns,iam))=&account_proof{
+                    if dns.contains(scope)?{Some(iam.contains(scope)?)}else{None}
                 }else{visible(g,actor,active,scope)?};
                 let metadata=match access{
                     Some(metadata)=>metadata,
                     // Discovering an account through a usable child is navigation
                     // only. It neither grants account access nor exposes its metadata.
-                    None if kind==Some(DirectoryKind::Accounts)&&matches_search(scope,&query,false)
-                        &&preferred_scope(g,actor,None,Some(&scope.id))?.is_some()=>false,
+                    None if account_proof.is_some()&&matches_search(scope,&query,false)=>{
+                        if witnesses.is_none(){
+                            let projects=account_search().filter(|a|matches_search(a,&query,false))
+                                .flat_map(|a|account_projects(g,&a.id));
+                            witnesses=Some(ProjectChoices::load(g,actor,None,projects)?);
+                        }
+                        if preferred_project(g,actor,None,&scope.id,witnesses.as_ref().unwrap())?.is_some(){false}
+                        else{continue;}
+                    },
                     None=>continue,
                 };
                 if !matches_search(scope,&query,metadata){continue;}
