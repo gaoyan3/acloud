@@ -212,10 +212,10 @@ impl<'a> Authority<'a>{
         scope_ids:&[&'a str],covered:&mut BTreeMap<&'a str,bool>,previews:&mut BTreeMap<&'a str,bool>)->R<()>{
         let mut coverage=Self::for_collection(g,actor,active,"iam:ViewEntitlements");
         let mut list=Self::for_collection(g,actor,active,"iam:ListRoles");
-        let (mut requests,mut bases)=coverage.prepare(scope_ids.iter().copied()
-            .filter(|id|!covered.contains_key(id)).map(|id|&g.scopes[id]))?;
+        let (mut requests,mut bases)=coverage.prepare_with_scope_limit(scope_ids.iter().copied()
+            .filter(|id|!covered.contains_key(id)).map(|id|&g.scopes[id]),true)?;
         let split=requests.len();
-        let (other,other_bases)=list.prepare(scope_ids.iter().map(|&id|&g.scopes[id]))?;
+        let (other,other_bases)=list.prepare_with_scope_limit(scope_ids.iter().map(|&id|&g.scopes[id]),true)?;
         requests.extend(other);
         bases.push_str(&other_bases);
         let mut rows=coverage.evaluate(&requests,&bases)?;

@@ -112,6 +112,9 @@ def verify(backend,password,log,wait):
             [] if row["scope"]["id"]==LIST_DENIED else [row["scope"]["id"]+"/local-role"]) for row in flat)
         assert flat[0] in get(params,query="被授角色 02")["items"]
         assert flat[-1] in get(params,query="被授角色 35")["items"]
+        selected={"account":ACCOUNT,"role":ADMIN_ROLE}
+        assert get(params,active_role=selected)["items"]==first["items"]
+
         print(description+" ordered SHA256:",hashlib.sha256(json.dumps(
             batches,sort_keys=True,separators=(",",":")).encode()).hexdigest(),flush=True)
         time.sleep(.15)
@@ -130,11 +133,23 @@ def verify(backend,password,log,wait):
             if sum(r["action"].lower()=="iam:viewentitlements" and
                    ":account/" in r["resource"] for r in details)<30:
                 raise OSError("waiting for complete Policy request log")
-            rpc=len({r["policy_request_id"] for r in details})
-            if rpc%30:
+            named_rpc=len({r["policy_request_id"] for r in details})
+            rpc=sum(e.get("event")=="http_request" and e.get("method")=="POST"
+                    and e.get("route")=="/v1/scoped/evaluate" for e in events)
+            projects=[e["evaluation_programs"] for e in events
+                      if e.get("event")=="workspace_project_projection" and e.get("username")==USER]
+            if any(n%30 for n in (rpc,named_rpc,len(projects),sum(projects))) or not projects:
                 raise OSError("waiting for complete Policy request log")
+            assert 2<=named_rpc//30<=6,named_rpc
+            cap=int(os.environ.get("ACLOUD_OVERVIEW_PREVIEW_WIRE_CAP","0"))
+            if cap:
+                assert rpc//30<=cap,(rpc//30,cap)
+            program_cap=int(os.environ.get("ACLOUD_OVERVIEW_PREVIEW_PROGRAM_CAP","0"))
+            if program_cap:
+                assert sum(projects)//30<=program_cap,(sum(projects)//30,program_cap)
+            print(f"Overview preview wire: {rpc//30} actual HTTP, {len(projects)//30} projection requests, "
+                  f"{sum(projects)//30} compiled programs per page",flush=True)
             rpc//=30
-            assert 2<=rpc<=6,rpc
             assert {r["action"].lower() for r in details}=={"iam:viewentitlements","iam:listroles"},details[:5]
             return rpc
         def perf(ms):
