@@ -319,7 +319,7 @@ fn compile_project(plan:&super::Plan<'_>,budget:&mut usize,
     let tuple=target.tuple;
     let fixed_policy=matches!((tuple.action.as_str(),tuple.resource_type.as_str()),("iam:getpolicy","policy"));
     let fixed_user=match (tuple.action.as_str(),tuple.resource_type.as_str()){
-        ("iam:getproject","project")|("iam:listgroups"|"iam:listroles"|"iam:listpolicies"|"iam:viewentitlements"|"iam:listscoperolegrants"|"iam:listrolegrants","iam-target")=>false,
+        ("iam:getproject","project")|("iam:listgroups"|"iam:listroles"|"iam:listpolicies"|"iam:viewentitlements"|"iam:listscoperolegrants"|"iam:listrolegrants"|"iam:listusers","iam-target")=>false,
         ("iam:getuser","user")|("iam:viewmemberpermissions","iam-target")=>true,
         _ if fixed_policy=>false,
         _=>return Err(()),
@@ -383,7 +383,7 @@ fn compile_project(plan:&super::Plan<'_>,budget:&mut usize,
         if group.kind!=KeyKind::Identity||!group.pages.is_empty(){return Err(());}
         for page in group.sources(plan.snapshot){
             let index=if fixed_user{&page.owner.fixed_user_account_rules}
-                else if fixed_policy||matches!(tuple.action.as_str(),"iam:listgroups"|"iam:listroles"|"iam:listpolicies"|"iam:viewentitlements"|"iam:listscoperolegrants"|"iam:listrolegrants"){&page.owner.relation_collection_rules}
+                else if fixed_policy||matches!(tuple.action.as_str(),"iam:listgroups"|"iam:listroles"|"iam:listpolicies"|"iam:viewentitlements"|"iam:listscoperolegrants"|"iam:listrolegrants"|"iam:listusers"){&page.owner.relation_collection_rules}
                 else{&page.owner.workspace_project_rules};
             if let Some(ids)=index.as_ref().ok_or(())?.get(group.scope){
                 let attrs=Attributes::new();

@@ -62,6 +62,8 @@ Account 后端只转发操作。IAM 对可授予角色分别做系统级角色�
 
 账号管理列表 `POST /api/account/accounts-page` 每页只向 IAM Policy 发一次集合请求。Policy 按实际角色绑定计算账号 ID 集合，同一个账号必须同时允许 `iam:GetAccount` 和 `iam:ViewAccountConsole`；不能把两个账号的许可拼接。IAM 先按账号成员资格、停用状态和策略结果过滤，再分页。当前支持精确账号 ID、全范围和可证明的排除条件；无法证明等价的条件返回 503，不回退成逐行鉴权。账号负责人不在列表查，在单个账号详情按 `iam:GetUser` 独立检查。旧版 Policy 不支持该集合协议时，列表拒绝返回数据。
 
+账号详情的成员分页仍先核对账号的 `iam:ListUsers`。账号直属成员只返回一次；只有项目成员资格的用户，需要至少一个所属项目允许 `iam:ListUsers`。IAM 通过 Policy 项目范围集合确定这些项目，不逐项目发送判定；项目拒绝不会隐藏同一用户独立有效的账号直属成员资格。无法确认权限时返回 503。使用新集合能力需协调更新 IAM API 与 IAM Policy，不需要执行 SQL。
+
 旧版全量 `GET /api/account/profile` 已移除。入口用 `GET /api/account/summary`；账号目录和单个账号身份分别用分页列表和精确详情接口。
 
 个人用户与所属账号只提供后端分页：`POST /api/account/users-page` 和 `POST /api/account/user-accounts-page`。账号关系仍按目标用户和账号检查 `iam:ViewMemberPermissions`，目录读取权限不会自动授予查看关系的权限。Policy 不可用时返回 503，不以空列表表示无权访问。

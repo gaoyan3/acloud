@@ -182,7 +182,8 @@ with tempfile.TemporaryDirectory(prefix="acloud-products-") as d,contextlib.Exit
                 relations_fixture["seed"](cur)
         grant_scope_batch=os.environ.get("ACLOUD_TEST_GRANT_SCOPE_BATCH")=="1"
         user_inspection_sets=os.environ.get("ACLOUD_TEST_USER_INSPECTION_SETS")
-        if grant_scope_batch or user_inspection_sets:
+        account_detail_user_sets=os.environ.get("ACLOUD_TEST_ACCOUNT_DETAIL_USER_SETS")
+        if grant_scope_batch or user_inspection_sets or account_detail_user_sets:
             import runpy
             grant_scope_fixture=runpy.run_path(str(repo/"tests/grant-scope-batch-fixture.py"))
             with pymysql.connect(host="127.0.0.1",port=mysql_port,user="root",database=test_db,
@@ -191,6 +192,9 @@ with tempfile.TemporaryDirectory(prefix="acloud-products-") as d,contextlib.Exit
                 if user_inspection_sets:
                     inspection_fixture=runpy.run_path(str(repo/"tests/user-permissions-project-sets-fixture.py"))
                     inspection_fixture["seed"](cur,grant_scope_fixture)
+                if account_detail_user_sets:
+                    account_user_fixture=runpy.run_path(str(repo/"tests/account-detail-users-set-fixture.py"))
+                    account_user_fixture["seed"](cur,grant_scope_fixture)
         entitlement_scope_batch=os.environ.get("ACLOUD_TEST_ENTITLEMENT_SCOPE_BATCH")=="1"
         if entitlement_scope_batch:
             import runpy
@@ -522,6 +526,16 @@ with tempfile.TemporaryDirectory(prefix="acloud-products-") as d,contextlib.Exit
             assert wait(policy_ready)
             check_collection(200)
             print("Collection/item verification: an actual Policy restart returns 200 / 503 / 200",flush=True)
+            sys.exit(0)
+        if account_detail_user_sets:
+            check=account_user_fixture["verify"](backend,pw,tmp/"scoped-policy.log",wait,grant_scope_fixture,
+                account_detail_user_sets=="baseline",account_env["PORTAL_ACCOUNT_BACKEND_URL"])
+            edge_child.terminate();edge_child.wait(timeout=8)
+            check(503)
+            spawn(edge_cmd,edge_env,label="scoped-policy-account-members-restarted")
+            assert wait(policy_ready)
+            check(200)
+            print("Account detail member sets: 200 before, 503 during, 200 after real Policy restart",flush=True)
             sys.exit(0)
         if user_inspection_sets:
             check=inspection_fixture["verify"](backend,pw,tmp/"scoped-policy.log",wait,grant_scope_fixture,user_inspection_sets=="baseline")

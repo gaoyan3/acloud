@@ -126,17 +126,15 @@ fn users(g:&Graph,actor:&str,q:&Query,search:&str,after:Option<&Key>,items:&mut 
             let missing:BTreeSet<_>=edges.iter().map(|(_,p)|p.as_str())
                 .filter(|p|!projects.contains_key(*p)).collect();
             if !missing.is_empty(){
-                let children=missing.iter().filter_map(|&id|{
-                    g.scopes.get(id).filter(|s|s.kind=="project"&&s.parent==account&&g.access(actor,id))
-                }).collect::<Vec<_>>();
-                let checks=children.iter().map(|project|
-                    read_batch::Check::workspace(g,project,"iam:ListUsers")).collect::<Vec<_>>();
-                let decisions=read_batch::visibility(g,actor,None,&checks.iter().collect::<Vec<_>>())?;
-                if decisions.len()!=checks.len(){return Err(Fault(StatusCode::SERVICE_UNAVAILABLE,"Policy 判定不完整"));}
+                let children:Vec<_>=missing.iter().copied().filter(|&id|
+                    g.scopes.get(id).is_some_and(|s|s.kind=="project"&&s.parent==account&&g.access(actor,id))
+                ).collect();
+                let verdicts=workspace_project_authority::Authority::project_collection_window(
+                    g,actor,None,"iam:ListUsers",&children)?;
                 // A denied child list cannot contribute users through its parent.
                 for id in missing{projects.insert(id,false);}
-                for (project,decision) in children.into_iter().zip(decisions){
-                    projects.insert(&project.id,default_roles::check_outcome(&[decision])?);
+                for (project,decision) in children.into_iter().zip(verdicts){
+                    projects.insert(project,decision?);
                 }
             }
             project.extend(edges.into_iter().filter_map(|(id,p)|
