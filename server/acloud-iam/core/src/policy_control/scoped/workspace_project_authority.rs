@@ -109,7 +109,7 @@ impl<'a> Authority<'a>{
         Self{action,resource_type:"iam-target",..Self::new(g,actor,active)}
     }
 
-    pub(super) fn compile(&mut self,scopes:impl Iterator<Item=&'a Scope>)->R<()>{
+    fn prepare(&mut self,scopes:impl Iterator<Item=&'a Scope>)->R<(Vec<Value>,String)>{
         let g=self.g;
         let mut seeds=BTreeMap::<&str,&Scope>::new();
         for project in scopes{
@@ -117,7 +117,7 @@ impl<'a> Authority<'a>{
                 ||!g.access(self.actor,&project.id){continue;}
             seeds.entry(&project.parent).or_insert(project);
         }
-        if seeds.is_empty(){return Ok(());}
+        if seeds.is_empty(){return Ok((Vec::new(),String::new()));}
         let mut requests=Vec::new();
         let mut bases=String::new();
         for (account,scope) in seeds {
@@ -140,11 +140,52 @@ impl<'a> Authority<'a>{
             let selected=self.active.map(|active|basis(Some(active))).transpose()?;
             self.accounts.insert(account,Account{all,selected});
         }
+        Ok((requests,bases))
+    }
+
+    fn evaluate(&self,requests:&[Value],bases:&str)->R<Vec<Option<Plan>>>{
+        let mut out=Vec::new();
         for (i,chunk) in requests.chunks(workspace_project_projection::MAX_CHECKS).enumerate(){
             let start=i*workspace_project_projection::MAX_CHECKS;
-            let rows=g.workspace_project_plans(chunk.to_vec(),g.decision_log(self.requester,self.active,&bases[start..start+chunk.len()]))?;
+            let rows=self.g.workspace_project_plans(chunk.to_vec(),
+                self.g.decision_log(self.requester,self.active,&bases[start..start+chunk.len()]))?;
             if rows.len()!=chunk.len(){return Err(unavailable());}
-            self.programs.extend(rows);
+            out.extend(rows);
+        }
+        Ok(out)
+    }
+
+    pub(super) fn compile(&mut self,scopes:impl Iterator<Item=&'a Scope>)->R<()>{
+        let (requests,bases)=self.prepare(scopes)?;
+        let rows=self.evaluate(&requests,&bases)?;
+        self.programs.extend(rows);
+        Ok(())
+    }
+
+    // Compile both independent actions in the same Policy request, and
+    // keep their proofs separate. A denied coverage check means the
+    // associated role preview is not observable, even if List was unknown.
+    pub(super) fn entitlement_preview(g:&'a Graph,actor:&'a str,active:Option<&'a ActiveRole>,
+        scope_ids:&[&'a str],covered:&mut BTreeMap<&'a str,bool>,previews:&mut BTreeMap<&'a str,bool>)->R<()>{
+        let mut coverage=Self::for_collection(g,actor,active,"iam:ViewEntitlements");
+        let mut list=Self::for_collection(g,actor,active,"iam:ListRoles");
+        let (mut requests,mut bases)=coverage.prepare(scope_ids.iter().copied()
+            .filter(|id|!covered.contains_key(id)).map(|id|&g.scopes[id]))?;
+        let split=requests.len();
+        let (other,other_bases)=list.prepare(scope_ids.iter().map(|&id|&g.scopes[id]))?;
+        requests.extend(other);
+        bases.push_str(&other_bases);
+        let mut rows=coverage.evaluate(&requests,&bases)?;
+        list.programs=rows.split_off(split);
+        coverage.programs=rows;
+        for &id in scope_ids{
+            let scope=&g.scopes[id];
+            let allow=if let Some(&value)=covered.get(id){value}else{
+                let value=coverage.visible(scope)?;
+                covered.insert(id,value);
+                value
+            };
+            previews.insert(id,allow&&list.visible(scope)?);
         }
         Ok(())
     }

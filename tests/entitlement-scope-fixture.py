@@ -30,6 +30,9 @@ def seed(cur):
         cur.execute("INSERT INTO scoped_scope VALUES (%s,%s,'project',%s,%s)", (project, ACCOUNT, f"p{i:02}", f"项目 {i:02}"))
         cur.execute("INSERT INTO scoped_workspace_number VALUES (%s,%s)", (public_id, project))
         cur.execute("INSERT INTO scoped_role VALUES (%s,%s,%s,FALSE)", (project+"/local-role", project, f"被授角色 {i:02}"))
+        document=json.dumps({"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"iam:GetRole","Resource":"*"}]})
+        cur.execute("INSERT INTO scoped_policy VALUES (%s,%s,%s,FALSE,%s)",(project+"/local-policy",project,f"预览策略 {i:02}",document))
+        cur.execute("INSERT INTO scoped_role_policy VALUES (%s,%s)",(project+"/local-role",project+"/local-policy"))
         cur.execute("INSERT INTO scoped_member VALUES (%s,%s,FALSE)",(subject,project))
         cur.execute("INSERT INTO scoped_grant VALUES ('user',%s,%s,%s)", (subject,project+"/local-role",project))
     for user in (USER, TOO_FEW):
@@ -48,7 +51,7 @@ def seed(cur):
         })))
         cur.execute("INSERT INTO scoped_role_policy VALUES (%s,%s)",(id,id))
     role(ADMIN_ROLE,"范围管理",[
-        statement("Allow",["iam:GetAccount","iam:GetProject","iam:GetRole","iam:GetUser","iam:GetGroup","iam:ListWorkspace","iam:ListRoleGrants","iam:ViewEntitlements"]),
+        statement("Allow",["iam:GetAccount","iam:GetProject","iam:GetRole","iam:GetUser","iam:GetGroup","iam:ListWorkspace","iam:ListRoleGrants","iam:ViewEntitlements","iam:ListRoles","iam:GetPolicy"]),
         statement("Allow","iam:ListScopeRoleGrants",[project_arn(i) for i in range(36)]),
         statement("Deny","iam:ListRoleGrants",project_arn(0)),
         statement("Deny","iam:ListScopeRoleGrants",project_arn(1)),
@@ -57,6 +60,7 @@ def seed(cur):
             {"Condition":{"StringEquals":{"acloud:workspaceproject":PROJECTS[3][1]}}},
         statement("Deny","iam:ListScopeRoleGrants",account_arn),
         statement("Deny","iam:ViewEntitlements",project_arn(6)),
+        statement("Deny","iam:ListRoles",project_arn(8)),
     ])
     role(LIST_ROLE,"仅查看绑定",[statement("Allow",["iam:GetRole","iam:GetGroup","iam:ListRoleGrants"])])
     cur.execute("INSERT INTO scoped_grant VALUES ('user',%s,%s,%s),('user',%s,%s,%s),('user',%s,%s,%s)",
@@ -117,3 +121,35 @@ def verify(backend, password, log, wait):
     assert not any(r[0]==PROJECTS[6][0] for r in results)
     call(overview,base|{"scope":"a/no-access"},cookie,403)
     call(overview,base|{"active_role":{"account":ACCOUNT,"role":LIST_ROLE}},cookie,403)
+
+
+    cursor=None
+    preview_scopes=[]
+    for idx in range(4):
+        time.sleep(.16)
+        offset=log.stat().st_size
+        page=call(overview,{"scope":ACCOUNT,"tab":"policies","limit":15,"query":"预览策略","cursor":cursor},cookie)[0]
+        time.sleep(.16)
+        for row in page["items"]:
+            scope=row["scope"]["id"]
+            links=row["links"]
+            assert len(links)<=1,row
+            if links:
+                assert links[0]["id"]==scope+"/local-role",row
+            preview_scopes.append((scope,bool(links)))
+        with log.open() as stream:
+            stream.seek(offset)
+            log_rows=[json.loads(line) for line in stream if line.startswith("{") and line.rstrip().endswith("}")]
+        events=[r for r in log_rows if r.get("username")==USER and r.get("event") in
+                {"workspace_project_projection","policy_decision"}]
+        per_project=sum(e.get("action") in {"iam:ViewEntitlements","iam:ListRoles"} and ":project/" in e.get("resource","") for e in events)
+        assert not per_project,(idx,per_project)
+        assert len({r["policy_request_id"] for r in events})==4,(idx,events)
+
+        print(f"Entitlement preview page {idx}: {len(page['items'])} rows, {len({r['policy_request_id'] for r in events})} RPCs, "
+              f"{per_project} named coverage/list verdicts, SHA256 "
+              +hashlib.sha256(json.dumps(page,sort_keys=True,separators=(",",":")).encode()).hexdigest(),flush=True)
+        cursor=page["next_cursor"]
+        if not cursor:break
+    assert not cursor
+    assert preview_scopes==[(p,i!=8) for i,(p,_) in enumerate(PROJECTS) if i!=6],preview_scopes

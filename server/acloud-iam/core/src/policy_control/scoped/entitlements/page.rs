@@ -233,9 +233,15 @@ impl<'a> Viewer<'a> {
                 }
                 continue;
             }
-            let mut checks=Vec::with_capacity(chunk.len()*2);
-            let mut positions=Vec::with_capacity(chunk.len());
-            for &id in chunk{
+            let (projects,fixed):(Vec<_>,Vec<_>)=chunk.iter().copied().partition(|id|self.g.scopes[*id].kind=="project");
+            if !projects.is_empty(){
+                workspace_project_authority::Authority::entitlement_preview(self.g,self.actor,self.active,
+                    &projects,&mut self.covered,&mut self.preview_role_lists)?;
+            }
+            if fixed.is_empty(){continue;}
+            let mut checks=Vec::with_capacity(fixed.len()*2);
+            let mut positions=Vec::with_capacity(fixed.len());
+            for id in fixed{
                 let scope=&self.g.scopes[id];
                 let coverage=if self.covered.contains_key(id){None}else{
                     let index=checks.len();
