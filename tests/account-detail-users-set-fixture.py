@@ -15,7 +15,7 @@ def seed(cur, grant_fixture):
     viewer=grant_fixture["USER"]
     projects=grant_fixture["PROJECTS"]
     role=grant_fixture["ADMIN_ROLE"]
-    cur.execute("INSERT INTO scoped_member VALUES ('gaoyan',%s,FALSE)",(account,))
+    cur.execute("INSERT INTO scoped_member (user_id,scope_id) VALUES ('gaoyan',%s)",(account,))
     cur.execute("SELECT doc FROM scoped_policy WHERE id=%s",(role,))
     document=json.loads(cur.fetchone()[0])
     document["Statement"] += [
@@ -34,13 +34,13 @@ def seed(cur, grant_fixture):
         subject=f"account-detail-bench-{i:02}"
         add_identity_fixture(cur,subject,subject)
         cur.execute("INSERT INTO scoped_user_login VALUES (%s,%s)",(subject,subject))
-        cur.execute("INSERT INTO scoped_member VALUES (%s,%s,FALSE)",(subject,scope))
+        cur.execute("INSERT INTO scoped_member (user_id,scope_id) VALUES (%s,%s)",(subject,scope))
         if i in (5,6):
-            cur.execute("INSERT INTO scoped_member VALUES (%s,%s,FALSE)",(subject,account))
+            cur.execute("INSERT INTO scoped_member (user_id,scope_id) VALUES (%s,%s)",(subject,account))
     limited="account-detail-list-denied"
     add_identity_fixture(cur,limited,limited)
     cur.execute("INSERT INTO scoped_user_login VALUES (%s,%s)",(limited,limited))
-    cur.execute("INSERT INTO scoped_member VALUES (%s,%s,FALSE)",(limited,account))
+    cur.execute("INSERT INTO scoped_member (user_id,scope_id) VALUES (%s,%s)",(limited,account))
     local=account+"/member-list-denied"
     cur.execute("INSERT INTO scoped_role VALUES (%s,%s,%s,FALSE)",(local,account,limited))
     guard=json.dumps({"Version":"2012-10-17","Statement":[
@@ -54,7 +54,7 @@ def seed(cur, grant_fixture):
     subject="account-detail-bench-hidden"
     add_identity_fixture(cur,subject,subject)
     cur.execute("INSERT INTO scoped_user_login VALUES (%s,%s)",(subject,subject))
-    cur.execute("INSERT INTO scoped_member VALUES (%s,%s,FALSE)",(subject,projects[6][0]))
+    cur.execute("INSERT INTO scoped_member (user_id,scope_id) VALUES (%s,%s)",(subject,projects[6][0]))
 
 
 def verify(backend,password,log,wait,grant_fixture,before,account_origin):

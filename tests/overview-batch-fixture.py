@@ -19,7 +19,7 @@ ROUTE = "/api/scoped/entitlements-page"
 def seed(cur, *, grants_only=True):
     fixture["seed"](cur)
     if grants_only:
-        cur.execute("INSERT INTO scoped_member VALUES ('gaoyan',%s,FALSE)",(ACCOUNT,))
+        cur.execute("INSERT INTO scoped_member (user_id,scope_id) VALUES ('gaoyan',%s)",(ACCOUNT,))
         orphan="overview-outside-membership"
         fixture["add_identity_fixture"](cur,orphan,orphan)
         cur.execute("INSERT INTO scoped_user_login VALUES (%s,%s)",(orphan,orphan))

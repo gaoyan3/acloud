@@ -22,12 +22,11 @@ CREATE TABLE IF NOT EXISTS scoped_workspace_number (
  FOREIGN KEY (scope_id) REFERENCES scoped_scope(id) ON DELETE SET NULL
 ) ENGINE=InnoDB;
 CREATE TABLE IF NOT EXISTS scoped_user (
- id VARCHAR(48) CHARACTER SET ascii PRIMARY KEY, name VARCHAR(128) NOT NULL,
- platform_admin BOOLEAN NOT NULL DEFAULT FALSE
+ id VARCHAR(48) CHARACTER SET ascii PRIMARY KEY, name VARCHAR(128) NOT NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 CREATE TABLE IF NOT EXISTS scoped_member (
  user_id VARCHAR(48) CHARACTER SET ascii NOT NULL, scope_id VARCHAR(140) CHARACTER SET ascii NOT NULL,
- is_admin BOOLEAN NOT NULL DEFAULT FALSE, PRIMARY KEY (user_id,scope_id), KEY scope_members (scope_id,user_id),
+ PRIMARY KEY (user_id,scope_id), KEY scope_members (scope_id,user_id),
  FOREIGN KEY (user_id) REFERENCES scoped_user(id), FOREIGN KEY (scope_id) REFERENCES scoped_scope(id)
 ) ENGINE=InnoDB;
 CREATE TABLE IF NOT EXISTS scoped_account_owner (

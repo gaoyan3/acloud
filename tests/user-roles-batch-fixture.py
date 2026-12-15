@@ -18,7 +18,7 @@ from console_split_fixture import add_identity_fixture
 def seed(cur):
     add_identity_fixture(cur,ACTOR,'Inherited roles')
     cur.execute("INSERT INTO scoped_user_login VALUES (%s,%s)", (ACTOR,ACTOR))
-    cur.execute("INSERT INTO scoped_member VALUES (%s,%s,FALSE)", (ACTOR,SCOPE))
+    cur.execute("INSERT INTO scoped_member (user_id,scope_id) VALUES (%s,%s)", (ACTOR,SCOPE))
     observer = SCOPE+"/observer"
     cur.execute("SELECT doc FROM scoped_policy WHERE id=%s", (observer,))
     doc = json.loads(cur.fetchone()[0])

@@ -15,7 +15,7 @@ def seed(cur, grant_fixture):
     viewer=grant_fixture["USER"]
     projects=grant_fixture["PROJECTS"]
     role=grant_fixture["ADMIN_ROLE"]
-    cur.execute("INSERT INTO scoped_member VALUES ('gaoyan',%s,FALSE)",(account,))
+    cur.execute("INSERT INTO scoped_member (user_id,scope_id) VALUES ('gaoyan',%s)",(account,))
     cur.execute("SELECT doc FROM scoped_policy WHERE id=%s",(role,))
     document=json.loads(cur.fetchone()[0])
     document["Statement"] += [

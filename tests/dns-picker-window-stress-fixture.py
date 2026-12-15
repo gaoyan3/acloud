@@ -25,7 +25,7 @@ def seed(cur,scale):
     cur.execute("INSERT INTO scoped_user_login VALUES (%s,%s)",(ACTOR,ACTOR))
     cur.execute("INSERT INTO scoped_scope VALUES (%s,'system','account','dns-proof-window','DNS proof window')",(ACCOUNT,))
     cur.execute("INSERT INTO scoped_workspace_number VALUES (%s,%s)",(ACCOUNT_NUMBER,ACCOUNT))
-    cur.execute("INSERT INTO scoped_member VALUES (%s,%s,FALSE)",(ACTOR,ACCOUNT))
+    cur.execute("INSERT INTO scoped_member (user_id,scope_id) VALUES (%s,%s)",(ACTOR,ACCOUNT))
     cur.execute("INSERT INTO scoped_grant VALUES ('user',%s,'system/personal-self-service','system')",(ACTOR,))
     default=f"{ACCOUNT}/default"
     cur.execute("INSERT INTO scoped_scope VALUES (%s,%s,'project','default','Default project')",(default,ACCOUNT))

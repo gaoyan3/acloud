@@ -551,7 +551,7 @@ fn load(db:&Db, head:&Value, remote:&Remote)->Result<Graph,String>{
         users.insert(id,User{username,name});Ok(())
     })?;
     let mut members=BTreeMap::<String,BTreeMap<String,bool>>::new();
-    // Membership is structural scope only. Ignore the historical is_admin bit.
+    // Membership records scope only; roles and policies grant authority.
     each(db,"SELECT user_id,scope_id FROM scoped_member",|r|{
         let [u,s]:[String;2]=r.try_into().map_err(|_|"member row shape")?;
         members.entry(u).or_default().insert(s,false);Ok(())
@@ -1036,7 +1036,7 @@ fn write(
             insert_default_project(db,&key)?;
             // Ownership is directory data, not a grant. An authorized
             // operator assigns any effective privileges through IAM separately.
-            db.exec(&format!("INSERT INTO scoped_member VALUES ({},{},FALSE)",bin(owner),bin(&key)))?;
+            db.exec(&format!("INSERT INTO scoped_member (user_id,scope_id) VALUES ({},{})",bin(owner),bin(&key)))?;
             db.exec(&format!("INSERT INTO scoped_account_owner VALUES ({},{})",bin(&key),bin(owner)))?;
             ("account",key)
         }
@@ -1113,7 +1113,7 @@ fn write(
             db.exec(&format!("INSERT INTO scoped_user_login VALUES ({},{})",bin(&id),bin(&username)))?;
             save_person_details(db,&id,&details)?;
             if let Some(scope)=scope {
-                db.exec(&format!("INSERT INTO scoped_member VALUES ({},{},FALSE)",bin(&id),bin(&scope)))?;
+                db.exec(&format!("INSERT INTO scoped_member (user_id,scope_id) VALUES ({},{})",bin(&id),bin(&scope)))?;
                 ("user_with_membership",format!("{scope}:{id}"))
             }else{("user",id)}
         }
@@ -1160,7 +1160,7 @@ fn write(
             if g.account_disabled(user,&scope){return Err(Fault(StatusCode::CONFLICT,"用户在该账号下已禁用，请先恢复访问"));}
             if g.workspace_member(user,&scope){return Err(Fault(StatusCode::CONFLICT,"该用户已是此范围的成员"));}
             let (q_scope,q_user)=(bin(&scope),bin(user));
-            db.exec(&format!("INSERT INTO scoped_member VALUES ({q_user},{q_scope},FALSE)"))?;
+            db.exec(&format!("INSERT INTO scoped_member (user_id,scope_id) VALUES ({q_user},{q_scope})"))?;
             // Membership enables scoped grants but is not itself a grant.
             // Retire any historical pending row for this exact user and workspace.
             db.exec(&format!("DELETE FROM scoped_invitation WHERE scope_id={q_scope} AND user_id={q_user}"))?;

@@ -70,7 +70,7 @@ def service_tokens():
         "SCOPED_SYNC", "SCOPED_CHECK", "ACCOUNT_IAM", "DNS_IAM", "DNS_LIFECYCLE", "KUBE_IAM", "KUBE_LIFECYCLE")}
 
 
-def add_identity_fixture(cur, user, display, initial="gaoyan", *, legacy_admin=False):
+def add_identity_fixture(cur, user, display, initial="gaoyan"):
     """Fixture-only admin connection, two writes to two schemas, no cross-schema SQL."""
     cur.execute("USE `acloud-account`")
     try:
@@ -80,5 +80,5 @@ def add_identity_fixture(cur, user, display, initial="gaoyan", *, legacy_admin=F
         cur.execute("INSERT INTO scoped_user_login VALUES (%s,%s)", (user, user))
     finally:
         cur.execute("USE `acloud-iam`")
-    cur.execute("INSERT INTO scoped_user (id,name,platform_admin) VALUES (%s,%s,%s)",
-                (user, display, int(legacy_admin)))
+    cur.execute("INSERT INTO scoped_user (id,name) VALUES (%s,%s)",
+                (user, display))

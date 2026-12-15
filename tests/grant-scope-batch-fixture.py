@@ -37,7 +37,7 @@ def seed(cur):
         add_identity_fixture(cur,user,user)
         cur.execute("INSERT INTO scoped_user_login VALUES (%s,%s)", (user,user))
         cur.execute("INSERT INTO scoped_grant VALUES ('user',%s,'system/personal-self-service','system')",(user,))
-    cur.execute("INSERT INTO scoped_member VALUES (%s,%s,FALSE),(%s,%s,FALSE)",(USER,ACCOUNT,TOO_FEW,PROJECTS[-1][0]))
+    cur.execute("INSERT INTO scoped_member (user_id,scope_id) VALUES (%s,%s),(%s,%s)",(USER,ACCOUNT,TOO_FEW,PROJECTS[-1][0]))
     project_arn = lambda i: f"arn:acloud:iam::{NUMBER}:project/{PROJECTS[i][1]}"
     account_arn = f"arn:acloud:iam::{NUMBER}:account/{NUMBER}"
     def statement(effect, action, resource="*"):

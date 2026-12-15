@@ -31,7 +31,7 @@ def seed(cur):
                     (project+"/local-policy", project, f"专用策略 {i:02}",doc))
     add_identity_fixture(cur,USER,'跨项目目录读者')
     cur.execute("INSERT INTO scoped_user_login VALUES (%s,%s)", (USER, USER))
-    cur.execute("INSERT INTO scoped_member VALUES (%s,%s,FALSE)", (USER, ACCOUNT))
+    cur.execute("INSERT INTO scoped_member (user_id,scope_id) VALUES (%s,%s)", (USER, ACCOUNT))
     project_arn = lambda i: f"arn:acloud:iam::{NUMBER}:project/{PROJECTS[i][1]}"
     policy = {"Version":"2012-10-17","Statement":[
         {"Effect":"Allow","Action":["iam:GetAccount","iam:GetProject","iam:GetGroup","iam:GetRole","iam:GetPolicy","iam:ListGroups","iam:ListRoles","iam:ListPolicies"],"Resource":"*"},
@@ -48,7 +48,7 @@ def seed(cur):
                 (USER, ROLE, ACCOUNT, USER))
     add_identity_fixture(cur,PROJECT_USER,'单个项目读者')
     cur.execute("INSERT INTO scoped_user_login VALUES (%s,%s)", (PROJECT_USER, PROJECT_USER))
-    cur.execute("INSERT INTO scoped_member VALUES (%s,%s,FALSE)", (PROJECT_USER, PROJECTS[-1][0]))
+    cur.execute("INSERT INTO scoped_member (user_id,scope_id) VALUES (%s,%s)", (PROJECT_USER, PROJECTS[-1][0]))
     cur.execute("INSERT INTO scoped_grant VALUES ('user',%s,'system/builtin-project-reader',%s),('user',%s,'system/personal-self-service','system')",
                 (PROJECT_USER, PROJECTS[-1][0], PROJECT_USER))
 

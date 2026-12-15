@@ -44,7 +44,7 @@ const pw=process.env.ACLOUD_CONSOLE_BROWSER_PASSWORD;
     assert.equal(initial.user.username,'admin');
     assert.ok(!Object.hasOwn(initial.user,'platform_admin'));
     assert.ok((initial.scopes??[]).every(scope=>!Object.hasOwn(scope,'can_manage')));
-    await change(owner,account('flag-bypass'),403);
+    await change(owner,account('name-bypass'),403);
     await change(owner,project('owner-bypass'),403);
     await change(root,{kind:'role',scope:system,id:'empty-admin',name:'无策略角色'});
     await change(root,grant('grant','system/empty-admin'));
@@ -69,6 +69,6 @@ const pw=process.env.ACLOUD_CONSOLE_BROWSER_PASSWORD;
     await owner.getByRole('heading',{name:'没有账号管理权限'}).waitFor();
     assert.equal((await api(owner,'/account/summary')).status,403);
     await owner.screenshot({path:path.join(process.env.ACLOUD_CONSOLE_OUT,'01-admin撤销角色后无账号管理权限.png'),animations:'disabled'});
-    console.log('Strict admin: username, stale flags, owner metadata and empty role do not Allow; real system/account role Allows; explicit Deny and revocation take effect in same session');
+    console.log('Strict admin: username, membership, owner metadata and empty role do not Allow; real system/account role Allows; explicit Deny and revocation take effect in same session');
   }finally{await b.close();}
 })().catch(e=>{console.error(e);process.exitCode=1;});

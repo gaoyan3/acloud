@@ -27,7 +27,7 @@ def seed(cur):
     cur.execute("INSERT INTO scoped_workspace_number VALUES ('7788000000000099',%s)", (ACCOUNT+"/default",))
     add_identity_fixture(cur,VIEWER,VIEWER)
     cur.execute("INSERT INTO scoped_user_login VALUES (%s,%s)", (VIEWER,VIEWER))
-    cur.execute("INSERT INTO scoped_member VALUES (%s,%s,FALSE)", (VIEWER,ACCOUNT))
+    cur.execute("INSERT INTO scoped_member (user_id,scope_id) VALUES (%s,%s)", (VIEWER,ACCOUNT))
     def policy(id, statements):
         cur.execute("INSERT INTO scoped_policy VALUES (%s,%s,%s,TRUE,%s)", (id,ACCOUNT,id.rsplit("/",1)[1],
             json.dumps({"Version":"2012-10-17","Statement":statements})))

@@ -49,10 +49,10 @@ def seed(cur):
         cur.execute("INSERT INTO scoped_user_login VALUES (%s,%s)", (person,person))
         grant(person,"system/personal-self-service","system")
         for scope in scopes:
-            cur.execute("INSERT INTO scoped_member VALUES (%s,%s,FALSE)", (person,scope))
+            cur.execute("INSERT INTO scoped_member (user_id,scope_id) VALUES (%s,%s)", (person,scope))
             grant(person,binding,scope)
         if account_member:
-            cur.execute("INSERT INTO scoped_member VALUES (%s,%s,FALSE)", (person,ACCOUNT))
+            cur.execute("INSERT INTO scoped_member (user_id,scope_id) VALUES (%s,%s)", (person,ACCOUNT))
             grant(person,binding,ACCOUNT)
         return person
 

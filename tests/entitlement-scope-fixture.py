@@ -25,7 +25,7 @@ def seed(cur):
     cur.execute("INSERT INTO scoped_workspace_number VALUES ('7667000000000099',%s)",(ACCOUNT+"/default",))
     subject="entitlement-scope-subject"
     add_identity_fixture(cur,subject,subject)
-    cur.execute("INSERT INTO scoped_member VALUES (%s,%s,FALSE)",(subject,ACCOUNT))
+    cur.execute("INSERT INTO scoped_member (user_id,scope_id) VALUES (%s,%s)",(subject,ACCOUNT))
     inverse=os.environ.get("ACLOUD_TEST_ENTITLEMENT_INVERSE")=="1"
     if inverse:
         shared=ACCOUNT+"/reusable-linked-policy"
@@ -41,13 +41,13 @@ def seed(cur):
         cur.execute("INSERT INTO scoped_role_policy VALUES (%s,%s)",(project+"/local-role",project+"/local-policy"))
         if inverse:
             cur.execute("INSERT INTO scoped_role_policy VALUES (%s,%s)",(project+"/local-role",shared))
-        cur.execute("INSERT INTO scoped_member VALUES (%s,%s,FALSE)",(subject,project))
+        cur.execute("INSERT INTO scoped_member (user_id,scope_id) VALUES (%s,%s)",(subject,project))
         cur.execute("INSERT INTO scoped_grant VALUES ('user',%s,%s,%s)", (subject,project+"/local-role",project))
     for user in (USER, TOO_FEW):
         add_identity_fixture(cur,user,user)
         cur.execute("INSERT INTO scoped_user_login VALUES (%s,%s)", (user,user))
         cur.execute("INSERT INTO scoped_grant VALUES ('user',%s,'system/personal-self-service','system')",(user,))
-    cur.execute("INSERT INTO scoped_member VALUES (%s,%s,FALSE),(%s,%s,FALSE)",(USER,ACCOUNT,TOO_FEW,PROJECTS[-1][0]))
+    cur.execute("INSERT INTO scoped_member (user_id,scope_id) VALUES (%s,%s),(%s,%s)",(USER,ACCOUNT,TOO_FEW,PROJECTS[-1][0]))
     project_arn = lambda i: f"arn:acloud:iam::{NUMBER}:project/{PROJECTS[i][1]}"
     account_arn = f"arn:acloud:iam::{NUMBER}:account/{NUMBER}"
     def statement(effect, action, resource="*"):

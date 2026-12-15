@@ -47,7 +47,7 @@ def seed(cur):
     cur.execute("INSERT INTO scoped_role_policy VALUES (%s,%s)",(role,role))
     cur.execute("INSERT INTO scoped_grant VALUES ('user',%s,'system/personal-self-service','system'),"
                 "('user',%s,%s,'system')",(FALLBACK_ACTOR,FALLBACK_ACTOR,role))
-    cur.execute("INSERT INTO scoped_member VALUES ('gaoyan',%s,FALSE)",(FALLBACK_VIEW,))
+    cur.execute("INSERT INTO scoped_member (user_id,scope_id) VALUES ('gaoyan',%s)",(FALLBACK_VIEW,))
     cur.execute("INSERT INTO scoped_role VALUES (%s,%s,'Overview collection fallback granted',TRUE),"
                 "(%s,%s,'Overview collection fallback dormant',TRUE)",
                 (FALLBACK_ROLE,ACCOUNT,FALLBACK_ROLE+"-dormant",ACCOUNT))

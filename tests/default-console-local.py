@@ -121,7 +121,7 @@ with tempfile.TemporaryDirectory(prefix="acloud-products-") as d,contextlib.Exit
                     [(f"{9000000000000000+i}",f"a/{id}/default") for i,id in enumerate(ids)])
                 add_identity_fixture(cur,"entry-fixture-reader","仅项目测试用户")
                 project=f"a/{ids[-1]}/default"
-                cur.execute("INSERT INTO scoped_member VALUES ('entry-fixture-reader',%s,FALSE)",(project,))
+                cur.execute("INSERT INTO scoped_member (user_id,scope_id) VALUES ('entry-fixture-reader',%s)",(project,))
                 cur.executemany("INSERT INTO scoped_grant VALUES ('user','entry-fixture-reader',%s,%s)",
                     [('system/personal-self-service','system'),('system/builtin-project-reader',project)])
                 add_identity_fixture(cur,"entry-fixture-exact","指定账号测试用户")
@@ -259,7 +259,7 @@ with tempfile.TemporaryDirectory(prefix="acloud-products-") as d,contextlib.Exit
                     add_identity_fixture(cur,ident,name)
                     cur.execute("INSERT INTO scoped_user_login VALUES (%s,%s)",(ident,ident))
                 cur.executemany("INSERT INTO scoped_group_member VALUES (%s,%s)",[(group,ident) for ident,_ in users])
-                cur.execute("INSERT INTO scoped_member VALUES ('group-auditor',%s,FALSE)",(acct,))
+                cur.execute("INSERT INTO scoped_member (user_id,scope_id) VALUES ('group-auditor',%s)",(acct,))
                 role=acct+"/viewer"
                 policy={"Version":"2012-10-17","Statement":[
                     {"Effect":"Allow","Action":["iam:GetAccount","iam:GetProject","iam:GetGroup","iam:GetUser","iam:ListUsers"],"Resource":"*"},
@@ -288,7 +288,7 @@ with tempfile.TemporaryDirectory(prefix="acloud-products-") as d,contextlib.Exit
                 for ident,name in [("detail-auditor","详情观察员"),("detail-user","测试用户")]:
                     add_identity_fixture(cur,ident,name)
                     cur.execute("INSERT INTO scoped_user_login VALUES (%s,%s)",(ident,ident))
-                    cur.execute("INSERT INTO scoped_member VALUES (%s,%s,FALSE)",(ident,scope))
+                    cur.execute("INSERT INTO scoped_member (user_id,scope_id) VALUES (%s,%s)",(ident,scope))
                     cur.execute("INSERT INTO scoped_grant VALUES ('user',%s,'system/personal-self-service','system')",(ident,))
                 policy_base={"Version":"2012-10-17","Statement":[
                     {"Effect":"Allow","Action":["iam:GetAccount","iam:GetProject","iam:ListWorkspace","iam:GetRole","iam:GetGroup","iam:GetPolicy"],"Resource":"*"}]}
@@ -337,7 +337,7 @@ with tempfile.TemporaryDirectory(prefix="acloud-products-") as d,contextlib.Exit
                   ("direct-observer","受限查看者",scope),("direct-foreign","另一个账号成员",foreign)]:
                     add_identity_fixture(cur,ident,name)
                     cur.execute("INSERT INTO scoped_user_login VALUES (%s,%s)",(ident,ident))
-                    cur.execute("INSERT INTO scoped_member VALUES (%s,%s,FALSE)",(ident,member))
+                    cur.execute("INSERT INTO scoped_member (user_id,scope_id) VALUES (%s,%s)",(ident,member))
                     cur.execute("INSERT INTO scoped_grant VALUES ('user',%s,'system/personal-self-service','system')",(ident,))
                 roles=[(scope+f"/r-{i:04}",scope,f"项目候选角色 {i:04}") for i in range(1000)]
                 cur.executemany("INSERT INTO scoped_role VALUES (%s,%s,%s,FALSE)",roles)
@@ -377,10 +377,10 @@ with tempfile.TemporaryDirectory(prefix="acloud-products-") as d,contextlib.Exit
             assert not seeded
             with pymysql.connect(host="127.0.0.1",port=mysql_port,user="root",database=test_db,
                                  ssl_disabled=True,autocommit=True) as db,db.cursor() as cur:
-                add_identity_fixture(cur,"admin","旧管理员标记",legacy_admin=True)
+                add_identity_fixture(cur,"admin","普通用户 admin")
                 cur.execute("INSERT INTO scoped_scope VALUES ('a/legacy','system','account','legacy','遗留账号'),('a/legacy/default','a/legacy','project','default','默认项目')")
                 cur.execute("INSERT INTO scoped_workspace_number VALUES ('123456789012','a/legacy'),('1234567890123456','a/legacy/default')")
-                cur.execute("INSERT INTO scoped_member VALUES ('admin','a/legacy',TRUE)")
+                cur.execute("INSERT INTO scoped_member (user_id,scope_id) VALUES ('admin','a/legacy')")
                 cur.execute("INSERT INTO scoped_account_owner VALUES ('a/legacy','admin')")
                 cur.execute("INSERT INTO scoped_grant VALUES ('user','admin','system/personal-self-service','system'),('user','admin','system/builtin-account-reader','a/legacy')")
                 cur.execute("SELECT role_id FROM scoped_grant WHERE subject_id='admin'")
@@ -855,13 +855,15 @@ with tempfile.TemporaryDirectory(prefix="acloud-products-") as d,contextlib.Exit
         if strict_admin:
             with pymysql.connect(host="127.0.0.1",port=mysql_port,user="root",database=test_db,
                                  ssl_disabled=True,autocommit=True) as db,db.cursor() as cur:
-                cur.execute("SELECT u.platform_admin,m.is_admin,o.user_id FROM scoped_user u JOIN scoped_member m ON m.user_id=u.id JOIN scoped_account_owner o ON o.account_id=m.scope_id WHERE u.id='admin'")
-                assert cur.fetchone()==(1,1,"admin"),"test must retain legacy flags and ownership"
+                cur.execute("SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND ((TABLE_NAME='scoped_user' AND COLUMN_NAME='platform_admin') OR (TABLE_NAME='scoped_member' AND COLUMN_NAME='is_admin'))")
+                assert cur.fetchone()==(0,),"fresh schema must not define administrator flags"
+                cur.execute("SELECT m.scope_id,o.user_id FROM scoped_member m JOIN scoped_account_owner o ON o.account_id=m.scope_id AND o.user_id=m.user_id WHERE m.user_id='admin'")
+                assert cur.fetchone()==("a/legacy","admin"),"membership and ownership must remain"
                 cur.execute("SELECT role_id FROM scoped_grant WHERE subject_id='admin'")
                 assert set(cur.fetchall())=={("system/personal-self-service",),("system/builtin-account-reader",),("system/empty-admin",)}
-                cur.execute("SELECT COUNT(*) FROM scoped_scope WHERE slug IN ('flag-bypass','no-policy','deny-admin','after-revoke','owner-bypass')")
+                cur.execute("SELECT COUNT(*) FROM scoped_scope WHERE slug IN ('name-bypass','no-policy','deny-admin','after-revoke','owner-bypass')")
                 assert cur.fetchone()==(0,)
-                print("MySQL verified: the legacy flags and account owner record remain true, but the revoked admin role is absent and rejected changes wrote nothing")
+                print("MySQL verified: membership and account ownership still exist, but the revoked admin role is absent and rejected changes wrote nothing")
         if outage_check:
             import urllib.error
             login=urllib.request.Request(backend+"/api/login",data=json.dumps({"username":"gaoyan","password":pw}).encode(),
@@ -968,10 +970,10 @@ with tempfile.TemporaryDirectory(prefix="acloud-products-") as d,contextlib.Exit
             print("DNS: domain and MX record survive backend restart; no resolver involved")
         if product_check:
             with pymysql.connect(host="127.0.0.1",port=mysql_port,user="root",database=test_db,ssl_disabled=True) as db,db.cursor() as cur:
-                cur.execute("SELECT a.account_id,l.username,m.is_admin FROM scoped_account_owner a JOIN scoped_user_login l ON l.user_id=a.user_id JOIN scoped_member m ON m.user_id=a.user_id AND m.scope_id=a.account_id")
-                expected_owners={('a/engineering','portal-owner',0),('a/delivery','gaoyan',0)}
+                cur.execute("SELECT a.account_id,l.username FROM scoped_account_owner a JOIN scoped_user_login l ON l.user_id=a.user_id JOIN scoped_member m ON m.user_id=a.user_id AND m.scope_id=a.account_id")
+                expected_owners={('a/engineering','portal-owner'),('a/delivery','gaoyan')}
                 if os.environ.get("ACLOUD_TEST_ACCOUNT_ALL_PAGING")=="1":
-                    expected_owners.update((f'a/paged-account-{n:02}','paging-user-16',0) for n in range(17))
+                    expected_owners.update((f'a/paged-account-{n:02}','paging-user-16') for n in range(17))
                 owners=set(cur.fetchall())
                 assert owners==expected_owners,owners
                 cur.execute("SELECT COUNT(*) FROM scoped_scope WHERE id IN ('a/missing-owner','a/unknown-owner')")
@@ -1010,8 +1012,8 @@ with tempfile.TemporaryDirectory(prefix="acloud-products-") as d,contextlib.Exit
                 assert user_id.startswith('u_') and len(user_id)==34 and password_hash.startswith('$argon2id$')
                 cur.execute("SELECT description,email,phone FROM scoped_person_details WHERE user_id=%s",(user_id,))
                 assert cur.fetchone()==('已更新的用户描述','monitor-reader@example.com','+86 13800000000')
-                cur.execute("SELECT scope_id,is_admin FROM scoped_member WHERE user_id=%s",(user_id,))
-                assert cur.fetchone()==('a/research/observability',0)
+                cur.execute("SELECT scope_id FROM scoped_member WHERE user_id=%s",(user_id,))
+                assert cur.fetchone()==('a/research/observability',)
                 cur.execute("SELECT operation,target FROM scoped_audit WHERE operation='add_member' ORDER BY revision")
                 assert cur.fetchall()==(('add_member','a/research/observability:'+user_id),)
                 cur.execute("SELECT COUNT(*) FROM scoped_invitation WHERE user_id=%s",(user_id,))

@@ -4,7 +4,7 @@ USE `acloud-iam`;
 SET NAMES utf8mb4;
 START TRANSACTION;
 SELECT revision FROM scoped_revision WHERE id=1 FOR UPDATE;
-INSERT INTO scoped_user (id,name,platform_admin) VALUES (@acloud_admin_user_id,'admin',FALSE);
+INSERT INTO scoped_user (id,name) VALUES (@acloud_admin_user_id,'admin');
 INSERT INTO scoped_user_login (user_id,username) VALUES (@acloud_admin_user_id,'admin');
 
   INSERT INTO scoped_policy (id,owner,name,reusable,doc)
@@ -24,8 +24,8 @@ INSERT INTO scoped_user_login (user_id,username) VALUES (@acloud_admin_user_id,'
     VALUES ('100000000000','a/default'),('1000000000000000','a/default/default');
   INSERT INTO scoped_account_owner (account_id,user_id)
     VALUES ('a/default',@acloud_admin_user_id);
-  INSERT INTO scoped_member (user_id,scope_id,is_admin)
-    VALUES (@acloud_admin_user_id,'a/default',FALSE);
+  INSERT INTO scoped_member (user_id,scope_id)
+    VALUES (@acloud_admin_user_id,'a/default');
   -- Ordinary objects owned by the default account, not system templates.
   INSERT INTO scoped_policy (id,owner,name,reusable,doc)
     VALUES ('a/default/account-admin','a/default','账号管理员',FALSE,

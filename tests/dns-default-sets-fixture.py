@@ -32,7 +32,7 @@ def seed(cur):
         ids=range(36) if kind=="default" else [35 if kind=="regular" else 0]
         for i in ids:
             scope=ACCOUNT(i)
-            cur.execute("INSERT INTO scoped_member VALUES (%s,%s,FALSE)",(actor,scope))
+            cur.execute("INSERT INTO scoped_member (user_id,scope_id) VALUES (%s,%s)",(actor,scope))
             role=f"{scope}/startup-{kind}"
             cur.execute("INSERT INTO scoped_role VALUES (%s,%s,%s,FALSE)",(role,scope,f"DNS startup {kind}"))
             cur.execute("INSERT INTO scoped_policy VALUES (%s,%s,%s,FALSE,%s)",(role,scope,f"DNS startup {kind}",doc))

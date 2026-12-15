@@ -35,7 +35,7 @@ def seed(cur):
         cur.execute("INSERT INTO scoped_grant VALUES ('user',%s,%s,%s)", (user,role,scope))
 
     def member(user,scope):
-        cur.execute("INSERT INTO scoped_member VALUES (%s,%s,FALSE)", (user,scope))
+        cur.execute("INSERT INTO scoped_member (user_id,scope_id) VALUES (%s,%s)", (user,scope))
 
     names=["split","mixed","project","system","first","last","none","nav-scale","project-labels","access-viewer","access-subject","access-split"]
     for code in names:

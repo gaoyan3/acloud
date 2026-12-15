@@ -24,7 +24,7 @@ def seed(cur):
         cur.execute("INSERT INTO scoped_scope VALUES (%s,%s,'project','default','Default project')",(project,account))
         cur.execute("INSERT INTO scoped_workspace_number VALUES (%s,%s)",(number+"0000",project))
         scope=project if i==1 else account
-        cur.execute("INSERT INTO scoped_member VALUES (%s,%s,FALSE)",(ACTOR,scope))
+        cur.execute("INSERT INTO scoped_member (user_id,scope_id) VALUES (%s,%s)",(ACTOR,scope))
         role=scope+"/directory"
         if i==1:
             rules=[{"Effect":"Allow","Action":"dns:ListZones","Resource":"arn:acloud:dns::*:scope/project/*"}]
