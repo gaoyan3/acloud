@@ -75,30 +75,36 @@ fn objects(g:&Graph,actor:&str,q:&Query,action:&'static str,search:&str,after:Op
         Tab::Policies=>g.catalog_index.policies_in(owner),
         _=>None,
     };
+    let entry_for=|owner:&str,id:&String|{
+        let (kind,entry,desckey)=match q.tab{
+            Tab::Groups=>(IamKind::Group,g.groups.get(id),"group"),
+            Tab::Roles=>(IamKind::Role,g.roles.get(id),"role"),
+            Tab::Policies=>(IamKind::Policy,g.policies.get(id).map(|(e,_)|e),"policy"),
+            _=>return None,
+        };
+        let entry=entry?;
+        let description=g.descriptions.get(&(desckey.into(),id.clone())).map(String::as_str).unwrap_or("");
+        let arn=g.entry_arn(kind,entry);
+        let code=g.group_codes.get(id).map(String::as_str).unwrap_or("");
+        matches(search,&[&entry.name,id,code,description,arn.as_deref().unwrap_or(""),&g.scopes[owner].name])
+            .then_some((entry,description,arn))
+    };
+    let start_for=|owner:&str|after.filter(|k|k.0==owner).map(|k|k.1.as_str()).unwrap_or("");
     let scopes=std::iter::once(account).chain(g.catalog_index.projects_in(account).into_iter().flatten().map(String::as_str))
         .filter_map(|owner|{
-            if after.is_some_and(|k|owner<k.0.as_str())||ids_for(owner).is_none()||!g.access(actor,owner){return None;}
+            if after.is_some_and(|k|owner<k.0.as_str())||!g.access(actor,owner){return None;}
+            let ids=ids_for(owner)?;
             let child=if owner==account{None}else{Some(g.scopes.get(owner).filter(|s|s.kind=="project"&&s.parent==account)?)};
+            // Account/tab admission already succeeded. Search metadata only to
+            // establish candidates; a child still needs its Policy list decision.
+            if child.is_some()&&!search.is_empty()&&!ids.range::<str,_>((Excluded(start_for(owner)),Unbounded))
+                .any(|id|entry_for(owner,id).is_some()){return None;}
             Some((owner,child))
         });
-    let scopes=read_batch::collection_owners(g,actor,None,q.limit,action,scopes);
+    let scopes=read_batch::windowed_collection_owners(g,actor,None,q.limit,action,scopes);
     let candidates=scopes.flat_map(|owner|read_batch::expand(owner,move|owner|{
-        let from=after.filter(|k|k.0==owner).map(|k|k.1.as_str()).unwrap_or("");
-        ids_for(owner).into_iter().flat_map(move|ids|ids.range::<str,_>((Excluded(from),Unbounded)))
-            .filter_map(move|id|{
-                let (kind,entry,desckey)=match q.tab{
-                    Tab::Groups=>(IamKind::Group,g.groups.get(id),"group"),
-                    Tab::Roles=>(IamKind::Role,g.roles.get(id),"role"),
-                    Tab::Policies=>(IamKind::Policy,g.policies.get(id).map(|(e,_)|e),"policy"),
-                    _=>return None,
-                };
-                let entry=entry?;
-                let description=g.descriptions.get(&(desckey.into(),id.clone())).map(String::as_str).unwrap_or("");
-                let arn=g.entry_arn(kind,entry);
-                let code=g.group_codes.get(id).map(String::as_str).unwrap_or("");
-                if !matches(search,&[&entry.name,id,code,description,arn.as_deref().unwrap_or(""),&g.scopes[owner].name]){return None;}
-                Some(Ok((owner,id,entry,description,arn)))
-            })
+        ids_for(owner).into_iter().flat_map(move|ids|ids.range::<str,_>((Excluded(start_for(owner)),Unbounded)))
+            .filter_map(move|id|entry_for(owner,id).map(|(entry,description,arn)|Ok((owner,id,entry,description,arn))))
     }));
     for row in candidates{
         let (owner,id,entry,description,arn)=row?;
