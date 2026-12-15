@@ -36,7 +36,9 @@ pub(super) fn page(g:&Graph,actor:&str,q:Query)->R<Value>{
     let mut next=None;
     let mut last=None;
     let mut labels=None;
-    let mut projects=workspace_project_authority::Authority::new(g,actor,None);
+    let mut witnesses=workspace_project_authority::Authority::new(g,actor,None);
+    let mut shared=workspace_project_authority::Authority::new(g,actor,None);
+    let mut reusable=BTreeMap::new();
     let mut direct_projects=BTreeMap::<&str,Vec<&Scope>>::new();
     for project in g.members.get(actor).into_iter().flat_map(|m|m.keys()).filter_map(|id|g.scopes.get(id)){
         if project.kind=="project"&&g.access(actor,&project.id){
@@ -74,21 +76,26 @@ pub(super) fn page(g:&Graph,actor:&str,q:Query)->R<Value>{
             .into_iter().any(|v|v.to_lowercase().contains(&query)))).then_some((s,parent,own_match))
     });
     'pages:loop{
-        let chunk:Vec<_>=candidates.by_ref().take((q.limit-items.len()+1).clamp(16,64)).collect();
+        let chunk:Vec<_>=candidates.by_ref().take((q.limit-items.len()+8).clamp(16,64)).collect();
         if chunk.is_empty(){break;}
         if labels.is_none()&&chunk.iter().any(|(s,_,_)|s.kind=="account"){
             labels=Some(account_collection::Authority::workspace_metadata(g,actor)?);
         }
-        // Compile programs for the project rows and at most one witness
-        // shape per account. Both use the same Policy-derived project set.
+        // An account shown through a readable child needs a proof that
+        // spans that parent's children. A standalone project row needs
+        // only this page's bounded proof. Reuse an already compiled
+        // parent witness for its project rows without a second check.
         let seeds=chunk.iter().filter_map(|(scope,_,_)|{
-            if scope.kind=="project"{return Some(*scope);}
             if scope.kind!="account"||!g.account_visible(actor,&scope.id)||!matches!(metadata(labels.as_ref(),scope),Ok(false)){
                 return None;
             }
             children(scope).find(|project|project.public_id.is_some()&&g.access(actor,&project.id))
         });
-        projects.compile(seeds)?;
+        witnesses.compile(seeds)?;
+        let current:Vec<_>=chunk.iter().map(|(scope,_,_)|*scope)
+            .filter(|scope|scope.kind=="project"&&!witnesses.covers_parent(scope)).collect();
+        let mut bounded=workspace_project_authority::Authority::new(g,actor,None);
+        workspace_project_authority::Authority::picker_window(&mut shared,&mut bounded,&current,&mut reusable)?;
         for (s,parent,own_match) in chunk{
             let id=&s.id;
             let (visible,direct)=match s.kind.as_str(){
@@ -97,12 +104,17 @@ pub(super) fn page(g:&Graph,actor:&str,q:Query)->R<Value>{
                     let mut visible=direct;
                     if !direct&&g.account_visible(actor,id){
                         for project in children(s){
-                            if projects.visible(project)?{visible=true;break;}
+                            if witnesses.visible(project)?{visible=true;break;}
                         }
                     }
                     (visible,direct)
                 },
-                "project"=>{let visible=projects.visible(s)?;(visible,visible)},
+                "project"=>{
+                    let proof=if witnesses.covers_parent(s){&witnesses}
+                        else if reusable.get(s.parent.as_str())==Some(&true){&shared}else{&bounded};
+                    let visible=proof.visible(s)?;
+                    (visible,visible)
+                },
                 "system"=>{let visible=workspace_context::read_scope(g,actor,s)?;(visible,visible)},
                 _=>(false,false),
             };

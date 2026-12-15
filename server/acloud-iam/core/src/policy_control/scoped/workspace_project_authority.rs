@@ -358,6 +358,10 @@ impl<'a> Authority<'a>{
         Ok(())
     }
 
+    pub(super) fn covers_parent(&self,project:&Scope)->bool{
+        self.accounts.contains_key(project.parent.as_str())
+    }
+
     pub(super) fn visible(&self,project:&Scope)->R<bool>{
         let Some(id)=project.public_id.as_deref().filter(|_|self.g.access(self.actor,&project.id))else{return Ok(false);};
         let Some(account)=self.accounts.get(project.parent.as_str())else{return Ok(false);};
