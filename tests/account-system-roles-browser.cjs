@@ -117,6 +117,45 @@ const password=process.env.ACLOUD_CONSOLE_BROWSER_PASSWORD;
     await change({kind:'grant',role:readerRole,scope:'system',subject_kind:'user',subject:bob},'/account/changes');
     const reader=await browser.newPage({viewport:{width:1440,height:960}});
     await login(reader,'system-role-fixture-bob');
+    const membersPath='/account/system-role-members-page';
+    const memberLog=process.env.ACLOUD_SCOPE_POLICY_LOG;
+    const memberBudgets=[];
+    for(const [query,expected] of [['not-a-fixture-member',0],['system-role-fixture-alice',1]]){
+      const offset=fs.statSync(memberLog).size;
+      const reply=await post(membersPath,{role:second,limit:15,query},reader);
+      assert.equal(reply.status(),200,await reply.text());
+      const data=await reply.json();
+      assert.deepEqual(data.items.map(row=>row.id),expected?[alice]:[]);
+      const events=fs.readFileSync(memberLog).subarray(offset).toString().split('\n')
+        .filter(line=>line.startsWith('{')&&line.endsWith('}')).map(JSON.parse);
+      const decisions=events.filter(e=>e.event==='policy_decision'&&e.username==='system-role-fixture-bob');
+      const gateNames=['iam:GetRole','iam:ListRoleGrants','iam:ListPersonalUsers'];
+      const gates=decisions.filter(e=>gateNames.includes(e.action));
+      assert.deepEqual(gates.map(e=>e.action).sort(),['iam:GetRole','iam:ListPersonalUsers','iam:ListRoleGrants']);
+      assert.equal(new Set(gates.map(e=>e.policy_request_id)).size,1);
+      assert(!decisions.some(e=>e.action.toLowerCase()==='iam:getuser'));
+      const ids=new Set(decisions.map(e=>e.policy_request_id));
+      const wire=events.filter(e=>e.event==='http_request'&&e.route==='/v1/scoped/evaluate'
+        &&e.method==='POST'&&e.status===200&&ids.has(e.policy_request_id));
+      assert.equal(wire.length,ids.size);
+      memberBudgets.push(wire.length);
+    }
+    assert.equal(memberBudgets[0],memberBudgets[1]);
+    const secondRoleResponse=await post('/account/system-role-directory-page',{query:secondName,limit:15},reader);
+    assert.equal(secondRoleResponse.status(),200);
+    const secondEntry=(await secondRoleResponse.json()).items.find(row=>row.id===second);
+    assert.ok(secondEntry);
+    const setReader=rules=>change({kind:'edit_policy',policy:readOnlyPolicy,name:readerPolicyName,description:'',
+      document_json:document(rules)});
+    await setReader([...readerStatements,{Effect:'Deny',Action:'iam:GetRole',Resource:secondEntry.arn}]);
+    assert.equal((await post(membersPath,{role:second,limit:15},reader)).status(),403);
+    await setReader([...readerStatements,{Effect:'Deny',Action:'iam:ListPersonalUsers',Resource:'*'}]);
+    const stillVisible=await post(membersPath,{role:second,limit:15},reader);
+    assert.equal(stillVisible.status(),200);
+    assert.deepEqual((await stillVisible.json()).items.map(row=>row.id),[alice]);
+    await setReader(readerStatements);
+    console.log('System role members: 0 and 1 rows each used '+memberBudgets[0]+
+      ' Policy HTTP requests; role, member list and picker decisions share one batch.');
     await reader.goto(origin+'/account/admins');
     const blocked=reader.waitForResponse(r=>new URL(r.url()).pathname==='/api/account/system-role-directory-page'
       &&r.request().postDataJSON()?.query===firstName);

@@ -22,12 +22,6 @@ struct View<'a>{
     limit:usize,query:String,
 }
 
-fn permitted(result:R<()>)->R<bool>{
-    match result{
-        Ok(())=>Ok(true),Err(Fault(StatusCode::FORBIDDEN|StatusCode::NOT_FOUND,_))=>Ok(false),Err(e)=>Err(e),
-    }
-}
-
 fn sources_unavailable()->Fault{Fault(StatusCode::SERVICE_UNAVAILABLE,"无法确认继承来源组权限")}
 
 struct GroupSourcePlan {
@@ -420,9 +414,21 @@ pub(super) fn members(g: &Graph, viewer: &str, q: RoleMembersQuery) -> R<Value> 
     require_account_admin(g, viewer)?;
     let role = g.roles.get(&q.role).filter(|r| r.owner == scope).ok_or_else(forbidden)?;
     let arn = g.entry_arn(IamKind::Role, role).ok_or_else(forbidden)?;
-    if !g.iam_entry_refs_read_checked(viewer, scope, None, IamKind::Role, role)? { return Err(forbidden()); }
-    default_roles::require(g,viewer,scope,"iam:ListRoleGrants",Some(arn),None)?;
-    let can_grant=permitted(default_roles::require(g,viewer,scope,"iam:ListPersonalUsers",None,None))?
+    let workspace = g.scopes.get(scope).ok_or_else(not_found)?;
+    let gates = [
+        read_batch::Check::one(scope,IamKind::Role,Some(arn.clone())),
+        read_batch::Check::target(scope,"iam:ListRoleGrants",Some(arn)),
+        read_batch::Check::workspace(g,workspace,"iam:ListPersonalUsers"),
+    ];
+    let decisions=read_batch::visibility(g,viewer,None,&gates.iter().collect::<Vec<_>>())?;
+    let [role_read,member_list,person_picker]=decisions.as_slice()else{
+        return Err(Fault(StatusCode::SERVICE_UNAVAILABLE,"Policy 判定不完整"));
+    };
+    for required in [role_read,member_list]{
+        if !default_roles::check_outcome(std::slice::from_ref(required))?{return Err(forbidden());}
+    }
+    // Directory access affects the grant button, not the existing members.
+    let can_grant=default_roles::check_outcome(std::slice::from_ref(person_picker))?
         &&member_capability(g,viewer,role,false)?;
     let can_revoke=member_capability(g,viewer,role,true)?;
     let search = raw.trim().to_lowercase();
