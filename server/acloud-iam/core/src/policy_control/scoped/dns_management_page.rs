@@ -49,12 +49,48 @@ fn candidates<'a>(g:&'a Graph, account:Option<&'a str>, after:&'a str)->Box<dyn 
     Box::new(g.scopes.range::<str,_>((Excluded(after),Unbounded)).map(|(_,s)|s))
 }
 
-fn preferred_scope<'a>(g:&'a Graph,actor:&str,active:Option<&'a ActiveRole>,account:Option<&str>)
+struct ProjectChoices<'a>{
+    navigation:workspace_project_authority::Authority<'a>,
+    metadata:workspace_project_authority::Authority<'a>,
+}
+
+impl<'a> ProjectChoices<'a>{
+    fn load(g:&'a Graph,actor:&'a str,active:Option<&'a ActiveRole>,
+            projects:impl Iterator<Item=&'a Scope>)->R<Self>{
+        let candidates:Vec<_>=projects.filter(|scope|dns_resource(g,actor,scope,active).is_some()).collect();
+        let mut navigation=workspace_project_authority::Authority::for_dns(g,actor,active);
+        let mut metadata=workspace_project_authority::Authority::new(g,actor,active);
+        navigation.compile_bindings(candidates.iter().copied())?;
+        metadata.compile_bindings(candidates.into_iter())?;
+        Ok(Self{navigation,metadata})
+    }
+
+    fn visible(&self,g:&Graph,actor:&str,active:Option<&ActiveRole>,scope:&Scope)->R<Option<bool>>{
+        // Use the same structural eligibility as an explicitly named DNS
+        // scope; project and account-wide bindings are not interchangeable.
+        if dns_resource(g,actor,scope,active).is_none()||!self.navigation.visible(scope)?{
+            return Ok(None);
+        }
+        // DNS admission alone exposes the navigation key, not IAM metadata.
+        Ok(Some(self.metadata.visible(scope)?))
+    }
+}
+
+fn preferred_scope<'a>(g:&'a Graph,actor:&'a str,active:Option<&'a ActiveRole>,account:Option<&str>)
     ->R<Option<(&'a Scope,bool)>>{
-    let scopes=if let Some(account)=account{
-        Box::new(g.catalog_index.projects_in(account).into_iter().flatten().filter_map(|id|g.scopes.get(id)))
-            as Box<dyn Iterator<Item=&Scope>>
-    }else{candidates(g,active.map(|r|r.account.as_str()),"")};
+    if let Some(account)=account{
+        let projects=||g.catalog_index.projects_in(account).into_iter().flatten().filter_map(|id|g.scopes.get(id));
+        let proof=ProjectChoices::load(g,actor,active,projects())?;
+        let mut first=None;
+        for project in projects(){
+            if first.is_some()&&!project.is_default_project(){continue;}
+            let Some(metadata)=proof.visible(g,actor,active,project)?else{continue;};
+            if project.is_default_project(){return Ok(Some((project,metadata)));}
+            first=Some((project,metadata));
+        }
+        return Ok(first);
+    }
+    let scopes=candidates(g,active.map(|r|r.account.as_str()),"");
     let (mut account,mut project)=(None,None);
     for scope in scopes{
         match scope.kind.as_str(){
@@ -132,6 +168,10 @@ pub(super) fn read(g:&Graph,actor:&str,scope:Option<&str>,role:Option<String>,re
                 }
                 Ok(id)
             }).transpose()?.unwrap_or_default();
+            let project_proof=if kind==Some(DirectoryKind::Projects){
+                Some(ProjectChoices::load(g,actor,active,candidates(g,account_filter,&after)
+                    .filter(|scope|scope.kind=="project"&&matches_search(scope,&query,true)))?)
+            }else{None};
             let mut items=Vec::with_capacity(limit);
             let mut next_cursor=None;
             let mut last=None;
@@ -139,7 +179,10 @@ pub(super) fn read(g:&Graph,actor:&str,scope:Option<&str>,role:Option<String>,re
                 if kind==Some(DirectoryKind::Accounts)&&scope.kind!="account"{continue;}
                 if kind==Some(DirectoryKind::Projects)&&scope.kind=="account"&&!query.is_empty(){continue;}
                 if !matches_search(scope,&query,true){continue;}
-                let metadata=match visible(g,actor,active,scope)?{
+                let access=if let Some(proof)=project_proof.as_ref().filter(|_|scope.kind=="project"){
+                    proof.visible(g,actor,active,scope)?
+                }else{visible(g,actor,active,scope)?};
+                let metadata=match access{
                     Some(metadata)=>metadata,
                     // Discovering an account through a usable child is navigation
                     // only. It neither grants account access nor exposes its metadata.

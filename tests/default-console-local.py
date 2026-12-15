@@ -184,12 +184,16 @@ with tempfile.TemporaryDirectory(prefix="acloud-products-") as d,contextlib.Exit
         user_inspection_sets=os.environ.get("ACLOUD_TEST_USER_INSPECTION_SETS")
         account_detail_user_sets=os.environ.get("ACLOUD_TEST_ACCOUNT_DETAIL_USER_SETS")
         workspace_restore_sets=os.environ.get("ACLOUD_TEST_WORKSPACE_RESTORE_SETS")
-        if grant_scope_batch or user_inspection_sets or account_detail_user_sets or workspace_restore_sets:
+        dns_project_picker_sets=os.environ.get("ACLOUD_TEST_DNS_PROJECT_PICKER_SETS")
+        if grant_scope_batch or user_inspection_sets or account_detail_user_sets or workspace_restore_sets or dns_project_picker_sets:
             import runpy
             grant_scope_fixture=runpy.run_path(str(repo/"tests/grant-scope-batch-fixture.py"))
             with pymysql.connect(host="127.0.0.1",port=mysql_port,user="root",database=test_db,
                                  ssl_disabled=True,autocommit=True) as db,db.cursor() as cur:
                 grant_scope_fixture["seed"](cur)
+                if dns_project_picker_sets:
+                    dns_project_fixture=runpy.run_path(str(repo/"tests/dns-project-picker-sets-fixture.py"))
+                    dns_project_fixture["seed"](cur,grant_scope_fixture)
                 if workspace_restore_sets:
                     restore_fixture=runpy.run_path(str(repo/"tests/workspace-restore-sets-fixture.py"))
                     restore_fixture["seed"](cur,grant_scope_fixture)
@@ -540,6 +544,16 @@ with tempfile.TemporaryDirectory(prefix="acloud-products-") as d,contextlib.Exit
             assert wait(policy_ready)
             check(200)
             print("Account detail member sets: 200 before, 503 during, 200 after real Policy restart",flush=True)
+            sys.exit(0)
+        if dns_project_picker_sets:
+            check=dns_project_fixture["verify"](backend,dns_env["PORTAL_DNS_BACKEND_URL"],pw,
+                tmp/"scoped-policy.log",grant_scope_fixture,dns_project_picker_sets=="baseline")
+            edge_child.terminate();edge_child.wait(timeout=8)
+            check(503)
+            spawn(edge_cmd,edge_env,label="scoped-policy-dns-projects-restarted")
+            assert wait(policy_ready)
+            check(200)
+            print("DNS project picker: 200 before, 503 during, 200 after real Policy restart",flush=True)
             sys.exit(0)
         if workspace_restore_sets:
             check=restore_fixture["verify"](backend,pw,tmp/"scoped-policy.log",wait,grant_scope_fixture,workspace_restore_sets=="baseline")

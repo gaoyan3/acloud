@@ -167,12 +167,14 @@ mod scoped_engine {
         if pattern.contains("${"){return Err(());}
         if let Some(s)=pattern.strip_prefix(family){return leaf(s,false);}
         let fields:Vec<_>=pattern.split(':').collect();
-        let ["arn","acloud","iam",region,account,object]=fields.as_slice()else{return Err(());};
+        let ["arn","acloud",service,region,account,object]=fields.as_slice()else{return Err(());};
+        let dns=family.starts_with("arn:acloud:dns::");
+        if *service!=if dns{"dns"}else{"iam"}{return Err(());}
         if !matches!(*region,""|"*")||!account.bytes().all(|b|b.is_ascii_digit()||matches!(b,b'*'|b'?')){
             return Err(());
         }
-        let Some(s)=object.strip_prefix("project/")else{
-            return if *object=="*"||!object.contains(['*','?']){Ok(None)}else{Err(())};
+        let Some(s)=object.strip_prefix(if dns{"scope/project/"}else{"project/"})else{
+            return if *object=="*"||dns&&*object=="scope/*"||!object.contains(['*','?']){Ok(None)}else{Err(())};
         };
         let parent=format!("{}*",&pattern[..pattern.len()-s.len()]);
         let probe=Pattern::compile(&parent,false,true,true).map_err(|_|())?;
@@ -318,10 +320,11 @@ fn compile_project(plan:&super::Plan<'_>,budget:&mut usize,
     let [target]=plan.tuples.as_slice()else{return Err(());};
     let tuple=target.tuple;
     let fixed_policy=matches!((tuple.action.as_str(),tuple.resource_type.as_str()),("iam:getpolicy","policy"));
+    let dns_project=matches!((tuple.action.as_str(),tuple.resource_type.as_str()),("dns:listzones","dns-scope"));
     let fixed_user=match (tuple.action.as_str(),tuple.resource_type.as_str()){
         ("iam:getproject","project")|("iam:listgroups"|"iam:listroles"|"iam:listpolicies"|"iam:viewentitlements"|"iam:listscoperolegrants"|"iam:listrolegrants"|"iam:listusers","iam-target")=>false,
         ("iam:getuser","user")|("iam:viewmemberpermissions","iam-target")=>true,
-        _ if fixed_policy=>false,
+        _ if fixed_policy||dns_project=>false,
         _=>return Err(()),
     };
     if target.mode!=AccessMode::Union||plan.overlay.is_some()
@@ -346,8 +349,9 @@ fn compile_project(plan:&super::Plan<'_>,budget:&mut usize,
         if (!policy_owner.is_empty()&&policy_owner!=owner)||code.is_empty()||!(opaque||named){return Err(());}
         (owner,text(project_key)?,None)
     }else{
-        let (owner,id)=tuple.resource.strip_prefix("arn:acloud:iam::")
-            .and_then(|s|s.split_once(":project/")).ok_or(())?;
+        let (prefix,segment)=if dns_project{("arn:acloud:dns::",":scope/project/")}
+            else{("arn:acloud:iam::",":project/")};
+        let (owner,id)=tuple.resource.strip_prefix(prefix).and_then(|s|s.split_once(segment)).ok_or(())?;
         (owner,id,Some(&tuple.resource[..tuple.resource.len()-id.len()]))
     };
     if !matches!(owner.len(),12|16)||owner.starts_with('0')||!owner.bytes().all(|c|c.is_ascii_digit())
@@ -376,7 +380,9 @@ fn compile_project(plan:&super::Plan<'_>,budget:&mut usize,
             ||registry.matches(&tuple.resource,&target.attrs)!=Some(true){return Err(());}
     }else{
         let pattern=match registry{Pattern::Simple(s,_)|Pattern::Exact(s)=>s,Pattern::Template(t)=>&t.source};
-        if !matches!(pattern.as_str(),"*"|"arn:acloud:iam::*:*"|"arn:acloud:iam:*:*:*"){return Err(());}
+        let registered=if dns_project{matches!(pattern.as_str(),"*"|"arn:acloud:dns::*:scope/*")}
+            else{matches!(pattern.as_str(),"*"|"arn:acloud:iam::*:*"|"arn:acloud:iam:*:*:*")};
+        if !registered{return Err(());}
     }
     let mut rules=Vec::new();
     for group in &target.groups {
@@ -640,4 +646,48 @@ fn project_program_reuse_requires_the_same_rules_and_request_context(){
             });
         }
     }
+}
+
+#[cfg(feature="scoped-policy")]
+#[test]
+fn dns_scope_project_set_agrees_with_exact_policy() {
+    use super::{Decision,Request,Snapshot};
+    use serde_json::json;
+    const ACCOUNT:&str="100000000000";
+    const ACTION:&str="dns:ListZones";
+    const IDS:[&str;6]=["1000000000000000","1000000000000001","1000000000000002",
+        "100000000000000001","1009000000000000","2000000000000001"];
+    let family=format!("arn:acloud:dns::{ACCOUNT}:scope/project/");
+    let doc=json!({"Version":"2012-10-17","Statement":[
+        {"Effect":"Allow","Action":ACTION,"Resource":"arn:acloud:dns::*:scope/project/100*"},
+        {"Effect":"Allow","Action":ACTION,"Resource":"arn:acloud:dns::100000000000:scope/account/*"},
+        {"Effect":"Allow","Action":"dns:ListRecords","Resource":"*"},
+        {"Effect":"Deny","Action":ACTION,"Resource":"arn:acloud:dns::*:scope/*",
+         "Condition":{"StringEquals":{"acloud:workspaceproject":[IDS[1],IDS[3]]}}},
+        {"Effect":"Deny","Action":ACTION,"Resource":"*",
+         "Condition":{"ArnLike":{"acloud:resourcearn":"arn:acloud:dns::*:scope/project/1009*"}}},
+        {"Effect":"Deny","Action":ACTION,"Resource":"arn:acloud:dns::200000000000:scope/project/*"}
+    ]});
+    let header=json!({"revision":7,"actions":{(ACTION):{
+        "resource_types":{"dns-scope":"arn:acloud:dns::*:scope/*"},"required_types":["dns-scope"]
+    }}});
+    let snapshot=Snapshot::load_scoped(header,&BTreeMap::from([("fixture/dns".into(),doc.to_string())])).unwrap();
+    let request=|id:&str,arn:String|->Request{
+        serde_json::from_value(json!({"action":ACTION,
+            "caller":{"kind":"user","id":format!("arn:aws:iam::{ACCOUNT}:user/fixture"),
+                "account":ACCOUNT,"identity_scopes":["fixture/dns"]},
+            "checks":[{"action":ACTION,"resource":arn,"resource_type":"dns-scope","resource_account":ACCOUNT,
+                "attributes":{"acloud:resourcearn":arn,"acloud:workspaceaccount":ACCOUNT,"acloud:workspaceproject":id}}]
+        })).unwrap()
+    };
+    let mut seed=request(IDS[0],format!("{family}{}",IDS[0]));
+    let plan=compile_scoped(&snapshot.prepare_scoped_at(&mut seed,7).unwrap(),&mut 0).unwrap();
+    for (id,want) in IDS.into_iter().zip([true,false,true,false,false,false]){
+        let mut exact=request(id,format!("{family}{id}"));
+        let decision=snapshot.prepare_scoped_at(&mut exact,7).unwrap().evaluate().decision;
+        assert_eq!(decision==Decision::Allow,want,"{id}");
+        assert_eq!(plan.lookup(id),Some(if want{Visibility::Allow}else{Visibility::Deny}),"{id}");
+    }
+    let mut invalid=request(IDS[0],format!("arn:acloud:dns::{ACCOUNT}:scope/account/{ACCOUNT}"));
+    assert!(compile_scoped(&snapshot.prepare_scoped_at(&mut invalid,7).unwrap(),&mut 0).is_err());
 }

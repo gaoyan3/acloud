@@ -3036,7 +3036,8 @@ impl Snapshot {
             }
             #[cfg(feature="scoped-policy")]
             if let Some(groups)=workspace_project_rules.as_mut(){
-                if identity_groups[g]&&r.action.matches("iam:getproject",&Attributes::new())==Some(true){
+                if identity_groups[g]&&["iam:getproject","dns:listzones"].iter()
+                    .any(|action|r.action.matches(action,&Attributes::new())==Some(true)){
                     groups.entry(g).or_default().push(i);
                 }
             }

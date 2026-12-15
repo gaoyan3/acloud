@@ -115,6 +115,10 @@ impl<'a> Authority<'a>{
         Self{action,resource_type:"iam-target",..Self::new(g,actor,active)}
     }
 
+    pub(super) fn for_dns(g:&'a Graph,actor:&'a str,active:Option<&'a ActiveRole>)->Self{
+        Self{action:"dns:ListZones",resource_type:"dns-scope",..Self::new(g,actor,active)}
+    }
+
     fn prepare(&mut self,scopes:impl Iterator<Item=&'a Scope>)->R<(Vec<Value>,String)>{
         self.prepare_with_scope_limit(scopes,false)
     }
@@ -132,7 +136,10 @@ impl<'a> Authority<'a>{
         let mut requests=Vec::new();
         let mut bases=String::new();
         for (account,(scope,subset)) in seeds {
-            let Some(arn)=self.fixed_arn.clone().or_else(||g.scope_arn(scope))else{continue;};
+            let arn=if self.resource_type=="dns-scope"{
+                dns_resource(g,self.actor,scope,self.active).map(|resource|resource.id)
+            }else{self.fixed_arn.clone().or_else(||g.scope_arn(scope))};
+            let Some(arn)=arn else{continue;};
             let mut basis=|selected:Option<&ActiveRole>|->R<Basis<'a>>{
                 if !g.registry_action(self.action){
                     return Ok(Basis{common:None,overrides:BTreeMap::new()});
