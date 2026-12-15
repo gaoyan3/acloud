@@ -1,0 +1,120 @@
+"""Measure Account system-role directory admission through a narrow account witness."""
+import argparse
+import json
+import os
+from pathlib import Path
+import runpy
+import secrets
+
+HERE = Path(__file__).resolve().parent
+console = runpy.run_path(str(HERE / "four-service-console-local.py"))
+fixture = console["fixture"]
+request = console["request"]
+expect = console["expect"]
+
+
+def run(binaries, out):
+    password = secrets.token_urlsafe(24)
+    actor = "account-entry-scale-reader"
+    log = out / "policy.log"
+    with fixture.servers(mysqld=os.environ["ACLOUD_REVIEW_MYSQLD"],
+                         mysql=os.environ["ACLOUD_REVIEW_MYSQL"]) as nodes:
+        credentials = fixture.bootstrap(nodes, admin_hash=fixture.fixture_argon2id(password))
+        with console["serve"](binaries, nodes, credentials, out, fixture_password=password) as (ports, unavailable):
+            iam, account = ports["iam"], ports["account"]
+
+            def login(username):
+                _, headers = expect(request(iam, "/api/login", method="POST",
+                    payload={"username":username,"password":password}), {200}, "fixture login")
+                cookie = headers["set-cookie"].split(";", 1)[0]
+                fixture.need(bool(cookie), "login did not provide a session")
+                return cookie
+
+            admin = login("admin")
+
+            def change(value, account_api=False):
+                session, _ = expect(request(iam, "/api/session", cookie=admin), {200}, "fixture revision")
+                path = "/api/account/changes" if account_api else "/api/scoped/changes"
+                doc, _ = expect(request(account if account_api else iam, path, method="POST", cookie=admin,
+                    intent="account-admin" if account_api else None,
+                    payload={"expected_revision":session["revision"],"change":value}), {201}, value["kind"])
+                console["wait_policy_revision"](ports["policy"], doc["revision"])
+                return doc["id"] if "id" in doc else None
+
+            owner = change({"kind":"user","username":actor,"password":password}, account_api=True)
+            change({"kind":"grant","scope":"system","role":"system/personal-self-service","subject_kind":"user","subject":owner})
+            change({"kind":"account","code":"zz-entry-witness","name":"Console witness","owner_user":"admin"}, account_api=True)
+            public = nodes["iam"].root("SELECT public_id FROM `acloud-iam`.scoped_workspace_number WHERE scope_id='a/zz-entry-witness';")
+            fixture.need(len(public)==1, "no account witness fixture")
+            accepted = f"arn:acloud:iam::{public[0][0]}:account/{public[0][0]}"
+            directory = "arn:acloud:iam:::workspace/system"
+            # Account-local product entry is sufficient: metadata access
+            # and permission to list system roles are independent decisions.
+            rules = [
+                {"Effect":"Allow","Action":"iam:ListRoles","Resource":directory},
+                {"Effect":"Deny","Action":"iam:ViewAccountConsole","Resource":directory},
+                {"Effect":"Deny","Action":"iam:GetAccount","Resource":"*"},
+            ]
+            allow = {"Effect":"Allow","Action":"iam:ViewAccountConsole","Resource":accepted}
+            def doc(entries):
+                return json.dumps({"Version":"2012-10-17","Statement":entries})
+            name = "System directory with account-local Console admission"
+            policy = change({"kind":"policy","scope":"system","name":name,"document_json":doc(rules+[allow])})
+            role = change({"kind":"role","scope":"system","name":name,"policies":[policy]})
+            change({"kind":"grant","scope":"system","role":role,"subject_kind":"user","subject":owner})
+            observer = login(actor)
+
+            def measure(status):
+                offset = log.stat().st_size
+                data, _ = expect(request(account,"/api/account/system-role-directory-page",method="POST",
+                    cookie=observer,intent="account-admin",payload={"limit":15,"query":name}), {status}, "system directory")
+                with log.open("rb") as stream:
+                    stream.seek(offset)
+                    events=[json.loads(line) for line in stream if line.startswith(b"{") and line.rstrip().endswith(b"}")]
+                decisions=[event for event in events if event.get("event")=="policy_decision" and event.get("username")==actor]
+                ids={event["policy_request_id"] for event in decisions}
+                actual=[event for event in events if event.get("event")=="http_request"
+                    and event.get("route")=="/v1/scoped/evaluate" and event.get("method")=="POST"]
+                # This fixture has no browser refresh or concurrent API user.
+                fixture.need(status==503 or {event.get("policy_request_id") for event in actual}>=ids, "missing Policy HTTP trace")
+                if status==200:
+                    fixture.need([item["id"] for item in data["items"]]==[role], "system directory result changed")
+                else:
+                    fixture.need(set(data)=={"error"}, "rejection returned authorization data")
+                return {"http":len(actual),"view_console_named":sum(e["action"]=="iam:ViewAccountConsole" for e in decisions)}
+
+            before = measure(200)
+            for i in range(12):
+                change({"kind":"account","code":f"aa-entry-distractor-{i:02}","name":f"Other account {i:02}",
+                    "owner_user":"admin"}, account_api=True)
+            after = measure(200)
+            blocked = {"Effect":"Deny","Action":"iam:ViewAccountConsole","Resource":accepted}
+            def set_policy(entries):
+                change({"kind":"edit_policy","policy":policy,"name":name,"description":"","document_json":doc(entries)})
+            set_policy(rules+[allow,blocked])
+            denied = measure(403)
+            second = {"Effect":"Allow","Action":"iam:ViewAccountConsole","Resource":"*",
+                "Condition":{"StringEquals":{"acloud:workspaceaccount":"100000000000"}}}
+            set_policy(rules+[allow,blocked,second])
+            other_account = measure(200)
+            set_policy(rules+[allow])
+            restored = measure(200)
+            with unavailable("policy"):
+                measure(503)
+            recovered = measure(200)
+            success = {"http":3,"view_console_named":1}
+            fixture.need(before==after==other_account==restored==recovered==success,
+                         "console witness must not create per-account Policy requests")
+            fixture.need(denied=={"http":2,"view_console_named":1}, "deny checked role rows or ignored the witness")
+            print(json.dumps({"before":before,"after_12":after,"denied":denied,"other_account":other_account,
+                "restored":restored,"recovered":recovered},sort_keys=True))
+
+
+
+if __name__=="__main__":
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--bin-dir",type=Path,required=True)
+    parser.add_argument("--out",type=Path,required=True)
+    args=parser.parse_args()
+    args.out.mkdir(parents=True,exist_ok=True)
+    run(args.bin_dir.resolve(),args.out.resolve())

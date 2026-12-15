@@ -319,7 +319,7 @@ pub(super) fn role_options(g:&Graph,viewer:&str,q:RoleOptionsQuery)->R<Value>{
 pub(super) fn role_directory(g:&Graph,viewer:&str,q:Page)->R<Value>{
     if !matches!(q.limit,15|30|50)||q.query.len()>256{return Err(bad("分页或搜索参数无效"));}
     let scope="system";
-    require_account_admin(g,viewer)?;
+    account_collection::Authority::require_product_witness(g,viewer)?;
     default_roles::require(g,viewer,scope,"iam:ListRoles",None,None)?;
     let search=q.query.trim().to_lowercase();
     let context=crate::scoped_policy::fingerprint(

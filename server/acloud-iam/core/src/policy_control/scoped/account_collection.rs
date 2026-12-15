@@ -7,11 +7,12 @@ const CONSOLE:&str="iam:ViewAccountConsole";
 const METADATA:&str="iam:GetAccount";
 
 #[derive(Clone,Copy)]
-enum Purpose<'a>{Directory,ConsoleWitness,WorkspaceMetadata,DnsNavigation,ViewerRelation(&'a str),InspectedRelation(&'a str,Option<super::relation_authority::Collection>)}
+enum Purpose<'a>{Directory,ConsoleWitness,ProductWitness,WorkspaceMetadata,DnsNavigation,ViewerRelation(&'a str),InspectedRelation(&'a str,Option<super::relation_authority::Collection>)}
 impl Purpose<'_>{
     fn actions(self)->&'static [(&'static str,&'static str)]{
         match self{
             Self::Directory|Self::ConsoleWitness=> &[(METADATA,"account"),(CONSOLE,"iam-target")],
+            Self::ProductWitness=> &[(CONSOLE,"iam-target")],
             Self::WorkspaceMetadata=> &[(METADATA,"account")],
             Self::DnsNavigation=> &[("dns:ListZones","dns-scope")],
             Self::ViewerRelation(_)|Self::InspectedRelation(_,None)=> &[(METADATA,"account"),("iam:GetUser","user"),("iam:ViewMemberPermissions","iam-target")],
@@ -52,6 +53,24 @@ impl<'a> Authority<'a>{
         if !account_paging::account_candidates(g,actor,"")
             .any(|id|g.access(actor,id)){return Err(forbidden());}
         Self::load_for(g,actor,Purpose::ConsoleWitness)?.require_console()
+    }
+
+    /// Product admission is existential ViewAccountConsole. It neither grants
+    /// access to account metadata nor requires GetAccount.
+    pub(super) fn require_product_witness(g:&'a Graph,actor:&'a str)->R<()>{
+        let system=default_roles::require(g,actor,"system",CONSOLE,None,None);
+        if system.is_ok(){return Ok(());}
+        let accounts=(||{
+            if !account_paging::account_candidates(g,actor,"")
+                .any(|id|g.access(actor,id)){return Err(forbidden());}
+            let proof=Self::load_for(g,actor,Purpose::ProductWitness)?;
+            account_console_witness(account_paging::account_candidates(g,actor,"").map(|id|{
+                if proof.contains(&g.scopes[id])?{Ok(())}else{Err(forbidden())}
+            }))
+        })();
+        // Like the exact evaluator, a verified account Allow can witness
+        // admission even if the independent system attempt was inconclusive.
+        account_console_witness([system,accounts])
     }
 
     pub(super) fn workspace_metadata(g:&'a Graph,actor:&'a str)->R<Self>{
