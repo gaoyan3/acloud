@@ -258,27 +258,42 @@ pub(super) fn collection_owners<'a>(
 ) -> impl Iterator<Item = R<&'a str>> + 'a {
     let batch_size = page_size.saturating_add(1).clamp(16, 64);
     let mut owners = owners.peekable();
+    let mut authority=workspace_project_authority::Authority::for_collection(g,actor,active,action);
     let mut pending = Vec::new().into_iter();
     std::iter::from_fn(move || loop {
         if let Some(item) = pending.next() { return Some(Ok(item)); }
         if owners.peek().is_some_and(|(_, child)| child.is_none()) {
             return owners.next().map(|(id, _)| Ok(id));
         }
-        let mut chunk = Vec::new();
+        let Some((_,Some(first)))=owners.peek() else{return None;};
+        let projects=first.kind=="project";
+        let mut chunk=Vec::new();
         for _ in 0..batch_size {
-            let Some((id, Some(child))) = owners.next_if(|(_, child)| child.is_some()) else { break; };
-            chunk.push((id, child));
+            let Some((id, Some(child)))=owners.next_if(|(_,child)|
+                child.is_some_and(|scope|(scope.kind=="project")==projects)) else{break;};
+            chunk.push((id,child));
         }
-        if chunk.is_empty() { return None; }
-        let checks: Vec<_> = chunk.iter().map(|(_, p)| Check::workspace(g, p, action)).collect();
-        match visibility(g, actor, active, &checks.iter().collect::<Vec<_>>()).and_then(|decisions| {
-            if decisions.len()!=chunk.len(){return Err(Fault(StatusCode::SERVICE_UNAVAILABLE,"Policy 判定不完整"));}
-            chunk.into_iter().zip(decisions).filter_map(|((id, _), d)| match d {
-                Decision::Allow => Some(Ok(id)),
-                Decision::ExplicitDeny | Decision::ImplicitDeny => None,
-                _ => Some(Err(Fault(StatusCode::SERVICE_UNAVAILABLE,"Policy 未能完成权限判定"))),
-            }).collect::<R<Vec<_>>>()
-        }) {
+        if chunk.is_empty(){return None;}
+        let result=if projects{
+            authority.compile(chunk.iter().map(|&(_,p)|p)).and_then(|()|{
+                chunk.into_iter().filter_map(|(id,scope)|match authority.visible(scope){
+                    Ok(true)=>Some(Ok(id)),Ok(false)=>None,Err(error)=>Some(Err(error)),
+                }).collect::<R<Vec<_>>>()
+            })
+        }else{
+            // A project view may include actual account/system ancestors.
+            // Their fixed scope metadata is not in any child project set.
+            let checks:Vec<_>=chunk.iter().map(|(_,scope)|Check::workspace(g,scope,action)).collect();
+            visibility(g,actor,active,&checks.iter().collect::<Vec<_>>()).and_then(|decisions|{
+                if decisions.len()!=chunk.len(){return Err(Fault(StatusCode::SERVICE_UNAVAILABLE,"Policy 判定不完整"));}
+                chunk.into_iter().zip(decisions).filter_map(|((id,_),decision)|match decision{
+                    Decision::Allow=>Some(Ok(id)),
+                    Decision::ExplicitDeny|Decision::ImplicitDeny=>None,
+                    _=>Some(Err(Fault(StatusCode::SERVICE_UNAVAILABLE,"Policy 未能完成权限判定"))),
+                }).collect::<R<Vec<_>>>()
+            })
+        };
+        match result {
             Ok(items) => pending = items.into_iter(),
             Err(error) => return Some(Err(error)),
         }

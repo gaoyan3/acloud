@@ -89,6 +89,8 @@ pub(super) struct Authority<'a>{
     actor:&'a str,
     requester:&'a str,
     active:Option<&'a ActiveRole>,
+    action:&'static str,
+    resource_type:&'static str,
     accounts:BTreeMap<&'a str,Account<'a>>,
     programs:Vec<Option<Plan>>,
 }
@@ -100,7 +102,11 @@ impl<'a> Authority<'a>{
         Self::with_requester(g,subject,requester,None)
     }
     fn with_requester(g:&'a Graph,actor:&'a str,requester:&'a str,active:Option<&'a ActiveRole>)->Self{
-        Self{g,actor,requester,active,accounts:BTreeMap::new(),programs:Vec::new()}
+        Self{g,actor,requester,active,action:"iam:GetProject",resource_type:"project",accounts:BTreeMap::new(),programs:Vec::new()}
+    }
+
+    pub(super) fn for_collection(g:&'a Graph,actor:&'a str,active:Option<&'a ActiveRole>,action:&'static str)->Self{
+        Self{action,resource_type:"iam-target",..Self::new(g,actor,active)}
     }
 
     pub(super) fn compile(&mut self,scopes:impl Iterator<Item=&'a Scope>)->R<()>{
@@ -117,14 +123,14 @@ impl<'a> Authority<'a>{
         for (account,scope) in seeds {
             let Some(arn)=g.scope_arn(scope)else{continue;};
             let mut basis=|selected:Option<&ActiveRole>|->R<Basis<'a>>{
-                if !g.registry_action("iam:GetProject"){
+                if !g.registry_action(self.action){
                     return Ok(Basis{common:None,overrides:BTreeMap::new()});
                 }
                 let (common,mut overrides,programs)=ProjectAttachments::load(g,self.actor,account,selected).input_classes(g)?;
                 let start=self.programs.len()+requests.len();
-                let resource=Resource{id:arn.clone(),owner:scope.id.clone(),name:String::new(),resource_type:"project".into()};
+                let resource=Resource{id:arn.clone(),owner:scope.id.clone(),name:String::new(),resource_type:self.resource_type.into()};
                 for policies in programs{
-                    requests.push(attachment_input(g,self.actor,"iam:GetProject",&resource,&policies));
+                    requests.push(attachment_input(g,self.actor,self.action,&resource,&policies));
                     bases.push(if selected.is_some(){'s'}else{'a'});
                 }
                 for index in overrides.values_mut(){*index=index.map(|p|start+p);}

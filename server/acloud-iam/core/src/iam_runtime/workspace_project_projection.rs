@@ -266,7 +266,7 @@ pub(crate) fn compile_scoped(plan:&super::Plan<'_>,budget:&mut usize)->Result<Pl
     let [target]=plan.tuples.as_slice()else{return Err(());};
     let tuple=target.tuple;
     let fixed_user=match (tuple.action.as_str(),tuple.resource_type.as_str()){
-        ("iam:getproject","project")|("iam:listgroups"|"iam:listroles","iam-target")=>false,
+        ("iam:getproject","project")|("iam:listgroups"|"iam:listroles"|"iam:listpolicies","iam-target")=>false,
         ("iam:getuser","user")|("iam:viewmemberpermissions","iam-target")=>true,
         _=>return Err(()),
     };
@@ -315,7 +315,7 @@ pub(crate) fn compile_scoped(plan:&super::Plan<'_>,budget:&mut usize)->Result<Pl
         if group.kind!=KeyKind::Identity||!group.pages.is_empty(){return Err(());}
         for page in group.sources(plan.snapshot){
             let index=if fixed_user{&page.owner.fixed_user_account_rules}
-                else if matches!(tuple.action.as_str(),"iam:listgroups"|"iam:listroles"){&page.owner.relation_collection_rules}
+                else if matches!(tuple.action.as_str(),"iam:listgroups"|"iam:listroles"|"iam:listpolicies"){&page.owner.relation_collection_rules}
                 else{&page.owner.workspace_project_rules};
             if let Some(ids)=index.as_ref().ok_or(())?.get(group.scope){
                 let attrs=Attributes::new();

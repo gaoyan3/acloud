@@ -26,15 +26,20 @@ def seed(cur):
         cur.execute("INSERT INTO scoped_workspace_number VALUES (%s,%s)", (public_id, project))
         cur.execute("INSERT INTO scoped_role VALUES (%s,%s,%s,FALSE)", (project+"/local-role", project, f"专用角色 {i:02}"))
         cur.execute("INSERT INTO scoped_group VALUES (%s,%s,%s)", (project+"/local-group", project, f"专用组 {i:02}"))
+        doc=json.dumps({"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"iam:GetRole","Resource":"*"}]})
+        cur.execute("INSERT INTO scoped_policy VALUES (%s,%s,%s,FALSE,%s)",
+                    (project+"/local-policy", project, f"专用策略 {i:02}",doc))
     add_identity_fixture(cur,USER,'跨项目目录读者')
     cur.execute("INSERT INTO scoped_user_login VALUES (%s,%s)", (USER, USER))
     cur.execute("INSERT INTO scoped_member VALUES (%s,%s,FALSE)", (USER, ACCOUNT))
     project_arn = lambda i: f"arn:acloud:iam::{NUMBER}:project/{PROJECTS[i][1]}"
     policy = {"Version":"2012-10-17","Statement":[
-        {"Effect":"Allow","Action":["iam:GetAccount","iam:GetProject","iam:GetGroup","iam:GetRole","iam:ListGroups","iam:ListRoles"],"Resource":"*"},
+        {"Effect":"Allow","Action":["iam:GetAccount","iam:GetProject","iam:GetGroup","iam:GetRole","iam:GetPolicy","iam:ListGroups","iam:ListRoles","iam:ListPolicies"],"Resource":"*"},
         {"Effect":"Deny","Action":"iam:GetProject","Resource":project_arn(2)},
         {"Effect":"Deny","Action":["iam:ListRoles","iam:ListGroups"],"Resource":project_arn(3)},
         {"Effect":"Deny","Action":"iam:GetRole","Resource":project_arn(4)+"/role/local-role"},
+        {"Effect":"Deny","Action":"iam:GetPolicy","Resource":project_arn(4)+"/policy/local-policy"},
+        {"Effect":"Deny","Action":"iam:ListPolicies","Resource":project_arn(6)},
     ]}
     cur.execute("INSERT INTO scoped_role VALUES (%s,%s,'跨项目读者',FALSE)", (ROLE, ACCOUNT))
     cur.execute("INSERT INTO scoped_policy VALUES (%s,%s,'跨项目读者',FALSE,%s)", (ROLE, ACCOUNT, json.dumps(policy)))
@@ -89,6 +94,10 @@ def verify(backend, password, log, wait):
                 "scope":ACCOUNT,"all_projects":True,"query":"专用组","limit":15,"cursor":after,"active_role":active
             },cookie)[0]
         assert collect(groups) == expected_groups
+        def policies(after):
+            page={**params,"kind":"policy","workspace":workspace,"search":"专用策略","cursor":after}
+            return call("/api/scoped/catalog-page",page,cookie)[0]
+        assert collect(policies)==[id for id,_ in PROJECTS if id!=PROJECTS[6][0]]
         assert role_page({**params,"workspace":workspace,"search":"专用角色 35"})["items"][0]["owner"] == PROJECTS[-1][0]
     call("/api/scoped/catalog-item", {"workspace":{"scope":BAD_ROLE,"all_projects":False},
          "kind":"role","id":BAD_ROLE+"/local-role"},cookie,403)
@@ -114,23 +123,31 @@ def verify(backend, password, log, wait):
         with log.open() as stream:
             stream.seek(offset)
             lines = stream.read().splitlines()
-        calls = set()
+        calls=set()
+        raw_project=0
+        sets=0
         for line in lines:
             if not line.startswith("{") or not line.endswith("}"):
                 continue
-            row = json.loads(line)
-            if row.get("event") != "policy_decision" or row.get("username") != USER:
+            row=json.loads(line)
+            if row.get("username")!=USER:
                 continue
-            assert row.get("action","").lower() == "iam:listroles", row
+            if row.get("event")=="workspace_project_projection":
+                sets+=1
+            elif row.get("event")=="policy_decision":
+                assert row.get("action","").lower()=="iam:listroles",row
+                raw_project+= "/project/" in row.get("resource","") or ":project/" in row.get("resource","")
+            else:
+                continue
             calls.add(row["policy_request_id"])
-        if len(calls) < 60:
+        if len(calls)<60:
             raise OSError("waiting for the last Policy log")
-        assert len(calls) <= 30*4, len(calls)
-        assert len(calls) % 30 == 0, len(calls)
+        assert sets==30 and raw_project==0,(sets,raw_project,calls)
+        assert len(calls)==60,len(calls)
         return len(calls)//30
-    count = wait(rpc_count)
+    count=wait(rpc_count)
     print(f"IAM across 36 projects: 15 rows, 30 HTTP requests, {count} Policy RPCs/page; "
-          f"P50 {statistics.median(durations):.2f} ms, P95 {sorted(durations)[28]:.2f} ms")
+          f"zero named child-project verdicts; P50 {statistics.median(durations):.2f} ms, P95 {sorted(durations)[28]:.2f} ms")
     import concurrent.futures
     def timed_request(_):
         start = time.perf_counter()
