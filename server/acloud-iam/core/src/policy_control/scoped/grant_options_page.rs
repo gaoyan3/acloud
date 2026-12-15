@@ -231,6 +231,9 @@ pub(super) fn page(g:&Graph,actor:&str,q:Query)->R<Value>{
             Kind::Group=>None,
         };
         let Some(ids)=span else{continue;};
+        // All targets are in this owner's subtree. A role owned here needs
+        // reuse only when the selection includes a descendant of the owner.
+        let needs_reuse=scopes.iter().any(|&target|target!=owner);
         let bound=after.as_ref().filter(|key|key.0==owner).map_or("",|key|key.1.as_str());
         let candidates=ids.range::<str,_>((Excluded(bound),Unbounded)).filter_map(|id|{
             if linked.contains(id.as_str()){return None;}
@@ -242,7 +245,7 @@ pub(super) fn page(g:&Graph,actor:&str,q:Query)->R<Value>{
                 return None;
             }
             if kind==IamKind::Role&&(all&&!project_wildcard::eligible_role(item,&q.account)
-                ||scopes.iter().any(|s|!g.can_reference(item,s))){
+                ||needs_reuse&&!item.reusable){
                 return None;
             }
             Some((item,kind))

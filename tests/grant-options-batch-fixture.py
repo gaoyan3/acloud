@@ -24,11 +24,19 @@ def seed(cur):
     base["seed"](cur)
     cur.execute("SELECT doc FROM scoped_policy WHERE id=%s", (ADMIN_ROLE,))
     doc = json.loads(cur.fetchone()[0])
-    doc["Statement"][0]["Action"].extend(["iam:ListGrantOptions","iam:GrantRole"])
+    doc["Statement"][0]["Action"].extend(["iam:ListGrantOptions","iam:GrantRole","iam:ListRoleSubjects"])
     cur.execute("UPDATE scoped_policy SET doc=%s WHERE id=%s", (json.dumps(doc), ADMIN_ROLE))
     cur.execute("INSERT INTO scoped_role VALUES (%s,%s,'PickerFixture',TRUE)", (ROLE, ACCOUNT))
+    cur.execute("INSERT INTO scoped_role VALUES (%s,%s,'LocalOnlyFixture',FALSE)", (ACCOUNT+"/local-only",ACCOUNT))
+
     cur.execute("INSERT INTO scoped_role VALUES (%s,%s,'Options collection only',TRUE)", (LIST_ROLE, ACCOUNT))
     cur.execute("INSERT INTO scoped_group VALUES (%s,%s,'PickerFixture group')", (ACCOUNT+"/fixture-group", ACCOUNT))
+    for i in range(16):
+        cur.execute("INSERT INTO scoped_role VALUES (%s,%s,%s,TRUE)",
+                    (f"{ACCOUNT}/scale-option-{i:02}",ACCOUNT,f"ScaleFixture role {i:02}"))
+        cur.execute("INSERT INTO scoped_group VALUES (%s,%s,%s)",
+                    (f"{ACCOUNT}/scale-group-{i:02}",ACCOUNT,f"ScaleFixture group {i:02}"))
+
     body = {"Version":"2012-10-17", "Statement":[{"Effect":"Allow", "Action":"iam:ListGrantOptions", "Resource":"*"}]}
     cur.execute("INSERT INTO scoped_policy VALUES (%s,%s,'Options collection only',TRUE,%s)",
                 (LIST_ROLE, ACCOUNT, json.dumps(body)))
@@ -149,3 +157,41 @@ def verify(backend,password,log,wait,fault):
         print(f"{route}: 36 projects, Policy RPCs {count} (collection {gates}), 25/25 serial, 160/160 concurrent; "
               f"serial P50 {statistics.median(serial):.2f} ms, concurrent P95 {p95(burst):.2f} ms",flush=True)
     measure(page_route,page,first,37 if baseline else 1,38 if baseline else 1)
+
+    if baseline:
+        return
+
+    probe = page|{"target":{"kind":"projects","ids":[p for p,_ in PROJECTS[1:]]}}
+    for label, params in (
+        ("ordinary",probe),
+        ("group subject",probe|{"for_group":True,"group":ACCOUNT+"/fixture-group"}),
+        ("fixed role",probe|{"for_group":True,"kind":"group","fixed_role":ROLE}),
+    ):
+        count_by_rows={}
+        for size in (1,16):
+            time.sleep(.15)
+            offset=log.stat().st_size
+            query="PickerFixture" if size==1 else "ScaleFixture"
+            data=call(page_route,params|{"query":query,"limit":size},cookie)[0]
+            assert len(data["items"])==size,(label,size,data)
+            def wire():
+                with log.open() as stream:
+                    stream.seek(offset)
+                    e=[json.loads(line) for line in stream if line.startswith("{") and line.rstrip().endswith("}")]
+                count=sum(x.get("event")=="http_request" and x.get("route")=="/v1/scoped/evaluate"
+                          and x.get("method")=="POST" for x in e)
+                expected=1 if label=="ordinary" else 2
+                if count<expected: raise OSError("awaiting complete HTTP log")
+                return count
+            count_by_rows[size]=wait(wire)
+        expected=1 if label=="ordinary" else 2
+        assert count_by_rows=={1:expected,16:expected},(label,count_by_rows)
+        print(f"Picker {label}: 35 targets, actual Policy HTTP calls for 1/16 rows: {count_by_rows}",flush=True)
+    call(page_route,page|{"for_group":True,"group":ACCOUNT+"/fixture-group"},cookie,403)
+    restricted = page|{"query":"LocalOnlyFixture"}
+    assert not call(page_route,restricted,cookie)[0]["items"]
+    assert [r["id"] for r in call(page_route,restricted|{"target":{"kind":"account"}},cookie)[0]["items"]]==[ACCOUNT+"/local-only"]
+    assert not call(page_route,restricted|{"target":{"kind":"all_projects"}},cookie)[0]["items"]
+    print("Picker owner-only role: account yes, selected projects no, all projects no",flush=True)
+
+    print("Picker group scope collection denial retained",flush=True)
