@@ -142,7 +142,7 @@ fn policy_entry_service(path:&str)->&'static str {
     if path.starts_with("/api/scoped/account-admin/") {"acloud-account-server"}
     else if path.starts_with("/api/scoped/dns/") {"acloud-dns-server"}
     else if path.starts_with("/api/scoped/kubernetes/")||path.starts_with("/api/kubernetes/")
-        ||path.starts_with("/internal/console/") {"acloud-kubernetes-server"}
+        {"acloud-kubernetes-server"}
     else {"acloud-iam-server"}
 }
 
@@ -461,57 +461,6 @@ impl Graph {
             self.scopes[scope].kind=="account"||self.ancestry(scope).iter().any(|s|bindings.contains(s))){
             Ok(())
         }else{Err(Fault(StatusCode::FORBIDDEN,"角色在此账号或项目不可用"))}
-    }
-    fn catalog(&self, user:&str) -> R<Value> {
-        // Reuse each workspace decision when rendering the response. An
-        // unavailable Policy is not a deny and must not return a partial directory.
-        let mut access=BTreeMap::new();
-        let mut parents=BTreeSet::new();
-        for scope in self.scopes.values(){
-            let read=match scope.kind.as_str(){
-                "project" => self.iam_read_checked(user,&scope.id,None,IamKind::Project,self.scope_arn(scope).as_deref())?,
-                "account" => self.iam_read_checked(user,&scope.id,None,IamKind::Account,self.scope_arn(scope).as_deref())?,
-                "system" => match default_roles::require(self,user,&scope.id,"iam:ListWorkspace",None,None){
-                    Ok(())=>true,
-                    Err(Fault(StatusCode::FORBIDDEN,_))=>false,
-                    Err(error)=>return Err(error),
-                },
-                _ => false,
-            };
-            if read&&scope.kind=="project"{parents.insert(scope.parent.as_str());}
-            access.insert(scope.id.as_str(),read);
-        }
-        let visible:Vec<_>=self.scopes.values().filter_map(|scope|{
-            let read=access[scope.id.as_str()];
-            (read||(scope.kind=="account"&&parents.contains(scope.id.as_str())))
-                .then(||workspace_context::row(self,scope,read))
-        }).collect();
-        // Parents shown only for navigation must not become implicit targets.
-        let default_scope=visible.iter().find(|s|s["id"]=="system"&&s["access"]==true)
-            .or_else(||visible.iter().find(|s|s["kind"]=="account"&&s["access"]==true))
-            .or_else(||visible.iter().find(|s|s["kind"]=="project"&&s["access"]==true))
-            .and_then(|s|s["id"].as_str());
-        let displayed:BTreeSet<_>=visible.iter().filter_map(|s|s["id"].as_str()).collect();
-        let mut roles=BTreeMap::new();
-        for account in self.scopes.values().filter(|s|s.kind=="account"&&displayed.contains(s.id.as_str())){
-            let mut items=Vec::new();
-            for (role,scopes) in self.account_roles(user,&account.id){
-                let entry=&self.roles[role];
-                let mut readable=Vec::new();
-                for scope in scopes{
-                    if displayed.contains(scope)&&self.can_reference(entry,scope)
-                        &&self.iam_entry_refs_read_checked(user,scope,None,IamKind::Role,entry)?{
-                        readable.push(scope);
-                    }
-                }
-                if !readable.is_empty(){
-                    items.push(json!({"id":role,"name":entry.name,"arn":self.entry_arn(IamKind::Role,entry),"scopes":readable}));
-                }
-            }
-            if !items.is_empty(){roles.insert(&account.id,items);}
-        }
-        Ok(json!({"authenticated":true,"mode":"scoped-db","user":{"id":user,"arn":self.user_arn(user),"username":self.users[user].username,"display_name":self.users[user].name},
-            "revision":self.revision,"scopes":visible,"default_scope":default_scope,"roles_by_account":roles}))
     }
     fn can_reference(&self, e:&Entry, scope:&str)->bool {
         e.owner==scope || (e.reusable && self.contains(&e.owner,scope))
@@ -1542,75 +1491,6 @@ fn write(
 
 struct Session { user:String, expires:Instant }
 
-// Local review handoff only. This is deliberately not advertised as OIDC.
-// Kube issues/validates its own host-only flow state; only its authenticated
-// BFF can redeem a code, and the resulting grant never goes to the browser.
-const BRIDGE_CODE_TTL: Duration = Duration::from_secs(60);
-const BRIDGE_MAX_ENTRIES: usize = 2048;
-type SessionKey = [u8;32];
-struct BridgeCode { session:SessionKey, state:SessionKey, expires:Instant }
-struct BridgeGrant { session:SessionKey, expires:Instant }
-#[derive(Default)]
-struct BridgeState {
-    codes:HashMap<SessionKey,BridgeCode>,
-    grants:HashMap<SessionKey,BridgeGrant>,
-}
-impl BridgeState {
-    fn prune(&mut self, sessions:&HashMap<SessionKey,Session>, now:Instant) {
-        self.codes.retain(|_,c|c.expires>now && sessions.get(&c.session).is_some_and(|s|s.expires>now));
-        self.grants.retain(|_,g|g.expires>now && sessions.get(&g.session).is_some_and(|s|s.expires>now));
-    }
-    fn issue(&mut self, sessions:&HashMap<SessionKey,Session>, key:SessionKey, state:&str, now:Instant)->R<String> {
-        self.prune(sessions,now);
-        let session=sessions.get(&key).filter(|x|x.expires>now).ok_or_else(bridge_unauthorized)?;
-        if self.codes.len()>=BRIDGE_MAX_ENTRIES {return Err(bridge_unavailable());}
-        let raw=URL_SAFE_NO_PAD.encode(random::<32>()?);
-        self.codes.insert(digest(&raw),BridgeCode{session:key,state:digest(state),expires:session.expires.min(now+BRIDGE_CODE_TTL)});
-        Ok(raw)
-    }
-    fn exchange(&mut self, sessions:&HashMap<SessionKey,Session>, raw:&str, state:&str, now:Instant)->R<String> {
-        self.prune(sessions,now);
-        let key=digest(raw);
-        let code=self.codes.get(&key).filter(|c|c.state==digest(state)).ok_or_else(bridge_unauthorized)?;
-        if self.grants.len()>=BRIDGE_MAX_ENTRIES {return Err(bridge_unavailable());}
-        let code=BridgeGrant{session:code.session,expires:sessions[&code.session].expires};
-        let raw=URL_SAFE_NO_PAD.encode(random::<32>()?);
-        self.codes.remove(&key);
-        self.grants.insert(digest(&raw),code);
-        Ok(raw)
-    }
-    fn subject(&mut self, sessions:&HashMap<SessionKey,Session>, raw:&str, now:Instant)->R<String>{
-        self.prune(sessions,now);
-        let grant=self.grants.get(&digest(raw)).ok_or_else(bridge_unauthorized)?;
-        Ok(sessions[&grant.session].user.clone())
-    }
-}
-struct ConsoleBridge { kube_origin:String, token:String, state:Mutex<BridgeState> }
-impl ConsoleBridge {
-    fn load(iam_origin:&str,sync_token:Option<&str>)->Result<Option<Self>,String> {
-        match (std::env::var("ACLOUD_CONSOLE_KUBE_ORIGIN"),std::env::var("ACLOUD_CONSOLE_BRIDGE_TOKEN")){
-            (Err(std::env::VarError::NotPresent),Err(std::env::VarError::NotPresent))=>Ok(None),
-            (Ok(kube_origin),Ok(token))=>{
-                local_console_host(&kube_origin)?;
-                // A different port on the same host would still share browser cookies.
-                let iam_url=reqwest::Url::parse(iam_origin).map_err(|_|"invalid IAM preview origin")?;
-                let kube_url=reqwest::Url::parse(&kube_origin).map_err(|_|"invalid Kubernetes preview origin")?;
-                if kube_url.host_str()==iam_url.host_str(){return Err("Kube console host must differ from IAM host".into());}
-                if !(32..=256).contains(&token.len())||!token.bytes().all(|b|b.is_ascii_graphic())||sync_token==Some(token.as_str()){
-                    return Err("invalid or reused console bridge token".into());
-                }
-                Ok(Some(Self{kube_origin,token,state:Mutex::new(BridgeState::default())}))
-            }
-            _=>Err("set both ACLOUD_CONSOLE_KUBE_ORIGIN and ACLOUD_CONSOLE_BRIDGE_TOKEN for review handoff".into())
-        }
-    }
-}
-fn bridge_unauthorized()->Fault {Fault(StatusCode::UNAUTHORIZED,"登录移交无效或已过期")}
-fn bridge_unavailable()->Fault {Fault(StatusCode::SERVICE_UNAVAILABLE,"登录移交暂不可用")}
-fn bridge_state(s:&str)->bool {
-    (32..=80).contains(&s.len()) && s.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'-'||b==b'_')
-}
-fn bridge_secret(s:&str)->bool {s.len()==43 && bridge_state(s)}
 fn local_console_host(origin:&str)->Result<String,String>{
     let bad_origin=||"review origin must be a bare canonical http://<loopback or .localhost>:<port>".to_owned();
     let url=reqwest::Url::parse(origin).map_err(|_|bad_origin())?;
@@ -1628,7 +1508,7 @@ fn local_console_host(origin:&str)->Result<String,String>{
 }
 struct App {
     db:Config, registry:Value, live:ArcSwap<Graph>, publisher:Mutex<()>,
-    origin:String, host:String, dev_console:bool, sync_token:Option<String>, bridge:Option<ConsoleBridge>,
+    origin:String, host:String, dev_console:bool, sync_token:Option<String>,
     identity:account_product::IdentityClient, lifecycle:workspace_lifecycle::Lifecycle,
     dns_iam_token:String, kube_iam_token:String,
     remote:Remote, published:tokio::sync::watch::Sender<u64>, role_policy_audit:bool, group_role_batch:bool,
@@ -1647,9 +1527,8 @@ fn one_header(h:&HeaderMap,name:header::HeaderName,expected:&str)->bool{
     let mut rows=h.get_all(name).iter();
     rows.next().and_then(|h|h.to_str().ok())==Some(expected)&&rows.next().is_none()
 }
-fn cookie(s:&App,value:&str,ttl:u32,secure:bool)->String{
-    let same_site=if s.bridge.is_some(){"Lax"}else{"Strict"};
-    format!("{COOKIE}={value}; Path=/api; Max-Age={ttl}; HttpOnly; SameSite={same_site}{}",if secure{"; Secure"}else{""})
+fn cookie(value:&str,ttl:u32,secure:bool)->String{
+    format!("{COOKIE}={value}; Path=/api; Max-Age={ttl}; HttpOnly; SameSite=Strict{}",if secure{"; Secure"}else{""})
 }
 // The internal development console does not gate requests on browser headers.
 // Use the browser's HTTPS origin only to keep the Secure flag on its cookie.
@@ -2034,97 +1913,14 @@ pub(super) fn cluster_query(uri:&axum::http::Uri)->R<ClusterQuery>{
     }
     Ok(ClusterQuery{scope:scope.ok_or_else(invalid)?,role})
 }
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct BridgeExchange {code:String,state:String}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct BridgeSession {grant:String}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct BridgeCheck {grant:String,resources:Vec<String>,active_role:Option<ActiveRole>}
-
-fn bridge_return(location:String)->R<Response> {
-    let location=header::HeaderValue::from_str(&location).map_err(|_|bridge_unavailable())?;
-    Ok((StatusCode::SEE_OTHER,[(header::LOCATION,location)]).into_response())
-}
-async fn bridge_route(s:&App,req:Request,path:&str)->R<Response>{
-    let bridge=s.bridge.as_ref().ok_or_else(not_found)?;
-    if path=="/api/scoped/console/authorize"{
-        if req.method()!=Method::GET{return Err(Fault(StatusCode::METHOD_NOT_ALLOWED,"仅允许 GET"));}
-        if !one_header(req.headers(),header::HOST,&s.host){return Err(forbidden());}
-        let state=req.uri().query().and_then(|q|q.strip_prefix("state=")).filter(|v|bridge_state(v)).ok_or_else(||bad("移交状态参数无效"))?;
-        let from_login=||bridge_return(format!("/?console_state={state}"));
-        let Some(key)=token(req.headers()) else{return from_login();};
-        let auth=s.auth.lock().map_err(|_|bridge_unavailable())?;
-        let now=Instant::now();
-        if auth.get(&key).is_none_or(|a|a.expires<=now){return from_login();}
-        let code=bridge.state.lock().map_err(|_|bridge_unavailable())?.issue(&auth,key,state,now)?;
-        return bridge_return(format!("{}/auth/callback?code={code}&state={state}",bridge.kube_origin));
-    }
-    if req.method()!=Method::POST{return Err(Fault(StatusCode::METHOD_NOT_ALLOWED,"仅允许 POST"));}
-    if req.uri().query().is_some(){return Err(bad("此接口不接受查询参数"));}
-    if req.headers().get_all(header::AUTHORIZATION).iter().count()!=1||!crate::authentic(req.headers(),&bridge.token){
-        return Err(bridge_unauthorized());
-    }
-    match path {
-        "/internal/console/exchange"=>{
-            let q:BridgeExchange=body(req).await?;
-            if !bridge_secret(&q.code)||!bridge_state(&q.state){return Err(bridge_unauthorized());}
-            let auth=s.auth.lock().map_err(|_|bridge_unavailable())?;
-            let raw=bridge.state.lock().map_err(|_|bridge_unavailable())?.exchange(&auth,&q.code,&q.state,Instant::now())?;
-            Ok(Json(json!({"grant":raw})).into_response())
-        }
-        "/internal/console/session"=>{
-            let q:BridgeSession=body(req).await?;
-            Ok(Json(bridge_catalog(s,bridge_subject(s,bridge,&q.grant)?)?).into_response())
-        }
-        "/internal/console/check"=>{
-            let q:BridgeCheck=body(req).await?;
-            let actor=bridge_subject(s,bridge,&q.grant)?;
-            let view=s.live.load();
-            if !view.users.contains_key(&actor){return Err(bridge_unauthorized());}
-            let result=simulate(&view,&actor,Check{user:None,action:"kubernetes:ListClusters".into(),resources:q.resources,revision_floor:None,active_role:q.active_role})?;
-            Ok(Json(result).into_response())
-        }
-        _=>Err(not_found())
-    }
-}
-fn bridge_subject(s:&App,bridge:&ConsoleBridge,grant:&str)->R<String> {
-    if !bridge_secret(grant){return Err(bridge_unauthorized());}
-    let auth=s.auth.lock().map_err(|_|bridge_unavailable())?;
-    let mut state=bridge.state.lock().map_err(|_|bridge_unavailable())?;
-    state.subject(&auth,grant,Instant::now())
-}
-fn session_catalog(view:&Graph,actor:&str)->R<Value>{
-    default_roles::require_self(view,actor,"iam:GetOwnSession")?;
-    match default_roles::require_self(view,actor,"iam:ListOwnWorkspaces"){
-        Ok(())=>view.catalog(actor),
-        Err(Fault(StatusCode::FORBIDDEN,_))=>Ok(json!({
-            "authenticated":true,"mode":"scoped-db","revision":view.revision,
-            "user":{"id":actor,"arn":view.user_arn(actor),
-                "username":view.users[actor].username,"display_name":view.users[actor].name},
-            "scopes":[],"default_scope":Value::Null,"roles_by_account":{}
-        })),
-        Err(error)=>Err(error),
-    }
-}
 // Home is only a launcher. Keep the existing session permission and cookie
 // contract, but do not expand any workspace, membership or role collection.
 fn home_session(view:&Graph,actor:&str)->R<Value>{
     default_roles::require_self(view,actor,"iam:GetOwnSession")?;
-    let user=view.users.get(actor).ok_or_else(bridge_unauthorized)?;
+    let user=view.users.get(actor).ok_or(Fault(StatusCode::UNAUTHORIZED,"会话无效或已过期"))?;
     Ok(json!({"authenticated":true,"mode":"scoped-db","session_view":"home-v1","revision":view.revision,
         "user":{"id":actor,"username":user.username,"display_name":user.name}}))
 }
-fn bridge_catalog(s:&App,actor:String)->R<Value> {
-    let view=s.live.load();
-    if !view.users.contains_key(&actor){return Err(bridge_unauthorized());}
-    let mut catalog=session_catalog(&view,&actor)?;
-    if let Some(bridge)=&s.bridge {catalog["products"]=json!({"iam":s.origin,"kubernetes":bridge.kube_origin});}
-    Ok(catalog)
-}
-
 fn role_picker_read<G,T>(load:impl Fn()->G,revision:impl Fn(&G)->u64,
                            evaluate:impl Fn(&G)->R<T>)->R<T>{
     let first=load();
@@ -2142,7 +1938,6 @@ fn role_picker_read<G,T>(load:impl Fn()->G,revision:impl Fn(&G)->u64,
 async fn core(s:&Arc<App>,req:Request)->R<Response>{
     let method=req.method().clone();
     let path=req.uri().path().to_owned();
-    if path=="/api/scoped/console/authorize"||path.starts_with("/internal/console/"){return bridge_route(s,req,&path).await;}
     if method==Method::GET {
         if let Some(after)=path.strip_prefix("/internal/policy/bundle/").and_then(|s|s.parse::<u64>().ok()){
             let key=s.sync_token.as_deref().ok_or_else(not_found)?;
@@ -2190,10 +1985,9 @@ async fn core(s:&Arc<App>,req:Request)->R<Response>{
     match (&method,path.as_str()) {
         (&Method::GET,"/api/session")=>{
             let g=s.live.load();
-            let mut data=if let Some(id)=me.filter(|id|g.users.contains_key(id)){
+            let data=if let Some(id)=me.filter(|id|g.users.contains_key(id)){
                 home_session(&g,&id)?
             }else{json!({"authenticated":false,"mode":"scoped-db","password_login":true})};
-            if let Some(b)=&s.bridge {data["products"]=json!({"iam":s.origin,"kubernetes":b.kube_origin});}
             return Ok(Json(data).into_response());
         }
         (&Method::POST,"/api/login")=>{
@@ -2216,18 +2010,17 @@ async fn core(s:&Arc<App>,req:Request)->R<Response>{
             };
             // Authorize identity before replacing the existing cookie. Workspace discovery
             // has a separate collection permission and is never performed during login.
-            let mut data=home_session(&s.live.load(),&user_id)?;
-            if let Some(b)=&s.bridge{data["products"]=json!({"iam":s.origin,"kubernetes":b.kube_origin});}
+            let data=home_session(&s.live.load(),&user_id)?;
             let keystr=URL_SAFE_NO_PAD.encode(random::<32>()?);
             let mut a=s.auth.lock().unwrap_or_else(|e|e.into_inner());
             if let Some(k)=key{a.remove(&k);}
             if a.len()>=1000{return Err(Fault(StatusCode::SERVICE_UNAVAILABLE,"会话容量已满"));}
             a.insert(digest(&keystr),Session{user:user_id,expires:Instant::now()+Duration::from_secs(28800)});
-            return Ok(([(header::SET_COOKIE,cookie(s,&keystr,28800,secure))],Json(data)).into_response());
+            return Ok(([(header::SET_COOKIE,cookie(&keystr,28800,secure))],Json(data)).into_response());
         }
         (&Method::POST,"/api/logout")=>{
             if let Some(k)=key{s.auth.lock().unwrap_or_else(|e|e.into_inner()).remove(&k);}
-            return Ok((StatusCode::NO_CONTENT,[(header::SET_COOKIE,cookie(s,"",0,secure))]).into_response());
+            return Ok((StatusCode::NO_CONTENT,[(header::SET_COOKIE,cookie("",0,secure))]).into_response());
         }
         _=>()
     }
@@ -2372,10 +2165,8 @@ async fn core(s:&Arc<App>,req:Request)->R<Response>{
     if method==Method::POST&&path=="/api/scoped/workspace-context"{
         let q=body(req).await?;
         let g=s.live.load_full();
-        let products=s.bridge.as_ref().map(|b|json!({"iam":s.origin,"kubernetes":b.kube_origin}));
-        let mut value=blocking_with_policy_entry(move||workspace_context::read(&g,&actor,q)).await
+        let value=blocking_with_policy_entry(move||workspace_context::read(&g,&actor,q)).await
             .map_err(|_|Fault(StatusCode::SERVICE_UNAVAILABLE,"工作区暂不可用"))??;
-        if let Some(p)=products{value["products"]=p;}
         return Ok(Json(value).into_response());
     }
     if method==Method::POST&&path=="/api/scoped/workspace-roles-page"{
@@ -2563,13 +2354,12 @@ pub(crate) fn serve(addr:&str,origin:&str,registry:&str)->Result<(),String>{
     if !addr.ip().is_loopback(){return Err("review API only listens on loopback".into());}
     let host=local_console_host(origin)?;
     let sync_token=std::env::var("ACLOUD_SCOPED_SYNC_TOKEN").ok();
-    let bridge=ConsoleBridge::load(origin,sync_token.as_deref())?;
-    serve_at(addr,registry,origin.into(),host,false,sync_token,bridge)
+    serve_at(addr,registry,origin.into(),host,false,sync_token)
 }
 pub(crate) fn serve_console(addr:&str,registry:&str)->Result<(),String>{
     let addr=addr.parse::<SocketAddr>().map_err(|_|"invalid dev console address")?;
     let sync_token=std::env::var("ACLOUD_SCOPED_SYNC_TOKEN").ok();
-    serve_at(addr,registry,String::new(),String::new(),true,sync_token,None)
+    serve_at(addr,registry,String::new(),String::new(),true,sync_token)
 }
 fn scoped_log_route(path: &str) -> Route {
     let quiet = &[
@@ -2589,10 +2379,6 @@ fn scoped_log_route(path: &str) -> Route {
         "/api/login",
         "/api/logout",
         "/api/kubernetes/clusters",
-        "/api/scoped/console/authorize",
-        "/internal/console/exchange",
-        "/internal/console/session",
-        "/internal/console/check",
         "/api/scoped/dns/authorize",
         "/api/scoped/kubernetes/collection",
         "/api/scoped/kubernetes/inventory-authorize",
@@ -2644,7 +2430,7 @@ fn scoped_log_route(path: &str) -> Route {
 }
 
 fn serve_at(addr:SocketAddr,registry:&str,origin:String,host:String,dev_console:bool,
-    sync_token:Option<String>,bridge:Option<ConsoleBridge>)->Result<(),String>{
+    sync_token:Option<String>)->Result<(),String>{
     let mut startup=crate::startup::Startup::new("acloud-iam-server");
     startup.phase("action_registry");
     let mut first=String::new();BufReader::new(std::fs::File::open(registry).map_err(|e|e.to_string())?)
@@ -2683,7 +2469,7 @@ fn serve_at(addr:SocketAddr,registry:&str,origin:String,host:String,dev_console:
     if view.users.is_empty(){return Err("initialize the ACloud administrator with tools/sql/acloud-iam/admin.sql first".into());}
     drop(db);
     let (published,_)=tokio::sync::watch::channel(view.revision);
-    let s=Arc::new(App{db:config,registry,live:ArcSwap::from_pointee(view),publisher:Mutex::new(()),origin,host,dev_console,sync_token,bridge,identity,lifecycle,dns_iam_token,kube_iam_token,remote,published,role_policy_audit,group_role_batch,
+    let s=Arc::new(App{db:config,registry,live:ArcSwap::from_pointee(view),publisher:Mutex::new(()),origin,host,dev_console,sync_token,identity,lifecycle,dns_iam_token,kube_iam_token,remote,published,role_policy_audit,group_role_batch,
         auth:Mutex::new(HashMap::new()),fails:Mutex::new((Instant::now(),0)),passwords:tokio::sync::Semaphore::new(4)});
     startup.phase("runtime");
     tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build().map_err(|e|e.to_string())?.block_on(async {
@@ -2697,7 +2483,7 @@ fn serve_at(addr:SocketAddr,registry:&str,origin:String,host:String,dev_console:
 }
 
 #[cfg(test)]
-mod console_bridge_tests {
+mod console_request_tests {
     use super::*;
     #[test]
     fn dev_console_uses_origin_only_for_https_cookie_metadata() {
@@ -2731,22 +2517,7 @@ mod console_bridge_tests {
             assert!(local_console_host(origin).is_err(),"{origin}");
         }
     }
-    #[test]
-    fn code_is_state_bound_and_single_use_and_grant_dies_with_source() {
-        let now=Instant::now();
-        let key=[1;32];
-        let mut auth=HashMap::from([(key,Session{user:"alice".into(),expires:now+Duration::from_secs(120)})]);
-        let mut bridge=BridgeState::default();
-        let code=bridge.issue(&auth,key,"right",now).unwrap();
-        assert!(bridge.exchange(&auth,&code,"wrong",now).is_err());
-        let grant=bridge.exchange(&auth,&code,"right",now).unwrap();
-        assert!(bridge.exchange(&auth,&code,"right",now).is_err());
-        assert_eq!(bridge.subject(&auth,&grant,now).unwrap(),"alice");
-        let expiring=bridge.issue(&auth,key,"second",now).unwrap();
-        assert!(bridge.exchange(&auth,&expiring,"second",now+BRIDGE_CODE_TTL).is_err());
-        auth.remove(&key);
-        assert!(bridge.subject(&auth,&grant,now+BRIDGE_CODE_TTL).is_err());
-    }
+
 }
 
 // Edge promotion contains policy inputs only. Password hashes, sessions, names

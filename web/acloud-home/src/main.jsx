@@ -13,11 +13,6 @@ import {readWorkspaceQuery,syncWorkspaceLocation,writeWorkspaceQuery} from '@acl
 import { api, errorText, isHomeSession } from './api.mjs';
 import './home.css';
 
-const query=new URLSearchParams(location.search);
-const state=(query.get('console_state')||'');
-const continuation=/^[A-Za-z0-9_-]{32,80}$/.test(state)
-  ? '/api/scoped/console/authorize?'+new URLSearchParams({state}) : null;
-
 function icon(name,size=24) {
   const paths={
     shield:'M12 22s8-3 8-11V5l-8-3-8 3v6c0 8 8 11 8 11Zm-3-10 2 2 4-4',
@@ -36,7 +31,6 @@ function Login({onLogin,error,available,refresh}){
     try{
       const s=await api('/login',{method:'POST',body:JSON.stringify({username:fields.get('username'),password:fields.get('password')})});
       if(!isHomeSession(s))throw Error('身份服务没有返回新版 IAM 会话');
-      if(continuation){location.replace(continuation);return;}
       const resume=consoleResumeHref();
       if(resume){location.replace(resume);return;}
       onLogin(s);
@@ -58,7 +52,7 @@ function Login({onLogin,error,available,refresh}){
 }
 function Home({session,logout}){
   const deployed=deployedConsoleLinks();
-  const kube=deployed?.kubernetes||session.products?.kubernetes||new URL('/kubernetes/',location.origin).href;
+  const kube=deployed?.kubernetes||new URL('/kubernetes/',location.origin).href;
   const kubeLink=new URL(kube,location.origin);
   if(!['http:','https:'].includes(kubeLink.protocol)||kubeLink.username||kubeLink.password)throw Error('无效产品入口');
   const accountLink=deployed?.account??'/account/';
@@ -120,7 +114,6 @@ function App(){
     api('/session',{signal:ctl.signal}).then(s=>{
       if(ctl.signal.aborted)return;
       if(isHomeSession(s)){
-        if(continuation){location.replace(continuation);return;}
         setSession(s);setAvailable(true);
       }else if(s?.authenticated===false&&s.password_login===true){
         setSession(null);setAvailable(true);

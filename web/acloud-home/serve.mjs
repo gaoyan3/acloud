@@ -93,12 +93,6 @@ function proxy(req, res) {
       if (upstream.headers[key] !== undefined) selected[key] = upstream.headers[key];
     }
     if (selected['set-cookie']) selected['set-cookie'] = shareCookie(selected['set-cookie'], hosts[0]);
-    // The local authority owns the exact registered product callback. Do not
-    // relay Location on other API paths or on non-redirect responses.
-    if (req.method==='GET' && req.url.split('?')[0]==='/api/scoped/console/authorize'
-      && [302,303].includes(upstream.statusCode) && typeof upstream.headers.location==='string') {
-      selected.location=upstream.headers.location;
-    }
     res.writeHead(upstream.statusCode, { ...headers, 'Cache-Control': 'no-store', ...selected });
     upstream.on('error', () => res.destroy());
     upstream.pipe(res);
