@@ -87,3 +87,39 @@ def verify(iam,dns,password,log,scale):
         if not result["next_cursor"]:
             break
         params["cursor"]=result["next_cursor"]
+
+
+def verify_iam(iam,password,log,scale):
+    """Measure both IAM project readers with the same strongly scoped test actor."""
+    req=Request(iam+"/api/login",data=json.dumps({"username":ACTOR,"password":password}).encode(),
+                headers={"Content-Type":"application/json"})
+    with urlopen(req,timeout=10) as response:
+        cookie=response.headers["Set-Cookie"].split(";",1)[0]
+    endpoints=(("/api/scoped/projects-page",{"account":ACCOUNT}),
+               ("/api/scoped/workspace-choices-page",{"within":ACCOUNT,"include_ancestors":False}))
+    expected=[project(i) for i in range(scale) if i!=3]
+    for path,scope in endpoints:
+        params=scope|{"query":"p0","limit":15}
+        for page in range(3):
+            offset=log.stat().st_size
+            t0=time.monotonic()
+            req=Request(iam+path,data=json.dumps(params).encode(),
+                        headers={"Cookie":cookie,"Content-Type":"application/json"})
+            with urlopen(req,timeout=15) as response:
+                result=json.load(response)
+            dt=(time.monotonic()-t0)*1000
+            time.sleep(.15)
+            with log.open() as stream:
+                stream.seek(offset)
+                rows=[json.loads(x) for x in stream if x.startswith("{") and x.rstrip().endswith("}")]
+            checks=[r for r in rows if r.get("event")=="workspace_project_projection" and r.get("username")==ACTOR]
+            named=[r for r in rows if r.get("event")=="policy_decision" and r.get("username")==ACTOR
+                and r.get("action")=="iam:GetProject" and ":project/" in r.get("resource","")]
+            programs=sum(r["evaluation_programs"] for r in checks)
+            assert not named,(path,named)
+            assert [row["id"] for row in result["items"]]==expected[page*15:(page+1)*15]
+            print(f"IAM proof window {path}, scale {scale}, page {page+1}: {len(result['items'])} rows, "
+                  f"{len(checks)} project Policy requests, {programs} program inputs, {dt:.1f} ms",flush=True)
+            if not result["next_cursor"]:
+                break
+            params["cursor"]=result["next_cursor"]

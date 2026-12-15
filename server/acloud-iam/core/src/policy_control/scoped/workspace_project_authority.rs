@@ -33,6 +33,23 @@ impl<'a> ProjectAttachments<'a>{
         attachments
     }
 
+    fn reusable_for_picker(&self)->bool{
+        // When most projects share the same role policy, the same proof
+        // can serve later windows without replaying Policy. Limit this to
+        // a few distinct local attachment sets; authorization itself does
+        // not depend on this optimization.
+        const MAX_LOCAL_VARIANTS:usize=4;
+        let mut variants=BTreeSet::new();
+        for local in self.local.values(){
+            let only_local:Vec<_>=local.difference(&self.common).copied().collect();
+            if !only_local.is_empty(){
+                variants.insert(only_local);
+                if variants.len()>MAX_LOCAL_VARIANTS{return false;}
+            }
+        }
+        true
+    }
+
     pub(super) fn input_classes(&self,g:&Graph)->R<(Option<usize>,BTreeMap<&'a str,Option<usize>>,Vec<Vec<&'a str>>)>{
         self.input_classes_for_projects(g,None)
     }
@@ -286,6 +303,32 @@ impl<'a> Authority<'a>{
         let mut policy=Self::for_collection(g,actor,active,action);
         Self::compile_window(&mut [&mut policy],batch)?;
         Ok(batch.iter().map(|&id|policy.visible(&g.scopes[id])).collect())
+    }
+
+    pub(super) fn picker_window(
+        shared:&mut Self, bounded:&mut Self, candidates:&[&'a Scope],
+        reusable:&mut BTreeMap<&'a str,bool>,
+    )->R<()>{
+        let mut small=Vec::new();
+        let mut window=Vec::new();
+        for &scope in candidates{
+            let owner=scope.parent.as_str();
+            let use_shared=*reusable.entry(owner).or_insert_with(||{
+                ProjectAttachments::load(shared.g,shared.actor,owner,None).reusable_for_picker()
+                    &&shared.active.is_none_or(|r|
+                        ProjectAttachments::load(shared.g,shared.actor,owner,Some(r)).reusable_for_picker())
+            });
+            if use_shared{small.push(scope);}else{window.push(scope);}
+        }
+        let (mut requests,mut bases)=shared.prepare(small.into_iter())?;
+        let split=requests.len();
+        let (extra,extra_bases)=bounded.prepare_with_scope_limit(window.into_iter(),true)?;
+        requests.extend(extra);
+        bases.push_str(&extra_bases);
+        let mut plans=shared.evaluate(&requests,&bases)?;
+        bounded.programs.extend(plans.split_off(split));
+        shared.programs.extend(plans);
+        Ok(())
     }
 
     pub(super) fn dns_picker_window(

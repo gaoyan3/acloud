@@ -564,7 +564,10 @@ with tempfile.TemporaryDirectory(prefix="acloud-products-") as d,contextlib.Exit
             print("Account detail member sets: 200 before, 503 during, 200 after real Policy restart",flush=True)
             sys.exit(0)
         if dns_window_scale:
-            dns_window_fixture["verify"](backend,dns_env["PORTAL_DNS_BACKEND_URL"],pw,tmp/"scoped-policy.log",dns_window_scale)
+            if os.environ.get("ACLOUD_TEST_IAM_PICKER_WINDOW")=="1":
+                dns_window_fixture["verify_iam"](backend,pw,tmp/"scoped-policy.log",dns_window_scale)
+            else:
+                dns_window_fixture["verify"](backend,dns_env["PORTAL_DNS_BACKEND_URL"],pw,tmp/"scoped-policy.log",dns_window_scale)
             sys.exit(0)
         if dns_default_sets:
             check=dns_default_fixture["verify"](backend,dns_env["PORTAL_DNS_BACKEND_URL"],pw,
