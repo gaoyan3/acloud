@@ -23,23 +23,16 @@ pub(super) fn read_scope(g:&Graph, actor:&str, scope:&Scope)->R<bool>{
     g.iam_read_checked(actor,&scope.id,None,kind,g.scope_arn(scope).as_deref())
 }
 
-pub(super) fn has_readable_project_via_account(g:&Graph,actor:&str,account:&str)->R<bool>{
-    if !g.access(actor,account)&&project_wildcard::roles_for_account(g,actor,account).next().is_none(){
-        return Ok(false);
-    }
-    let checks=g.catalog_index.projects_in(account).into_iter().flatten().filter_map(|id|{
-        let project=g.scopes.get(id)?;
-        Some(Ok(((),read_batch::Check::one(id,IamKind::Project,g.scope_arn(project)))))
-    });
-    Ok(read_batch::rows(g,actor,None,15,checks).next().transpose()?.is_some())
-}
-
 pub(super) fn read_account(g:&Graph,actor:&str,scope:&Scope)->R<(bool,bool)>{
     if read_scope(g,actor,scope)?{return Ok((true,true));}
     if !g.account_visible(actor,&scope.id){return Ok((false,false));}
-    let readable=has_readable_project_via_account(g,actor,&scope.id)?
-        ||read_batch::any_readable_project(g,actor,&scope.id)?;
-    Ok((readable,false))
+    let inherited=g.access(actor,&scope.id)||project_wildcard::roles_for_account(g,actor,&scope.id).next().is_some();
+    let catalogue=if inherited{g.catalog_index.projects_in(&scope.id)}else{None};
+    let mut candidates=catalogue.into_iter().flatten().filter_map(|id|g.scopes.get(id))
+        .chain(read_batch::member_projects(g,actor,&scope.id));
+    // The account is explicit; the first readable *child* is just a
+    // navigation witness. It must not cause one Policy verdict per project.
+    Ok((first_project(g,actor,&mut candidates)?.is_some(),false))
 }
 
 // Project viewers need the parent key and slug to switch workspaces. The
@@ -80,14 +73,42 @@ pub(super) fn metadata_candidates(statements:&Value)->(bool,bool){
     (any(IamKind::Account.action()),any(IamKind::Project.action()))
 }
 
-fn first_scope<'a>(g:&'a Graph,actor:&str,kind:IamKind,mut candidates:impl Iterator<Item=&'a Scope>)
+fn first_project<'a>(g:&'a Graph,actor:&'a str,mut candidates:impl Iterator<Item=&'a Scope>)
     ->R<Option<&'a Scope>>{
-    // Keep the common first match one decision, batch the remainder.
+    let mut projects=workspace_project_authority::Authority::new(g,actor,None);
+    let mut matched=None;
+    // This evaluates membership in Policy-derived sets, not raw resource
+    // checks. Keep the previous ordered first witness / fail-closed behavior.
+    read_batch::first_witness(candidates.by_ref(),|chunk|{
+        projects.compile(chunk.iter().copied())?;
+        Ok(chunk.iter().map(|project|match projects.visible(project){
+            Ok(true)=>{if matched.is_none(){matched=Some(*project);}Decision::Allow},
+            Ok(false)=>Decision::ImplicitDeny,
+            Err(_)=>Decision::Indeterminate,
+        }).collect())
+    })?;
+    Ok(matched)
+}
+
+fn first_scope<'a>(g:&'a Graph,actor:&'a str,kind:IamKind,mut candidates:impl Iterator<Item=&'a Scope>)
+    ->R<Option<&'a Scope>>{
+    // Retain the fast exact check for the ordinary landing destination.
+    // A later fallback is resolved from Policy's authorized scope set.
     if let Some(candidate)=candidates.next(){
         if read_scope(g,actor,candidate)?{return Ok(Some(candidate));}
     }
-    read_batch::rows(g,actor,None,63,candidates.map(move|s|
-        Ok((s,read_batch::Check::one(&s.id,kind,g.scope_arn(s)))))).next().transpose()
+    match kind{
+        IamKind::Account=>{
+            let Some(first)=candidates.next()else{return Ok(None);};
+            let labels=account_collection::Authority::workspace_metadata(g,actor)?;
+            for scope in std::iter::once(first).chain(candidates){
+                if labels.contains(scope)?{return Ok(Some(scope));}
+            }
+            Ok(None)
+        },
+        IamKind::Project=>first_project(g,actor,candidates),
+        _=>Err(bad("无效的默认工作区类型")),
+    }
 }
 
 fn default_scope<'a>(g:&'a Graph,actor:&'a str,system_available:bool)->R<Option<(&'a Scope,bool)>>{

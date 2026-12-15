@@ -231,6 +231,35 @@ def verify(backend,password,log,*,navigation=False):
                     assert calls==2 and not projs["account_collection_projection"],(case,exact,projs)
             digest=hashlib.sha256(json.dumps(result,sort_keys=True,separators=(",",":")).encode()).hexdigest()
             print(f"Mixed chooser {case}: {count} rows, {calls} RPCs, exact {dict(exact)}, proofs {dict(projs)}, SHA256 {digest}",flush=True)
+        context_baseline=os.environ.get("ACLOUD_TEST_CONTEXT_FALLBACK_BASELINE")=="1"
+        for code in ("last","none"):
+            actor_cookie=login(code)
+            for mode in ("landing","account"):
+                expected_scope=(PROJECTS[-1][0] if mode=="landing" else ACCOUNT) if code=="last" else None
+                args={"product":"kubernetes"}
+                if mode=="account": args["scope"]=ACCOUNT
+                time.sleep(.15)
+                offset=log.stat().st_size
+                result=call(context,args,cookie=actor_cookie)[0]
+                time.sleep(.15)
+                with log.open() as stream:
+                    stream.seek(offset)
+                    events=[json.loads(line) for line in stream if line.startswith("{") and line.rstrip().endswith("}")]
+                rows=[e for e in events if e.get("username")=="proof-"+code]
+                exact=Counter(e["action"] for e in rows if e.get("event")=="policy_decision")
+                plans=Counter(e["event"] for e in rows if e.get("event") in
+                    {"account_collection_projection","workspace_project_projection"})
+                requests=len({e["policy_request_id"] for e in rows if e.get("event")=="policy_decision"})+sum(plans.values())
+                assert (result["selected"] or {}).get("id")==expected_scope,(code,mode,result)
+                if code=="last": assert result["account"]["name"]=="project-view" and not result["account"]["access"]
+                if not context_baseline:
+                    # An explicit usable Kubernetes account also reads its
+                    # one predetermined default project; this is not a scan.
+                    assert exact["iam:GetProject"]==(1 if mode=="landing" or code=="last" else 0),(code,mode,exact)
+                    assert plans["workspace_project_projection"]==1,(code,mode,plans)
+                digest=hashlib.sha256(json.dumps(result,sort_keys=True,separators=(",",":")).encode()).hexdigest()
+                print(f"Workspace context {code}/{mode}: {requests} RPCs, exact {dict(exact)}, "
+                      f"plans {dict(plans)}, SHA256 {digest}",flush=True)
         cookie=login("account-meta")
         active={"account":ACCOUNT,"role":ACCOUNT+"/inherited-project"}
         args={"account":ACCOUNT,"query":"Proof project 00","active_role":active,"limit":4}

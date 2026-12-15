@@ -242,17 +242,11 @@ pub(super) fn first_witness<T>(
     }
 }
 
-fn member_projects<'a>(g:&'a Graph,actor:&'a str,account:&'a str)->impl Iterator<Item=&'a Scope>+'a{
-    // Callers already ruled out access to the parent. Therefore a direct
-    // child cannot get inherited access from the parent or system here.
+pub(super) fn member_projects<'a>(g:&'a Graph,actor:&'a str,account:&'a str)->impl Iterator<Item=&'a Scope>+'a{
+    // Enumerate the actual direct child memberships of this person.
     g.members.get(actor).into_iter().flat_map(|m|m.keys()).filter_map(move |id|{
         g.scopes.get(id).filter(|s|s.kind=="project"&&s.parent==account&&g.access(actor,id))
     })
-}
-
-pub(super) fn any_readable_project(g:&Graph,actor:&str,account:&str)->R<bool>{
-    first_witness(member_projects(g,actor,account).map(|p|Check::one(&p.id,IamKind::Project,g.scope_arn(p))),
-        |chunk|visibility(g,actor,None,&chunk.iter().collect::<Vec<_>>()))
 }
 
 /// One collection decision on the exact scope. Structural membership and
