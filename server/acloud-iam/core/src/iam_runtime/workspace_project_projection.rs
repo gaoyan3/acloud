@@ -320,18 +320,19 @@ fn compile_project(plan:&super::Plan<'_>,budget:&mut usize,
     let [target]=plan.tuples.as_slice()else{return Err(());};
     let tuple=target.tuple;
     let fixed_policy=matches!((tuple.action.as_str(),tuple.resource_type.as_str()),("iam:getpolicy","policy"));
+    let fixed_role=matches!((tuple.action.as_str(),tuple.resource_type.as_str()),("iam:listrolesubjects","iam-target"));
     let dns_project=matches!((tuple.action.as_str(),tuple.resource_type.as_str()),("dns:listzones","dns-scope"));
     let fixed_user=match (tuple.action.as_str(),tuple.resource_type.as_str()){
         ("iam:getproject","project")|("iam:listgroups"|"iam:listroles"|"iam:listpolicies"|"iam:viewentitlements"|"iam:listscoperolegrants"|"iam:listrolegrants"|"iam:listusers","iam-target")=>false,
         ("iam:getuser","user")|("iam:viewmemberpermissions","iam-target")=>true,
-        _ if fixed_policy||dns_project=>false,
+        _ if fixed_policy||fixed_role||dns_project=>false,
         _=>return Err(()),
     };
     if target.mode!=AccessMode::Union||plan.overlay.is_some()
         ||plan.caller.kind!=CallerKind::User||plan.caller.role_arn.is_some(){return Err(());}
     let text=|key|match target.attrs.get(key){Some(Value::Text(v))=>Ok(v.as_str()),_=>Err(())};
     let project_key=scoped_engine::PROJECT;
-    let fixed=fixed_user||fixed_policy;
+    let fixed=fixed_user||fixed_policy||fixed_role;
     let (owner,id,family)=if fixed_user{
         let user=tuple.resource.strip_prefix("arn:acloud:iam:::user/").ok_or(())?;
         if user.is_empty()||!user.bytes().all(|b|b.is_ascii_alphanumeric()||b"-_.@+".contains(&b)){return Err(());}
@@ -348,6 +349,13 @@ fn compile_project(plan:&super::Plan<'_>,budget:&mut usize,
             &&code.bytes().all(|b|b.is_ascii_alphanumeric()||b"-_.".contains(&b));
         if (!policy_owner.is_empty()&&policy_owner!=owner)||code.is_empty()||!(opaque||named){return Err(());}
         (owner,text(project_key)?,None)
+    }else if fixed_role{
+        let owner=text("acloud:workspaceaccount")?;
+        let (role_owner,id)=tuple.resource.strip_prefix("arn:acloud:iam::")
+            .and_then(|path|path.split_once(":role/")).ok_or(())?;
+        if (!role_owner.is_empty()&&role_owner!=owner)||id.is_empty()||id.len()>48
+            ||!id.bytes().all(|b|b.is_ascii_lowercase()||b.is_ascii_digit()||b"-_".contains(&b)){return Err(());}
+        (owner,text(project_key)?,None)
     }else{
         let (prefix,segment)=if dns_project{("arn:acloud:dns::",":scope/project/")}
             else{("arn:acloud:iam::",":project/")};
@@ -357,7 +365,8 @@ fn compile_project(plan:&super::Plan<'_>,budget:&mut usize,
     if !matches!(owner.len(),12|16)||owner.starts_with('0')||!owner.bytes().all(|c|c.is_ascii_digit())
         ||!valid(id.as_bytes()){return Err(());}
     let global_policy=fixed_policy&&tuple.resource.starts_with("arn:acloud:iam:::policy/");
-    let account=if fixed_user||global_policy||owner.len()==16{"111111111111"}else{owner};
+    let global_role=fixed_role&&tuple.resource.starts_with("arn:acloud:iam:::role/");
+    let account=if fixed_user||global_policy||global_role||owner.len()==16{"111111111111"}else{owner};
     if tuple.resource_account.as_deref()!=Some(account)||plan.caller.account.as_deref()!=Some(account){
         return Err(());
     }
@@ -389,7 +398,7 @@ fn compile_project(plan:&super::Plan<'_>,budget:&mut usize,
         if group.kind!=KeyKind::Identity||!group.pages.is_empty(){return Err(());}
         for page in group.sources(plan.snapshot){
             let index=if fixed_user{&page.owner.fixed_user_account_rules}
-                else if fixed_policy||matches!(tuple.action.as_str(),"iam:listgroups"|"iam:listroles"|"iam:listpolicies"|"iam:viewentitlements"|"iam:listscoperolegrants"|"iam:listrolegrants"|"iam:listusers"){&page.owner.relation_collection_rules}
+                else if fixed_policy||fixed_role||matches!(tuple.action.as_str(),"iam:listgroups"|"iam:listroles"|"iam:listpolicies"|"iam:viewentitlements"|"iam:listscoperolegrants"|"iam:listrolegrants"|"iam:listusers"){&page.owner.relation_collection_rules}
                 else{&page.owner.workspace_project_rules};
             if let Some(ids)=index.as_ref().ok_or(())?.get(group.scope){
                 let attrs=Attributes::new();
@@ -553,6 +562,12 @@ fn relation_projection_keeps_the_inspected_user_and_distinguishes_project_lists(
 #[cfg(feature="scoped-policy")]
 #[test]
 fn shared_policy_project_projection_preserves_the_fixed_resource_account(){
+    fixed_resource_project_projection_preserves_resource_account("iam:GetPolicy","policy","policy","SharedReader");
+    fixed_resource_project_projection_preserves_resource_account("iam:ListRoleSubjects","iam-target","role","shared-role");
+}
+
+#[cfg(all(feature="scoped-policy",test))]
+fn fixed_resource_project_projection_preserves_resource_account(action:&str,kind:&str,segment:&str,id:&str){
     use super::{Decision,Request,Snapshot};
     use serde_json::json;
     let p0="1000000000000000";
@@ -560,21 +575,21 @@ fn shared_policy_project_projection_preserves_the_fixed_resource_account(){
     for owner in ["100000000000","2000000000000000"]{
         for global in [false,true]{
             let canonical=if global{"".to_owned()}else{owner.to_owned()};
-            let policy=format!("arn:acloud:iam::{canonical}:policy/SharedReader");
+            let policy=format!("arn:acloud:iam::{canonical}:{segment}/{id}");
             let engine=if global||owner.len()==16{"111111111111"}else{owner};
             let doc=json!({"Version":"2012-10-17","Statement":[
-                {"Effect":"Allow","Action":"iam:GetPolicy","Resource":policy,
+                {"Effect":"Allow","Action":action,"Resource":policy,
                  "Condition":{"StringEquals":{"aws:principalaccount":engine,"aws:resourceaccount":engine}}},
-                {"Effect":"Deny","Action":"iam:GetPolicy","Resource":policy,
+                {"Effect":"Deny","Action":action,"Resource":policy,
                  "Condition":{"StringEquals":{"acloud:workspaceproject":p1}}}
             ]}).to_string();
             let snapshot=Snapshot::load_scoped_sharded(json!({
-                "revision":7,"actions":{"iam:GetPolicy":{"resource_types":{"policy":"arn:acloud:iam::*:*"},"required_types":["policy"]}}
+                "revision":7,"actions":{(action):{"resource_types":{(kind):"arn:acloud:iam::*:*"},"required_types":[kind]}}
             }),&BTreeMap::from([("shared".into(),doc)]),None).unwrap();
             let req=|project:&str, account:&str,arn:&str|->Request{
-                serde_json::from_value(json!({"action":"iam:GetPolicy",
+                serde_json::from_value(json!({"action":action,
                    "caller":{"kind":"user","id":format!("arn:aws:iam::{engine}:user/fixture"),"account":engine,"identity_scopes":["shared"]},
-                   "checks":[{"action":"iam:GetPolicy","resource":arn,"resource_type":"policy","resource_account":engine,
+                   "checks":[{"action":action,"resource":arn,"resource_type":kind,"resource_account":engine,
                        "attributes":{"acloud:resourcearn":arn,"acloud:workspaceaccount":account,"acloud:workspaceproject":project}}]
                 })).unwrap()
             };

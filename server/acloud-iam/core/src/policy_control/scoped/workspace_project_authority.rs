@@ -298,6 +298,10 @@ impl<'a> Authority<'a>{
         }).collect()
     }
 
+    pub(super) fn for_role_subjects(g:&'a Graph,actor:&'a str,active:Option<&'a ActiveRole>,arn:&str)->Self{
+        Self{fixed_arn:Some(arn.into()),..Self::for_collection(g,actor,active,"iam:ListRoleSubjects")}
+    }
+
     pub(super) fn project_collection_window(g:&'a Graph,actor:&'a str,active:Option<&'a ActiveRole>,
         action:&'static str,batch:&[&'a str])->R<Vec<R<bool>>>{
         let mut policy=Self::for_collection(g,actor,active,action);

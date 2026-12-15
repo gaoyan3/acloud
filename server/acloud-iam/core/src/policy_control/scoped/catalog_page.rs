@@ -463,6 +463,8 @@ pub(super) fn relations(g:&Graph,actor:&str,q:RelationQuery)->R<Value>{
                 }).peekable();
             let mut empty_stripe=false;
             let mut scope_gates=BTreeMap::new();
+            let mut reusable=BTreeMap::new();
+            let mut shared=workspace_project_authority::Authority::for_role_subjects(g,actor,active,&role_arn);
             'scopes:loop{
                 let previous=items.len();
                 let width=(q.limit-previous+1).clamp(if empty_stripe{16}else{4},64);
@@ -474,8 +476,25 @@ pub(super) fn relations(g:&Graph,actor:&str,q:RelationQuery)->R<Value>{
                 if stripe.is_empty(){break;}
                 let missing:BTreeSet<_>=stripe.iter().map(|(target,_,_,_)|target.id.as_str())
                     .filter(|id|*id!=view&&!scope_gates.contains_key(id)).collect();
-                let permitted=role_subject_scopes(g,actor,active,&role_arn,missing.iter().copied())?;
-                scope_gates.extend(missing.into_iter().map(|id|(id,permitted.contains(id))));
+                let (projects,ancestors):(Vec<_>,Vec<_>)=missing.into_iter()
+                    .filter(|id|g.access(actor,id)&&active.is_none_or(|role|g.selected_at(actor,role,id).is_ok()))
+                    .partition(|id|g.scopes[*id].kind=="project");
+                let mut bounded=workspace_project_authority::Authority::for_role_subjects(g,actor,active,&role_arn);
+                let scopes:Vec<_>=projects.iter().map(|id|&g.scopes[*id]).collect();
+                workspace_project_authority::Authority::picker_window(&mut shared,&mut bounded,&scopes,&mut reusable)?;
+                let mut exact=ancestors;
+                for (project,scope) in projects.into_iter().zip(scopes){
+                    let proof=if reusable.get(scope.parent.as_str())==Some(&true){&shared}else{&bounded};
+                    match proof.visible(scope) {
+                        Ok(allowed)=>{scope_gates.insert(project,allowed);},
+                        // A condition the projection cannot represent still has
+                        // an exact collection meaning. Retry only this scope's
+                        // ListRoleSubjects, never individual subjects in it.
+                        Err(_)=>exact.push(project),
+                    }
+                }
+                let permitted=role_subject_scopes(g,actor,active,&role_arn,exact.iter().copied())?;
+                scope_gates.extend(exact.into_iter().map(|id|(id,permitted.contains(id))));
                 // The collection is authorized above. An individual subject's
                 // Get permission is for its detail, not for membership rows.
                 let candidates=stripe.into_iter().filter(|(target,_,_,_)|target.id==view
