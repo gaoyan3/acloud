@@ -17,6 +17,7 @@ FALLBACK_VIEW=PROJECTS[3][0]
 LIST_DENIED=PROJECTS[4][0]
 LINKED_POLICY=ACCOUNT+"/shared-policy-0"
 DORMANT_POLICY=ACCOUNT+"/shared-policy-dormant"
+POLICY_SCALE=os.environ.get("ACLOUD_TEST_OVERVIEW_POLICY_SCALE")=="1"
 
 
 def seed(cur):
@@ -41,6 +42,13 @@ def seed(cur):
         cur.execute("INSERT INTO scoped_policy VALUES (%s,%s,%s,FALSE,%s)",
                     (policy,scope,f"本地策略 {i:02}",body))
         cur.execute("INSERT INTO scoped_role_policy VALUES (%s,%s)",(scope+"/local-role",policy))
+        if POLICY_SCALE:
+            distinct=scope+"/distinct-overview"
+            document=json.dumps({"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"iam:GetProject",
+                "Resource":f"arn:acloud:iam::{base['fixture']['NUMBER']}:project/{PROJECTS[i][1]}"}]})
+            cur.execute("INSERT INTO scoped_policy VALUES (%s,%s,%s,FALSE,%s)",(distinct,scope,"Distinct overview",document))
+            cur.execute("INSERT INTO scoped_role_policy VALUES (%s,%s)",(scope+"/local-role",distinct))
+            cur.execute("INSERT INTO scoped_grant VALUES ('user',%s,%s,%s)",(USER,scope+"/local-role",scope))
 
     for i in range(int(os.environ.get("ACLOUD_OVERVIEW_UNLINKED_PROJECTS","0"))):
         scope=f"{ACCOUNT}/unlinked-{i:03}"
@@ -95,6 +103,51 @@ def verify(backend,password,log,wait):
     policy_args={"scope":ACCOUNT,"limit":15,"query":"本地策略","tab":"policies"}
     def get(params,**kw):
         return call(ROUTE,params|kw,cookie)[0]
+    if POLICY_SCALE:
+        def measure(query,**changes):
+            offset=log.stat().st_size
+            result=get(policy_args,query=query,**changes)
+            time.sleep(.15)
+            with log.open() as stream:
+                stream.seek(offset)
+                events=[json.loads(line) for line in stream if line.startswith("{") and line.rstrip().endswith("}")]
+            calls=sum(e.get("event")=="http_request" and e.get("method")=="POST" and e.get("route")=="/v1/scoped/evaluate" for e in events)
+            programs=sum(e["evaluation_programs"] for e in events if e.get("event")=="workspace_project_projection" and e.get("username")==USER)
+            assert not any(e.get("event")=="policy_decision" and e.get("username")==USER and
+                e.get("action") in {"iam:GetPolicy","iam:GetRole"} for e in events)
+            bound=(9,340) if changes else (8,329)
+            assert 0<calls<=bound[0] and programs<=bound[1],(query,calls,programs,bound)
+            print(json.dumps({"query":query,"rows":len(result["items"]),"calls":calls,
+                "programs":programs,"selected":bool(changes)},ensure_ascii=False),flush=True)
+            return result
+
+        first=measure("本地策略")
+        assert first["next_cursor"] and len(first["items"])==15
+        assert not measure("does-not-exist")["items"]
+        assert not measure("被授角色 04")["items"]
+        direct=measure("本地策略 04")
+        assert [(r["id"],r["links"]) for r in direct["items"]]==[(LIST_DENIED+"/local-policy",[])]
+        last=measure("被授角色 159")
+        assert len(last["items"])==6 and PROJECTS[159][0]+"/local-policy" in {r["id"] for r in last["items"]}
+        active={"account":ACCOUNT,"role":ADMIN_ROLE}
+        assert measure("本地策略",active_role=active)["items"]==first["items"]
+        for width in (15,30,50):
+            params=policy_args|{"limit":width}
+            keys=[]
+            cursor=None
+            while True:
+                page=get(params,**({"cursor":cursor} if cursor else {}))
+                keys.extend((row["scope"]["id"],row["id"]) for row in page["items"])
+                assert len(keys)<=len(expected)
+                cursor=page["next_cursor"]
+                if not cursor:break
+                assert page["items"]
+            assert keys==expected,(width,len(keys))
+        call(ROUTE,policy_args|{"cursor":first["next_cursor"],"query":"different"},cookie,400)
+        call("/api/scoped/catalog-item",{"workspace":{"scope":FALLBACK_VIEW},"kind":"policy",
+            "id":FALLBACK_VIEW+"/local-policy"},cookie,403)
+        return lambda status:call(ROUTE,policy_args,cookie,status)
+
     def view(params,description):
         first=get(params)
         assert len(first["items"])==15 and first["next_cursor"]
