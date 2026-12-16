@@ -566,10 +566,8 @@ async fn handler(State(s):State<Arc<Edge>>,req:Request)->Response {
             continue;
         }
         if let Some(collections)=&mut account_collections{
-            let result=account_collection_projection::plan_account(&check,&mut account_budget).ok()
-                .map(|proof|match q.account_local_domains.get(&index){
-                    Some(ids)=>proof.restrict(ids),None=>proof,
-                });
+            let domain=q.account_local_domains.get(&index).map(Vec::as_slice);
+            let result=account_collection_projection::plan_account_domain(&check,&mut account_budget,domain).ok();
             account_terms+=result.as_ref().map_or(0,AccountProof::terms);
             let limit=if account_budget.exhausted(){Some(PolicyFailureReason::AccountCollectionComputeLimit)}
                 else if account_terms>account_collection_projection::MAX_RESPONSE_TERMS{Some(PolicyFailureReason::AccountCollectionResponseLimit)}

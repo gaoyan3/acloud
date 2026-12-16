@@ -434,7 +434,9 @@ pub(super) fn relevant_fixed_user_rule(rule:&super::Rule)->bool{
 pub(crate) const MAX_CHECKS:usize=512;
 pub(crate) const MAX_LOCAL_DOMAIN:usize=4;
 pub(crate) const MAX_RESPONSE_TERMS:usize=4096;
-pub(crate) use proof::{plan_account,Budget};
+pub(crate) use proof::{plan_account_domain,Budget};
+#[cfg(test)]
+pub(crate) use proof::plan_account;
 
 mod proof {
     use super::*;
@@ -610,7 +612,13 @@ mod proof {
         *slot=Some(slot.take().map_or_else(||set.clone(),|old|old.union(&set)));
     }
 
+    #[cfg(test)]
     pub(crate) fn plan_account(plan:&Plan<'_>,budget:&mut Budget)->Result<AccountProof,()>{
+        plan_account_domain(plan,budget,None)
+    }
+
+    pub(crate) fn plan_account_domain(plan:&Plan<'_>,budget:&mut Budget,domain:Option<&[AccountId]>)->Result<AccountProof,()>{
+        if domain.is_some_and(|ids|ids.is_empty()||ids.len()>MAX_LOCAL_DOMAIN){return Err(());}
         let [target]=plan.tuples.as_slice() else{return Err(());};
         let mode=validate(plan,target)?;
         let mut coverage=Coverage::default();
@@ -648,19 +656,38 @@ mod proof {
                     budget.consume(cost)?;
                     work+=cost;
                     if work>MAX_WORK{return Err(());}
-                    let outside=|start|{
-                        let id=(0..=boundaries.len()).map(|i|AccountId(start+i as u64))
-                            .find(|id|!boundaries.contains(id)).ok_or(())?;
-                        Ok::<_,()>(decision(rule,plan.caller,target,mode,id))
+                    let (certain,maybe)=if let Some(ids)=domain.filter(|ids|ids.len()<boundaries.len()+2){
+                        // The representability checks and charging above
+                        // are identical to whole-account projection. Only
+                        // the now-unneeded synthetic partition evaluations
+                        // are omitted. A finite proof is false outside its
+                        // authenticated account domain.
+                        let mut certain=AccountSet::empty();
+                        let mut maybe=AccountSet::empty();
+                        for &id in ids{
+                            match decision(rule,plan.caller,target,mode,id){
+                                Some(true)=>{certain.flips.insert(id);},
+                                None=>{maybe.flips.insert(id);},
+                                Some(false)=>(),
+                            }
+                        }
+                        (certain,maybe)
+                    }else{
+                        let outside=|start|{
+                            let id=(0..=boundaries.len()).map(|i|AccountId(start+i as u64))
+                                .find(|id|!boundaries.contains(id)).ok_or(())?;
+                            Ok::<_,()>(decision(rule,plan.caller,target,mode,id))
+                        };
+                        let (native,legacy)=(outside(100_000_000_000)?,outside(LEGACY_MIN)?);
+                        let mut certain=AccountSet{outside:native==Some(true),outside_legacy:legacy==Some(true),flips:BTreeSet::new()};
+                        let mut maybe=AccountSet{outside:native.is_none(),outside_legacy:legacy.is_none(),flips:BTreeSet::new()};
+                        for id in boundaries{
+                            let matches=decision(rule,plan.caller,target,mode,id);
+                            if (matches==Some(true))!=certain.outside_for(id){certain.flips.insert(id);}
+                            if matches.is_none()!=maybe.outside_for(id){maybe.flips.insert(id);}
+                        }
+                        (certain,maybe)
                     };
-                    let (native,legacy)=(outside(100_000_000_000)?,outside(LEGACY_MIN)?);
-                    let mut certain=AccountSet{outside:native==Some(true),outside_legacy:legacy==Some(true),flips:BTreeSet::new()};
-                    let mut maybe=AccountSet{outside:native.is_none(),outside_legacy:legacy.is_none(),flips:BTreeSet::new()};
-                    for id in boundaries{
-                        let matches=decision(rule,plan.caller,target,mode,id);
-                        if (matches==Some(true))!=certain.outside_for(id){certain.flips.insert(id);}
-                        if matches.is_none()!=maybe.outside_for(id){maybe.flips.insert(id);}
-                    }
                     if rule.effect==Effect::Deny{
                         merge(&mut coverage.deny,certain);
                         merge(&mut coverage.uncertain_deny,maybe);
@@ -672,7 +699,8 @@ mod proof {
             }
         }
         let (allow,indeterminate)=coverage.finish();
-        Ok(AccountProof{allow,indeterminate})
+        let proof=AccountProof{allow,indeterminate};
+        Ok(match domain{Some(ids)=>proof.restrict(ids),None=>proof})
     }
     #[cfg(test)]
     mod tests {
@@ -703,6 +731,18 @@ mod proof {
             }})
         }
 
+        fn assert_domain_parity(plan:&Plan<'_>){
+            let mut whole_budget=Budget::default();
+            let expected=plan_account(plan,&mut whole_budget).unwrap();
+            for ids in [&[A][..],&[B,C][..],&[D,"1000000000000001"][..],&[A,B,C,D][..]] {
+                let domain:Vec<_>=ids.iter().map(|id|AccountId::parse(id).unwrap()).collect();
+                let mut finite_budget=Budget::default();
+                let actual=plan_account_domain(plan,&mut finite_budget,Some(&domain)).unwrap();
+                assert_eq!(actual,expected.clone().restrict(&domain));
+                assert_eq!(finite_budget.0,whole_budget.0);
+            }
+        }
+
         #[test]
         fn dns_account_proof_is_separate_from_dns_project_and_iam_permissions(){
             const ACTION:&str="dns:ListZones";
@@ -727,7 +767,9 @@ mod proof {
                     "attributes":{"acloud:resourcearn":resource,"acloud:workspaceaccount":public}}]})).unwrap()
             };
             let mut seed=request(A,AccountFamily::Dns.arn(A));
-            let proof=plan_account(&snap.prepare_scoped_at(&mut seed,1).unwrap(),&mut Budget::default()).unwrap();
+            let runtime=snap.prepare_scoped_at(&mut seed,1).unwrap();
+            assert_domain_parity(&runtime);
+            let proof=plan_account(&runtime,&mut Budget::default()).unwrap();
             for (account,want) in [(A,true),(B,false),(C,false),(D,true),(LEGACY,true)] {
                 let mut q=request(account,AccountFamily::Dns.arn(account));
                 assert_eq!(snap.prepare_scoped_at(&mut q,1).unwrap().evaluate().decision==Decision::Allow,want);
@@ -782,7 +824,9 @@ mod proof {
                     let mut proofs=Vec::new();
                     for action in [GET_USER,VIEW_MEMBER]{
                         let mut sample=fixed_request(action,A,subject,&["viewer"]);
-                        let p=plan_account(&snapshot.prepare_scoped_at(&mut sample,1).unwrap(),&mut Budget::default()).unwrap();
+                        let runtime=snapshot.prepare_scoped_at(&mut sample,1).unwrap();
+                        assert_domain_parity(&runtime);
+                        let p=plan_account(&runtime,&mut Budget::default()).unwrap();
                         for account in [A,B,C,D,"1000000000000001"]{
                             let mut exact=fixed_request(action,account,subject,&["viewer"]);
                             let result=snapshot.prepare_scoped_at(&mut exact,1).unwrap().evaluate().decision;
@@ -809,7 +853,9 @@ mod proof {
             ]}).to_string())]);
             let snapshot=Snapshot::load_scoped_sharded(fixed_header(),&docs,None).unwrap();
             let mut sample=fixed_request(VIEW_MEMBER,A,INSPECTED,&["viewer"]);
-            assert!(plan_account(&snapshot.prepare_scoped_at(&mut sample,1).unwrap(),&mut Budget::default()).is_err());
+            let runtime=snapshot.prepare_scoped_at(&mut sample,1).unwrap();
+            assert!(plan_account(&runtime,&mut Budget::default()).is_err());
+            assert!(plan_account_domain(&runtime,&mut Budget::default(),Some(&[AccountId::parse(D).unwrap()])).is_err());
         }
 
         #[test]
@@ -842,7 +888,9 @@ mod proof {
                     let mut programs=Vec::new();
                     for action in [META,CONSOLE]{
                         let mut representative=request(action,A,attachments);
-                        let AccountProof{allow:allowed,indeterminate:unknown}=plan_account(&snapshot.prepare_scoped_at(&mut representative,1).unwrap(),&mut Budget::default()).unwrap();
+                        let runtime=snapshot.prepare_scoped_at(&mut representative,1).unwrap();
+                        assert_domain_parity(&runtime);
+                        let AccountProof{allow:allowed,indeterminate:unknown}=plan_account(&runtime,&mut Budget::default()).unwrap();
                         for id in [A,B,C,D,"900000000001","900000000002"] {
                             let candidate=AccountId::parse(id).unwrap();
                             let mut q=request(action,id,attachments);
