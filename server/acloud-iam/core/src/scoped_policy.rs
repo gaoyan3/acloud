@@ -496,6 +496,7 @@ async fn handler(State(s):State<Arc<Edge>>,req:Request)->Response {
             details.group_source_projection_stats=Some(GroupSourceProjectionStats::default());
         }else if q.workspace_projects{
             details.workspace_project_programs=Some(q.checks.len());
+            details.workspace_projection_stats=Some(WorkspaceProjectionStats::default());
         }else{
             details.capture(&q.checks,log_hint(&parts.headers,POLICY_BASES,256));
         }
@@ -608,13 +609,14 @@ async fn handler(State(s):State<Arc<Edge>>,req:Request)->Response {
             continue;
         }
         if let (Some(collections),Some(compiler))=(&mut workspace_projects,&mut projects_compiler) {
-            let result=compiler.compile_with_domain(&check,q.workspace_project_domains.get(&index).map(Vec::as_slice)).ok();
+            let domain=q.workspace_project_domains.get(&index).map(Vec::as_slice);
+            let result=compiler.compile_with_domain(&check,domain).ok();
             projects_nodes+=result.as_ref().map_or(0,WorkspaceProjectProof::nodes);
-            if let Some(ref mut detail)=details{
-                let (compiled_programs,reused_programs,compile_work_units)=compiler.stats();
-                detail.workspace_projection_stats=Some(WorkspaceProjectionStats{
-                    compiled_programs,reused_programs,compile_work_units,projected_nodes:projects_nodes,
-                });
+            if let Some(stats)=details.as_mut().and_then(|d|d.workspace_projection_stats.as_mut()){
+                (stats.compiled_programs,stats.reused_programs,stats.compile_work_units)=compiler.stats();
+                stats.bounded_programs+=usize::from(domain.is_some());
+                stats.unavailable_programs+=usize::from(result.is_none());
+                stats.projected_nodes=projects_nodes;
             }
             let limit=if compiler.exhausted(){Some(PolicyFailureReason::WorkspaceProjectComputeLimit)}
                 else if projects_nodes>workspace_projects::MAX_RESPONSE_NODES{Some(PolicyFailureReason::WorkspaceProjectResponseLimit)}
@@ -861,6 +863,8 @@ mod reuse_tests{
         let domain=json!({"0":[second]});
         let bounded=evaluate(true,false,"test-only-credential",51,first,Some(domain.clone())).await;
         assert_eq!(bounded.status(),StatusCode::OK);
+        let stats=bounded.extensions().get::<PolicyLogDetails>().unwrap().workspace_projection_stats.unwrap();
+        assert_eq!((stats.bounded_programs,stats.unavailable_programs),(1,0));
         let data:Verdicts=serde_json::from_slice(&to_bytes(bounded.into_body(),65536).await.unwrap()).unwrap();
         let plans=data.workspace_projects.unwrap();
         assert_eq!(plans[0].as_ref().unwrap().lookup(first),None);
@@ -873,6 +877,8 @@ mod reuse_tests{
         assert_eq!(exact.decisions,[Decision::Allow]);
         assert!(exact.workspace_projects.is_none());
         let malformed=evaluate(true,false,"test-only-credential",51,second,None).await;
+        let stats=malformed.extensions().get::<PolicyLogDetails>().unwrap().workspace_projection_stats.unwrap();
+        assert_eq!((stats.bounded_programs,stats.unavailable_programs),(0,1));
         let refused:Verdicts=serde_json::from_slice(&to_bytes(malformed.into_body(),4096).await.unwrap()).unwrap();
         assert!(refused.workspace_projects.unwrap()[0].is_none());
         assert_eq!(evaluate(true,true,"test-only-credential",51,first,None).await.status(),StatusCode::BAD_REQUEST);

@@ -111,8 +111,10 @@ pub(crate) struct PolicyLogRow {
     pub decision: Option<&'static str>,
 }
 
-#[derive(Clone,Copy,Serialize)]
+#[derive(Clone,Copy,Default,Serialize)]
 pub(crate) struct WorkspaceProjectionStats{
+    pub bounded_programs:usize,
+    pub unavailable_programs:usize,
     pub compiled_programs:usize,
     pub reused_programs:usize,
     pub compile_work_units:usize,
