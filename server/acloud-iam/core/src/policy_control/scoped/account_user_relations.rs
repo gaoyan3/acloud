@@ -228,13 +228,21 @@ impl View<'_>{
                 RoleEvent::Source(_,scope) if !source_access.contains_key(scope.id.as_str())=>Some(scope.id.as_str()),
                 _=>None,
             }).collect();
-            let grant_scopes=batch.iter().filter_map(|event|match event{
+            let grant_scopes:BTreeSet<_>=batch.iter().filter_map(|event|match event{
                 RoleEvent::Grant{scope,..} if !grant_access.contains_key(scope.id.as_str())=>Some(scope.id.as_str()),
                 _=>None,
             }).collect();
-            let source_scope=Window::load(g,viewer,arn,None,source_owners)?;
             let roles=Some(Collection::Roles);
-            let grants=Window::load(g,viewer,arn,roles,grant_scopes)?;
+            // A coincident account set shares its base proofs. Keep the
+            // independent ListRoles outcome out of source visibility.
+            let shared=!source_owners.is_empty()&&source_owners==grant_scopes
+                &&source_owners.iter().all(|id|g.scopes[*id].kind=="account");
+            let (source_scope,grants)=if shared{
+                (None,Window::matching_account_roles(g,viewer,arn,grant_scopes)?)
+            }else{
+                (Some(Window::load(g,viewer,arn,None,source_owners)?),
+                    Window::load(g,viewer,arn,roles,grant_scopes)?)
+            };
             let source_plans=group_source_plans(g,viewer,batch.iter().filter_map(|event|match event{
                 RoleEvent::Source(group,_)=>Some(*group),
                 _=>None,
@@ -244,8 +252,16 @@ impl View<'_>{
                     RoleEvent::Source(group,scope)=>{
                         // The role collection may allow this role but does
                         // not authorize disclosure of its separate source.
-                        inherited_visible=visible_scope(g,viewer,arn,&source_scope,&mut source_access,scope,None)?
-                            &&group_visible(g,group,&source_plans)?;
+                        let source_allowed=if let Some(&known)=source_access.get(scope.id.as_str()){
+                            known
+                        }else if let Some(source_scope)=&source_scope{
+                            visible_scope(g,viewer,arn,source_scope,&mut source_access,scope,None)?
+                        }else{
+                            let allowed=grants.contains_account_source(scope)?;
+                            source_access.insert(scope.id.as_str(),allowed);
+                            allowed
+                        };
+                        inherited_visible=source_allowed&&group_visible(g,group,&source_plans)?;
                     }
                     RoleEvent::Grant{subject:source,group,role,scope,all}=>{
                         if group.is_some()&&!inherited_visible{continue;}

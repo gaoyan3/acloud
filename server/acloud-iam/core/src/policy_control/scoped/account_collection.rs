@@ -7,7 +7,7 @@ const CONSOLE:&str="iam:ViewAccountConsole";
 const METADATA:&str="iam:GetAccount";
 
 #[derive(Clone,Copy)]
-enum Purpose<'a>{Directory,ProjectManagement,ConsoleWitness,ProductWitness,WorkspaceMetadata,WorkspaceWindowMetadata,SubjectMetadata,DnsNavigation,ViewerRelation(&'a str),InspectedRelation(&'a str,Option<super::relation_authority::Collection>)}
+enum Purpose<'a>{Directory,ProjectManagement,ConsoleWitness,ProductWitness,WorkspaceMetadata,WorkspaceWindowMetadata,SubjectMetadata,DnsNavigation,ViewerRelation(&'a str),InspectedRelation(&'a str,Option<super::relation_authority::Collection>,bool)}
 impl Purpose<'_>{
     fn actions(self)->&'static [(&'static str,&'static str)]{
         match self{
@@ -16,10 +16,10 @@ impl Purpose<'_>{
             Self::ProjectManagement=> &[("iam:ListProjects","iam-target"),(METADATA,"account")],
             Self::WorkspaceMetadata|Self::WorkspaceWindowMetadata|Self::SubjectMetadata=> &[(METADATA,"account")],
             Self::DnsNavigation=> &[("dns:ListZones","dns-scope")],
-            Self::ViewerRelation(_)|Self::InspectedRelation(_,None)=> &[(METADATA,"account"),("iam:GetUser","user"),("iam:ViewMemberPermissions","iam-target")],
-            Self::InspectedRelation(_,Some(super::relation_authority::Collection::Groups))=>
+            Self::ViewerRelation(_)|Self::InspectedRelation(_,None,_)=> &[(METADATA,"account"),("iam:GetUser","user"),("iam:ViewMemberPermissions","iam-target")],
+            Self::InspectedRelation(_,Some(super::relation_authority::Collection::Groups),_)=>
                 &[(METADATA,"account"),("iam:GetUser","user"),("iam:ViewMemberPermissions","iam-target"),("iam:ListGroups","iam-target")],
-            Self::InspectedRelation(_,Some(super::relation_authority::Collection::Roles))=>
+            Self::InspectedRelation(_,Some(super::relation_authority::Collection::Roles),_)=>
                 &[(METADATA,"account"),("iam:GetUser","user"),("iam:ViewMemberPermissions","iam-target"),("iam:ListRoles","iam-target")],
         }
     }
@@ -170,7 +170,13 @@ impl<'a> Authority<'a>{
 
     pub(super) fn inspected_relation(g:&'a Graph,viewer:&'a str,subject_arn:&str,
                         collection:Option<super::relation_authority::Collection>,domain:BTreeSet<&'a str>)->R<Self>{
-        Self::load_for_requester(g,viewer,viewer,Purpose::InspectedRelation(subject_arn,collection),Some(domain))
+        Self::load_for_requester(g,viewer,viewer,Purpose::InspectedRelation(subject_arn,collection,false),Some(domain))
+    }
+
+    pub(super) fn inspected_role_and_source(g:&'a Graph,viewer:&'a str,subject_arn:&str,
+                        domain:BTreeSet<&'a str>)->R<Self>{
+        let roles=super::relation_authority::Collection::Roles;
+        Self::load_for_requester(g,viewer,viewer,Purpose::InspectedRelation(subject_arn,Some(roles),true),Some(domain))
     }
 
     fn load_for(g:&'a Graph,actor:&'a str,purpose:Purpose<'_>)->R<Self>{
@@ -220,7 +226,7 @@ impl<'a> Authority<'a>{
                 for &(action,kind) in use_actions{
                     let resource=match purpose{
                         Purpose::DnsNavigation=>dns_resource(g,actor,scope,None).ok_or_else(unavailable)?.id,
-                        Purpose::ViewerRelation(user)|Purpose::InspectedRelation(user,_)
+                        Purpose::ViewerRelation(user)|Purpose::InspectedRelation(user,_,_)
                             if matches!(action,"iam:GetUser"|"iam:ViewMemberPermissions")=>user.to_owned(),
                         _=>arn.clone(),
                     };
@@ -297,7 +303,23 @@ impl<'a> Authority<'a>{
                 None=>Some(AccountProof::denied()),
             }).collect()
         };
-        let label_programs=if project_management{plans_for(METADATA)}else{Vec::new()};
+        let inspected=|selected:&[(&str,&str)]|->Vec<Option<AccountProof>>{
+            // Ignore unrelated slots, including unsupported ones. An unknown
+            // in a selected slot must still override a local denial.
+            proof.chunks_exact(width).map(|row|{
+                let mut checks=use_actions.iter().zip(row).filter(|(action,_)|selected.contains(action))
+                    .map(|(_,plan)|plan.as_ref());
+                let missing=use_actions.iter().filter(|action|selected.contains(action)).count()!=selected.len();
+                let Some(first)=checks.next()else{return Some(AccountProof::denied());};
+                let combined=checks.try_fold(first?.clone(),|acc,scope|Some(acc.all_known(scope?)))?;
+                Some(if missing{combined.with_missing_action()}else{combined})
+            }).collect()
+        };
+        let label_programs=if project_management{
+            plans_for(METADATA)
+        }else if let Purpose::InspectedRelation(subject,_,true)=purpose{
+            inspected(Purpose::InspectedRelation(subject,None,false).actions())
+        }else{Vec::new()};
         let programs=if project_management{
             plans_for("iam:ListProjects")
         }else if strict{

@@ -60,6 +60,14 @@ with console.fixture.servers(mysqld=os.environ["ACLOUD_REVIEW_MYSQLD"],mysql=os.
         if i==10 and args.mode=="unknown":
             rules.append({"Effect":"Deny","Action":"iam:GetGroup","Resource":exact_group,
                           "Condition":{"StringEquals":{"aws:username":"${acloud:missing-test-value}"}}})
+        if args.mode=="unknown" and i in (12,13,14):
+            uncertain="iam:GetAccount" if i==14 else "iam:ListRoles"
+            rules.append({"Effect":"Deny","Action":uncertain,"Resource":"*",
+                          "Condition":{"StringEquals":{"aws:username":"${acloud:missing-test-value}"}}})
+            if i==12:
+                rules.append({"Effect":"Deny","Action":"iam:GetGroup","Resource":"*"})
+            if i==14:
+                rules.append({"Effect":"Deny","Action":"iam:ListRoles","Resource":"*"})
         if i==2:rules.append({"Effect":"Deny","Action":"iam:GetAccount","Resource":target})
         if i in (0,3,6):
             rules.append({"Effect":"Deny","Action":{0:"iam:GetGroup",3:"iam:ListGroups",6:"iam:ListRoles"}[i],"Resource":"*"})
@@ -113,6 +121,11 @@ with console.fixture.servers(mysqld=os.environ["ACLOUD_REVIEW_MYSQLD"],mysql=os.
         if args.mode=="unknown":
             page("inspection-cold-010/inherited",503)
             assert page("inspection-cold-011/inherited")[1]==[("a/inspection-cold-011/inherited",False)]
+            # A hidden source never consumes its separate role collection
+            # verdict. An unresolved source still fails closed when ListRoles denies.
+            assert page("inspection-cold-012/inherited")[1]==[]
+            page("inspection-cold-013/inherited",503)
+            page("inspection-cold-014/inherited",503)
         else:
             wanted=[(f"a/inspection-cold-{n:03}/inherited",n==5) for n in range(40)
                     if n not in (0,2,6,7,8)]
@@ -129,7 +142,7 @@ with console.fixture.servers(mysqld=os.environ["ACLOUD_REVIEW_MYSQLD"],mysql=os.
             # NotResource Allow via the alternate spelling cannot disclose the source.
             for denied in (0,7,8):
                 assert page(f"inspection-cold-{denied:03}/inherited")[1]==[]
-            assert page("inspection-cold-010/inherited")[2]==[2,6,8,1]
+            assert page("inspection-cold-010/inherited")[2]==[2,8,1]
             if args.mode=="dense":
                 with unavailable("policy"):page("Fixture inherited",503)
                 assert page("Fixture inherited")[1]==wanted[:15]

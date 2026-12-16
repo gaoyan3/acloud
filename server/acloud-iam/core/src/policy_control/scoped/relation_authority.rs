@@ -87,6 +87,17 @@ impl<'a> Window<'a>{
         Ok(Self{g,viewer,accounts,projects,programs,projections})
     }
 
+    pub(super) fn matching_account_roles(g:&'a Graph,viewer:&'a str,subject_arn:&str,
+        owners:BTreeSet<&'a str>)->R<Self>{
+        let accounts=Some(account_collection::Authority::inspected_role_and_source(g,viewer,subject_arn,owners)?);
+        Ok(Self{g,viewer,accounts,projects:BTreeMap::new(),programs:Vec::new(),projections:Vec::new()})
+    }
+
+    pub(super) fn contains_account_source(&self,scope:&Scope)->R<bool>{
+        if scope.kind!="account"{return Err(unavailable());}
+        self.accounts.as_ref().ok_or_else(unavailable)?.project_account_label(scope)
+    }
+
     pub(super) fn contains(&self,scope:&Scope)->R<bool>{
         if !self.g.access(self.viewer,&scope.id){return Ok(false);}
         if scope.kind=="account"{
