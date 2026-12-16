@@ -84,31 +84,10 @@ impl<'a> Authority<'a>{
     }
 
     // A standalone entry check already checked its exact system target.
-    // Compile only account-scope programs in its fallback, not that same
-    // exact request again, and do not submit individual candidate accounts.
+    // Pair GetAccount and ViewAccountConsole on the same account in
+    // preference order, rather than submit individual candidate accounts.
     pub(super) fn require_account_witness(g:&'a Graph,actor:&'a str)->R<()>{
-        let mut candidates=account_paging::account_candidates(g,actor,"")
-            .filter(|id|g.access(actor,id)).peekable();
-        if candidates.peek().is_none(){return Err(forbidden());}
-        // Shared policies commonly cover all memberships with one proof.
-        // Only a large number of distinct local documents needs windows.
-        if !account_paging::many_account_documents(g,actor,64){
-            return Self::load_for(g,actor,Purpose::ConsoleWitness)?.require_console();
-        }
-        let mut width=8;
-        loop{
-            let window:Vec<_>=candidates.by_ref().take(width).collect();
-            if window.is_empty(){return Err(forbidden());}
-            let domain=window.iter().map(|id|id.as_str()).collect();
-            let compiled=Self::load_for_requester(g,actor,actor,Purpose::ConsoleWitness,Some(domain))?;
-            // Both actions are still required in the same account.
-            // An unresolved earlier account is not a denial.
-            for id in window{
-                if compiled.contains(&g.scopes[id])?{return Ok(());}
-            }
-            // Two actions per program, plus the common program.
-            width=MAX_CHECKS/2-1;
-        }
+        Self::account_witness(g,actor,Purpose::ConsoleWitness)
     }
 
     /// Product admission is existential ViewAccountConsole. It neither grants
@@ -116,17 +95,45 @@ impl<'a> Authority<'a>{
     pub(super) fn require_product_witness(g:&'a Graph,actor:&'a str)->R<()>{
         let system=default_roles::require(g,actor,"system",CONSOLE,None,None);
         if system.is_ok(){return Ok(());}
-        let accounts=(||{
-            if !account_paging::account_candidates(g,actor,"")
-                .any(|id|g.access(actor,id)){return Err(forbidden());}
-            let proof=Self::load_for(g,actor,Purpose::ProductWitness)?;
-            account_console_witness(account_paging::account_candidates(g,actor,"").map(|id|{
-                if proof.contains(&g.scopes[id])?{Ok(())}else{Err(forbidden())}
-            }))
-        })();
+        let accounts=Self::account_witness(g,actor,Purpose::ProductWitness);
         // Like the exact evaluator, a verified account Allow can witness
         // admission even if the independent system attempt was inconclusive.
         account_console_witness([system,accounts])
+    }
+
+    fn account_witness(g:&'a Graph,actor:&'a str,purpose:Purpose<'_>)->R<()>{
+        let ordered=matches!(purpose,Purpose::ConsoleWitness);
+        let mut candidates=account_paging::account_candidates(g,actor,"")
+            .filter(|id|g.access(actor,id)).peekable();
+        if candidates.peek().is_none(){return Err(forbidden());}
+        let action=|compiled:&Self,id:&str|->R<()>{
+            if compiled.contains(&g.scopes[id])?{Ok(())}else{Err(forbidden())}
+        };
+        // Shared policies commonly cover all memberships with one proof.
+        // Only a large number of distinct local documents needs windows.
+        if !account_paging::many_account_documents(g,actor,64){
+            let compiled=Self::load_for(g,actor,purpose)?;
+            if ordered{return compiled.require_console();}
+            return account_console_witness(candidates.map(|id|action(&compiled,id)));
+        }
+        let mut incomplete=None;
+        let mut width=8;
+        loop{
+            let window:Vec<_>=candidates.by_ref().take(width).collect();
+            if window.is_empty(){return Err(incomplete.unwrap_or_else(forbidden));}
+            let domain=window.iter().map(|id|id.as_str()).collect();
+            let compiled=Self::load_for_requester(g,actor,actor,purpose,Some(domain))?;
+            for id in window{
+                match action(&compiled,id){
+                    Ok(())=>return Ok(()),
+                    Err(Fault(StatusCode::FORBIDDEN,_))=>(),
+                    Err(error) if ordered=>return Err(error),
+                    Err(error)=>{if incomplete.is_none(){incomplete=Some(error);}},
+                }
+            }
+            // Keep room for two actions per program and the common program.
+            width=MAX_CHECKS/2-1;
+        }
     }
 
     pub(super) fn project_management(g:&'a Graph,actor:&'a str,domain:BTreeSet<&'a str>)->R<Self>{
@@ -254,7 +261,7 @@ impl<'a> Authority<'a>{
         // reverse index. Never constrain the common program: unbound accounts
         // also use it. Scope IDs come from the same pinned graph as the checks.
         let mut domains=BTreeMap::new();
-        if matches!(purpose,Purpose::Directory|Purpose::ConsoleWitness|Purpose::ProjectManagement|Purpose::WorkspaceWindowMetadata){
+        if matches!(purpose,Purpose::Directory|Purpose::ConsoleWitness|Purpose::ProductWitness|Purpose::ProjectManagement|Purpose::WorkspaceWindowMetadata){
             let mut local_domains=BTreeMap::<usize,Vec<String>>::new();
             for (&scope,&program) in &overrides{
                 let (Some(index),Some(number))=(program,g.scopes[scope].public_id.as_ref()) else{continue;};
