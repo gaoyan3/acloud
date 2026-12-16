@@ -29,6 +29,10 @@ def seed(cur, grant_fixture):
             {"Effect":"Deny","Action":"iam:ListPolicies","Resource":
              f'arn:acloud:iam::{grant_fixture["NUMBER"]}:project/{projects[6][1]}'},
         ]
+    if os.environ.get("ACLOUD_INSPECTION_WINDOW_LOCAL_DENIED")=="1":
+        number=grant_fixture["NUMBER"]
+        document["Statement"].append({"Effect":"Deny","Action":"iam:ListGroups",
+            "Resource":f"arn:acloud:iam::{number}:account/{number}"})
     cur.execute("UPDATE scoped_policy SET doc=%s WHERE id=%s",(json.dumps(document),role))
     for i,(scope,_) in enumerate(projects):
         group=scope+"/inspection-probe"
@@ -86,6 +90,50 @@ def verify(backend,password,log,wait,grant_fixture,before):
         with log.open() as f:
             f.seek(offset)
             return [json.loads(line) for line in f if line.startswith("{") and line.rstrip().endswith("}")]
+
+    if os.environ.get("ACLOUD_TEST_USER_GROUP_WINDOW")=="1":
+        fallback=os.environ.get("ACLOUD_INSPECTION_WINDOW_LOCAL_DENIED")=="1"
+        payload=queries["groups"]
+        expected=[scope for i,(scope,_) in enumerate(projects) if i not in (1,3)]
+        def measure(options, count):
+            offset=log.stat().st_size
+            page=request(ROUTE,options,cookie)[0]
+            time.sleep(.12)
+            events=trace(offset)
+            rpc=sum(e.get("route")=="/v1/scoped/evaluate" and e.get("event")=="http_request" for e in events)
+            assert len(page["items"])==count and not any(e.get("event")=="policy_decision"
+                and e.get("action")=="iam:ListGroups" and ":project/" in e.get("resource","") for e in events)
+            return page,rpc
+
+        first,first_calls=measure(payload,15)
+        empty,empty_calls=measure(payload|{"query":"does-not-match-this-project"},0)
+        assert empty["next_cursor"] is None
+        if fallback:
+            assert [row["owner"] for row in first["items"]]==expected[:15]
+            assert first_calls==empty_calls==14,(first_calls,empty_calls)
+        else:
+            assert (first_calls,empty_calls)==(4,2),(first_calls,empty_calls)
+            rows=list(first["items"])
+            cursor=first["next_cursor"]
+            while cursor:
+                assert len(rows)<len(expected)
+                data,calls=measure(payload|{"cursor":cursor},min(15,len(expected)-len(rows)))
+                assert calls<=4,calls
+                rows.extend(data["items"])
+                cursor=data["next_cursor"]
+            assert [row["owner"] for row in rows]==expected
+            active={"account":account,"role":admin_role}
+            assert request(ROUTE,payload|{"active_role":active},cookie)[0]["items"]==first["items"]
+            request(ROUTE,payload|{"active_role":{"account":account,"role":read_role}},cookie,403)
+            request(ROUTE,payload|{"cursor":first["next_cursor"],"query":"different"},cookie,400)
+        print(json.dumps({"relation":"groups","projects":160,"rows":len(expected),
+            "first_http":first_calls,"empty_http":empty_calls,"fallback":fallback},sort_keys=True),flush=True)
+        def check_window(status):
+            for options in (payload,payload|{"query":"does-not-match-this-project"}):
+                data=request(ROUTE,options,cookie,status)[0]
+                if status==200:
+                    assert data["items"]==(first["items"] if options==payload else [])
+        return check_window
 
     if POLICY_SEARCH:
         payload={"scope":account,"user":"gaoyan","collection":"roles","all_projects":True,"limit":15,"query":"Collection proof label"}

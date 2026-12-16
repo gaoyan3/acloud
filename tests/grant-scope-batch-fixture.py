@@ -11,6 +11,9 @@ import urllib.request
 ACCOUNT = "a/grant-spread"
 NUMBER = "766700000000"
 PROJECTS = [(f"{ACCOUNT}/p{i:02}", f"76670000000000{i:02}") for i in range(36)]
+if os.environ.get("ACLOUD_TEST_USER_GROUP_WINDOW")=="1":
+    PROJECTS=[(f"{ACCOUNT}/p{i:03}",str(7667100000000000+i)) for i in range(160)]
+
 USER = "grant-spread-manager"
 TOO_FEW = "grant-spread-project-reader"
 ADMIN_ROLE = ACCOUNT + "/manager"

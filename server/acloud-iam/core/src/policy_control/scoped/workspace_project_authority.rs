@@ -292,24 +292,32 @@ impl<'a> Authority<'a>{
     // basis are independently resolved for each of the three existing gates.
     pub(super) fn inspected_user_scopes(g:&'a Graph,viewer:&'a str,active:Option<&'a ActiveRole>,
         subject_arn:Option<&str>,batch:&[&'a str])->R<Vec<bool>>{
+        Self::inspected_user_scope_results(g,viewer,active,subject_arn,batch,None)?.into_iter().collect()
+    }
+
+    pub(super) fn inspected_user_scope_results(g:&'a Graph,viewer:&'a str,active:Option<&'a ActiveRole>,
+        subject_arn:Option<&str>,batch:&[&'a str],collection:Option<&'static str>)->R<Vec<R<bool>>>{
         let mut metadata=Self::new(g,viewer,active);
         let mut members=subject_arn.map(|arn|Self{action:"iam:ViewMemberPermissions",
             resource_type:"iam-target",fixed_arn:Some(arn.into()),..Self::new(g,viewer,active)});
         let mut user=subject_arn.map(|arn|Self{action:"iam:GetUser",
             resource_type:"user",fixed_arn:Some(arn.into()),..Self::new(g,viewer,active)});
+        let mut listed=collection.map(|action|Self::for_collection(g,viewer,active,action));
         let mut scopes=vec![&mut metadata];
         scopes.extend(members.iter_mut());
         scopes.extend(user.iter_mut());
+        scopes.extend(listed.iter_mut());
         Self::compile_window(&mut scopes,batch)?;
-        batch.iter().map(|&id|{
+        Ok(batch.iter().map(|&id|{
             // Do not short-circuit an indeterminate gate just because a
             // different gate denies the project.
             let scope=&g.scopes[id];
             let metadata=metadata.visible(scope)?;
             let member=members.as_ref().map(|x|x.visible(scope)).transpose()?.unwrap_or(true);
             let user=user.as_ref().map(|x|x.visible(scope)).transpose()?.unwrap_or(true);
-            Ok(metadata&&member&&user)
-        }).collect()
+            if !(metadata&&member&&user){return Ok(false);}
+            listed.as_ref().map(|policy|policy.visible(scope)).transpose().map(|allowed|allowed.unwrap_or(true))
+        }).collect())
     }
 
     pub(super) fn for_role_subjects(g:&'a Graph,actor:&'a str,active:Option<&'a ActiveRole>,arn:&str)->Self{

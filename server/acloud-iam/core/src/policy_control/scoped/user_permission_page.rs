@@ -50,6 +50,7 @@ struct View<'a> {
     request:&'a Query,
     ancestors:Vec<&'a str>,
     projects:BTreeSet<&'a str>,
+    windowed_groups:bool,
     context:String,
 }
 
@@ -108,6 +109,7 @@ impl<'a> View<'a> {
         }
         let user=graph.users.get(actor).ok_or_else(not_found)?;
         let mut projects=BTreeSet::new();
+        let mut windowed_groups=false;
         if q.all_projects{
             let membership=graph.user_groups.get(actor);
             let target_allowed=|bound:&str|graph.scopes.get(bound).is_some_and(|p|p.kind=="project"&&p.parent==scope)
@@ -129,10 +131,15 @@ impl<'a> View<'a> {
             // Related projects with a small number of distinct programs can
             // share the same compiled proof without changing the three gates.
             let window=workspace_project_authority::Authority::inspection_window(graph,viewer,active,scope,targets.len());
-            for batch in targets.chunks(window){
-                let verdicts=workspace_project_authority::Authority::inspected_user_scopes(graph,viewer,active,subject,batch)?;
-                for (&project,allowed) in batch.iter().zip(verdicts){
-                    if allowed{projects.insert(project);}
+            windowed_groups=q.collection==Collection::Groups&&targets.len()>64
+                &&graph.member_scope_for_inspection(viewer,actor,scope);
+            if windowed_groups{projects.extend(targets);}
+            else{
+                for batch in targets.chunks(window){
+                    let verdicts=workspace_project_authority::Authority::inspected_user_scopes(graph,viewer,active,subject,batch)?;
+                    for (&project,allowed) in batch.iter().zip(verdicts){
+                        if allowed{projects.insert(project);}
+                    }
                 }
             }
         }
@@ -141,7 +148,7 @@ impl<'a> View<'a> {
             viewer,actor,scope,q.collection,q.all_projects,terms(&q.query),q.source,q.grant_scope,q.grant,
             q.active_role.as_ref().map(|r|[&r.account,&r.role]),
         ])).map_err(|_|bad("分页参数无效"))?);
-        Ok(Self{graph,viewer,actor,user,request:q,ancestors:graph.ancestry(scope),projects,context})
+        Ok(Self{graph,viewer,actor,user,request:q,ancestors:graph.ancestry(scope),projects,windowed_groups,context})
     }
 
     fn resume(&self)->R<Option<Position>>{
@@ -352,8 +359,23 @@ impl<'a> View<'a> {
         let active=self.request.active_role.as_ref();
         let scope=&graph.scopes[&self.request.scope];
         let local=read_batch::collection_scope(graph,self.viewer,active,scope,"iam:ListGroups")?;
+        if self.windowed_groups&&local{return self.groups_windowed(limit,after.as_deref());}
+        // Without independent local list admission, keep the existing proof
+        // of at least one authorized child even if this search yields no rows.
+        let projects=if self.windowed_groups{
+            let arn=graph.user_arn(self.actor);
+            let subject=if self.actor==self.viewer{None}else{Some(arn.as_deref().ok_or_else(forbidden)?)};
+            let mut visible=BTreeSet::new();
+            let owners=self.projects.iter().copied().collect::<Vec<_>>();
+            let window=workspace_project_authority::Authority::inspection_window(graph,self.viewer,active,&scope.id,owners.len());
+            for batch in owners.chunks(window){
+                let verdicts=workspace_project_authority::Authority::inspected_user_scopes(graph,self.viewer,active,subject,batch)?;
+                visible.extend(batch.iter().copied().zip(verdicts).filter_map(|(id,visible)|visible.then_some(id)));
+            }
+            std::borrow::Cow::Owned(visible)
+        }else{std::borrow::Cow::Borrowed(&self.projects)};
         let child_lists=read_batch::collection_owners(graph,self.viewer,active,limit,"iam:ListGroups",
-            self.projects.iter().map(|&id|(id,Some(&graph.scopes[id])))).collect::<R<BTreeSet<_>>>()?;
+            projects.iter().map(|&id|(id,Some(&graph.scopes[id])))).collect::<R<BTreeSet<_>>>()?;
         if !local&&child_lists.is_empty(){return Err(forbidden());}
         let tokens=terms(&self.request.query);
         let mut items=Vec::with_capacity(limit);
@@ -363,7 +385,7 @@ impl<'a> View<'a> {
             let bound=after.as_deref().map(Excluded).unwrap_or(Unbounded);
             let candidates=groups.range::<str,_>((bound,Unbounded)).filter_map(|id|{
                 let group=self.graph.groups.get(id)?;
-                let child=self.projects.contains(group.owner.as_str());
+                let child=projects.contains(group.owner.as_str());
                 if child{
                     if !child_lists.contains(group.owner.as_str()){return None;}
                 }else if !local||self.group_structural(id).is_none(){
@@ -384,6 +406,51 @@ impl<'a> View<'a> {
             }
         }
         self.output(items,next)
+    }
+
+    fn groups_windowed(&self,limit:usize,after:Option<&str>)->R<Value>{
+        let graph=self.graph;
+        let active=self.request.active_role.as_ref();
+        let arn=graph.user_arn(self.actor);
+        let subject=if self.actor==self.viewer{None}else{Some(arn.as_deref().ok_or_else(forbidden)?)};
+        let tokens=terms(&self.request.query);
+        let mut items=Vec::with_capacity(limit);
+        let mut last=None;
+        let mut proofs=BTreeMap::new();
+        let mut rows=graph.user_groups.get(self.actor).into_iter().flat_map(|groups|
+            groups.range::<str,_>((after.map(Excluded).unwrap_or(Unbounded),Unbounded)))
+            .filter_map(|id|{
+                let group=graph.groups.get(id)?;
+                let child=self.projects.contains(group.owner.as_str());
+                if !child&&self.group_structural(id).is_none(){return None;}
+                let parent=&graph.scopes[&group.owner];
+                let name=if child{parent.name.as_str()}else{""};
+                contains(&tokens,&[&group.name,&group.id,&group.owner,name]).then_some((id,group,child,parent))
+            });
+        loop{
+            let batch=rows.by_ref().take((limit+1).clamp(16,32)).collect::<Vec<_>>();
+            if batch.is_empty(){return self.output(items,None);}
+            let owners=batch.iter().filter(|(_,_,child,_)|*child).map(|(_,group,_,_)|group.owner.as_str())
+                .filter(|id|!proofs.contains_key(*id)).collect::<BTreeSet<_>>().into_iter().collect::<Vec<_>>();
+            if !owners.is_empty(){
+                let evaluations=workspace_project_authority::Authority::inspected_user_scope_results(
+                    graph,self.viewer,active,subject,&owners,Some("iam:ListGroups"))?;
+                proofs.extend(owners.into_iter().zip(evaluations));
+            }
+            for (id,group,child,owner) in batch{
+                if child{
+                    match proofs.get(group.owner.as_str()).ok_or_else(forbidden)?{
+                        Ok(false)=>continue,Ok(true)=>(),Err(error)=>return Err(Fault(error.0,error.1)),
+                    }
+                }
+                if items.len()==limit{return self.output(items,last.map(Position::Group));}
+                let owner_name=if child||graph.members.get(self.actor).is_some_and(|m|m.contains_key(&group.owner)){
+                    &owner.name
+                }else{&group.owner};
+                items.push(json!({"id":id,"name":group.name,"owner":group.owner,"owner_name":owner_name,"owner_kind":owner.kind}));
+                last=Some(id.clone());
+            }
+        }
     }
 
     fn read_grant(&self,key:&GrantKey)->R<(&'a Entry,Option<&'a Entry>)>{
