@@ -11,7 +11,45 @@ import shutil
 helpers=runpy.run_path(str(Path(__file__).resolve().with_name("workspace-role-version-local.py")))
 console,Relay=helpers["console"],helpers["Relay"]
 f=console.fixture
-MODES=("usual","second-witness","late-witness","no-witness","unknown-second")
+MODES=("usual","second-witness","late-witness","no-witness","unknown-second","parent-unknown")
+
+
+def verify_exact(ports,unavailable,relay,cookie,mode):
+    p0,p1="a/default/p000","a/default/p001"
+    expected={"usual":(200,200),"unknown-second":(200,503),"parent-unknown":(503,200)}[mode]
+
+    def select(product,scope,role=None):
+        start=len(relay.trace)
+        status,data,_=console.request(ports["iam"],"/api/scoped/workspace-context",
+            method="POST",cookie=cookie,payload={"product":product,"scope":scope,"role":role})
+        return status,data,[trace[1] for trace in relay.trace[start:]]
+
+    for product in ("iam","kubernetes"):
+        for scope,wanted in zip((p0,p1),expected):
+            status,data,actions=select(product,scope)
+            assert status==wanted,(mode,product,scope,status,data)
+            assert len(actions)==(4 if product=="iam" else 3),actions
+            assert actions[-1]==["iam:GetProject","iam:GetAccount"],actions
+            if status==503:
+                assert set(data)=={"error"},data
+            elif mode=="usual" and scope==p0:
+                assert data["selected"]["id"]==scope and data["account"]["name"]=="default",data
+                assert not any(data["account"].get(key) for key in ("public_id","arn","access")),data
+            else:
+                assert data["scope_unavailable"] and data["selected"] is None and "account" not in data,data
+        if mode=="usual":
+            for role in (p0+"/reader",p1+"/reader"):
+                status,data,actions=select(product,p0,role)
+                assert status==200 and data["selected"]["id"]==p0,data
+                expected_role=role if role==p0+"/reader" else None
+                assert (data["selected_role"] or {}).get("id")==expected_role,data
+                assert data["role_unavailable"]==(expected_role is None),data
+                assert actions[-1]==["iam:GetProject","iam:GetAccount"],actions
+    with unavailable("policy"):
+        status,data,_=select("kubernetes",p0)
+        assert status==503 and set(data)=={"error"},(status,data)
+    assert select("kubernetes",p0)[0]==expected[0]
+    print(json.dumps({"picker":"exact","mode":mode,"statuses":expected}),flush=True)
 
 
 def run(bins,out,mode):
@@ -39,7 +77,7 @@ def run(bins,out,mode):
             k=f"p{i:03}"; scope=f"a/default/{k}"; role=f"{scope}/reader"; number=f"188900000000{i:04}"
             stmts=[{"Effect":"Allow","Action":"iam:GetProject","Resource":"*",
                     "Condition":{"StringEquals":{"acloud:workspaceproject":number}}}]
-            if (mode=="usual" and i==1) or (mode=="second-witness" and i!=1) or (mode=="late-witness" and i!=n-1) or mode=="no-witness":
+            if (mode in ("usual","parent-unknown") and i==1) or (mode=="second-witness" and i!=1) or (mode=="late-witness" and i!=n-1) or mode=="no-witness":
                 stmts+=[{"Effect":"Deny","Action":"iam:GetProject","Resource":"*"}]
             if mode=="unknown-second":
                 if i==0:
@@ -74,10 +112,27 @@ def run(bins,out,mode):
                 INSERT INTO scoped_role_policy VALUES ('a/zz-picker/default/read','a/zz-picker/default/read');
                 INSERT INTO scoped_grant VALUES ('user','{actor}','a/zz-picker/default/read','a/zz-picker/default');
             """)
+        if mode=="parent-unknown":
+            parent_doc=json.dumps({"Version":"2012-10-17","Statement":[
+                {"Effect":"Allow","Action":"iam:GetAccount","Resource":"*"},
+                {"Effect":"Deny","Action":"iam:GetAccount","Resource":"*",
+                 "Condition":{"StringEquals":{"aws:username":"${acloud:missing-test-value}"}}},
+            ]})
+            iam.root(f"""USE `acloud-iam`;
+                INSERT INTO scoped_member VALUES ('{actor}','a/default');
+                INSERT INTO scoped_role VALUES ('a/default/unknown-label','a/default','Unknown label',0);
+                INSERT INTO scoped_policy VALUES ('a/default/unknown-label','a/default','Unknown label',0,'{parent_doc}');
+                INSERT INTO scoped_role_policy VALUES ('a/default/unknown-label','a/default/unknown-label');
+                INSERT INTO scoped_grant VALUES ('user','{actor}','a/default/unknown-label','a/default');
+            """)
         with console.serve(bins,dbs,creds,out,fixture_password=password,policy_proxy=relay.listen) as (ports,unavailable):
             request=console.request; expect=console.expect
             _,headers=expect(request(ports["iam"],"/api/login",method="POST",payload={"username":actor,"password":password}),{200},"fixture login")
             cookie=headers["set-cookie"].split(";")[0]
+            if mode in ("usual","unknown-second","parent-unknown"):
+                verify_exact(ports,unavailable,relay,cookie,mode)
+            if mode=="parent-unknown":
+                return
 
             def page(**payload):
                 start=len(relay.trace)

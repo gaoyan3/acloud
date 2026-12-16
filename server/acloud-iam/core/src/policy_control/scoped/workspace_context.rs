@@ -153,6 +153,24 @@ fn default_scope<'a>(g:&'a Graph,actor:&'a str,system_available:bool)->R<Option<
     Ok(system_available.then(||g.scopes.get("system").map(|s|(s,true))).flatten())
 }
 
+// Batch transport for the two independent exact decisions. The parent's
+// label is never consumed when project admission is denied.
+fn explicit_project(g:&Graph,actor:&str,project:&Scope)->R<(bool,bool)>{
+    if !g.access(actor,&project.id){return Ok((false,false));}
+    let account=g.scopes.get(&project.parent).filter(|scope|scope.kind=="account"&&g.access(actor,&scope.id));
+    let Some(account)=account else{return Ok((read_scope(g,actor,project)?,false));};
+    let project_check=read_batch::Check::one(&project.id,IamKind::Project,g.scope_arn(project));
+    let account_check=read_batch::Check::one(&account.id,IamKind::Account,g.scope_arn(account));
+    let decisions=read_batch::visibility(g,actor,None,&[&project_check,&account_check])?;
+    let visible=|decision|match decision{
+        Decision::Allow=>Ok(true),
+        Decision::ImplicitDeny|Decision::ExplicitDeny=>Ok(false),
+        _=>Err(Fault(StatusCode::SERVICE_UNAVAILABLE,"Policy 未能完成权限判定")),
+    };
+    if !visible(decisions[0])?{return Ok((false,false));}
+    Ok((true,visible(decisions[1])?))
+}
+
 pub(super) fn read(g:&Graph,actor:&str,q:Query)->R<Value>{
     if q.scope.as_ref().is_some_and(|s|s.is_empty()||s.len()>256)
         ||q.role.as_ref().is_some_and(|s|s.is_empty()||s.len()>512){return Err(bad("无效的工作区或角色"));}
@@ -162,12 +180,17 @@ pub(super) fn read(g:&Graph,actor:&str,q:Query)->R<Value>{
         Ok(())=>true,Err(Fault(StatusCode::FORBIDDEN,_))=>false,Err(e)=>return Err(e),
     };
     let system_available=matches!(q.product,Product::Iam)&&allowed&&can_list_system(g,actor)?;
+    let mut explicit_parent_read=None;
     let selected=if !allowed{None}
     else if let Some(id)=q.scope.as_deref(){
         match g.scopes.get(id){
             Some(s) if s.kind=="account"=>{let (visible,direct)=read_account(g,actor,s)?;visible.then_some((s,direct))}
             Some(s) if s.kind=="system"=>system_available.then_some((s,true)),
-            Some(s) if s.kind=="project"=>read_scope(g,actor,s)?.then_some((s,true)),
+            Some(s) if s.kind=="project"=>{
+                let (visible,parent)=explicit_project(g,actor,s)?;
+                explicit_parent_read=Some(parent);
+                visible.then_some((s,true))
+            },
             _=>None,
         }
     }else{default_scope(g,actor,system_available)?};
@@ -187,7 +210,9 @@ pub(super) fn read(g:&Graph,actor:&str,q:Query)->R<Value>{
         if let Some(a)=account{
             // The selected project already passed its exact read check.
             // Use it as the navigation witness, not the membership shape.
-            let read=if s.kind=="account"{direct}else{read_scope(g,actor,a)?};
+            let read=if s.kind=="account"{direct}
+                else if let Some(read)=explicit_parent_read{read}
+                else{read_scope(g,actor,a)?};
             out["account"]=row(g,a,read);
             if let Some(id)=q.role.as_ref(){
                 if let Some(e)=g.roles.get(id){
