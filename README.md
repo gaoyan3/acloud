@@ -52,7 +52,7 @@ python3 tests/list-policy-regression-local.py --bin-dir target/debug --out "$(mk
 
 默认运行七组 IAM 和账号用例，检查实际 Policy 请求数、分页结果及拒绝场景。系统角色用例会增加 12 个无关账号，验证列表、成员和授权选择器的调用次数保持不变。用 `--case iam-role-policy-directories` 可以只跑指定用例；用 `--help` 查看其他可选值。输出目录包含每组日志与 `summary.json`；重跑时选一个新目录。若 MySQL 工具不在 PATH，可通过 `ACLOUD_REVIEW_MYSQLD` 和 `ACLOUD_REVIEW_MYSQL` 指定本机可执行文件。
 
-需要检查大规模账号目录、稀疏工作区选择、账号侧个人用户关联和继承角色的用户组来源时，可单独运行扩展回归。它检查真实 Policy 调用与分页结果，也覆盖明确拒绝和无法判定时不返回数据的路径。
+需要检查大规模账号目录、稀疏工作区选择、账号侧个人用户关联、继承角色的用户组来源、以及多项目下的角色和用户组搜索时，可单独运行扩展回归。它检查真实 Policy 调用与分页结果，也覆盖明确拒绝和无法判定时不返回数据的路径。
 
 ```sh
 python3 tests/list-policy-regression-local.py --scale --bin-dir target/debug --out "$(mktemp -d)"
@@ -60,7 +60,7 @@ python3 tests/list-policy-regression-local.py --scale --bin-dir target/debug --o
 
 ### IAM API 与 IAM Policy 升级顺序
 
-账号列表可能向 IAM Policy 发送按账号范围裁剪的批量判定请求。滚动升级时先更新 IAM Policy，再更新 IAM API；回滚时顺序相反。新版 Policy 能处理旧 API 的请求；旧 Policy 不认识新增字段时会拒绝请求，API 返回 503，不会放行或展示部分数据。
+账号列表和用户详情的跨项目关系搜索会向 IAM Policy 发送按账号或项目范围裁剪的批量判定请求。滚动升级时先更新 IAM Policy，再更新 IAM API；回滚时顺序相反。新版 Policy 能处理旧 API 的请求；旧 Policy 不认识新增字段时会拒绝请求，API 返回 503，不会放行或展示部分数据。
 
 ## 管理账号和项目
 

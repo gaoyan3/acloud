@@ -50,12 +50,15 @@ CASES = {
 # These fixtures reuse the actual IAM API and Policy binaries. Each case
 # starts its own disposable databases and asserts output as well as budgets.
 SCALE_CASES = {
-    "scale-account-directory-paged": ("account-directory-windows-local.py", "paged"),
-    "scale-account-directory-unknown": ("account-directory-windows-local.py", "unknown-second"),
-    "scale-account-inspection-dense": ("account-inspected-relations-windows-local.py", "dense"),
-    "scale-account-picker-sparse": ("workspace-account-picker-window-local.py", "late-witness"),
-    "scale-inherited-group-source-dense": ("inherited-group-source-domain-local.py", "dense"),
-    "scale-inherited-group-source-unknown": ("inherited-group-source-domain-local.py", "unknown"),
+    "scale-account-directory-paged": ("account-directory-windows-local.py", "--mode", "paged"),
+    "scale-account-directory-unknown": ("account-directory-windows-local.py", "--mode", "unknown-second"),
+    "scale-account-inspection-dense": ("account-inspected-relations-windows-local.py", "--mode", "dense"),
+    "scale-account-picker-sparse": ("workspace-account-picker-window-local.py", "--mode", "late-witness"),
+    "scale-inherited-group-source-dense": ("inherited-group-source-domain-local.py", "--mode", "dense"),
+    "scale-user-role-scope-labels": ("user-role-scope-options-local.py",),
+    "scale-inspected-project-search": ("inspected-compact-project-search-local.py", "--terms", "36"),
+    "scale-inspected-project-search-dense": ("inspected-compact-project-search-local.py", "--terms", "144"),
+    "scale-inherited-group-source-unknown": ("inherited-group-source-domain-local.py", "--mode", "unknown"),
 }
 
 
@@ -98,9 +101,9 @@ def main():
         for name in cases:
             start = time.monotonic()
             if name in SCALE_CASES:
-                script, mode = SCALE_CASES[name]
+                script, *options = SCALE_CASES[name]
                 args_for_case = [str(suite.with_name(script)), "--bin-dir", str(bins),
-                                 "--out", str(root / name), "--mode", mode]
+                                 "--out", str(root / name), *options]
             elif name == SYSTEM_ROLE_CASE:
                 args_for_case = [str(suite.with_name("account-role-entry-scale-local.py")),
                                  "--bin-dir", str(bins), "--out", str(root / name)]
