@@ -31,7 +31,8 @@ def seed(cur, grant_fixture):
         ]
     if os.environ.get("ACLOUD_INSPECTION_WINDOW_LOCAL_DENIED")=="1":
         number=grant_fixture["NUMBER"]
-        document["Statement"].append({"Effect":"Deny","Action":"iam:ListGroups",
+        action="iam:ListRoles" if os.environ.get("ACLOUD_TEST_USER_ROLE_WINDOW")=="1" else "iam:ListGroups"
+        document["Statement"].append({"Effect":"Deny","Action":action,
             "Resource":f"arn:acloud:iam::{number}:account/{number}"})
     cur.execute("UPDATE scoped_policy SET doc=%s WHERE id=%s",(json.dumps(document),role))
     for i,(scope,_) in enumerate(projects):
@@ -128,6 +129,61 @@ def verify(backend,password,log,wait,grant_fixture,before):
             request(ROUTE,payload|{"cursor":first["next_cursor"],"query":"different"},cookie,400)
         print(json.dumps({"relation":"groups","projects":160,"rows":len(expected),
             "first_http":first_calls,"empty_http":empty_calls,"fallback":fallback},sort_keys=True),flush=True)
+        def check_window(status):
+            for options in (payload,payload|{"query":"does-not-match-this-project"}):
+                data=request(ROUTE,options,cookie,status)[0]
+                if status==200:
+                    assert data["items"]==(first["items"] if options==payload else [])
+        return check_window
+
+    if os.environ.get("ACLOUD_TEST_USER_ROLE_WINDOW")=="1":
+        fallback=os.environ.get("ACLOUD_INSPECTION_WINDOW_LOCAL_DENIED")=="1"
+        plain=queries["roles"]|{"source":"user"}
+        payload=plain|{"query":"Collection proof label"} if POLICY_SEARCH else plain
+        expected=[scope for i,(scope,_) in enumerate(projects) if i not in ((1,3,6) if POLICY_SEARCH else (1,3))]
+        def measure(options):
+            offset=log.stat().st_size
+            page=request(ROUTE,options,cookie)[0]
+            time.sleep(.12)
+            events=trace(offset)
+            rpc=sum(e.get("route")=="/v1/scoped/evaluate" and e.get("event")=="http_request" for e in events)
+            assert not any(e.get("event")=="policy_decision" and e.get("action") in {
+                "iam:ListRoles","iam:ListPolicies","iam:GetRole","iam:GetPolicy"}
+                and ":project/" in e.get("resource","") for e in events)
+            return page,rpc
+
+        first,first_calls=measure(payload)
+        empty,empty_calls=measure(payload|{"query":"does-not-match-this-project"})
+        assert not empty["items"] and empty["next_cursor"] is None
+        assert len(first["items"])==15 and first["next_cursor"]
+        assert (first_calls,empty_calls)==((15,25) if fallback else (7 if POLICY_SEARCH else 5,23))
+        for page_size in (30,50):
+            wide,calls=measure(payload|{"limit":page_size})
+            assert [r["scope"] for r in wide["items"]]==sorted(expected)[:page_size]
+            assert wide["next_cursor"] and calls<=max(first_calls,page_size//4),calls
+            continued=request(ROUTE,payload|{"cursor":wide["next_cursor"],"limit":page_size},cookie)[0]
+            assert [r["scope"] for r in continued["items"]]==sorted(expected)[page_size:2*page_size]
+        rows=list(first["items"])
+        cursor=first["next_cursor"]
+        while cursor:
+            assert len(rows)<len(expected)
+            page,_=measure(payload|{"cursor":cursor})
+            rows.extend(page["items"])
+            cursor=page["next_cursor"]
+        assert [row["scope"] for row in rows]==sorted(expected),(expected[:20],rows[:20])
+        if POLICY_SEARCH:
+            target=projects[6][0]
+            assert request(ROUTE,plain|{"grant_scope":target},cookie)[0]["items"][0]["scope"]==target
+            if not fallback:
+                assert request(ROUTE,payload|{"grant_scope":target},cookie)[0]["items"]==[]
+        if not fallback:
+            active={"account":account,"role":admin_role}
+            assert request(ROUTE,payload|{"active_role":active},cookie)[0]["items"]==first["items"]
+            request(ROUTE,payload|{"active_role":{"account":account,"role":read_role}},cookie,403)
+        request(ROUTE,payload|{"cursor":first["next_cursor"],"query":"different"},cookie,400)
+        print(json.dumps({"relation":"roles","projects":len(projects),"rows":len(rows),
+            "first_http":first_calls,"empty_http":empty_calls,"fallback":fallback,
+            "policy_search":POLICY_SEARCH},sort_keys=True),flush=True)
         def check_window(status):
             for options in (payload,payload|{"query":"does-not-match-this-project"}):
                 data=request(ROUTE,options,cookie,status)[0]

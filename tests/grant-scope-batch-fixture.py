@@ -11,7 +11,7 @@ import urllib.request
 ACCOUNT = "a/grant-spread"
 NUMBER = "766700000000"
 PROJECTS = [(f"{ACCOUNT}/p{i:02}", f"76670000000000{i:02}") for i in range(36)]
-if os.environ.get("ACLOUD_TEST_USER_GROUP_WINDOW")=="1":
+if any(os.environ.get(name)=="1" for name in ("ACLOUD_TEST_USER_GROUP_WINDOW","ACLOUD_TEST_USER_ROLE_WINDOW")):
     PROJECTS=[(f"{ACCOUNT}/p{i:03}",str(7667100000000000+i)) for i in range(160)]
 
 USER = "grant-spread-manager"
