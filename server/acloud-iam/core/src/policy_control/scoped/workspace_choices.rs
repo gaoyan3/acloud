@@ -39,6 +39,7 @@ pub(super) fn page(g:&Graph,actor:&str,q:Query)->R<Value>{
     let mut witnesses=workspace_project_authority::Authority::new(g,actor,None);
     let mut shared=workspace_project_authority::Authority::new(g,actor,None);
     let mut reusable=BTreeMap::new();
+    let mut sparse_parents=BTreeMap::new();
     let mut direct_projects=BTreeMap::<&str,Vec<&Scope>>::new();
     for project in g.members.get(actor).into_iter().flat_map(|m|m.keys()).filter_map(|id|g.scopes.get(id)){
         if project.kind=="project"&&g.access(actor,&project.id){
@@ -81,21 +82,59 @@ pub(super) fn page(g:&Graph,actor:&str,q:Query)->R<Value>{
         if labels.is_none()&&chunk.iter().any(|(s,_,_)|s.kind=="account"){
             labels=Some(account_collection::Authority::workspace_metadata(g,actor)?);
         }
-        // An account shown through a readable child needs a proof that
-        // spans that parent's children. A standalone project row needs
-        // only this page's bounded proof. Reuse an already compiled
-        // parent witness for its project rows without a second check.
-        let seeds=chunk.iter().filter_map(|(scope,_,_)|{
-            if scope.kind!="account"||!g.account_visible(actor,&scope.id)||!matches!(metadata(labels.as_ref(),scope),Ok(false)){
-                return None;
-            }
-            children(scope).find(|project|project.public_id.is_some()&&g.access(actor,&project.id))
-        });
-        witnesses.compile(seeds)?;
-        let current:Vec<_>=chunk.iter().map(|(scope,_,_)|*scope)
+        // Account navigation needs one readable child. Try the first
+        // two in their original order, reusing the same projected proof
+        // as any project rows from that parent in this page window.
+        let mut first_children=BTreeMap::new();
+        // A sparse result can force several windows to consume the same
+        // parent. Only navigation parents the old path compiled in full
+        // can widen here, and only once a later window needs that parent.
+        witnesses.compile(chunk.iter().filter_map(|(scope,_,_)|{
+            if scope.kind!="project"{return None;}
+            sparse_parents.remove(scope.parent.as_str())
+        }))?;
+        let mut current:Vec<_>=chunk.iter().map(|(scope,_,_)|*scope)
             .filter(|scope|scope.kind=="project"&&!witnesses.covers_parent(scope)).collect();
+        for &(scope,_,_) in &chunk{
+            if scope.kind!="account"||!g.account_visible(actor,&scope.id)||!matches!(metadata(labels.as_ref(),scope),Ok(false)){
+                continue;
+            }
+            let mut seen=BTreeSet::new();
+            let mut eligible=children(scope).filter(|project|project.public_id.is_some()
+                &&g.access(actor,&project.id)&&seen.insert(project.id.as_str()));
+            let Some(first)=eligible.next()else{continue;};
+            if witnesses.covers_parent(first){continue;}
+            let second=eligible.next();
+            current.extend(std::iter::once(first).chain(second));
+            first_children.insert(scope.id.as_str(),(scope,first));
+        }
         let mut bounded=workspace_project_authority::Authority::new(g,actor,None);
         workspace_project_authority::Authority::picker_window(&mut shared,&mut bounded,&current,&mut reusable)?;
+        let mut decisions=BTreeMap::new();
+        let mut remaining=Vec::new();
+        let prepared:BTreeSet<_>=current.iter().map(|project|project.id.as_str()).collect();
+        for (owner,(account,first)) in first_children{
+            if reusable.get(owner)==Some(&true){continue;}
+            let mut seen=BTreeSet::new();
+            let mut result=Ok(false);
+            let mut needs_fallback=false;
+            for child in children(account).filter(|project|project.public_id.is_some()
+                &&g.access(actor,&project.id)&&seen.insert(project.id.as_str())){
+                // Reuse the page window only while it covers the ordered
+                // child prefix. Never skip over an unexamined child.
+                if !prepared.contains(child.id.as_str()){needs_fallback=true;break;}
+                result=bounded.visible(child);
+                if !matches!(result,Ok(false)){break;}
+            }
+            if needs_fallback{remaining.push(first);}
+            else{
+                if matches!(result,Ok(true)){sparse_parents.insert(owner,first);}
+                decisions.insert(owner,result);
+            }
+        }
+        // A bounded proof cannot answer for the rest of a parent. Only
+        // a definite denial of the prefix triggers the full fallback.
+        witnesses.compile(remaining.into_iter())?;
         for (s,parent,own_match) in chunk{
             let id=&s.id;
             let (visible,direct)=match s.kind.as_str(){
@@ -103,8 +142,13 @@ pub(super) fn page(g:&Graph,actor:&str,q:Query)->R<Value>{
                     let direct=metadata(labels.as_ref(),s)?;
                     let mut visible=direct;
                     if !direct&&g.account_visible(actor,id){
-                        for project in children(s){
-                            if witnesses.visible(project)?{visible=true;break;}
+                        if let Some(proof)=decisions.remove(id.as_str()){
+                            visible=proof?;
+                        }else{
+                            for project in children(s){
+                                let proof=if witnesses.covers_parent(project){&witnesses}else{&shared};
+                                if proof.visible(project)?{visible=true;break;}
+                            }
                         }
                     }
                     (visible,direct)

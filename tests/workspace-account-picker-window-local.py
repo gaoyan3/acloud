@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Regression for batched, ordered account navigation through project grants."""
+"""Regression for ordered account and mixed navigation through project grants."""
 import argparse
 import json
 import os
@@ -97,7 +97,44 @@ def run(bins,out,mode):
             print(json.dumps({"mode":mode,"status":status,"items":expected_ids,"policy_batch_widths":widths}),flush=True)
             status,data,widths=page(limit=15,query="100000000000")
             assert status==200 and not data["items"] and widths==[1,1],(status,data,widths)
+            def mixed(**payload):
+                start=len(relay.trace)
+                status,data,_=request(ports["iam"],"/api/scoped/workspace-choices-page",
+                                      method="POST",cookie=cookie,payload=payload)
+                return status,data,[len(row[1]) for row in relay.trace[start:]]
+
+            opts={"within":"a/default","include_ancestors":True}
+            status,data,widths=mixed(limit=15,**opts)
+            want=[f"a/default/p{i:03}" for i in range(160) if
+                  (mode=="usual" and i!=1) or (mode=="second-witness" and i==1)
+                  or (mode=="late-witness" and i==159)]
+            want=(["a/default"]+want)[:15] if want else []
+            assert status==expected_status and [row["id"] for row in data.get("items",[])]==want,(status,data)
+            if want:
+                assert data["items"][0]["name"]=="default" and data["items"][0]["public_id"] is None,data
+                assert all(row["parent_name"]=="default" for row in data["items"][1:]),data
+            mixed_wide_widths={
+                "usual":[1,1,22],
+                "second-witness":[1,1,22,128,33,1],
+                "late-witness":[1,1,22,128,33,1],
+                "no-witness":[1,1,22,128,33,1],
+                "unknown-second":[1,1,22],
+            }
+            assert widths==mixed_wide_widths[mode],(mode,widths)
+            print(json.dumps({"picker":"mixed","mode":mode,"status":status,"items":want,
+                              "policy_batch_widths":widths}),flush=True)
+
             if mode=="usual":
+                status,start,widths=mixed(limit=1,**opts)
+                assert status==200 and [row["id"] for row in start["items"]]==["a/default"],start
+                assert widths==[1,1,15] and start["next_cursor"],(widths,start)
+                status,mixed_next,_=mixed(limit=2,cursor=start["next_cursor"],**opts)
+                assert status==200 and [row["id"] for row in mixed_next["items"]]==["a/default/p000","a/default/p002"],mixed_next
+                status,private,_=mixed(limit=1,query="Restricted account label",within="a/zz-picker")
+                assert status==200 and private["items"]==[] and private["next_cursor"] is None,private
+                status,other,_=mixed(limit=2,within="a/zz-picker")
+                assert status==200 and [row["id"] for row in other["items"]]==["a/zz-picker","a/zz-picker/default"],other
+                assert other["items"][0]["name"]=="zz-picker" and other["items"][0]["public_id"] is None,other
                 status,first,widths=page(limit=1)
                 assert status==200 and [row["id"] for row in first["items"]]==["a/default"] and first["next_cursor"],first
                 assert widths==[1,1,5],widths
@@ -105,10 +142,13 @@ def run(bins,out,mode):
                 assert status==200 and [row["id"] for row in second["items"]]==["a/zz-picker"],second
                 assert second["next_cursor"] is None and not second["items"][0].get("public_id"),second
                 with unavailable("policy"):
-                    status,blocked,_=page(limit=1)
-                    assert status==503 and set(blocked)=={"error"},(status,blocked)
+                    for read,payload in ((page,{"limit":1}),(mixed,{"limit":1,**opts})):
+                        status,blocked,_=read(**payload)
+                        assert status==503 and set(blocked)=={"error"},(status,blocked)
                 status,recovered,_=page(limit=1)
                 assert status==200 and recovered==first,recovered
+                status,recovered,_=mixed(limit=1,**opts)
+                assert status==200 and recovered==start,recovered
 
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
