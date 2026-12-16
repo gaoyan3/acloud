@@ -470,9 +470,16 @@ async fn handler(State(s):State<Arc<Edge>>,req:Request)->Response {
         }
         if let Some(collections)=&mut account_collections{
             let result=account_collection_projection::plan_account(&check,&mut account_budget).ok();
-            if account_budget.exhausted(){return StatusCode::SERVICE_UNAVAILABLE.into_response();}
             account_terms+=result.as_ref().map_or(0,AccountProof::terms);
-            if account_terms>account_collection_projection::MAX_RESPONSE_TERMS{return StatusCode::SERVICE_UNAVAILABLE.into_response();}
+            let limit=if account_budget.exhausted(){Some(PolicyFailureReason::AccountCollectionComputeLimit)}
+                else if account_terms>account_collection_projection::MAX_RESPONSE_TERMS{Some(PolicyFailureReason::AccountCollectionResponseLimit)}
+                else{None};
+            if let Some(reason)=limit{
+                let mut response=StatusCode::SERVICE_UNAVAILABLE.into_response();
+                response.extensions_mut().insert(unavailability_counts(Some(v.revision),q.revision,reason));
+                if let Some(details)=details{response.extensions_mut().insert(details);}
+                return response;
+            }
             collections.push(result);
             continue;
         }
@@ -1020,6 +1027,59 @@ mod reuse_tests{
             assert!(to_bytes(response.into_body(),1024).await.unwrap().is_empty());
         }
         assert_eq!(query(1,false).await.status(),StatusCode::OK);
+        drop(edge);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn account_collection_limits_log_distinct_bounded_reasons(){
+        let action="iam:GetAccount";
+        let owner="123456789012";
+        let base=123_456_789_012u64;
+        let uri=|n|format!("arn:acloud:iam::{n}:account/{n}");
+        let accounts:Vec<_>=(0..48).map(|i|uri(base+i)).collect();
+        let target=uri(base);
+        let grouped=vec![json!({"Effect":"Allow","Action":action,"Resource":accounts})];
+        let split:Vec<_>=accounts.iter().map(|arn|json!({"Effect":"Allow","Action":action,"Resource":arn})).collect();
+        let encode=|rules|json!({"Version":"2012-10-17","Statement":rules}).to_string();
+        let (installed,_)=built(Bundle{revision:57,registry:json!({"actions":{(action):{
+            "resource_types":{"account":"arn:acloud:iam::*:account/*"},"required_types":["account"]}}}),
+            policies:BTreeMap::from([("fixture/compute".into(),encode(grouped)),("fixture/response".into(),encode(split))])},None);
+        let fingerprint=installed.fingerprint.clone();
+        let dir=std::env::temp_dir().join(format!("acloud-account-limits-unit-{}",std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (signal,_)=tokio::sync::watch::channel(57);
+        let edge=Arc::new(Edge{
+            active:ArcSwapOption::new(Some(Arc::new(installed))),key:"test-only-credential".into(),signal,
+            cache:Mutex::new(crate::sqlite_store::ScopedReviewCache::open_console_policy(&dir.join("policy.sqlite")).unwrap()),
+            detail_log:false,
+        });
+        let query=|count,policy:&str|{
+            let check=json!({"action":action,
+                "caller":{"kind":"user","id":format!("arn:aws:iam::{owner}:user/fixture"),"account":owner,"identity_scopes":[policy]},
+                "checks":[{"action":action,"resource":target,"resource_type":"account","resource_account":owner,
+                    "attributes":{"acloud:resourcearn":target,"acloud:workspaceaccount":owner}}]});
+            let req=Request::builder().method(Method::POST).uri("/v1/scoped/evaluate")
+                .header(header::AUTHORIZATION,"Bearer test-only-credential")
+                .body(axum::body::Body::from(json!({"revision":57,"fingerprint":fingerprint,
+                    "account_collections":true,"checks":vec![check;count]}).to_string())).unwrap();
+            handler(State(edge.clone()),req)
+        };
+        for (policy,reason) in [("fixture/compute","account_collection_compute_limit"),
+                                ("fixture/response","account_collection_response_limit")]{
+            let response=query(96,policy).await;
+            assert_eq!(response.status(),StatusCode::SERVICE_UNAVAILABLE);
+            assert!(!response.headers().contains_key(ACTIVE_REVISION));
+            let log=serde_json::to_value(response.extensions().get::<DecisionCounts>().unwrap()).unwrap();
+            assert_eq!(log["policy_failure_reason"],reason);
+            assert_eq!(log["requested_revision"],57);
+            assert_eq!(log["revision"],57);
+            assert_eq!(log["allow"],0);
+            let line=log.to_string();
+            assert!(!line.contains(&fingerprint)&&!line.contains(&target)&&!line.contains(policy)&&!line.contains("test-only-credential"));
+            assert!(to_bytes(response.into_body(),1024).await.unwrap().is_empty());
+            assert_eq!(query(1,policy).await.status(),StatusCode::OK);
+        }
         drop(edge);
         std::fs::remove_dir_all(dir).unwrap();
     }
