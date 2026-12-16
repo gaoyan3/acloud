@@ -49,6 +49,13 @@ CASES = {
 
 # These fixtures reuse the actual IAM API and Policy binaries. Each case
 # starts its own disposable databases and asserts output as well as budgets.
+# Browser coverage stays opt-in so routine API and scale checks do not
+# require Chromium or Playwright.
+BROWSER_CASES = {
+    "iam-strict-admin-browser": {"ACLOUD_TEST_STRICT_ADMIN": "1"},
+}
+
+
 SCALE_CASES = {
     "scale-account-directory-paged": ("account-directory-windows-local.py", "--mode", "paged"),
     "scale-account-directory-unknown": ("account-directory-windows-local.py", "--mode", "unknown-second"),
@@ -68,7 +75,7 @@ def main():
     parser.add_argument("--out", type=Path, required=True, help="Parent path for a new regression report")
     selection = parser.add_mutually_exclusive_group()
     selection.add_argument("--scale", action="store_true", help="Run the larger directory and proof fixtures")
-    selection.add_argument("--case", choices=[*CASES, *SCALE_CASES], action="append",
+    selection.add_argument("--case", choices=[*CASES, *SCALE_CASES, *BROWSER_CASES], action="append",
                            help="Run only these cases; repeat to select more")
     args = parser.parse_args()
     bins = args.bin_dir.resolve()
@@ -112,7 +119,7 @@ def main():
             with (root / f"{name}.log").open("x", encoding="utf-8") as log:
                 code = subprocess.run(
                     [sys.executable, "-u", *args_for_case],
-                    env=env | CASES.get(name, {}), stdout=log, stderr=subprocess.STDOUT, check=False,
+                    env=env | CASES.get(name, {}) | BROWSER_CASES.get(name, {}), stdout=log, stderr=subprocess.STDOUT, check=False,
                 ).returncode
             report["cases"].append({"name": name, "passed": code == 0,
                                     "seconds": round(time.monotonic() - start, 2), "log": f"{name}.log"})

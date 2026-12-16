@@ -58,6 +58,14 @@ python3 tests/list-policy-regression-local.py --bin-dir target/debug --out "$(mk
 python3 tests/list-policy-regression-local.py --scale --bin-dir target/debug --out "$(mktemp -d)"
 ```
 
+需要用浏览器验证「用户名、成员身份和账号负责人不会自动获得权限」时，构建 Web 后单独执行：
+
+```sh
+python3 tests/list-policy-regression-local.py --case iam-strict-admin-browser --bin-dir target/debug --out "$(mktemp -d)"
+```
+
+该用例需要 Node.js、Playwright Core 和 Chromium；可用 `PLAYWRIGHT_MODULE`、`CHROMIUM_EXECUTABLE` 指定本机路径。它验证真正授权后允许操作、拒绝或撤权后同一会话立即失效，以及被拒绝的操作不会写入数据库。默认和 `--scale` 不运行此浏览器用例。
+
 ### IAM API 与 IAM Policy 升级顺序
 
 账号列表和用户详情的跨项目关系搜索会向 IAM Policy 发送按账号或项目范围裁剪的批量判定请求。滚动升级时先更新 IAM Policy，再更新 IAM API；回滚时顺序相反。新版 Policy 能处理旧 API 的请求；旧 Policy 不认识新增字段时会拒绝请求，API 返回 503，不会放行或展示部分数据。
