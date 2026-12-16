@@ -15,26 +15,7 @@ pub(super) struct Query{
     include_ancestors:bool,
 }
 
-type Labels<'a>=BTreeMap<&'a str,R<bool>>;
-
-fn metadata(labels:&Labels<'_>,scope:&Scope,accessible:bool)->R<bool>{
-    match labels.get(scope.id.as_str()){
-        Some(Ok(readable))=>Ok(*readable),
-        Some(Err(Fault(status,reason)))=>Err(Fault(*status,*reason)),
-        None if !accessible=>Ok(false),
-        None=>Err(Fault(StatusCode::SERVICE_UNAVAILABLE,"无法确认账号目录权限")),
-    }
-}
-
-fn prime_labels<'a>(g:&'a Graph,actor:&'a str,labels:&mut Labels<'a>,
-                    accounts:impl Iterator<Item=&'a Scope>)->R<()>{
-    let ids:BTreeSet<_>=accounts.filter(|scope|g.access(actor,&scope.id))
-        .map(|scope|scope.id.as_str()).filter(|id|!labels.contains_key(id)).collect();
-    if ids.is_empty(){return Ok(());}
-    let proof=account_collection::Authority::workspace_metadata_window(g,actor,ids.clone())?;
-    for id in ids{labels.insert(id,proof.contains(&g.scopes[id]));}
-    Ok(())
-}
+use account_collection::{prime_workspace_metadata as prime_labels,workspace_metadata as metadata,WorkspaceMetadata as Labels};
 
 pub(super) fn page(g:&Graph,actor:&str,q:Query)->R<Value>{
     if !(1..=100).contains(&q.limit)||q.query.len()>256

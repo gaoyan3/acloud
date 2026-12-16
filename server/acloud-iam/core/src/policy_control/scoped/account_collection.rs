@@ -30,6 +30,27 @@ fn target(scope:&Scope,arn:String,resource_type:&str)->Resource{
     Resource{id:arn,owner:scope.id.clone(),name:String::new(),resource_type:resource_type.into()}
 }
 
+pub(super) type WorkspaceMetadata<'a>=BTreeMap<&'a str,R<bool>>;
+
+pub(super) fn workspace_metadata(labels:&WorkspaceMetadata<'_>,scope:&Scope,accessible:bool)->R<bool>{
+    match labels.get(scope.id.as_str()){
+        Some(Ok(readable))=>Ok(*readable),
+        Some(Err(Fault(status,reason)))=>Err(Fault(*status,*reason)),
+        None if !accessible=>Ok(false),
+        None=>Err(Fault(StatusCode::SERVICE_UNAVAILABLE,"无法确认账号目录权限")),
+    }
+}
+
+pub(super) fn prime_workspace_metadata<'a>(g:&'a Graph,actor:&'a str,labels:&mut WorkspaceMetadata<'a>,
+                    accounts:impl Iterator<Item=&'a Scope>)->R<()>{
+    let ids:BTreeSet<_>=accounts.filter(|scope|g.access(actor,&scope.id))
+        .map(|scope|scope.id.as_str()).filter(|id|!labels.contains_key(id)).collect();
+    if ids.is_empty(){return Ok(());}
+    let proof=account_collection::Authority::workspace_metadata_window(g,actor,ids.clone())?;
+    for id in ids{labels.insert(id,proof.contains(&g.scopes[id]));}
+    Ok(())
+}
+
 pub(super) struct Authority<'a>{
     g:&'a Graph,
     actor:&'a str,

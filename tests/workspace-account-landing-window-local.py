@@ -8,7 +8,7 @@ from pathlib import Path
 parser=argparse.ArgumentParser()
 parser.add_argument("--bin-dir",type=Path,required=True)
 parser.add_argument("--out",type=Path,required=True)
-parser.add_argument("--mode",choices=("first","second","last","none","unknown-second","project-only","picker","mixed-picker","mixed-unknown"),required=True)
+parser.add_argument("--mode",choices=("first","second","last","none","unknown-second","project-only","picker","mixed-picker","mixed-unknown","project-picker","project-unknown"),required=True)
 args=parser.parse_args()
 helpers=runpy.run_path(str(Path(__file__).with_name("workspace-role-version-local.py").resolve()))
 console,Relay=helpers["console"],helpers["Relay"]
@@ -30,35 +30,38 @@ with console.fixture.servers(mysqld=os.environ["ACLOUD_REVIEW_MYSQLD"],mysql=os.
       INSERT INTO scoped_user_login VALUES ('{actor}','{actor}');
       INSERT INTO scoped_grant VALUES ('user','{actor}','system/personal-self-service','system');
     """)
-    chosen={"first":0,"second":1,"last":n-1,"none":None,"unknown-second":2,"project-only":None,"picker":None,"mixed-picker":None,"mixed-unknown":None}[args.mode]
+    chosen={"first":0,"second":1,"last":n-1,"none":None,"unknown-second":2,"project-only":None,"picker":None,"mixed-picker":None,"mixed-unknown":None,"project-picker":None,"project-unknown":None}[args.mode]
     picker_visible=(1,3,7,21,45,99,154,159)
     mixed=args.mode in ("mixed-picker","mixed-unknown")
+    project=args.mode in ("project-picker","project-unknown")
     sql=[]
     for i in range(n):
         slug=f"cold-scale-{i:03}"; scope="a/"+slug; p=scope+"/default"; num=773900000000+i*100; role=scope+"/query"
         target=f"arn:acloud:iam::{num}:account/{num}"
         # Variable exact labels avoid a single identical shared program.
         rules=[{"Effect":"Allow","Action":"iam:GetAccount","Resource":f"arn:acloud:iam::{num+j}:account/{num+j}"}
-               for j in range(1,33 if args.mode=="picker" or mixed else 25)]
+               for j in range(1,33 if args.mode=="picker" or mixed or project else 25)]
         if (i==chosen or (i==1 and args.mode=="unknown-second")
-                or ((args.mode=="picker" or mixed) and i in picker_visible)):
+                or ((args.mode=="picker" or mixed or project) and i in picker_visible)):
             rules.append({"Effect":"Allow","Action":"iam:GetAccount","Resource":target})
         if i==0 and args.mode!="first":
             rules.extend({"Effect":effect,"Action":"iam:GetAccount","Resource":target}
                          for effect in ("Allow","Deny"))
-        if (args.mode=="project-only" or mixed) and i==0:
+        if ((args.mode=="project-only" or mixed or project) and i==0) or (project and i in picker_visible):
             rules.append({"Effect":"Allow","Action":"iam:GetProject",
                           "Resource":f"arn:acloud:iam::{num}:project/{num}0000"})
-        if args.mode=="mixed-unknown" and i==1:
+        if args.mode in ("mixed-unknown","project-unknown") and i==1:
             rules.append({"Effect":"Deny","Action":"iam:GetAccount","Resource":target,
                           "Condition":{"StringEquals":{"aws:username":"${acloud:missing-test-value}"}}})
         if args.mode=="unknown-second" and i==1:
             rules.append({"Effect":"Deny","Action":"iam:GetAccount","Resource":target,
                           "Condition":{"StringEquals":{"aws:username":"${acloud:missing-test-value}"}}})
         doc=json.dumps({"Version":"2012-10-17","Statement":rules})
-        display="Hidden workspace label" if mixed and i==0 else slug
+        display=("Unlisted tenant headline" if i==0 else f"Department heading {i:03}") if project else (
+                "Hidden workspace label" if mixed and i==0 else slug)
+        project_name=f"Example workspace {i:03}" if project else "Default project"
         sql.append(f"""INSERT INTO scoped_scope VALUES ('{scope}','system','account','{slug}','{display}'),
-             ('{p}','{scope}','project','default','Default project');
+             ('{p}','{scope}','project','default','{project_name}');
            INSERT INTO scoped_workspace_number VALUES ('{num}','{scope}'),('{num}0000','{p}');
            INSERT INTO scoped_member VALUES ('{actor}','{scope}');
            INSERT INTO scoped_role VALUES ('{role}','{scope}','Catalogue reader',0);
@@ -136,7 +139,45 @@ with console.fixture.servers(mysqld=os.environ["ACLOUD_REVIEW_MYSQLD"],mysql=os.
                     page({"query":"cold-scale-001"},503)
                 recovered,_=page({"query":"cold-scale-001"})
                 assert recovered==exact,(recovered,exact)
-        for product in (() if args.mode=="picker" or mixed else ("iam","kubernetes")):
+        if project:
+            def projects(expect_status=200,**payload):
+                mark=len(relay.trace)
+                status,data,_=console.request(ports["iam"],"/api/scoped/projects-page",method="POST",
+                    cookie=cookie,payload={"limit":3,**payload})
+                widths=[len(actions) for _,actions,_,_ in relay.trace[mark:]]
+                print(json.dumps(dict(status=status,rows=[(r["id"],r.get("account_name"))
+                    for r in data.get("items",[])],widths=widths,next=bool(data.get("next_cursor")))),flush=True)
+                assert status==expect_status,(status,data)
+                if status!=200:assert set(data)=={"error"},data
+                return data,widths
+            if args.mode=="project-unknown":
+                for query in ("Example workspace 001","Department heading 001"):
+                    _,widths=projects(503,query=query)
+                    assert max(widths)<=2,widths
+            else:
+                expected=[("a/cold-scale-000/default",None)]+[
+                    (f"a/cold-scale-{i:03}/default",f"Department heading {i:03}") for i in picker_visible]
+                cursor=None
+                for start in range(0,len(expected),3):
+                    page,widths=projects(cursor=cursor)
+                    got=[(r["id"],r["account_name"]) for r in page["items"]]
+                    assert got==expected[start:start+3],got
+                    cursor=page["next_cursor"]
+                    assert bool(cursor)==(start+3<len(expected)),cursor
+                    assert max(widths)<=16 and len(widths)==(3,8,10)[start//3],widths
+                for query in ("Example workspace 001","Department heading 001"):
+                    page,widths=projects(query=query)
+                    assert [(r["id"],r["account_name"]) for r in page["items"]]==expected[1:2],page
+                    assert len(widths)==3 and max(widths)==2,widths
+                hidden,widths=projects(query="Unlisted tenant headline")
+                assert hidden["items"]==[] and widths==[1,2],(hidden,widths)
+                empty,widths=projects(query="not-a-fixture-match")
+                assert empty["items"]==[] and widths==[1],(empty,widths)
+                with unavailable("policy"):
+                    projects(503,query="Example workspace 001")
+                recovered,_=projects(query="Example workspace 001")
+                assert [r["id"] for r in recovered["items"]]==[expected[1][0]],recovered
+        for product in (() if args.mode=="picker" or mixed or project else ("iam","kubernetes")):
             mark=len(relay.trace)
             status,response,_=console.request(ports["iam"],"/api/scoped/workspace-context",method="POST",
                 cookie=cookie,payload={"product":product})

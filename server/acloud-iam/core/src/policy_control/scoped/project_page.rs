@@ -89,6 +89,9 @@ fn page_with_parent(g:&Graph,actor:&str,q:Query,purpose:Purpose<'_>)->R<Value>{
     if management&&!grant_options&&account.is_none()&&active.is_none(){
         return cross_account_management(g,actor,&query,q.limit,&context,after.as_ref());
     }
+    if picker&&account.is_none()&&active.is_none(){
+        return cross_account_picker(g,actor,&query,q.limit,&context,after.as_ref());
+    }
     let prefix=account.map(|id|format!("{id}/")).unwrap_or_default();
     let mut items=Vec::with_capacity(q.limit);
     let mut last=None;
@@ -97,17 +100,7 @@ fn page_with_parent(g:&Graph,actor:&str,q:Query,purpose:Purpose<'_>)->R<Value>{
     // labels and project checks still use the caller's own view.
     let parent_read=std::cell::RefCell::new(BTreeMap::<&str,bool>::from_iter(
         readable_parent.filter(|p|active.is_none()&&account==Some(p.id.as_str())).map(|p|(p.id.as_str(),true))));
-    let picker_parent_labels=std::cell::RefCell::new(None);
     let read_parent=|parent_id:&str|->R<bool>{
-        if picker&&account.is_none()&&active.is_none(){
-            let mut proof=picker_parent_labels.borrow_mut();
-            if proof.is_none(){
-                *proof=Some(account_collection::Authority::workspace_metadata(g,actor)?);
-            }
-            // No role is active in a multi-account chooser. Explicit
-            // scoped/selected views retain their one exact parent check.
-            return proof.as_ref().ok_or_else(forbidden)?.contains(&g.scopes[parent_id]);
-        }
         let parent=&g.scopes[parent_id];
         match parent_read.borrow_mut().entry(&parent.id){
             std::collections::btree_map::Entry::Occupied(e)=>Ok(*e.get()),
@@ -214,6 +207,72 @@ fn page_with_parent(g:&Graph,actor:&str,q:Query,purpose:Purpose<'_>)->R<Value>{
         }
     }
     Ok(json!({"revision":g.revision,"items":items,"next_cursor":next}))
+}
+
+
+// Account labels used in search or rows are independent of project
+// visibility, and only need proofs for the matching scopes in this page.
+fn cross_account_picker(g:&Graph,actor:&str,query:&str,limit:usize,context:&str,after:Option<&Key>)->R<Value>{
+    use account_collection::{prime_workspace_metadata as prime,workspace_metadata as metadata,WorkspaceMetadata};
+    let account_after=after.filter(|key|!key.0).and_then(|key|key.1.strip_suffix("/default")).unwrap_or("");
+    let defaults=g.account_catalog_ids.range::<str,_>((Excluded(account_after),Unbounded))
+        .filter(|_|after.is_none_or(|key|!key.0))
+        .filter_map(|id|g.scopes.get(&format!("{id}/default")))
+        .filter(|scope|scope.kind=="project"&&scope.is_default_project());
+    let start=after.filter(|key|key.0).map(|key|key.1.as_str()).unwrap_or("");
+    let ordinary=g.scopes.range::<str,_>((Excluded(start),Unbounded)).map(|(_,scope)|scope)
+        .filter(|scope|scope.kind=="project"&&!scope.is_default_project());
+    let mut candidates=defaults.chain(ordinary).filter_map(|scope|{
+        if !g.access(actor,&scope.id){return None;}
+        let parent=g.scopes.get(&scope.parent)?;
+        let public_match=query.is_empty()||[scope.slug.as_str(),scope.name.as_str(),scope.description.as_str(),
+            scope.public_id.as_deref().unwrap_or(""),parent.slug.as_str()]
+            .into_iter().any(|part|part.to_lowercase().contains(query));
+        (public_match||parent.name.to_lowercase().contains(query)).then_some((scope,parent,!public_match))
+    });
+    let mut labels=WorkspaceMetadata::new();
+    let mut shared=workspace_project_authority::Authority::new(g,actor,None);
+    let mut reusable=BTreeMap::new();
+    let mut visible=Vec::with_capacity(limit);
+    let mut has_next=false;
+    'page:loop{
+        let raw=candidates.by_ref().take((limit+8).clamp(16,64)).collect::<Vec<_>>();
+        if raw.is_empty(){break;}
+        // A match using only the parent's private display label requires
+        // that label's proof before the child can become a candidate.
+        prime(g,actor,&mut labels,raw.iter().filter_map(|(_,parent,label_needed)|label_needed.then_some(*parent)))?;
+        let mut chunk=Vec::with_capacity(raw.len());
+        for (scope,parent,label_needed) in raw{
+            if !label_needed||metadata(&labels,parent,g.access(actor,&parent.id))?{
+                chunk.push((scope,parent));
+            }
+        }
+        if chunk.is_empty(){continue;}
+        let mut bounded=workspace_project_authority::Authority::new(g,actor,None);
+        let scopes:Vec<_>=chunk.iter().map(|(scope,_)|*scope).collect();
+        workspace_project_authority::Authority::picker_window(&mut shared,&mut bounded,&scopes,&mut reusable)?;
+        for (scope,parent) in chunk{
+            let auth=if reusable.get(scope.parent.as_str())==Some(&true){&shared}else{&bounded};
+            if !auth.visible(scope)?{continue;}
+            if visible.len()==limit{has_next=true;break 'page;}
+            visible.push((scope,parent));
+        }
+    }
+    // A sparse page can need several project windows. Enrich its actual
+    // results once, excluding the lookahead row that establishes the cursor.
+    prime(g,actor,&mut labels,visible.iter().map(|(_,parent)|*parent))?;
+    let cursor=if has_next{
+        let last=visible.last().map(|(scope,_)|(!scope.is_default_project(),scope.id.as_str()));
+        Some(URL_SAFE_NO_PAD.encode(serde_json::to_vec(&(context,last)).map_err(|_|bad("分页位置无效"))?))
+    }else{None};
+    let mut items=Vec::with_capacity(visible.len());
+    for (scope,parent) in visible{
+        let label=metadata(&labels,parent,g.access(actor,&parent.id))?.then_some(&parent.name);
+        items.push(json!({"id":scope.id,"parent":scope.parent,"account_name":label,"kind":scope.kind,"slug":scope.slug,
+            "name":scope.name,"description":scope.description,"public_id":scope.public_id,"arn":g.scope_arn(scope),
+            "is_default":scope.is_default_project()}));
+    }
+    Ok(json!({"revision":g.revision,"items":items,"next_cursor":cursor}))
 }
 
 // Cross-account management is ordered exactly like the scoped listing.
