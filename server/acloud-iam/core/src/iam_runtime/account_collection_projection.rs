@@ -381,6 +381,10 @@ pub(crate) struct AccountProof{
     pub(crate) indeterminate:AccountSet,
 }
 impl AccountProof {
+    pub(crate) fn denied()->Self{
+        Self{allow:AccountSet::empty(),indeterminate:AccountSet::empty()}
+    }
+
     // Console entry is checked only once the same account's metadata
     // is allowed. This also preserves metadata uncertainty priority.
     pub(crate) fn then(&self,entry:&Self)->Self{
@@ -419,7 +423,7 @@ impl AccountProof {
 
 pub(super) fn relevant_rule(rule:&super::Rule)->bool{
     let attrs=super::Attributes::new();
-    ["iam:getaccount","iam:viewaccountconsole","dns:listzones"].iter().any(|action|rule.action.matches(action,&attrs)==Some(true))
+    ["iam:getaccount","iam:viewaccountconsole","iam:listprojects","dns:listzones"].iter().any(|action|rule.action.matches(action,&attrs)==Some(true))
 }
 
 pub(super) fn relevant_fixed_user_rule(rule:&super::Rule)->bool{
@@ -540,7 +544,7 @@ mod proof {
             return Ok(Target::FixedUser);
         }
         let family=match (t.action.as_str(),t.resource_type.as_str()){
-            ("iam:getaccount","account")|("iam:viewaccountconsole"|"iam:listgroups"|"iam:listroles","iam-target")=>AccountFamily::Iam,
+            ("iam:getaccount","account")|("iam:viewaccountconsole"|"iam:listprojects"|"iam:listgroups"|"iam:listroles","iam-target")=>AccountFamily::Iam,
             ("dns:listzones","dns-scope") if !target.attrs.contains_key("acloud:workspaceproject")=>AccountFamily::Dns,
             _=>return Err(()),
         };

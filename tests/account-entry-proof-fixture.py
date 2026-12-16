@@ -123,7 +123,8 @@ def seed(cur):
           "Condition":{"StringEquals":{"acloud:workspaceaccount":TENANTS[1][1]}}},
     ]))
     grant("entry-project-labels","system",role("system","entry-project-labels-allow",[
-        rule(["iam:GetAccount","iam:GetProject"]),
+        rule(["iam:GetAccount","iam:GetProject","iam:ListProjects"]),
+        rule("iam:ListProjects",f"arn:acloud:iam::{TENANTS[12][1]}:account/{TENANTS[12][1]}","Deny"),
         rule("iam:GetAccount",f"arn:acloud:iam::{TENANTS[0][1]}:account/{TENANTS[0][1]}","Deny"),
     ]))
     grant("entry-system","system",role("system","entry-proof-console",[
@@ -176,6 +177,36 @@ def verify(backend,account_backend,password,log):
               f"exact {dict(exact)}, aggregate {dict(proofs)}, SHA256 "
               f"{hashlib.sha256(json.dumps(result,sort_keys=True).encode()).hexdigest()}",flush=True)
         return result
+    def project_directory(query, expected_ids, cursor=None):
+        args={"limit":15,"query":query}
+        if cursor:
+            args["cursor"]=cursor
+        time.sleep(.12)
+        offset=log.stat().st_size
+        result,_=call("/api/scoped/project-directory-page",args,cookie=label_cookie)
+        assert [r["parent"] for r in result["items"]]==expected_ids,(query,result)
+        for row in result["items"]:
+            index=next(i for i,tenant in enumerate(TENANTS) if tenant[0]==row["parent"])
+            assert row["account_name"]==(None if index==0 else f"Entry proof {index:02}")
+        time.sleep(.12)
+        assert traffic_since_project(offset)==1
+        return result
+
+    def traffic_since_project(offset):
+        events=[json.loads(line) for line in log.read_bytes()[offset:].splitlines()
+                if line.startswith(b"{") and line.endswith(b"}")]
+        assert not [e for e in events if e.get("event")=="policy_decision" and e.get("username")=="entry-project-labels"],events
+        return sum(e.get("event")=="http_request" and e.get("route")=="/v1/scoped/evaluate" for e in events)
+
+    visible_parents=[id for i,(id,_) in enumerate(TENANTS) if i!=12]
+    first=project_directory("entry-proof",visible_parents[:15])
+    second=project_directory("entry-proof",visible_parents[15:30],first["next_cursor"])
+    third=project_directory("entry-proof",visible_parents[30:],second["next_cursor"])
+    assert not third["next_cursor"]
+    project_directory("entry-proof-01",[TENANTS[1][0]])
+    project_directory("Entry proof 00",[])
+    project_directory("entry-proof-12",[])
+    print("Project management directory: three pages 15/15/5, 1 real Policy request each; hidden labels stay hidden and denied account projects stay excluded.",flush=True)
     pick({"query":"entry-proof-00","limit":15},[None],0)
     pick({"query":"Entry proof 00","limit":15},[],0)
     pick({"query":"Entry proof 01","limit":15},["Entry proof 01"],0)
@@ -443,6 +474,11 @@ def verify(backend,account_backend,password,log):
                   f"concurrent P95 {burst[121]:.2f} ms, 136/136 exact, SHA256 {digest}",flush=True)
 
     def outage(expected):
+        managed=call("/api/scoped/project-directory-page",{"query":"entry-proof","limit":15},expected,label_cookie)[0]
+        if expected==200:
+            assert [r["parent"] for r in managed["items"]]==visible_parents[:15]
+        else:
+            assert "items" not in managed,managed
         result=call(projects,{"query":"entry-proof","limit":15},expected,label_cookie)[0]
         if expected==200:
             assert [r["account_name"] for r in result["items"]]==[None]+[f"Entry proof {i:02}" for i in range(1,15)]

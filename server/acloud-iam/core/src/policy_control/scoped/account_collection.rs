@@ -7,12 +7,13 @@ const CONSOLE:&str="iam:ViewAccountConsole";
 const METADATA:&str="iam:GetAccount";
 
 #[derive(Clone,Copy)]
-enum Purpose<'a>{Directory,ConsoleWitness,ProductWitness,WorkspaceMetadata,DnsNavigation,ViewerRelation(&'a str),InspectedRelation(&'a str,Option<super::relation_authority::Collection>)}
+enum Purpose<'a>{Directory,ProjectManagement,ConsoleWitness,ProductWitness,WorkspaceMetadata,DnsNavigation,ViewerRelation(&'a str),InspectedRelation(&'a str,Option<super::relation_authority::Collection>)}
 impl Purpose<'_>{
     fn actions(self)->&'static [(&'static str,&'static str)]{
         match self{
             Self::Directory|Self::ConsoleWitness=> &[(METADATA,"account"),(CONSOLE,"iam-target")],
             Self::ProductWitness=> &[(CONSOLE,"iam-target")],
+            Self::ProjectManagement=> &[("iam:ListProjects","iam-target"),(METADATA,"account")],
             Self::WorkspaceMetadata=> &[(METADATA,"account")],
             Self::DnsNavigation=> &[("dns:ListZones","dns-scope")],
             Self::ViewerRelation(_)|Self::InspectedRelation(_,None)=> &[(METADATA,"account"),("iam:GetUser","user"),("iam:ViewMemberPermissions","iam-target")],
@@ -37,6 +38,7 @@ pub(super) struct Authority<'a>{
     overrides:BTreeMap<&'a str,Option<usize>>,
     common:Option<usize>,
     programs:Vec<Option<AccountProof>>,
+    label_programs:Vec<Option<AccountProof>>,
     system_entry:bool,
     domain:Option<BTreeSet<&'a str>>,
 }
@@ -87,6 +89,10 @@ impl<'a> Authority<'a>{
         account_console_witness([system,accounts])
     }
 
+    pub(super) fn project_management(g:&'a Graph,actor:&'a str,domain:BTreeSet<&'a str>)->R<Self>{
+        Self::load_for_requester(g,actor,actor,Purpose::ProjectManagement,Some(domain))
+    }
+
     pub(super) fn workspace_metadata(g:&'a Graph,actor:&'a str)->R<Self>{
         Self::load_for(g,actor,Purpose::WorkspaceMetadata)
     }
@@ -129,7 +135,8 @@ impl<'a> Authority<'a>{
         let mut documents=BTreeMap::<&str,usize>::new();
         let mut requests=Vec::new();
         let mut common=None;
-        let strict=matches!(purpose,Purpose::InspectedRelation(..));
+        let project_management=matches!(purpose,Purpose::ProjectManagement);
+        let strict=matches!(purpose,Purpose::InspectedRelation(..))||project_management;
         let enabled:Vec<_>=actions.iter().copied().filter(|(action,_)|g.registry_action(action)).collect();
         let missing_action=enabled.len()!=width;
         let use_actions=if strict { enabled.as_slice() } else { actions };
@@ -198,16 +205,16 @@ impl<'a> Authority<'a>{
                 }
             }
         }
-        if requests.is_empty()&&admission.is_empty()&&matches!(purpose,Purpose::WorkspaceMetadata|Purpose::DnsNavigation|Purpose::ViewerRelation(_)|Purpose::InspectedRelation(..)){
+        if requests.is_empty()&&admission.is_empty()&&matches!(purpose,Purpose::ProjectManagement|Purpose::WorkspaceMetadata|Purpose::DnsNavigation|Purpose::ViewerRelation(_)|Purpose::InspectedRelation(..)){
             // Project-only actors need no account metadata proof. Their
             // separate self and child-project checks still use Policy.
-            return Ok(Self{g,actor,overrides,common,programs:Vec::new(),system_entry:false,domain});
+            return Ok(Self{g,actor,overrides,common,programs:Vec::new(),label_programs:Vec::new(),system_entry:false,domain});
         }
         // Local override programs are only consumed at the accounts in this
         // reverse index. Never constrain the common program: unbound accounts
         // also use it. Scope IDs come from the same pinned graph as the checks.
         let mut domains=BTreeMap::new();
-        if matches!(purpose,Purpose::Directory){
+        if matches!(purpose,Purpose::Directory|Purpose::ProjectManagement){
             let mut local_domains=BTreeMap::<usize,Vec<String>>::new();
             for (&scope,&program) in &overrides{
                 let (Some(index),Some(number))=(program,g.scopes[scope].public_id.as_ref()) else{continue;};
@@ -224,7 +231,17 @@ impl<'a> Authority<'a>{
         let (proof,system)=g.account_collection_plans(requests,admission,domains,g.decision_log(requester,None,&bases))?;
         let system_entry=default_roles::check_outcome(&system)?;
         if proof.len()%width!=0{return Err(unavailable());}
-        let programs=if strict{
+        let plans_for=|action|->Vec<Option<AccountProof>>{
+            let slot=use_actions.iter().position(|(candidate,_)|*candidate==action);
+            proof.chunks_exact(width).map(|row|match slot{
+                Some(pos)=>row[pos].clone(),
+                None=>Some(AccountProof::denied()),
+            }).collect()
+        };
+        let label_programs=if project_management{plans_for(METADATA)}else{Vec::new()};
+        let programs=if project_management{
+            plans_for("iam:ListProjects")
+        }else if strict{
             proof.chunks_exact(width).map(|p|{
                 let mut checks=p.iter();
                 let first=checks.next()?.as_ref()?.clone();
@@ -239,15 +256,23 @@ impl<'a> Authority<'a>{
                 pair[0].as_ref().zip(pair[1].as_ref()).map(|(metadata,admission)|metadata.then(admission)))
                 .collect()
         };
-        Ok(Self{g,actor,overrides,common,programs,system_entry,domain})
+        Ok(Self{g,actor,overrides,common,programs,label_programs,system_entry,domain})
     }
 
     pub(super) fn contains(&self,scope:&Scope)->R<bool>{
+        self.contains_in(scope,&self.programs)
+    }
+
+    pub(super) fn project_account_label(&self,scope:&Scope)->R<bool>{
+        self.contains_in(scope,&self.label_programs)
+    }
+
+    fn contains_in(&self,scope:&Scope,programs:&[Option<AccountProof>])->R<bool>{
         if self.domain.as_ref().is_some_and(|ids|!ids.contains(scope.id.as_str())){return Err(unavailable());}
         if !self.g.access(self.actor,&scope.id){return Ok(false);}
         let Some(number)=scope.public_id.as_deref() else{return Ok(false);};
         let Some(index)=self.overrides.get(scope.id.as_str()).copied().unwrap_or(self.common) else{return Ok(false);};
-        self.programs.get(index).and_then(Option::as_ref).ok_or_else(unavailable)?
+        programs.get(index).and_then(Option::as_ref).ok_or_else(unavailable)?
             .admits(number).map_err(|_|unavailable())
     }
 

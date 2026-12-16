@@ -58,9 +58,24 @@ fn page_with_parent(g:&Graph,actor:&str,q:Query,purpose:Purpose<'_>)->R<Value>{
     let context=crate::scoped_policy::fingerprint(&serde_json::to_vec(&params).map_err(|_|bad("分页参数无效"))?);
     // The collection grant belongs to a real account; it cannot authorize
     // a different account or a child the selected role cannot structurally use.
+    let cross_management=management&&!grant_options&&account.is_none()&&active.is_none();
+    // No project-specific Policy call: collect the candidate account scopes
+    // (not authorization decisions) and compile the two independent actions.
+    let account_proof=std::cell::OnceCell::<account_collection::Authority<'_>>::new();
+    let cross_authority=||->R<&account_collection::Authority<'_>>{
+        if let Some(proof)=account_proof.get(){return Ok(proof);}
+        let domain=g.account_catalog_ids.iter().filter(|id|g.access(actor,id))
+            .map(String::as_str).collect();
+        let proof=account_collection::Authority::project_management(g,actor,domain)?;
+        account_proof.set(proof).map_err(|_|Fault(StatusCode::SERVICE_UNAVAILABLE,"项目目录权限暂不可用"))?;
+        account_proof.get().ok_or_else(forbidden)
+    };
     let list_coverage=std::cell::RefCell::new(BTreeMap::<&str,bool>::new());
     let can_list=|id:&str|->R<bool>{
         let scope=g.scopes.get(id).filter(|p|p.kind=="account").ok_or_else(forbidden)?;
+        if cross_management{
+            return cross_authority()?.contains(scope);
+        }
         match list_coverage.borrow_mut().entry(&scope.id){
             std::collections::btree_map::Entry::Occupied(entry)=>Ok(*entry.get()),
             std::collections::btree_map::Entry::Vacant(entry)=>{
@@ -96,6 +111,9 @@ fn page_with_parent(g:&Graph,actor:&str,q:Query,purpose:Purpose<'_>)->R<Value>{
         readable_parent.filter(|p|active.is_none()&&account==Some(p.id.as_str())).map(|p|(p.id.as_str(),true))));
     let picker_parent_labels=std::cell::RefCell::new(None);
     let read_parent=|parent_id:&str|->R<bool>{
+        if cross_management{
+            return cross_authority()?.project_account_label(&g.scopes[parent_id]);
+        }
         if picker&&account.is_none()&&active.is_none(){
             let mut proof=picker_parent_labels.borrow_mut();
             if proof.is_none(){
