@@ -15,7 +15,7 @@ known=[f"a/{account_slug(i)}" for i in range(18) if i!=2]
 sparse="entry-window-sparse"
 
 
-def seed(cur):
+def seed(cur, *, project_management=False):
     add_identity_fixture(cur,owner,owner)
     cur.execute("INSERT INTO scoped_user_login VALUES (%s,%s)",(owner,owner))
     def bind(scope,slug,rules,subject=owner):
@@ -33,7 +33,7 @@ def seed(cur):
     cur.execute("INSERT INTO scoped_grant VALUES ('user',%s,'system/personal-self-service','system')",(sparse,))
     bind("system","entry-window-sparse-console",[{"Effect":"Allow","Action":"iam:ViewAccountConsole",
         "Resource":"arn:acloud:iam:::workspace/system"}],sparse)
-    for i in range(110):
+    for i in range(270 if project_management else 110):
         slug=account_slug(i)
         scope="a/"+slug
         n=773800100000+100*i
@@ -45,7 +45,18 @@ def seed(cur):
         resources=[f"arn:acloud:iam::{n+j}:account/{n+j}" for j in range(24)]
         # Separate exact statements model a custom policy with object-specific rules.
         rules=[{"Effect":"Allow","Action":["iam:GetAccount","iam:ViewAccountConsole"],"Resource":res} for res in resources]
-        if i==2: rules.append({"Effect":"Deny","Action":"iam:GetAccount","Resource":resources[0]})
+        if project_management:
+            for rule in rules:
+                rule["Action"].append("iam:ListProjects")
+            if i==2:
+                rules.append({"Effect":"Deny","Action":"iam:ListProjects","Resource":resources[0]})
+            if i==3:
+                rules.append({"Effect":"Deny","Action":"iam:GetAccount","Resource":resources[0]})
+            if i in (107,269):
+                cur.execute("INSERT INTO scoped_scope VALUES (%s,%s,'project','extra','Extra project')",(scope+"/extra",scope))
+                cur.execute("INSERT INTO scoped_workspace_number VALUES (%s,%s)",(str(n)+"1001",scope+"/extra"))
+        elif i==2:
+            rules.append({"Effect":"Deny","Action":"iam:GetAccount","Resource":resources[0]})
         bind(scope,"window-role",rules)
         cur.execute("INSERT INTO scoped_member (user_id,scope_id) VALUES (%s,%s)",(sparse,scope))
         # Most ARN selectors are valid but belong to no row using this local
@@ -69,7 +80,7 @@ def seed(cur):
     bind("a/window-unrelated-019","console-only",[{"Effect":"Allow","Action":"iam:ViewAccountConsole","Resource":"*"}],split)
 
 
-def verify(backend, account_backend, password, log):
+def verify(backend, account_backend, password, log, *, project_management=False):
     def call(path, payload, expected, cookie=None):
         product=path.startswith("/api/account/")
         headers={"Content-Type":"application/json"}
@@ -92,6 +103,9 @@ def verify(backend, account_backend, password, log):
         return session.split(";",1)[0]
 
     cookie=login(owner)
+    if project_management:
+        return project_pages(call,cookie,log)
+
     def page(args,expected):
         offset=log.stat().st_size
         data,_=call("/api/account/accounts-page",args,200,cookie)
@@ -158,4 +172,47 @@ def verify(backend, account_backend, password, log):
                 assert [r["id"] for r in data["accounts"]]==rows[:args["limit"]]
             else:
                 assert "accounts" not in data
+    return check
+
+
+def project_pages(call,cookie,log):
+    route="/api/scoped/project-directory-page"
+    def page(query,cursor=None):
+        import time
+        offset=log.stat().st_size
+        args={"query":query,"limit":15}
+        if cursor is not None:
+            args["cursor"]=cursor
+        data,_=call(route,args,200,cookie)
+        time.sleep(.1)
+        events=[json.loads(line) for line in log.read_bytes()[offset:].splitlines()
+                if line.startswith(b"{") and line.endswith(b"}")]
+        rpc=[e for e in events if e.get("route")=="/v1/scoped/evaluate"]
+        assert len(rpc)==1 and not any(e.get("action") in {"iam:ListProjects","iam:GetAccount"} for e in events)
+        return data
+    expected=[f"a/{account_slug(i)}/default" for i in range(270) if i!=2]
+    one=page("window-match-001")
+    assert [r["id"] for r in one["items"]]==[expected[1]],one
+    assert not page("window-match-002")["items"]
+    masked=page("window-match-003")
+    assert [r["account_name"] for r in masked["items"]]==[None]
+    assert not page("no-matching-project")["items"]
+    rows=[]; cursor=None; counts=[]
+    expected.extend(f"a/{account_slug(i)}/extra" for i in (107,269))
+    for _ in range(19):
+        data=page("",cursor)
+        counts.append(len(data["items"]))
+        rows.extend(r["id"] for r in data["items"])
+        cursor=data["next_cursor"]
+    assert rows==expected and cursor is None, (len(rows),cursor)
+    print(json.dumps({"project_counts":counts,"rows":len(rows),"request_per_page":1,
+        "deny_label_empty_covered":True},sort_keys=True),flush=True)
+
+    def check(status):
+        for query in ("window-match-001","no-matching-project"):
+            data,_=call(route,{"query":query,"limit":15},status,cookie)
+            if status==200:
+                assert [r["id"] for r in data["items"]]==([expected[1]] if query=="window-match-001" else [])
+            else:
+                assert set(data)=={"error"}
     return check

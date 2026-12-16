@@ -158,7 +158,8 @@ with tempfile.TemporaryDirectory(prefix="acloud-products-") as d,contextlib.Exit
                     (account,account+"/default",project))
                 cur.execute("INSERT INTO `acloud-dns`.acloud_dns_zone VALUES ('12345678901234567890123456789012','crud-resource.test',%s,'7723456800110001','',1)",(project,))
 
-        account_search_window=os.environ.get("ACLOUD_TEST_ACCOUNT_SEARCH_WINDOW")=="1"
+        project_parent_window=os.environ.get("ACLOUD_TEST_PROJECT_PARENT_WINDOW")=="1"
+        account_search_window=os.environ.get("ACLOUD_TEST_ACCOUNT_SEARCH_WINDOW")=="1" or project_parent_window
         account_entry_proof=os.environ.get("ACLOUD_TEST_ACCOUNT_ENTRY_PROOF")=="1" or account_search_window
         if account_entry_proof:
             import runpy
@@ -166,7 +167,7 @@ with tempfile.TemporaryDirectory(prefix="acloud-products-") as d,contextlib.Exit
             entry_fixture=runpy.run_path(str(repo/"tests"/fixture_name))
             with pymysql.connect(host="127.0.0.1",port=mysql_port,user="root",database=test_db,
                                  ssl_disabled=True,autocommit=True) as db,db.cursor() as cur:
-                entry_fixture["seed"](cur)
+                entry_fixture["seed"](cur,**({"project_management":True} if project_parent_window else {}))
         project_only_workspace=os.environ.get("ACLOUD_TEST_PROJECT_ONLY_WORKSPACE")=="1"
         workspace_navigation=os.environ.get("ACLOUD_TEST_WORKSPACE_NAVIGATION")=="1"
         if project_only_workspace or workspace_navigation:
@@ -635,7 +636,8 @@ with tempfile.TemporaryDirectory(prefix="acloud-products-") as d,contextlib.Exit
         elif options_batch:
             options_fixture["verify"](backend,pw,tmp/"scoped-policy.log",wait,options_fault)
         elif account_entry_proof:
-            check=entry_fixture["verify"](backend,account_env["PORTAL_ACCOUNT_BACKEND_URL"],pw,tmp/"scoped-policy.log")
+            check=entry_fixture["verify"](backend,account_env["PORTAL_ACCOUNT_BACKEND_URL"],pw,tmp/"scoped-policy.log",
+                **({"project_management":True} if project_parent_window else {}))
             edge_child.terminate();edge_child.wait(timeout=8)
             check(503)
             spawn(edge_cmd,edge_env,label="scoped-policy-account-entry-restarted")

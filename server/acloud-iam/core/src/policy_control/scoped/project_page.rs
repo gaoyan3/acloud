@@ -58,24 +58,9 @@ fn page_with_parent(g:&Graph,actor:&str,q:Query,purpose:Purpose<'_>)->R<Value>{
     let context=crate::scoped_policy::fingerprint(&serde_json::to_vec(&params).map_err(|_|bad("分页参数无效"))?);
     // The collection grant belongs to a real account; it cannot authorize
     // a different account or a child the selected role cannot structurally use.
-    let cross_management=management&&!grant_options&&account.is_none()&&active.is_none();
-    // No project-specific Policy call: collect the candidate account scopes
-    // (not authorization decisions) and compile the two independent actions.
-    let account_proof=std::cell::OnceCell::<account_collection::Authority<'_>>::new();
-    let cross_authority=||->R<&account_collection::Authority<'_>>{
-        if let Some(proof)=account_proof.get(){return Ok(proof);}
-        let domain=g.account_catalog_ids.iter().filter(|id|g.access(actor,id))
-            .map(String::as_str).collect();
-        let proof=account_collection::Authority::project_management(g,actor,domain)?;
-        account_proof.set(proof).map_err(|_|Fault(StatusCode::SERVICE_UNAVAILABLE,"项目目录权限暂不可用"))?;
-        account_proof.get().ok_or_else(forbidden)
-    };
     let list_coverage=std::cell::RefCell::new(BTreeMap::<&str,bool>::new());
     let can_list=|id:&str|->R<bool>{
         let scope=g.scopes.get(id).filter(|p|p.kind=="account").ok_or_else(forbidden)?;
-        if cross_management{
-            return cross_authority()?.contains(scope);
-        }
         match list_coverage.borrow_mut().entry(&scope.id){
             std::collections::btree_map::Entry::Occupied(entry)=>Ok(*entry.get()),
             std::collections::btree_map::Entry::Vacant(entry)=>{
@@ -101,6 +86,9 @@ fn page_with_parent(g:&Graph,actor:&str,q:Query,purpose:Purpose<'_>)->R<Value>{
         if hash!=context{return Err(bad("分页位置无效"));}
         Ok(key)
     }).transpose()?;
+    if management&&!grant_options&&account.is_none()&&active.is_none(){
+        return cross_account_management(g,actor,&query,q.limit,&context,after.as_ref());
+    }
     let prefix=account.map(|id|format!("{id}/")).unwrap_or_default();
     let mut items=Vec::with_capacity(q.limit);
     let mut last=None;
@@ -111,9 +99,6 @@ fn page_with_parent(g:&Graph,actor:&str,q:Query,purpose:Purpose<'_>)->R<Value>{
         readable_parent.filter(|p|active.is_none()&&account==Some(p.id.as_str())).map(|p|(p.id.as_str(),true))));
     let picker_parent_labels=std::cell::RefCell::new(None);
     let read_parent=|parent_id:&str|->R<bool>{
-        if cross_management{
-            return cross_authority()?.project_account_label(&g.scopes[parent_id]);
-        }
         if picker&&account.is_none()&&active.is_none(){
             let mut proof=picker_parent_labels.borrow_mut();
             if proof.is_none(){
@@ -229,4 +214,62 @@ fn page_with_parent(g:&Graph,actor:&str,q:Query,purpose:Purpose<'_>)->R<Value>{
         }
     }
     Ok(json!({"revision":g.revision,"items":items,"next_cursor":next}))
+}
+
+// Cross-account management is ordered exactly like the scoped listing.
+// Use bounded batches of structurally eligible projects and compile the
+// distinct parent accounts. Failed or denied rows never decide the cursor.
+fn cross_account_management(g:&Graph,actor:&str,query:&str,limit:usize,context:&str,after:Option<&Key>)->R<Value>{
+    let account_after=after.filter(|key|!key.0).and_then(|key|key.1.strip_suffix("/default")).unwrap_or("");
+    let defaults=g.account_catalog_ids.range::<str,_>((Excluded(account_after),Unbounded))
+        .filter(|_|after.is_none_or(|key|!key.0))
+        .filter_map(|id|g.scopes.get(&format!("{id}/default")))
+        .filter(|scope|scope.is_default_project());
+    let start=after.filter(|key|key.0).map(|key|key.1.as_str()).unwrap_or("");
+    let ordinary=g.scopes.range::<str,_>((Excluded(start),Unbounded)).map(|(_,scope)|scope)
+        .filter(|scope|scope.kind=="project"&&!scope.is_default_project());
+    let mut candidates=defaults.chain(ordinary).filter_map(|scope|{
+        if !g.access(actor,&scope.id){return None;}
+        let parent=g.scopes.get(&scope.parent)?;
+        let own=[scope.slug.as_str(),scope.name.as_str(),scope.public_id.as_deref().unwrap_or(""),scope.description.as_str(),
+            parent.slug.as_str()].iter().any(|value|value.to_lowercase().contains(query));
+        (own||parent.name.to_lowercase().contains(query)).then_some((scope,parent,!own))
+    });
+    let mut proofs=BTreeMap::<&str,(R<bool>,R<bool>)>::new();
+    let known=|decision:&R<bool>|decision.as_ref().copied().map_err(|e|Fault(e.0,e.1));
+    let mut items=Vec::with_capacity(limit);
+    let mut last=None;
+    loop{
+        let batch=candidates.by_ref().take((limit+8).clamp(48,108)).collect::<Vec<_>>();
+        if batch.is_empty(){break;}
+        let unseen:BTreeSet<_>=batch.iter().map(|(_,parent,_)|parent.id.as_str())
+            .filter(|id|!proofs.contains_key(*id)).collect();
+        if !unseen.is_empty(){
+            let proof=account_collection::Authority::project_management(g,actor,unseen.clone())?;
+            for id in unseen{
+                let parent=&g.scopes[id];
+                proofs.insert(id,(proof.contains(parent),proof.project_account_label(parent)));
+            }
+        }
+        for (scope,parent,label_needed) in batch{
+            let (list,label)=&proofs[parent.id.as_str()];
+            if !known(list)?||(label_needed&&!known(label)?){continue;}
+            if items.len()==limit{
+                let cursor=URL_SAFE_NO_PAD.encode(serde_json::to_vec(&(context,last))
+                    .map_err(|_|bad("分页位置无效"))?);
+                return Ok(json!({"revision":g.revision,"items":items,"next_cursor":cursor}));
+            }
+            let label=known(label)?.then_some(&parent.name);
+            items.push(json!({"id":scope.id,"parent":scope.parent,"account_name":label,"kind":scope.kind,
+                "slug":scope.slug,"name":scope.name,"description":scope.description,"public_id":scope.public_id,
+                "arn":g.scope_arn(scope),"is_default":scope.is_default_project()}));
+            last=Some((!scope.is_default_project(),scope.id.clone()));
+        }
+    }
+    if proofs.is_empty(){
+        // No eligible candidates still requires the pinned Policy revision,
+        // but don't invent an account resource or a row-level check.
+        g.account_collection_plans(Vec::new(),Vec::new(),BTreeMap::new(),g.decision_log(actor,None,""))?;
+    }
+    Ok(json!({"revision":g.revision,"items":items,"next_cursor":null}))
 }
