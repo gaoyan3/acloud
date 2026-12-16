@@ -71,16 +71,32 @@ fn every_project_cell_is_covered_by_a_valid_representative(){
 #[derive(Clone,Copy,Debug,PartialEq,Eq,Serialize,Deserialize)]
 #[serde(rename_all="snake_case")]
 pub(crate) enum Visibility{Allow,Deny,Unknown}
-#[derive(Clone,Serialize,Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct Plan{
-    exact:Option<Visibility>,
-    outside:[Option<Visibility>;2],
-    branches:BTreeMap<u8,Plan>,
+// The immutable response tree can be reused within one Policy request.
+// Serialize the plain tree, not its allocation or another wire wrapper.
+#[derive(Clone)]
+pub(crate) struct Plan(std::sync::Arc<PlanNode>);
+
+impl Serialize for Plan{
+    fn serialize<S:serde::Serializer>(&self,serializer:S)->Result<S::Ok,S::Error>{
+        self.0.as_ref().serialize(serializer)
+    }
+}
+impl<'de> Deserialize<'de> for Plan{
+    fn deserialize<D:serde::Deserializer<'de>>(deserializer:D)->Result<Self,D::Error>{
+        PlanNode::deserialize(deserializer).map(|tree|Self(std::sync::Arc::new(tree)))
+    }
 }
 
-impl Plan {
-    pub(crate) fn nodes(&self)->usize{1+self.branches.values().map(Self::nodes).sum::<usize>()}
+#[derive(Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PlanNode{
+    exact:Option<Visibility>,
+    outside:[Option<Visibility>;2],
+    branches:BTreeMap<u8,PlanNode>,
+}
+
+impl PlanNode {
+    fn nodes(&self)->usize{1+self.branches.values().map(Self::nodes).sum::<usize>()}
     fn compile(root:&Trie,anchor:&mut Vec<u8>,eval:&mut impl FnMut(&str)->Visibility)->Self{
         let to_str=|id:&[u8]|std::str::from_utf8(id).unwrap().to_owned();
         let exact=valid(anchor).then(||eval(&to_str(anchor)));
@@ -101,15 +117,22 @@ impl Plan {
         }
         let branches=root.next.iter().map(|(&edge,child)|{
             anchor.push(edge);
-            let plan=Plan::compile(child,anchor,eval);
+            let plan=Self::compile(child,anchor,eval);
             anchor.pop();
             (edge,plan)
         }).collect();
         Self{exact,outside,branches}
     }
+}
+
+impl Plan{
+    pub(crate) fn nodes(&self)->usize{self.0.nodes()}
+    fn compile(root:&Trie,anchor:&mut Vec<u8>,eval:&mut impl FnMut(&str)->Visibility)->Self{
+        Self(std::sync::Arc::new(PlanNode::compile(root,anchor,eval)))
+    }
     pub(crate) fn lookup(&self,id:&str)->Option<Visibility>{
         if !valid(id.as_bytes()){return None;}
-        let mut current=self;
+        let mut current=self.0.as_ref();
         for edge in id.bytes(){
             match current.branches.get(&edge){
                 Some(next)=>current=next,
@@ -501,6 +524,11 @@ fn project_leaf_and_arn_conditions_are_checked_against_the_real_policy(){
     let second=compiler.compile(&denied_base).unwrap();
     assert_eq!(compiler.programs.len(),1);
     assert_eq!(compiler.work,first_cost);
+    assert!(std::sync::Arc::ptr_eq(&first.0,&second.0));
+    let wire=serde_json::to_value(&first).unwrap();
+    let legacy:PlanNode=serde_json::from_value(wire.clone()).unwrap();
+    let decoded:Plan=serde_json::from_value(serde_json::to_value(legacy).unwrap()).unwrap();
+    assert_eq!(serde_json::to_value(decoded).unwrap(),wire);
     assert_eq!(first.lookup("1000000000000001"),Some(Visibility::Deny));
     assert_eq!(second.lookup("1000000000000000"),Some(Visibility::Allow));
 
