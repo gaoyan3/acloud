@@ -8,7 +8,7 @@ from pathlib import Path
 parser=argparse.ArgumentParser()
 parser.add_argument("--bin-dir",type=Path,required=True)
 parser.add_argument("--out",type=Path,required=True)
-parser.add_argument("--mode",choices=("first","second","last","none","unknown-second","project-only","picker","mixed-picker","mixed-unknown","project-picker","project-unknown"),required=True)
+parser.add_argument("--mode",choices=("first","second","last","none","unknown-second","project-only","picker","mixed-picker","mixed-unknown","project-picker","project-unknown","own-role","own-role-unknown"),required=True)
 args=parser.parse_args()
 helpers=runpy.run_path(str(Path(__file__).with_name("workspace-role-version-local.py").resolve()))
 console,Relay=helpers["console"],helpers["Relay"]
@@ -30,27 +30,28 @@ with console.fixture.servers(mysqld=os.environ["ACLOUD_REVIEW_MYSQLD"],mysql=os.
       INSERT INTO scoped_user_login VALUES ('{actor}','{actor}');
       INSERT INTO scoped_grant VALUES ('user','{actor}','system/personal-self-service','system');
     """)
-    chosen={"first":0,"second":1,"last":n-1,"none":None,"unknown-second":2,"project-only":None,"picker":None,"mixed-picker":None,"mixed-unknown":None,"project-picker":None,"project-unknown":None}[args.mode]
+    chosen={"first":0,"second":1,"last":n-1,"none":None,"unknown-second":2,"project-only":None,"picker":None,"mixed-picker":None,"mixed-unknown":None,"project-picker":None,"project-unknown":None,"own-role":None,"own-role-unknown":None}[args.mode]
     picker_visible=(1,3,7,21,45,99,154,159)
     mixed=args.mode in ("mixed-picker","mixed-unknown")
     project=args.mode in ("project-picker","project-unknown")
+    own=args.mode in ("own-role","own-role-unknown")
     sql=[]
     for i in range(n):
         slug=f"cold-scale-{i:03}"; scope="a/"+slug; p=scope+"/default"; num=773900000000+i*100; role=scope+"/query"
         target=f"arn:acloud:iam::{num}:account/{num}"
         # Variable exact labels avoid a single identical shared program.
         rules=[{"Effect":"Allow","Action":"iam:GetAccount","Resource":f"arn:acloud:iam::{num+j}:account/{num+j}"}
-               for j in range(1,33 if args.mode=="picker" or mixed or project else 25)]
+               for j in range(1,33 if args.mode=="picker" or mixed or project or own else 25)]
         if (i==chosen or (i==1 and args.mode=="unknown-second")
-                or ((args.mode=="picker" or mixed or project) and i in picker_visible)):
+                or ((args.mode=="picker" or mixed or project or own) and i in picker_visible)):
             rules.append({"Effect":"Allow","Action":"iam:GetAccount","Resource":target})
         if i==0 and args.mode!="first":
             rules.extend({"Effect":effect,"Action":"iam:GetAccount","Resource":target}
                          for effect in ("Allow","Deny"))
-        if ((args.mode=="project-only" or mixed or project) and i==0) or (project and i in picker_visible):
+        if ((args.mode=="project-only" or mixed or project or own) and i==0) or ((project or own) and i in picker_visible):
             rules.append({"Effect":"Allow","Action":"iam:GetProject",
                           "Resource":f"arn:acloud:iam::{num}:project/{num}0000"})
-        if args.mode in ("mixed-unknown","project-unknown") and i==1:
+        if args.mode in ("mixed-unknown","project-unknown","own-role-unknown") and i==1:
             rules.append({"Effect":"Deny","Action":"iam:GetAccount","Resource":target,
                           "Condition":{"StringEquals":{"aws:username":"${acloud:missing-test-value}"}}})
         if args.mode=="unknown-second" and i==1:
@@ -177,7 +178,40 @@ with console.fixture.servers(mysqld=os.environ["ACLOUD_REVIEW_MYSQLD"],mysql=os.
                     projects(503,query="Example workspace 001")
                 recovered,_=projects(query="Example workspace 001")
                 assert [r["id"] for r in recovered["items"]]==[expected[1][0]],recovered
-        for product in (() if args.mode=="picker" or mixed or project else ("iam","kubernetes")):
+        if own:
+            workspace="a/cold-scale-001"
+            selected=workspace+"/query"
+            system_role="system/personal-self-service"
+            def roles(scope=None,expect_status=200,**fields):
+                scope=scope or workspace+"/default"
+                mark=len(relay.trace)
+                status,data,_=console.request(ports["iam"],"/api/scoped/workspace-roles-page",method="POST",
+                    cookie=cookie,payload={"account":scope.removesuffix("/default"),"scope":scope,
+                        "selected_role":selected,"limit":1,**fields})
+                widths=[len(actions) for _,actions,_,_ in relay.trace[mark:]]
+                ids=[item["id"] for item in data.get("items",[])]
+                picked=(data.get("selected_role") or {}).get("id")
+                print(json.dumps(dict(status=status,scope=scope,ids=ids,selected=picked,widths=widths)),flush=True)
+                assert status==expect_status,(status,data)
+                if expect_status!=200:assert set(data)=={"error"},data
+                return ids,picked,data.get("next_cursor"),widths
+            if args.mode=="own-role-unknown":
+                assert roles(expect_status=503)[3]==[1,1,2]
+            else:
+                ids,picked,cursor,widths=roles()
+                assert ids==[selected] and picked==selected and cursor and widths==[1,1,2]
+                ids,picked,cursor,widths=roles(cursor=cursor)
+                assert ids==[system_role] and picked==selected and not cursor and widths==[1,1,2]
+                assert roles(query=selected)==([selected],selected,None,[1,1,2])
+                assert roles(query="not-a-fixture-role")==([],selected,None,[1,1,2])
+                foreign="a/cold-scale-000/query"
+                assert roles(query=foreign,selected_role=foreign)==([],None,None,[1,1])
+                assert roles("a/cold-scale-000/default",selected_role=foreign)==([system_role],None,None,[1,1,2])
+                ids,picked,cursor,widths=roles(workspace)
+                assert ids==[selected] and picked==selected and cursor and widths==[1,1]
+                with unavailable("policy"):roles(expect_status=503)
+                assert roles(query=selected)==([selected],selected,None,[1,1,2])
+        for product in (() if args.mode=="picker" or mixed or project or own else ("iam","kubernetes")):
             mark=len(relay.trace)
             status,response,_=console.request(ports["iam"],"/api/scoped/workspace-context",method="POST",
                 cookie=cookie,payload={"product":product})

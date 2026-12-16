@@ -1,5 +1,6 @@
 //! Roles the signed-in person may select in one current workspace.
 use super::*;
+use account_collection::{prime_workspace_metadata,workspace_metadata,WorkspaceMetadata};
 use crate::iam_runtime::workspace_project_projection;
 use std::ops::Bound::{Excluded,Unbounded};
 
@@ -133,33 +134,32 @@ pub(super) fn visible<'a>(g:&'a Graph,actor:&'a str,at:&Scope,role:&Entry,
 }
 
 fn compile_labels<'a>(g:&'a Graph,actor:&'a str,
-    labels:&mut Option<account_collection::Authority<'a>>,
+    labels:&mut WorkspaceMetadata<'a>,
     projects:&mut ProjectLabels<'a>,
     cache:&mut BTreeMap<String,bool>,missing:BTreeSet<&str>)->R<()>{
     prime_labels(g,actor,labels,projects,&missing)?;
     for scope in missing.into_iter().filter_map(|id|g.scopes.get(id)){
-        let readable=label_visible(g,actor,labels.as_ref(),projects,scope)?;
+        let readable=label_visible(g,actor,labels,projects,scope)?;
         cache.insert(scope.id.clone(),readable);
     }
     Ok(())
 }
 fn prime_labels<'a>(g:&'a Graph,actor:&'a str,
-    labels:&mut Option<account_collection::Authority<'a>>,
+    labels:&mut WorkspaceMetadata<'a>,
     projects:&mut ProjectLabels<'a>,missing:&BTreeSet<&str>)->R<()>{
     let scopes=||missing.iter().filter_map(|key|g.scopes.get(*key));
     projects.prime(scopes().filter(|s|s.kind=="project"))?;
-    if labels.is_none()&&scopes().any(|s|s.kind=="account"&&g.access(actor,&s.id)){
-        *labels=Some(account_collection::Authority::workspace_metadata(g,actor)?);
-    }
-    Ok(())
+    // The role choices cannot include bindings from another account.
+    // A project may still need its own parent's independent label proof.
+    prime_workspace_metadata(g,actor,labels,scopes().filter(|s|s.kind=="account"))
 }
-fn label_visible(g:&Graph,actor:&str,labels:Option<&account_collection::Authority<'_>>,
+fn label_visible(g:&Graph,actor:&str,labels:&WorkspaceMetadata<'_>,
     projects:&ProjectLabels<'_>,scope:&Scope)->R<bool>{
     if !g.access(actor,&scope.id){return Ok(false);}
     match scope.kind.as_str(){
         "system"=>Ok(true),
         "project"=>projects.visible(scope),
-        "account"=>Ok(labels.map(|labels|labels.contains(scope)).transpose()?.unwrap_or(false)),
+        "account"=>workspace_metadata(labels,scope,true),
         _=>Ok(false),
     }
 }
@@ -248,7 +248,7 @@ pub(super) fn page(g:&Graph,actor:&str,q:&Query)->R<Value>{
 
     let row=|id:&str,role:&Entry|json!({"id":id,"name":role.name,"arn":g.entry_arn(IamKind::Role,role)});
     let mut scope_cache=BTreeMap::new();
-    let mut labels=None;
+    let mut labels=WorkspaceMetadata::new();
     scope_cache.insert(at.id.clone(),direct);
     let mut selected=None;
     if let Some(id)=q.selected_role.as_deref(){
@@ -259,7 +259,7 @@ pub(super) fn page(g:&Graph,actor:&str,q:&Query)->R<Value>{
             for scope in binding{
                 if (at.kind=="project"&&!g.contains(scope,&at.id))||!g.can_reference(role,scope){continue;}
                 let view=if let Some(view)=scope_cache.get(*scope){*view}else{
-                    let view=label_visible(g,actor,labels.as_ref(),&projects,&g.scopes[*scope])?;
+                    let view=label_visible(g,actor,&labels,&projects,&g.scopes[*scope])?;
                     scope_cache.insert(scope.to_string(),view);
                     view
                 };

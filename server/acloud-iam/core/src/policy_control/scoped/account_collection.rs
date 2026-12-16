@@ -114,10 +114,6 @@ impl<'a> Authority<'a>{
         Self::load_for_requester(g,actor,actor,Purpose::ProjectManagement,Some(domain))
     }
 
-    pub(super) fn workspace_metadata(g:&'a Graph,actor:&'a str)->R<Self>{
-        Self::load_for(g,actor,Purpose::WorkspaceMetadata)
-    }
-
     pub(super) fn workspace_metadata_window(g:&'a Graph,actor:&'a str,domain:BTreeSet<&'a str>)->R<Self>{
         Self::load_for_requester(g,actor,actor,Purpose::WorkspaceWindowMetadata,Some(domain))
     }
