@@ -125,3 +125,23 @@ with tempfile.TemporaryDirectory(prefix="acloud-project-proof-bins-") as temp, c
             if not q.baseline:
                 with unavailable("policy"):assert page(collection,"tail-leaf")[0]==503
                 assert page(collection,"tail-leaf")[:2]==(200,[f"{account}/range-47/tail-leaf"])
+        if not q.baseline:
+            _,admin_headers=console.expect(console.request(
+                ports["iam"],"/api/login",method="POST",
+                payload={"username":"admin","password":password}),{200},"fixture administrator login")
+            admin=admin_headers["set-cookie"].split(";",1)[0]
+            project=f"{account}/range-47"
+            for kind,ids in (("revoke",[]),("grant",[project+"/tail-leaf"])):
+                current,_=console.expect(console.request(ports["iam"],"/api/session",cookie=admin),
+                    {200},"fixture revision before role binding change")
+                updated,_=console.expect(console.request(ports["iam"],"/api/scoped/changes",method="POST",
+                    cookie=admin,payload={"expected_revision":current["revision"],"change":{
+                        "kind":kind,"scope":project,"subject_kind":"user","subject":viewer,
+                        "role":project+"/viewer"}}),{201},"fixture project role binding change")
+                assert updated["revision"]==current["revision"]+1,updated
+                console.wait_policy_revision(ports["policy"],updated["revision"])
+                for collection in ("roles","groups"):
+                    mark=len(relay.trace)
+                    assert page(collection,"tail-leaf")[:2]==(200,ids)
+                    assert all(row[0]==updated["revision"] for row in relay.trace[mark:]),relay.trace[mark:]
+                print(json.dumps({"change":kind,"revision":updated["revision"],"same_session":True}),flush=True)
