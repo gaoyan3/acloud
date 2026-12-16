@@ -11,6 +11,7 @@ const MAX_NODES: usize = 4096;
 pub(crate) const MAX_CHECKS:usize=128;
 pub(crate) const MAX_LEAF_DOMAIN:usize=64;
 pub(crate) const MAX_RESPONSE_NODES:usize=4096;
+pub(crate) const MAX_REQUEST_WORK:usize=65_536;
 const ALPHABET: &[u8] = b"-0123456789_abcdefghijklmnopqrstuvwxyz";
 
 #[derive(Default, Debug)]
@@ -497,7 +498,7 @@ pub(crate) mod scoped_rule_projection {
         let cost=cells.saturating_mul(rule_weight.max(1));
         if cost>MAX_CELL_WORK{return Err(());}
         *budget=budget.checked_add(cost).ok_or(())?;
-        if *budget>65_536{return Err(());}
+        if *budget>MAX_REQUEST_WORK{return Err(());}
         let mut evaluate=|id:&str|{
             let mut tuple=tuple.clone();
             tuple.resource=format!("{family}{id}");

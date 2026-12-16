@@ -1,6 +1,6 @@
 //! Trusted console-to-PDP protocol. The console resolves identity and ownership;
 //! only the Policy process evaluates the supplied, version-bound policy inputs.
-use crate::{http_access::{AccessLog,DecisionCounts,PolicyFailure,PolicyFailureReason,PolicyLogDetails,PolicyLogRow,Route,WorkspaceProjectionStats,access},iam_http::decision_counts,iam_runtime::{Decision,Request as EvalRequest,Snapshot,dns_collection_projection::{self,Coverage},kube_collection_projection::{self,Collection},account_collection_projection::{self,AccountProof},group_source_projection::{self as group_sources,DecisionNode as GroupSourceProof},workspace_project_projection::{self as workspace_projects,Plan as WorkspaceProjectProof}}};
+use crate::{http_access::{AccessLog,DecisionCounts,GroupSourceProjectionStats,PolicyFailure,PolicyFailureReason,PolicyLogDetails,PolicyLogRow,Route,WorkspaceProjectionStats,access},iam_http::decision_counts,iam_runtime::{Decision,Request as EvalRequest,Snapshot,dns_collection_projection::{self,Coverage},kube_collection_projection::{self,Collection},account_collection_projection::{self,AccountProof},group_source_projection::{self as group_sources,DecisionNode as GroupSourceProof},workspace_project_projection::{self as workspace_projects,Plan as WorkspaceProjectProof}}};
 use arc_swap::ArcSwapOption;
 use axum::{body::to_bytes,extract::{Request,State},http::{HeaderMap,Method,StatusCode,header},response::{Response,IntoResponse},Json,Router};
 use serde::{Deserialize,Serialize};
@@ -113,7 +113,7 @@ impl PolicyLogDetails{
             username:log_hint(headers,REQUESTER_USERNAME,48).map(str::to_owned),
             selected_role:log_hint(headers,SELECTED_ROLE,200).map(str::to_owned),
             requested_revision:revision,
-            rows:Vec::new(),omitted:0,account_collection_programs:None,group_source_programs:None,workspace_project_programs:None,workspace_projection_stats:None,
+            rows:Vec::new(),omitted:0,account_collection_programs:None,group_source_programs:None,group_source_projection_stats:None,workspace_project_programs:None,workspace_projection_stats:None,
         }
     }
     fn capture(&mut self,checks:&[EvalRequest],bases:Option<&str>){
@@ -418,6 +418,12 @@ fn snapshot_failure(active:Option<&Installed>,requested:u64,hash:&str)->PolicyFa
         Some(_)=>SnapshotWaitExpired,
     }
 }
+fn group_source_limit_reason(work:usize,nodes:usize)->Option<PolicyFailureReason>{
+    if work>group_sources::MAX_REQUEST_WORK{Some(PolicyFailureReason::GroupSourceComputeLimit)}
+    else if nodes>group_sources::MAX_RESPONSE_NODES{Some(PolicyFailureReason::GroupSourceResponseLimit)}
+    else{None}
+}
+
 fn unavailability_counts(active_revision:Option<u64>,requested_revision:u64,policy_failure_reason:PolicyFailureReason)->DecisionCounts {
     DecisionCounts{revision:active_revision,policy_failure:Some(PolicyFailure{requested_revision,policy_failure_reason}),..Default::default()}
 }
@@ -480,6 +486,7 @@ async fn handler(State(s):State<Arc<Edge>>,req:Request)->Response {
             // Trace only the scope-program count. No per-group IDs or
             // synthetic representer decisions are logged.
             details.group_source_programs=Some(q.checks.len());
+            details.group_source_projection_stats=Some(GroupSourceProjectionStats::default());
         }else if q.workspace_projects{
             details.workspace_project_programs=Some(q.checks.len());
         }else{
@@ -577,10 +584,21 @@ async fn handler(State(s):State<Arc<Edge>>,req:Request)->Response {
             continue;
         }
         if let Some(collections)=&mut group_sources {
-            let result=group_sources::scoped_rule_projection::compile_scoped(&check,&mut groups_work,q.group_local_domains.get(&index).map(Vec::as_slice)).ok();
-            if groups_work>65_536{return StatusCode::SERVICE_UNAVAILABLE.into_response();}
+            let domain=q.group_local_domains.get(&index).map(Vec::as_slice);
+            let result=group_sources::scoped_rule_projection::compile_scoped(&check,&mut groups_work,domain).ok();
             groups_nodes+=result.as_ref().map_or(0,GroupSourceProof::nodes);
-            if groups_nodes>group_sources::MAX_RESPONSE_NODES{return StatusCode::SERVICE_UNAVAILABLE.into_response();}
+            if let Some(stats)=details.as_mut().and_then(|d|d.group_source_projection_stats.as_mut()){
+                stats.bounded_programs+=usize::from(domain.is_some());
+                stats.unavailable_programs+=usize::from(result.is_none());
+                stats.compile_work_units=groups_work;
+                stats.projected_nodes=groups_nodes;
+            }
+            if let Some(reason)=group_source_limit_reason(groups_work,groups_nodes){
+                let mut response=StatusCode::SERVICE_UNAVAILABLE.into_response();
+                response.extensions_mut().insert(unavailability_counts(Some(v.revision),q.revision,reason));
+                if let Some(details)=details{response.extensions_mut().insert(details);}
+                return response;
+            }
             collections.push(result);
             continue;
         }
@@ -846,6 +864,65 @@ mod reuse_tests{
         assert_eq!(evaluate(true,false,"test-only-credential",50,first).await.status(),StatusCode::SERVICE_UNAVAILABLE);
     }
 
+    #[test]
+    fn group_source_exhaustion_reasons_do_not_classify_compile_refusals(){
+        assert_eq!(group_source_limit_reason(group_sources::MAX_REQUEST_WORK,group_sources::MAX_RESPONSE_NODES),None);
+        assert_eq!(group_source_limit_reason(group_sources::MAX_REQUEST_WORK+1,0),Some(PolicyFailureReason::GroupSourceComputeLimit));
+        assert_eq!(group_source_limit_reason(0,group_sources::MAX_RESPONSE_NODES+1),Some(PolicyFailureReason::GroupSourceResponseLimit));
+    }
+
+    #[tokio::test]
+    async fn group_source_wire_preserves_empty_503_with_budget_reason(){
+        let action="iam:GetGroup";
+        let id="123456789012";
+        let family=format!("arn:acloud:iam::{id}:group/");
+        for (bounded,expected) in [(false,PolicyFailureReason::GroupSourceResponseLimit),
+                                   (true,PolicyFailureReason::GroupSourceComputeLimit)]{
+            let resources=if bounded {
+                (0..80).map(|i|format!("{family}member-{i:02}")).collect::<Vec<_>>()
+            }else{vec![format!("{family}g{}*","x".repeat(42))]};
+            let document=json!({"Version":"2012-10-17","Statement":[
+                {"Effect":"Allow","Action":action,"Resource":resources}
+            ]}).to_string();
+            let (installed,_)=built(Bundle{revision:42,registry:json!({"actions":{(action):{
+                "resource_types":{"group":"arn:acloud:iam::*:*"},"required_types":["group"]}}}),
+                policies:BTreeMap::from([("fixture/budget".into(),document)])},None);
+            let fingerprint=installed.fingerprint.clone();
+            let dir=std::env::temp_dir().join(format!("acloud-group-source-budgets-{}-{bounded}",std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let (signal,_)=tokio::sync::watch::channel(42);
+            let edge=Arc::new(Edge{
+                active:ArcSwapOption::new(Some(Arc::new(installed))),key:"test-only-credential".into(),signal,
+                cache:Mutex::new(crate::sqlite_store::ScopedReviewCache::open_console_policy(&dir.join("policy.sqlite")).unwrap()),
+                detail_log:true,
+            });
+            let arn=format!("{family}representative");
+            let entry=json!({"action":action,"caller":{"kind":"user","id":format!("arn:aws:iam::{id}:user/fixture"),
+                    "account":id,"identity_scopes":["fixture/budget"]},
+                "checks":[{"action":action,"resource":arn,"resource_type":"group","resource_account":id,
+                    "attributes":{"acloud:resourcearn":arn,"acloud:workspaceaccount":id}}]});
+            let count=if bounded{24}else{group_sources::MAX_CHECKS};
+            let mut body=json!({"revision":42,"fingerprint":fingerprint,"checks":vec![entry;count],"group_sources":true});
+            if bounded{
+                let leaves=(0..48).map(|i|format!("member-{i:02}")).collect::<Vec<_>>();
+                body["group_local_domains"]=json!((0..count).map(|i|(i,leaves.clone())).collect::<BTreeMap<_,_>>());
+            }
+            let req=Request::builder().method(Method::POST).uri("/v1/scoped/evaluate")
+                .header(header::AUTHORIZATION,"Bearer test-only-credential")
+                .body(axum::body::Body::from(body.to_string())).unwrap();
+            let response=handler(State(edge.clone()),req).await;
+            assert_eq!(response.status(),StatusCode::SERVICE_UNAVAILABLE);
+            let failure=response.extensions().get::<DecisionCounts>().unwrap().policy_failure.unwrap();
+            assert_eq!(failure.policy_failure_reason,expected);
+            let stats=response.extensions().get::<PolicyLogDetails>().unwrap().group_source_projection_stats.unwrap();
+            assert!(stats.compile_work_units>0&&stats.projected_nodes>0);
+            assert_eq!(stats.bounded_programs>0,bounded);
+            assert!(to_bytes(response.into_body(),1024).await.unwrap().is_empty());
+            drop(edge);
+            std::fs::remove_dir_all(dir).ok();
+        }
+    }
+
     #[tokio::test]
     async fn group_source_wire_has_one_bounded_projection_no_named_verdicts(){
         let action="iam:GetGroup";
@@ -876,6 +953,9 @@ mod reuse_tests{
                     "attributes":{"acloud:resourcearn":arn,"acloud:workspaceaccount":id}}]
             }]});
             if project{body["group_sources"]=json!(true);}
+            if project&&leaf=="finite-domain"{
+                body["group_local_domains"]=json!({"0":["team-collaborators","team-secret-1"]});
+            }
             if multiple{body["account_collections"]=json!(true);}
             let req=Request::builder().method(Method::POST).uri("/v1/scoped/evaluate")
                 .header(header::AUTHORIZATION,format!("Bearer {token}"))
@@ -895,6 +975,17 @@ mod reuse_tests{
         assert_eq!(proof.get("team-secret-1"),Ok(group_sources::Outcome::ExplicitDeny));
         assert_eq!(proof.get("team-collaborators"),Ok(group_sources::Outcome::Allow));
         assert_eq!(proof.get("everyone"),Ok(group_sources::Outcome::ImplicitDeny));
+        let bounded=evaluate(true,false,"test-only-credential",42,"finite-domain").await;
+        assert_eq!(bounded.status(),StatusCode::OK);
+        let stats=bounded.extensions().get::<PolicyLogDetails>().unwrap().group_source_projection_stats.unwrap();
+        assert_eq!((stats.bounded_programs,stats.unavailable_programs),(1,0));
+        assert!(stats.compile_work_units>0&&stats.projected_nodes>0);
+        let refuse=evaluate(true,false,"test-only-credential",42,"noncanonical/child").await;
+        assert_eq!(refuse.status(),StatusCode::OK);
+        let stats=refuse.extensions().get::<PolicyLogDetails>().unwrap().group_source_projection_stats.unwrap();
+        assert_eq!((stats.bounded_programs,stats.unavailable_programs),(0,1));
+        let declined:Verdicts=serde_json::from_slice(&to_bytes(refuse.into_body(),4096).await.unwrap()).unwrap();
+        assert!(declined.group_sources.unwrap()[0].is_none());
         assert_eq!(evaluate(true,true,"test-only-credential",42,"placeholder").await.status(),StatusCode::BAD_REQUEST);
         assert_eq!(evaluate(true,false,"bad-key",42,"placeholder").await.status(),StatusCode::UNAUTHORIZED);
         assert_eq!(evaluate(true,false,"test-only-credential",41,"placeholder").await.status(),StatusCode::SERVICE_UNAVAILABLE);
