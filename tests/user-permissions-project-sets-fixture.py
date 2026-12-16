@@ -156,7 +156,7 @@ def verify(backend,password,log,wait,grant_fixture,before):
         empty,empty_calls=measure(payload|{"query":"does-not-match-this-project"})
         assert not empty["items"] and empty["next_cursor"] is None
         assert len(first["items"])==15 and first["next_cursor"]
-        assert (first_calls,empty_calls)==((15,25) if fallback else (7 if POLICY_SEARCH else 5,23))
+        assert (first_calls,empty_calls)==((15,25) if fallback else (5,13)),(first_calls,empty_calls)
         for page_size in (30,50):
             wide,calls=measure(payload|{"limit":page_size})
             assert [r["scope"] for r in wide["items"]]==sorted(expected)[:page_size]

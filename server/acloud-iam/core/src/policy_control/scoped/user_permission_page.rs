@@ -302,10 +302,19 @@ impl<'a> View<'a> {
                     let mut views=BTreeSet::from([view]);
                     views.extend(pending.iter().map(|other|role_view(other.bound))
                         .filter(|other|*other!=q.scope&&!project_role_lists.contains_key(other)));
+                    // Select pending scope checks from already available role
+                    // terms, never from the content of an unread policy label.
+                    let labels=std::iter::once(&row).chain(pending.iter()).filter(|other|!other.missing.is_empty())
+                        .map(|other|role_view(other.bound))
+                        .filter(|id|views.contains(id)&&!project_policy_lists.contains_key(id))
+                        .collect::<BTreeSet<_>>().into_iter().collect::<Vec<_>>();
                     let views=views.into_iter().collect::<Vec<_>>();
-                    let verdicts=workspace_project_authority::Authority::inspected_user_scope_results(
-                        graph,self.viewer,active,arn.as_deref(),&views,Some("iam:ListRoles"))?;
+                    let (verdicts,label_verdicts)=workspace_project_authority::Authority::inspected_user_role_label_scope_results(
+                        graph,self.viewer,active,arn.as_deref(),&views,&labels)?;
                     project_role_lists.extend(views.into_iter().zip(verdicts));
+                    // Consume these independent optional results only after
+                    // admission, and only for rows needing policy-label search.
+                    project_policy_lists.extend(labels.into_iter().zip(label_verdicts));
                 }
                 match project_role_lists.get(view).ok_or_else(||Fault(StatusCode::SERVICE_UNAVAILABLE,"Policy 判定不完整"))?{
                     Ok(false)=>continue,Ok(true)=>(),Err(error)=>return Err(Fault(error.0,error.1)),

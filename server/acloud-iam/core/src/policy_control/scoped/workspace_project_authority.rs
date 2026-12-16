@@ -297,6 +297,20 @@ impl<'a> Authority<'a>{
 
     pub(super) fn inspected_user_scope_results(g:&'a Graph,viewer:&'a str,active:Option<&'a ActiveRole>,
         subject_arn:Option<&str>,batch:&[&'a str],collection:Option<&'static str>)->R<Vec<R<bool>>>{
+        Self::inspected_user_scope_plans(g,viewer,active,subject_arn,batch,collection,&[]).map(|(required,_)|required)
+    }
+
+    pub(super) fn inspected_user_role_label_scope_results(g:&'a Graph,viewer:&'a str,active:Option<&'a ActiveRole>,
+        subject_arn:Option<&str>,batch:&[&'a str],labels:&[&'a str])->R<(Vec<R<bool>>,Vec<R<bool>>)>{
+        with_optional_labels(!labels.is_empty(),|include_labels|{
+            Self::inspected_user_scope_plans(g,viewer,active,subject_arn,batch,Some("iam:ListRoles"),
+                if include_labels{labels}else{&[]})
+        })
+    }
+
+    fn inspected_user_scope_plans(g:&'a Graph,viewer:&'a str,active:Option<&'a ActiveRole>,
+        subject_arn:Option<&str>,batch:&[&'a str],collection:Option<&'static str>,labels:&[&'a str])
+        ->R<(Vec<R<bool>>,Vec<R<bool>>)>{
         let mut metadata=Self::new(g,viewer,active);
         let mut members=subject_arn.map(|arn|Self{action:"iam:ViewMemberPermissions",
             resource_type:"iam-target",fixed_arn:Some(arn.into()),..Self::new(g,viewer,active)});
@@ -307,8 +321,11 @@ impl<'a> Authority<'a>{
         scopes.extend(members.iter_mut());
         scopes.extend(user.iter_mut());
         scopes.extend(listed.iter_mut());
-        Self::compile_window(&mut scopes,batch)?;
-        Ok(batch.iter().map(|&id|{
+        let mut policy_labels=(!labels.is_empty()).then(||Self::for_collection(g,viewer,active,"iam:ListPolicies"));
+        let mut windows:Vec<_>=scopes.into_iter().map(|authority|(authority,batch)).collect();
+        windows.extend(policy_labels.iter_mut().map(|authority|(authority,labels)));
+        Self::compile_distinct_windows(&mut windows)?;
+        let required=batch.iter().map(|&id|{
             // Do not short-circuit an indeterminate gate just because a
             // different gate denies the project.
             let scope=&g.scopes[id];
@@ -317,7 +334,9 @@ impl<'a> Authority<'a>{
             let user=user.as_ref().map(|x|x.visible(scope)).transpose()?.unwrap_or(true);
             if !(metadata&&member&&user){return Ok(false);}
             listed.as_ref().map(|policy|policy.visible(scope)).transpose().map(|allowed|allowed.unwrap_or(true))
-        }).collect())
+        }).collect();
+        let optional=policy_labels.iter().flat_map(|proof|labels.iter().map(|&id|proof.visible(&g.scopes[id]))).collect();
+        Ok((required,optional))
     }
 
     pub(super) fn for_role_subjects(g:&'a Graph,actor:&'a str,active:Option<&'a ActiveRole>,arn:&str)->Self{
@@ -364,12 +383,16 @@ impl<'a> Authority<'a>{
     }
 
     fn compile_window(authorities:&mut [&mut Self],batch:&[&'a str])->R<()>{
-        let Some(first)=authorities.first()else{return Ok(());};
+        Self::compile_distinct_windows(&mut authorities.iter_mut().map(|authority|(&mut **authority,batch)).collect::<Vec<_>>())
+    }
+
+    fn compile_distinct_windows(windows:&mut [(&mut Self,&[&'a str])])->R<()>{
+        let Some((first,_))=windows.first()else{return Ok(());};
         let g=first.g;
         let mut requests=Vec::new();
         let mut bases=String::new();
         let mut widths=Vec::new();
-        for authority in authorities.iter_mut(){
+        for (authority,batch) in windows.iter_mut(){
             // In this path the exact prepared batch is the only consumer.
             // Navigation callers can intentionally compile a wider account.
             let (prepared,labels)=authority.prepare_with_scope_limit(batch.iter().map(|&id|&g.scopes[id]),true)?;
@@ -377,8 +400,8 @@ impl<'a> Authority<'a>{
             requests.extend(prepared);
             bases.push_str(&labels);
         }
-        let mut results=authorities[0].evaluate(&requests,&bases)?.into_iter();
-        for (authority,width) in authorities.iter_mut().zip(widths){
+        let mut results=windows[0].0.evaluate(&requests,&bases)?.into_iter();
+        for ((authority,_),width) in windows.iter_mut().zip(widths){
             authority.programs.extend(results.by_ref().take(width));
         }
         Ok(())
@@ -462,5 +485,47 @@ mod tests {
                 assert_eq!(new,old,"{actor} {}",scope.id);
             }
         }
+    }
+}
+
+
+// An unavailable speculative label batch must not block an ordinary role
+// match. A revision advance is different: the whole pinned read must restart.
+fn with_optional_labels<T>(labels:bool,mut evaluate:impl FnMut(bool)->R<T>)->R<T>{
+    match evaluate(labels){
+        Err(Fault(StatusCode::SERVICE_UNAVAILABLE,reason)) if labels&&reason!=POLICY_EDGE_ADVANCED=>evaluate(false),
+        result=>result,
+    }
+}
+
+#[cfg(test)]
+mod optional_label_tests{
+    use super::*;
+
+    #[test]
+    fn optional_failure_retries_required_gates_but_revision_advance_escapes(){
+        let mut attempts=Vec::new();
+        let result=with_optional_labels(true,|include|{
+            attempts.push(include);
+            if include{Err(Fault(StatusCode::SERVICE_UNAVAILABLE,POLICY_UNAVAILABLE))}else{Ok("required")}
+        });
+        assert!(matches!(result,Ok("required")));
+        assert_eq!(attempts,vec![true,false]);
+
+        attempts.clear();
+        let result=with_optional_labels(true,|include|{
+            attempts.push(include);
+            Err::<(),_>(Fault(StatusCode::SERVICE_UNAVAILABLE,POLICY_EDGE_ADVANCED))
+        });
+        assert!(matches!(result,Err(Fault(StatusCode::SERVICE_UNAVAILABLE,POLICY_EDGE_ADVANCED))));
+        assert_eq!(attempts,vec![true]);
+
+        attempts.clear();
+        let result=with_optional_labels(false,|include|{
+            attempts.push(include);
+            Err::<(),_>(Fault(StatusCode::SERVICE_UNAVAILABLE,POLICY_UNAVAILABLE))
+        });
+        assert!(matches!(result,Err(Fault(StatusCode::SERVICE_UNAVAILABLE,POLICY_UNAVAILABLE))));
+        assert_eq!(attempts,vec![false]);
     }
 }
