@@ -25,14 +25,18 @@ pub(super) fn read_scope(g:&Graph, actor:&str, scope:&Scope)->R<bool>{
 
 pub(super) fn read_account(g:&Graph,actor:&str,scope:&Scope)->R<(bool,bool)>{
     if read_scope(g,actor,scope)?{return Ok((true,true));}
-    if !g.account_visible(actor,&scope.id){return Ok((false,false));}
+    Ok((account_witness(g,actor,scope)?,false))
+}
+
+fn account_witness(g:&Graph,actor:&str,scope:&Scope)->R<bool>{
+    if !g.account_visible(actor,&scope.id){return Ok(false);}
     let inherited=g.access(actor,&scope.id)||project_wildcard::roles_for_account(g,actor,&scope.id).next().is_some();
     let catalogue=if inherited{g.catalog_index.projects_in(&scope.id)}else{None};
     let mut candidates=catalogue.into_iter().flatten().filter_map(|id|g.scopes.get(id))
         .chain(read_batch::member_projects(g,actor,&scope.id));
     // The account is explicit; the first readable *child* is just a
     // navigation witness. It must not cause one Policy verdict per project.
-    Ok((first_project(g,actor,&mut candidates)?.is_some(),false))
+    Ok(first_project(g,actor,&mut candidates)?.is_some())
 }
 
 // Project viewers need the parent key and slug to switch workspaces. The
@@ -153,6 +157,38 @@ fn default_scope<'a>(g:&'a Graph,actor:&'a str,system_available:bool)->R<Option<
     Ok(system_available.then(||g.scopes.get("system").map(|s|(s,true))).flatten())
 }
 
+fn read_visibility(decision:Decision)->R<bool>{
+    match decision{
+        Decision::Allow=>Ok(true),
+        Decision::ImplicitDeny|Decision::ExplicitDeny=>Ok(false),
+        _=>Err(Fault(StatusCode::SERVICE_UNAVAILABLE,"Policy 未能完成权限判定")),
+    }
+}
+
+fn kube_default_project<'a>(g:&'a Graph,account:&Scope)->Option<&'a Scope>{
+    g.scopes.get(&format!("{}/default",account.id))
+}
+
+// The Kubernetes account entry optionally exposes its default project.
+// Account visibility, account metadata and project metadata remain three
+// different results, even when both exact reads share one Policy request.
+fn explicit_kube_account(g:&Graph,actor:&str,account:&Scope)->R<(bool,bool,Option<bool>)>{
+    let Some(project)=kube_default_project(g,account).filter(|p|
+        g.access(actor,&account.id)&&g.access(actor,&p.id))
+    else{
+        let (visible,direct)=read_account(g,actor,account)?;
+        return Ok((visible,direct,None));
+    };
+    let account_check=read_batch::Check::one(&account.id,IamKind::Account,g.scope_arn(account));
+    let project_check=read_batch::Check::one(&project.id,IamKind::Project,g.scope_arn(project));
+    let decisions=read_batch::visibility(g,actor,None,&[&account_check,&project_check])?;
+    let direct=read_visibility(decisions[0])?;
+    // Keep the original ordered project witness search for an account with
+    // hidden metadata. A default project cannot mask an earlier unknown.
+    if !direct&&!account_witness(g,actor,account)?{return Ok((false,false,None));}
+    Ok((true,direct,Some(read_visibility(decisions[1])?)))
+}
+
 // Batch transport for the two independent exact decisions. The parent's
 // label is never consumed when project admission is denied.
 fn explicit_project(g:&Graph,actor:&str,project:&Scope)->R<(bool,bool)>{
@@ -162,13 +198,8 @@ fn explicit_project(g:&Graph,actor:&str,project:&Scope)->R<(bool,bool)>{
     let project_check=read_batch::Check::one(&project.id,IamKind::Project,g.scope_arn(project));
     let account_check=read_batch::Check::one(&account.id,IamKind::Account,g.scope_arn(account));
     let decisions=read_batch::visibility(g,actor,None,&[&project_check,&account_check])?;
-    let visible=|decision|match decision{
-        Decision::Allow=>Ok(true),
-        Decision::ImplicitDeny|Decision::ExplicitDeny=>Ok(false),
-        _=>Err(Fault(StatusCode::SERVICE_UNAVAILABLE,"Policy 未能完成权限判定")),
-    };
-    if !visible(decisions[0])?{return Ok((false,false));}
-    Ok((true,visible(decisions[1])?))
+    if !read_visibility(decisions[0])?{return Ok((false,false));}
+    Ok((true,read_visibility(decisions[1])?))
 }
 
 pub(super) fn read(g:&Graph,actor:&str,q:Query)->R<Value>{
@@ -179,10 +210,18 @@ pub(super) fn read(g:&Graph,actor:&str,q:Query)->R<Value>{
     out["session_view"]=json!("workspace-v1");
     let system_available=matches!(q.product,Product::Iam)&&allowed&&can_list_system(g,actor)?;
     let mut explicit_parent_read=None;
+    let mut explicit_default_read=None;
     let selected=if !allowed{None}
     else if let Some(id)=q.scope.as_deref(){
         match g.scopes.get(id){
-            Some(s) if s.kind=="account"=>{let (visible,direct)=read_account(g,actor,s)?;visible.then_some((s,direct))}
+            Some(s) if s.kind=="account"=>{
+                let (visible,direct)=if matches!(q.product,Product::Kubernetes){
+                    let (visible,direct,default)=explicit_kube_account(g,actor,s)?;
+                    explicit_default_read=default;
+                    (visible,direct)
+                }else{read_account(g,actor,s)?};
+                visible.then_some((s,direct))
+            }
             Some(s) if s.kind=="system"=>system_available.then_some((s,true)),
             Some(s) if s.kind=="project"=>{
                 let (visible,parent)=explicit_project(g,actor,s)?;
@@ -200,8 +239,9 @@ pub(super) fn read(g:&Graph,actor:&str,q:Query)->R<Value>{
     if let Some((s,direct))=selected{
         out["selected"]=row(g,s,direct);
         if matches!(q.product,Product::Kubernetes)&&s.kind=="account"{
-            if let Some(p)=g.scopes.get(&format!("{}/default",s.id)){
-                if read_scope(g,actor,p)?{out["default_project"]=row(g,p,true);}
+            if let Some(p)=kube_default_project(g,s){
+                let read=if let Some(read)=explicit_default_read{read}else{read_scope(g,actor,p)?};
+                if read{out["default_project"]=row(g,p,true);}
             }
         }
         account=if s.kind=="account"{Some(s)}else if s.kind=="project"{g.scopes.get(&s.parent)}else{None};

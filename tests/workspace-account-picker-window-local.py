@@ -53,7 +53,7 @@ def verify_exact(ports,unavailable,relay,cookie,mode):
     print(json.dumps({"picker":"exact","mode":mode,"statuses":expected}),flush=True)
 
 
-def verify_self_admission(ports,relay,cookie,password,actor):
+def admin_policy_changes(ports,password):
     _,admin_headers=console.expect(console.request(ports["iam"],"/api/login",method="POST",
         payload={"username":"admin","password":password}),{200},"fixture admin")
     admin=admin_headers["set-cookie"].split(";")[0]
@@ -65,6 +65,11 @@ def verify_self_admission(ports,relay,cookie,password,actor):
         rev=record["revision"]
         console.wait_policy_revision(ports["policy"],rev)
         return record
+    return admin,change
+
+
+def verify_self_admission(ports,relay,cookie,password,actor):
+    _,change=admin_policy_changes(ports,password)
     modes={
         "both-allowed":(None,200,True),
         "list-denied":([("iam:ListOwnWorkspaces",False)],200,False),
@@ -110,6 +115,62 @@ def verify_self_admission(ports,relay,cookie,password,actor):
             assert len(actions)==((3 if product=="iam" else 2) if admitted else 1),actions
             print(json.dumps({"picker":"self-admission","lane":lane,"product":product,"status":got}),flush=True)
         if binding: change({"kind":"revoke",**binding})
+
+def verify_kube_account(ports,unavailable,relay,cookie,password,actor):
+    admin,change=admin_policy_changes(ports,password)
+    payload={"product":"kubernetes","scope":"a/default"}
+    admin_out,_=console.expect(console.request(ports["iam"],"/api/scoped/workspace-context",method="POST",cookie=admin,payload=payload),{200},"admin account landing")
+    acct,default=admin_out["selected"]["arn"],admin_out["default_project"]["arn"]
+    def stmt(action,resource,effect="Allow",unknown=False):
+        out={"Effect":effect,"Action":action,"Resource":resource}
+        if unknown: out["Condition"]={"StringEquals":{"aws:username":"${acloud:missing-test-value}"}}
+        return out
+    A,P=stmt("iam:GetAccount",acct),stmt("iam:GetProject",default)
+    AD=stmt("iam:GetAccount",acct,"Deny")
+    PD=stmt("iam:GetProject",default,"Deny")
+    PU=stmt("iam:GetProject",default,"Deny",True)
+    lanes={
+       "metadata-and-default":([A,P],200,True,True),
+       "metadata-hidden-default-readable":([A,AD,P],200,False,True),
+       "metadata-visible-default-denied":([A,P,PD],200,True,False),
+       "default-indeterminate":([A,P,PU],503,False,False),
+        "earlier-project-indeterminate":(None,503,False,False),
+        "only-navigation-witness":([],200,False,False),
+    }
+    for lane,(rules,status,direct,witness) in lanes.items():
+        if lane=="earlier-project-indeterminate":
+            change({"kind":"project","account":"a/default","name":"Earlier project","code":"aaa-before-default"})
+            earlier,_=console.expect(console.request(ports["iam"],"/api/scoped/workspace-context",method="POST",cookie=admin,
+                payload={"product":"kubernetes","scope":"a/default/aaa-before-default"}),{200},"earlier project")
+            earlier_arn=earlier["selected"]["arn"]
+            rules=[A,AD,P,stmt("iam:GetProject",earlier_arn),stmt("iam:GetProject",earlier_arn,"Deny",True)]
+        binding=None
+        if rules:
+            policy=change({"kind":"policy","scope":"system","name":lane,"document_json":json.dumps(
+                {"Version":"2012-10-17","Statement":rules})})["id"]
+            role=change({"kind":"role","scope":"system","name":lane,"policies":[policy]})["id"]
+            binding={"scope":"system","role":role,"subject":actor,"subject_kind":"user"}
+            change({"kind":"grant",**binding})
+        mark=len(relay.trace)
+        got,info,_=console.request(ports["iam"],"/api/scoped/workspace-context",method="POST",cookie=cookie,payload=payload)
+        assert got==status,(lane,got,info)
+        if got==200:
+            assert info["selected"]["id"]=="a/default" and info["selected"]["access"]==direct,info
+            assert bool(info["selected"]["public_id"])==direct,info
+            assert bool(info.get("default_project"))==witness,info
+        else: assert set(info)=={"error"},info
+        actions=[row[1] for row in relay.trace[mark:]]
+        assert actions[:2]==[["iam:GetOwnSession","iam:ListOwnWorkspaces"],["iam:GetAccount","iam:GetProject"]],actions
+        expected_calls={"metadata-and-default":2,"metadata-hidden-default-readable":3,"metadata-visible-default-denied":2,
+                        "default-indeterminate":2,"earlier-project-indeterminate":3}
+        if lane in expected_calls: assert len(actions)==expected_calls[lane],(lane,actions)
+        print(json.dumps({"picker":"kube-account","lane":lane,"status":got,"policy":actions}),flush=True)
+        if binding: change({"kind":"revoke",**binding})
+    with unavailable("policy"):
+        status,data,_=console.request(ports["iam"],"/api/scoped/workspace-context",method="POST",cookie=cookie,payload=payload)
+        assert status==503 and set(data)=={"error"},(status,data)
+    status,data,_=console.request(ports["iam"],"/api/scoped/workspace-context",method="POST",cookie=cookie,payload=payload)
+    assert status==200 and data["selected"]["id"]=="a/default" and not data["selected"]["access"],data
 
 def run(bins,out,mode):
     n=160
@@ -264,6 +325,7 @@ def run(bins,out,mode):
                 status,recovered,_=mixed(limit=1,**opts)
                 assert status==200 and recovered==start,recovered
                 verify_self_admission(ports,relay,cookie,password,actor)
+                verify_kube_account(ports,unavailable,relay,cookie,password,actor)
 
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
