@@ -154,7 +154,7 @@ enum Projection {
     Kubernetes(Vec<Value>),
     Account(Vec<Value>,BTreeMap<usize,Vec<String>>),
     GroupSources(BTreeMap<usize,Vec<String>>),
-    WorkspaceProjects,
+    WorkspaceProjects(BTreeMap<usize,Vec<String>>),
 }
 
 #[cfg(feature="control")]
@@ -187,9 +187,9 @@ impl Remote {
         self.send(revision,hash,requests,&[],Some(Projection::GroupSources(domains)),log)?
             .group_sources.ok_or(RemoteError::Unavailable)
     }
-    pub(crate) fn workspace_projects(&self,revision:u64,hash:&str,requests:Vec<Value>,log:DecisionLogContext<'_>)
+    pub(crate) fn workspace_projects(&self,revision:u64,hash:&str,requests:Vec<Value>,domains:BTreeMap<usize,Vec<String>>,log:DecisionLogContext<'_>)
         ->Result<Vec<Option<WorkspaceProjectProof>>,RemoteError>{
-        self.send(revision,hash,requests,&[],Some(Projection::WorkspaceProjects),log)?
+        self.send(revision,hash,requests,&[],Some(Projection::WorkspaceProjects(domains)),log)?
             .workspace_projects.ok_or(RemoteError::Unavailable)
     }
     fn send(&self,revision:u64,hash:&str,requests:Vec<Value>, project:&[usize], projection:Option<Projection>,
@@ -198,10 +198,10 @@ impl Remote {
         let kube=matches!(projection,Some(Projection::Kubernetes(_)));
         let account=matches!(projection,Some(Projection::Account(..)));
         let groups=matches!(projection,Some(Projection::GroupSources(_)));
-        let projects=matches!(projection,Some(Projection::WorkspaceProjects));
+        let projects=matches!(projection,Some(Projection::WorkspaceProjects(_)));
         let decision_count=match &projection{
             Some(Projection::Kubernetes(admission)|Projection::Account(admission,_))=>admission.len(),
-            Some(Projection::GroupSources(_)|Projection::WorkspaceProjects)=>0,
+            Some(Projection::GroupSources(_)|Projection::WorkspaceProjects(_))=>0,
             None=>count,
         };
         // Scoped read helpers are synchronous; park their worker while the
@@ -228,7 +228,10 @@ impl Remote {
                         if !domains.is_empty(){input["group_local_domains"]=json!(domains);}
                         ("group_sources","",Vec::new())
                     },
-                    Projection::WorkspaceProjects=>("workspace_projects","",Vec::new()),
+                    Projection::WorkspaceProjects(domains)=>{
+                        if !domains.is_empty(){input["workspace_project_domains"]=json!(domains);}
+                        ("workspace_projects","",Vec::new())
+                    },
                 };
                 input[key]=json!(true);
                 if !admission.is_empty(){input[admission_key]=json!(admission);}
@@ -278,6 +281,8 @@ struct Checks {
     group_local_domains:BTreeMap<usize,Vec<String>>,
     #[serde(default)]
     workspace_projects:bool,
+    #[serde(default)]
+    workspace_project_domains:BTreeMap<usize,Vec<String>>,
 }
 #[derive(Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -472,6 +477,8 @@ async fn handler(State(s):State<Arc<Edge>>,req:Request)->Response {
         ||q.group_local_domains.iter().any(|(i,ids)|*i>=q.checks.len()
             ||ids.is_empty()||ids.len()>group_sources::MAX_LEAF_DOMAIN||ids.iter().any(|id|!group_sources::domain(id))
             ||ids.windows(2).any(|pair|pair[0]>=pair[1]))
+        ||(!q.workspace_projects&&!q.workspace_project_domains.is_empty())
+        ||q.workspace_project_domains.iter().any(|(i,ids)|*i>=q.checks.len()||!workspace_projects::valid_domain(ids))
         ||q.account_admission.len()>1||(!q.account_collections&&!q.account_admission.is_empty())
         ||q.kube_admission.len()>2||(!q.kube_collections&&!q.kube_admission.is_empty())
         ||q.dns_children.len()>2||q.dns_children.windows(2).any(|pair|pair[0]>=pair[1])
@@ -601,7 +608,7 @@ async fn handler(State(s):State<Arc<Edge>>,req:Request)->Response {
             continue;
         }
         if let (Some(collections),Some(compiler))=(&mut workspace_projects,&mut projects_compiler) {
-            let result=compiler.compile(&check).ok();
+            let result=compiler.compile_with_domain(&check,q.workspace_project_domains.get(&index).map(Vec::as_slice)).ok();
             projects_nodes+=result.as_ref().map_or(0,WorkspaceProjectProof::nodes);
             if let Some(ref mut detail)=details{
                 let (compiled_programs,reused_programs,compile_work_units)=compiler.stats();
@@ -827,7 +834,7 @@ mod reuse_tests{
             cache:Mutex::new(crate::sqlite_store::ScopedReviewCache::open_console_policy(&dir.join("policy.sqlite")).unwrap()),
             detail_log:true,
         });
-        let evaluate=|project:bool,multiple:bool,token:&str,revision:u64,context:&str|{
+        let evaluate=|project:bool,multiple:bool,token:&str,revision:u64,context:&str,domains:Option<Value>|{
             let mut body=json!({"revision":revision,"fingerprint":fingerprint,"checks":[{
                 "action":action,"caller":{"kind":"user","id":format!("arn:aws:iam::{owner}:user/fixture"),
                     "account":owner,"identity_scopes":["fixture/project"]},
@@ -835,13 +842,14 @@ mod reuse_tests{
                     "attributes":{"acloud:resourcearn":arn,"acloud:workspaceaccount":owner,"acloud:workspaceproject":context}}]
             }]});
             if project{body["workspace_projects"]=json!(true);}
+            if let Some(domains)=domains{body["workspace_project_domains"]=domains;}
             if multiple{body["group_sources"]=json!(true);}
             let req=Request::builder().method(Method::POST).uri("/v1/scoped/evaluate")
                 .header(header::AUTHORIZATION,format!("Bearer {token}"))
                 .body(axum::body::Body::from(body.to_string())).unwrap();
             handler(State(edge.clone()),req)
         };
-        let response=evaluate(true,false,"test-only-credential",51,first).await;
+        let response=evaluate(true,false,"test-only-credential",51,first,None).await;
         assert_eq!(response.status(),StatusCode::OK);
         let data:Verdicts=serde_json::from_slice(&to_bytes(response.into_body(),65536).await.unwrap()).unwrap();
         assert!(data.decisions.is_empty());
@@ -850,16 +858,26 @@ mod reuse_tests{
         assert_eq!(proof.lookup(first),Some(workspace_projects::Visibility::Allow));
         assert_eq!(proof.lookup(second),Some(workspace_projects::Visibility::Deny));
         assert!(proof.lookup("unfinished-id").is_none());
-        let ordinary=evaluate(false,false,"test-only-credential",51,first).await;
+        let domain=json!({"0":[second]});
+        let bounded=evaluate(true,false,"test-only-credential",51,first,Some(domain.clone())).await;
+        assert_eq!(bounded.status(),StatusCode::OK);
+        let data:Verdicts=serde_json::from_slice(&to_bytes(bounded.into_body(),65536).await.unwrap()).unwrap();
+        let plans=data.workspace_projects.unwrap();
+        assert_eq!(plans[0].as_ref().unwrap().lookup(first),None);
+        assert_eq!(plans[0].as_ref().unwrap().lookup(second),Some(workspace_projects::Visibility::Deny));
+        assert_eq!(evaluate(false,false,"test-only-credential",51,first,Some(domain)).await.status(),StatusCode::BAD_REQUEST);
+        assert_eq!(evaluate(true,false,"test-only-credential",51,first,Some(json!({"1":[second]}))).await.status(),StatusCode::BAD_REQUEST);
+        assert_eq!(evaluate(true,false,"test-only-credential",51,first,Some(json!({"0":[second,second]}))).await.status(),StatusCode::BAD_REQUEST);
+        let ordinary=evaluate(false,false,"test-only-credential",51,first,None).await;
         let exact:Verdicts=serde_json::from_slice(&to_bytes(ordinary.into_body(),4096).await.unwrap()).unwrap();
         assert_eq!(exact.decisions,[Decision::Allow]);
         assert!(exact.workspace_projects.is_none());
-        let malformed=evaluate(true,false,"test-only-credential",51,second).await;
+        let malformed=evaluate(true,false,"test-only-credential",51,second,None).await;
         let refused:Verdicts=serde_json::from_slice(&to_bytes(malformed.into_body(),4096).await.unwrap()).unwrap();
         assert!(refused.workspace_projects.unwrap()[0].is_none());
-        assert_eq!(evaluate(true,true,"test-only-credential",51,first).await.status(),StatusCode::BAD_REQUEST);
-        assert_eq!(evaluate(true,false,"bad-key",51,first).await.status(),StatusCode::UNAUTHORIZED);
-        assert_eq!(evaluate(true,false,"test-only-credential",50,first).await.status(),StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(evaluate(true,true,"test-only-credential",51,first,None).await.status(),StatusCode::BAD_REQUEST);
+        assert_eq!(evaluate(true,false,"bad-key",51,first,None).await.status(),StatusCode::UNAUTHORIZED);
+        assert_eq!(evaluate(true,false,"test-only-credential",50,first,None).await.status(),StatusCode::SERVICE_UNAVAILABLE);
     }
 
     #[test]

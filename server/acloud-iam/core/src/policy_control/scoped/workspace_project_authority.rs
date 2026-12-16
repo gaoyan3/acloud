@@ -179,11 +179,18 @@ impl<'a> Authority<'a>{
     }
 
     fn evaluate(&self,requests:&[Value],bases:&str)->R<Vec<Option<Plan>>>{
+        self.evaluate_domains(requests,bases,&BTreeMap::new())
+    }
+
+    fn evaluate_domains(&self,requests:&[Value],bases:&str,domains:&BTreeMap<usize,Vec<String>>)
+        ->R<Vec<Option<Plan>>>{
         let mut out=Vec::new();
         for (i,chunk) in requests.chunks(workspace_project_projection::MAX_CHECKS).enumerate(){
             let start=i*workspace_project_projection::MAX_CHECKS;
-            let rows=self.g.workspace_project_plans(chunk.to_vec(),
-                self.g.decision_log(self.requester,self.active,&bases[start..start+chunk.len()]))?;
+            let end=start+chunk.len();
+            let local=domains.range(start..end).map(|(&slot,ids)|(slot-start,ids.clone())).collect();
+            let rows=self.g.workspace_project_domain_plans(chunk.to_vec(),local,
+                self.g.decision_log(self.requester,self.active,&bases[start..end]))?;
             if rows.len()!=chunk.len(){return Err(unavailable());}
             out.extend(rows);
         }
@@ -324,7 +331,7 @@ impl<'a> Authority<'a>{
         let mut policy_labels=(!labels.is_empty()).then(||Self::for_collection(g,viewer,active,"iam:ListPolicies"));
         let mut windows:Vec<_>=scopes.into_iter().map(|authority|(authority,batch)).collect();
         windows.extend(policy_labels.iter_mut().map(|authority|(authority,labels)));
-        Self::compile_distinct_windows(&mut windows)?;
+        Self::compile_distinct_windows_in(&mut windows,true)?;
         let required=batch.iter().map(|&id|{
             // Do not short-circuit an indeterminate gate just because a
             // different gate denies the project.
@@ -387,20 +394,48 @@ impl<'a> Authority<'a>{
     }
 
     fn compile_distinct_windows(windows:&mut [(&mut Self,&[&'a str])])->R<()>{
+        Self::compile_distinct_windows_in(windows,false)
+    }
+
+    // Only inspected-user windows use this proof after compilation. Each
+    // request slot's consumers are the admitted graph's exact project IDs;
+    // a shared attachment class uses the old whole proof if its domain is big.
+    fn local_domains(&self,batch:&[&'a str],pending:usize)->BTreeMap<usize,Vec<String>>{
+        let mut ids=BTreeMap::<usize,BTreeSet<&str>>::new();
+        for &key in batch{
+            let scope=&self.g.scopes[key];
+            let Some(id)=scope.public_id.as_deref().filter(|_|self.g.access(self.actor,key))else{continue;};
+            let Some(account)=self.accounts.get(scope.parent.as_str())else{continue;};
+            for basis in std::iter::once(&account.all).chain(account.selected.iter()){
+                if let Some(slot)=basis.position(key).and_then(|i|i.checked_sub(self.programs.len())).filter(|i|*i<pending){
+                    ids.entry(slot).or_default().insert(id);
+                }
+            }
+        }
+        ids.into_iter().filter(|(_,ids)|ids.len()<=workspace_project_projection::MAX_LOCAL_DOMAIN)
+            .map(|(slot,ids)|(slot,ids.into_iter().map(str::to_owned).collect())).collect()
+    }
+
+    fn compile_distinct_windows_in(windows:&mut [(&mut Self,&[&'a str])],finite:bool)->R<()>{
         let Some((first,_))=windows.first()else{return Ok(());};
         let g=first.g;
         let mut requests=Vec::new();
         let mut bases=String::new();
         let mut widths=Vec::new();
+        let mut domains=BTreeMap::new();
         for (authority,batch) in windows.iter_mut(){
             // In this path the exact prepared batch is the only consumer.
             // Navigation callers can intentionally compile a wider account.
             let (prepared,labels)=authority.prepare_with_scope_limit(batch.iter().map(|&id|&g.scopes[id]),true)?;
+            if finite{
+                let start=requests.len();
+                domains.extend(authority.local_domains(batch,prepared.len()).into_iter().map(|(slot,ids)|(start+slot,ids)));
+            }
             widths.push(prepared.len());
             requests.extend(prepared);
             bases.push_str(&labels);
         }
-        let mut results=windows[0].0.evaluate(&requests,&bases)?.into_iter();
+        let mut results=windows[0].0.evaluate_domains(&requests,&bases,&domains)?.into_iter();
         for ((authority,_),width) in windows.iter_mut().zip(widths){
             authority.programs.extend(results.by_ref().take(width));
         }

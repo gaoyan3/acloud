@@ -5,11 +5,14 @@ import os
 from pathlib import Path
 import runpy
 import secrets
+import tempfile
 
 p=argparse.ArgumentParser()
 p.add_argument("--bin-dir",type=Path,required=True)
 p.add_argument("--out",type=Path,required=True)
 p.add_argument("--baseline",action="store_true",help="Verify old eager project proofs")
+p.add_argument("--terms",type=int,choices=(36,144),default=36)
+p.add_argument("--previous-policy",type=Path,help="Begin with old Policy, then swap on the same session")
 q=p.parse_args()
 hooks=runpy.run_path(str(Path(__file__).with_name("workspace-role-version-local.py").resolve()))
 console,Relay=hooks["console"],hooks["Relay"]
@@ -19,7 +22,16 @@ number="773930000001"
 password=secrets.token_urlsafe(24)
 relay=Relay(trace_actor=viewer)
 q.out.mkdir(parents=True,exist_ok=True)
-with console.fixture.servers(mysqld=os.environ["ACLOUD_REVIEW_MYSQLD"],mysql=os.environ["ACLOUD_REVIEW_MYSQL"]) as db:
+with tempfile.TemporaryDirectory(prefix="acloud-project-proof-bins-") as temp, console.fixture.servers(
+        mysqld=os.environ["ACLOUD_REVIEW_MYSQLD"],mysql=os.environ["ACLOUD_REVIEW_MYSQL"]) as db:
+    binaries=q.bin_dir.resolve()
+    if q.previous_policy:
+        assert not q.baseline
+        binaries=Path(temp)
+        for binary in ("acloud-iam-api","acloud-iam-policy","acloud-dns-server"):
+            source=q.previous_policy if binary=="acloud-iam-policy" else q.bin_dir.resolve()/binary
+            assert source.is_file(),source
+            (binaries/binary).symlink_to(source.resolve())
     creds=console.fixture.bootstrap(db,admin_hash=console.fixture.fixture_argon2id(password))
     iam=db["iam"]
     iam.root(f"""USE `acloud-iam`;
@@ -51,7 +63,7 @@ with console.fixture.servers(mysqld=os.environ["ACLOUD_REVIEW_MYSQLD"],mysql=os.
         role=scope+("/tail-leaf" if i==47 else "/ordinary")
         project_arn=f"arn:acloud:iam::{number}:project/{ident}"
         rules=[dict(Effect="Allow",Action="iam:GetProject",Resource=project_arn)]
-        noise=[f"arn:acloud:iam::{number}:project/{9000000000000000+i*512+j}" for j in range(36)]
+        noise=[f"arn:acloud:iam::{number}:project/{9000000000000000+i*512+j}" for j in range(q.terms)]
         rules.append(dict(Effect="Allow",Action="iam:GetProject",Resource=noise))
         if i==5:rules.append(dict(Effect="Deny",Action="iam:GetProject",Resource=project_arn))
         if i==8:rules.append(dict(Effect="Deny",Action="iam:GetProject",Resource=project_arn,
@@ -71,7 +83,7 @@ with console.fixture.servers(mysqld=os.environ["ACLOUD_REVIEW_MYSQLD"],mysql=os.
                 '{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","Action":"iam:GetUser","Resource":"*"}}]}}');
                 INSERT INTO scoped_role_policy VALUES ('{role}','{scope}/label');""")
     for i in range(0,len(sql),15):iam.root("USE `acloud-iam`;\n"+"\n".join(sql[i:i+15]))
-    with console.serve(q.bin_dir.resolve(),db,creds,q.out.resolve(),fixture_password=password,policy_proxy=relay.listen) as (ports,unavailable):
+    with console.serve(binaries,db,creds,q.out.resolve(),fixture_password=password,policy_proxy=relay.listen) as (ports,unavailable):
         _,headers=console.expect(console.request(ports["iam"],"/api/login",method="POST",
               payload={"username":viewer,"password":password}),{200},"fixture login")
         cookie=headers["set-cookie"].split(";",1)[0]
@@ -88,6 +100,15 @@ with console.fixture.servers(mysqld=os.environ["ACLOUD_REVIEW_MYSQLD"],mysql=os.
             if status==503:assert set(body)=={"error"},body
             elif status==200:assert body["next_cursor"] is None,result
             return status,ids,result
+        if q.previous_policy:
+            old_status,old_rows,old_trace=page("roles","tail-leaf")
+            assert old_status==503 and old_rows==[],old_trace
+            assert relay.trace[-1][2]==400,relay.trace[-1]
+            with unavailable("policy"):
+                link=binaries/"acloud-iam-policy"
+                link.unlink()
+                link.symlink_to(q.bin_dir.resolve()/"acloud-iam-policy")
+            assert page("roles","tail-leaf")[:2]==(200,[f"{account}/range-47/tail-leaf"])
         for collection in ("roles","groups"):
             cases=[
                 ("tail-leaf",[f"{account}/range-47/tail-leaf"],200),

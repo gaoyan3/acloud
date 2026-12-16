@@ -4,13 +4,21 @@ use serde::{Deserialize,Serialize};
 pub(crate) const MAX_CHECKS:usize=128;
 pub(crate) const MAX_RESPONSE_NODES:usize=4096;
 pub(crate) const MAX_TOTAL_WORK:usize=65_536;
+pub(crate) const MAX_LOCAL_DOMAIN:usize=4;
+
+pub(crate) fn valid_domain(ids:&[String])->bool{
+    !ids.is_empty()&&ids.len()<=MAX_LOCAL_DOMAIN
+        &&ids.iter().all(|id|valid(id.as_bytes()))
+        &&ids.windows(2).all(|pair|pair[0]<pair[1])
+}
 
 #[derive(Default)]
-struct Trie{next:BTreeMap<u8,Trie>}
+struct Trie{next:BTreeMap<u8,Trie>,listed:bool}
 impl Trie {
     fn insert(&mut self,prefix:&[u8]){
         let mut node=self;
         for byte in prefix{node=node.next.entry(*byte).or_default();}
+        node.listed=true;
     }
     #[cfg(test)]
     fn samples(&self,bytes:&mut Vec<u8>,out:&mut BTreeSet<String>){
@@ -97,11 +105,11 @@ struct PlanNode{
 
 impl PlanNode {
     fn nodes(&self)->usize{1+self.branches.values().map(Self::nodes).sum::<usize>()}
-    fn compile(root:&Trie,anchor:&mut Vec<u8>,eval:&mut impl FnMut(&str)->Visibility)->Self{
+    fn compile(root:&Trie,anchor:&mut Vec<u8>,finite:bool,eval:&mut impl FnMut(&str)->Visibility)->Self{
         let to_str=|id:&[u8]|std::str::from_utf8(id).unwrap().to_owned();
-        let exact=valid(anchor).then(||eval(&to_str(anchor)));
+        let exact=(valid(anchor)&&(!finite||root.listed)).then(||eval(&to_str(anchor)));
         let mut outside=[None,None];
-        if anchor.len()<18 {
+        if !finite&&anchor.len()<18 {
             let start=if anchor.is_empty(){b'1'}else{b'0'};
             if let Some(edge)=(start..=b'9').find(|e|!root.next.contains_key(e)){
                 anchor.push(edge);
@@ -117,7 +125,7 @@ impl PlanNode {
         }
         let branches=root.next.iter().map(|(&edge,child)|{
             anchor.push(edge);
-            let plan=Self::compile(child,anchor,eval);
+            let plan=Self::compile(child,anchor,finite,eval);
             anchor.pop();
             (edge,plan)
         }).collect();
@@ -129,8 +137,13 @@ impl Plan{
     pub(crate) fn nodes(&self)->usize{self.0.nodes()}
     pub(crate) fn identity(&self)->usize{std::sync::Arc::as_ptr(&self.0) as usize}
     fn compile(root:&Trie,anchor:&mut Vec<u8>,eval:&mut impl FnMut(&str)->Visibility)->Self{
-        Self(std::sync::Arc::new(PlanNode::compile(root,anchor,eval)))
+        Self(std::sync::Arc::new(PlanNode::compile(root,anchor,false,eval)))
     }
+    #[cfg(feature="scoped-policy")]
+    fn compile_domain(root:&Trie,eval:&mut impl FnMut(&str)->Visibility)->Self{
+        Self(std::sync::Arc::new(PlanNode::compile(root,&mut Vec::new(),true,eval)))
+    }
+
     pub(crate) fn lookup(&self,id:&str)->Option<Visibility>{
         if !valid(id.as_bytes()){return None;}
         let mut current=self.0.as_ref();
@@ -208,7 +221,7 @@ mod scoped_engine {
         leaf(s,false)
     }
 
-    pub(super) fn project(family:Option<&str>,t:&Tuple,attrs:&Attributes,caller:&Caller,rules:&[&Rule],budget:&mut usize)->Result<Plan,()>{
+    pub(super) fn project(family:Option<&str>,t:&Tuple,attrs:&Attributes,caller:&Caller,rules:&[&Rule],domain:Option<&[String]>,budget:&mut usize)->Result<Plan,()>{
         let varied:&[&str]=if family.is_some(){&[RESOURCE,PROJECT]}else{&[PROJECT]};
         let mut trie=Trie::default();
         let mut boundaries=BTreeSet::new();
@@ -252,20 +265,27 @@ mod scoped_engine {
         // lengths would repeatedly count a shared account/project prefix
         // and reject ordinary policies with several exact project ARNs.
         // A node contributes at most three representatives.
-        let max_nodes=16_384/(3*width.max(1));
-        let mut prefixes=BTreeSet::new();
-        for id in &boundaries{
-            for n in 1..=id.len(){
-                prefixes.insert(&id.as_bytes()[..n]);
-                if prefixes.len()+1>max_nodes{return Err(());}
+        let cost=if let Some(ids)=domain{
+            // The same grammar was validated above. Only these authenticated
+            // IDs can consume the proof, with no outside/fallback decisions.
+            for id in ids{trie.insert(id.as_bytes());}
+            (1+ids.len())*width.max(1)
+        }else{
+            let max_nodes=16_384/(3*width.max(1));
+            let mut prefixes=BTreeSet::new();
+            for id in &boundaries{
+                for n in 1..=id.len(){
+                    prefixes.insert(&id.as_bytes()[..n]);
+                    if prefixes.len()+1>max_nodes{return Err(());}
+                }
+                trie.insert(id.as_bytes());
             }
-            trie.insert(id.as_bytes());
-        }
-        let cost=3*(1+prefixes.len())*width.max(1);
+            3*(1+prefixes.len())*width.max(1)
+        };
         if cost>16_384{return Err(());}
         *budget=budget.checked_add(cost).ok_or(())?;
         if *budget>MAX_TOTAL_WORK{return Err(());}
-        Ok(Plan::compile(&trie,&mut Vec::new(),&mut |id|{
+        let mut evaluate=|id:&str|{
             let mut t=t.clone();
             let mut attrs=attrs.clone();
             attrs.insert(PROJECT.into(),Value::Text(id.into()));
@@ -288,7 +308,9 @@ mod scoped_engine {
             if unknown_deny||(!allow&&unknown_allow){Visibility::Unknown}
             else if allow {Visibility::Allow}
             else {Visibility::Deny}
-        }))
+        };
+        Ok(if domain.is_some(){Plan::compile_domain(&trie,&mut evaluate)}
+           else{Plan::compile(&trie,&mut Vec::new(),&mut evaluate)})
     }
 }
 
@@ -310,6 +332,7 @@ struct ProgramKey {
     resource_account:Option<String>,
     attrs:Vec<(String,super::Value)>,
     rules:Vec<usize>,
+    domain:Option<Vec<String>>,
 }
 
 // Reuse is confined to one request against an immutable snapshot. All
@@ -331,10 +354,15 @@ impl<'a> Compiler<'a> {
 
     pub(crate) fn exhausted(&self)->bool{self.work>MAX_TOTAL_WORK}
 
+    #[cfg(test)]
     pub(crate) fn compile(&mut self,plan:&super::Plan<'_>)->Result<Plan,()>{
+        self.compile_with_domain(plan,None)
+    }
+
+    pub(crate) fn compile_with_domain(&mut self,plan:&super::Plan<'_>,domain:Option<&[String]>)->Result<Plan,()>{
         if self.exhausted()||!std::ptr::eq(self.snapshot,plan.snapshot){return Err(());}
         let before=self.work;
-        let result=compile_project(plan,&mut self.work,Some(&mut self.programs));
+        let result=compile_project(plan,domain,&mut self.work,Some(&mut self.programs));
         // Successful cache misses always charge at least three work units.
         if result.is_ok()&&self.work==before{self.reused+=1;}
         result
@@ -347,16 +375,17 @@ impl<'a> Compiler<'a> {
 
 #[cfg(all(feature="scoped-policy",test))]
 fn compile_scoped(plan:&super::Plan<'_>,budget:&mut usize)->Result<Plan,()>{
-    compile_project(plan,budget,None)
+    compile_project(plan,None,budget,None)
 }
 
 // Accept only a single native project scope in the trusted account and
 // identity-policy Evaluation mode. Snapshot overlays may change actions or
 // resource policy context and are not projected by this compiler.
 #[cfg(feature="scoped-policy")]
-fn compile_project(plan:&super::Plan<'_>,budget:&mut usize,
+fn compile_project(plan:&super::Plan<'_>,domain:Option<&[String]>,budget:&mut usize,
     cache:Option<&mut std::collections::HashMap<ProgramKey,Plan>>)->Result<Plan,()>{
     use super::{AccessMode,Attributes,CallerKind,KeyKind,Pattern,Value};
+    if domain.is_some_and(|ids|!valid_domain(ids)){return Err(());}
     let [target]=plan.tuples.as_slice()else{return Err(());};
     let tuple=target.tuple;
     let fixed_policy=matches!((tuple.action.as_str(),tuple.resource_type.as_str()),("iam:getpolicy","policy"));
@@ -471,13 +500,13 @@ fn compile_project(plan:&super::Plan<'_>,budget:&mut usize,
             resource_account:tuple.resource_account.clone(),attrs,
             // These are identities of immutable compiled rules, not dereferenced
             // pointers, and cannot escape this snapshot and request.
-            rules:rules.iter().map(|&r|r as *const super::Rule as usize).collect()};
+            rules:rules.iter().map(|&r|r as *const super::Rule as usize).collect(),domain:domain.map(<[String]>::to_vec)};
         if let Some(compiled)=cache.get(&key){return Ok(compiled.clone());}
-        let compiled=scoped_engine::project(family,tuple,&target.attrs,plan.caller,&rules,budget)?;
+        let compiled=scoped_engine::project(family,tuple,&target.attrs,plan.caller,&rules,domain,budget)?;
         cache.insert(key,compiled.clone());
         Ok(compiled)
     }else{
-        scoped_engine::project(family,tuple,&target.attrs,plan.caller,&rules,budget)
+        scoped_engine::project(family,tuple,&target.attrs,plan.caller,&rules,domain,budget)
     }
 }
 
@@ -499,7 +528,9 @@ fn project_leaf_and_arn_conditions_are_checked_against_the_real_policy(){
         {"Effect":"Deny","Action":"iam:GetProject","Resource":"*","Condition":{
             "ArnLike":{"acloud:resourcearn":"arn:acloud:iam::*:project/1009*"}
         }},
-        {"Effect":"Allow","Action":"iam:GetProject","Resource":format!("{family}2000000000000012")}
+        {"Effect":"Allow","Action":"iam:GetProject","Resource":format!("{family}2000000000000012")},
+        {"Effect":"Deny","Action":"iam:GetProject","Resource":format!("{family}1000000000000002"),
+            "Condition":{"StringEquals":{"aws:username":"${acloud:missing-test-value}"}}}
     ]}).to_string();
     let snapshot=Snapshot::load_scoped(header,&BTreeMap::from([("fixture/project".to_owned(),policy)])).unwrap();
     let make=|value:&str|->Request{
@@ -532,6 +563,24 @@ fn project_leaf_and_arn_conditions_are_checked_against_the_real_policy(){
     assert_eq!(serde_json::to_value(decoded).unwrap(),wire);
     assert_eq!(first.lookup("1000000000000001"),Some(Visibility::Deny));
     assert_eq!(second.lookup("1000000000000000"),Some(Visibility::Allow));
+
+    let domain=["1000000000000000","100000000000000001","1000000000000002"].map(str::to_owned);
+    let bounded=compiler.compile_with_domain(&base,Some(&domain)).unwrap();
+    let work=compiler.work;
+    assert!(work-first_cost<first_cost);
+    assert_eq!(bounded.lookup(&domain[0]),Some(Visibility::Allow));
+    assert_eq!(bounded.lookup(&domain[1]),Some(Visibility::Deny));
+    assert_eq!(bounded.lookup(&domain[2]),Some(Visibility::Unknown));
+    assert_eq!(bounded.lookup("2000000000000012"),None);
+    for id in &domain {assert_eq!(bounded.lookup(id),program.lookup(id));}
+    let reuse=compiler.compile_with_domain(&denied_base,Some(&domain)).unwrap();
+    assert_eq!(reuse.identity(),bounded.identity());
+    assert_eq!(compiler.work,work);
+    let other=compiler.compile_with_domain(&base,Some(&domain[1..])).unwrap();
+    assert_ne!(other.identity(),bounded.identity());
+    assert_eq!(other.lookup(&domain[0]),None);
+    assert_eq!(other.lookup(&domain[2]),Some(Visibility::Unknown));
+    assert!(compiler.compile_with_domain(&base,Some(&[])).is_err());
 
     let mut uncached_work=0;
     let mut compiler=Compiler::new(&snapshot);

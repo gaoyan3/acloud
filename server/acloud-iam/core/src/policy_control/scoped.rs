@@ -188,8 +188,12 @@ impl Graph {
     }
     fn workspace_project_plans(&self,checks:Vec<Value>,log:DecisionLogContext<'_>)
         ->R<Vec<Option<crate::iam_runtime::workspace_project_projection::Plan>>>{
+        self.workspace_project_domain_plans(checks,BTreeMap::new(),log)
+    }
+    fn workspace_project_domain_plans(&self,checks:Vec<Value>,domains:BTreeMap<usize,Vec<String>>,log:DecisionLogContext<'_>)
+        ->R<Vec<Option<crate::iam_runtime::workspace_project_projection::Plan>>>{
         match &self.evaluator{
-            Evaluator::Remote{client,hash,..}=>client.workspace_projects(self.revision,hash,checks,log)
+            Evaluator::Remote{client,hash,..}=>client.workspace_projects(self.revision,hash,checks,domains,log)
                 .map_err(|error|Fault(StatusCode::SERVICE_UNAVAILABLE,match error{
                     RemoteError::Unavailable=>POLICY_UNAVAILABLE,
                     RemoteError::EdgeAdvanced=>POLICY_EDGE_ADVANCED,
