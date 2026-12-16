@@ -672,7 +672,7 @@ fn load(db:&Db, head:&Value, remote:&Remote)->Result<Graph,String>{
     let entitlements_index=entitlements::page::Index::build(&grant_order,&wildcard_order,&role_policies);
     let catalog_index=catalog_page::Index::build(&scopes,&roles,&policies,&groups);
     let account_catalog_ids=scopes.values().filter(|scope|scope.kind=="account").map(|scope|scope.id.clone()).collect();
-    let workspace_member_index=workspace_members::Index::new(&scopes,&members,&disabled_accounts);
+    let workspace_member_index=workspace_members::Index::new(&scopes,&members,&disabled_accounts,&users);
     Ok(Graph{catalog_index,revision,descriptions,scopes,users,login_ids,account_owners,account_catalog_ids,group_codes,group_created,groups_by_code,not_resource_allows,workspace_metadata_policies,disabled_accounts,personal_details,members,policies,roles,role_policies,resources,groups,user_groups,members_by_group,group_member_added,grants,project_wildcards,wildcard_order,grant_order,entitlements_index,workspace_member_index,evaluator})
 }
 

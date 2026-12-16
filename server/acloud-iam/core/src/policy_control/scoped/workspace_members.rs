@@ -1,16 +1,21 @@
 //! Bounded console member directory, pinned to one authoritative graph per page.
 use super::*;
+use std::collections::HashMap;
 use std::ops::Bound::{Excluded,Unbounded};
 
 #[derive(Default)]
 pub(super) struct Index{
     pub(super) direct:BTreeMap<String,BTreeSet<String>>,
     pub(super) account_extra:BTreeMap<String,BTreeSet<String>>,
+    // Same pinned graph as the membership sets. This bypasses repeated
+    // string folding and catalogue lookups, not scope authorization.
+    search_names:HashMap<String,(String,String)>,
 }
 impl Index{
     pub(super) fn new(scopes:&BTreeMap<String,Scope>,
         members:&BTreeMap<String,BTreeMap<String,bool>>,
-        suspended:&BTreeMap<String,BTreeSet<String>>)->Self{
+        suspended:&BTreeMap<String,BTreeSet<String>>,
+        users:&BTreeMap<String,User>)->Self{
         let mut index=Self::default();
         for (user,entries) in members{
             for id in entries.keys(){
@@ -26,7 +31,16 @@ impl Index{
                 index.account_extra.entry(account.clone()).or_default().insert(user.clone());
             }
         }
+        for id in members.keys().chain(suspended.keys()){
+            if let Some(u)=users.get(id){
+                index.search_names.entry(id.clone()).or_insert_with(||(u.username.to_lowercase(),u.name.to_lowercase()));
+            }
+        }
         index
+    }
+
+    fn search_matches(&self,id:&str,term:&str)->Option<bool>{
+        self.search_names.get(id).map(|(login,name)|login.contains(term)||name.contains(term))
     }
 }
 
@@ -207,10 +221,16 @@ pub(super) fn page(g:&Graph,actor:&str,q:Query)->R<Value>{
     let mut last=None;
     let mut next_cursor=None;
     let candidates=indexed_ids(g,obj,from,true).filter_map(|id|{
+        // The search index can only be consulted for IDs in this authorized
+        // workspace. The group selector also searches descriptions and keeps
+        // its independent filtering and mutation permissions.
+        let matched=(!query.is_empty()&&q.for_group.is_none())
+            .then(||g.workspace_member_index.search_matches(id,&query)).flatten();
+        if matched==Some(false){return None;}
         let u=g.users.get(id)?;
         let details=q.for_group.as_ref().and_then(|_|g.personal_details.get(id));
-        // Reject text misses before walking memberships, after scope authorization.
-        if !query.is_empty()&&!u.username.to_lowercase().contains(&query)&&!u.name.to_lowercase().contains(&query)
+        if !query.is_empty()&&matched.is_none()
+            &&!u.username.to_lowercase().contains(&query)&&!u.name.to_lowercase().contains(&query)
             &&!details.is_some_and(|d|d.description.to_lowercase().contains(&query)){return None;}
         if let Some(group)=q.for_group.as_ref(){
             if !g.tenant_binding_recipient(id,scope)||g.members_by_group.get(group).is_some_and(|ids|ids.contains(id)){return None;}

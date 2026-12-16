@@ -585,9 +585,9 @@ def workflows(ports, unavailable, nodes, password, *, policy_log, role_policy_de
     change({"kind": "account", "code": "isolation-fixture", "name": "Isolation fixture", "owner_user": "admin"})
     for code in ("work", "peer"):
         change({"kind": "project", "account": scope, "code": code, "name": code})
-    def member_page(actor, target, statuses):
+    def member_page(actor, target, statuses, **options):
         return expect(request(iam, "/api/scoped/workspace-members-page", method="POST", cookie=actor,
-                              payload={"scope": target, "limit": 30}),
+                              payload={"scope": target, "limit": 30} | options),
                       statuses, f"IAM member list at {target}")[0]
 
     def account_role_ids(user_id):
@@ -596,9 +596,16 @@ def workflows(ports, unavailable, nodes, password, *, policy_log, role_policy_de
                                  "ORDER BY role_id;")
 
     member_name = "membership-without-grant"
-    joined, _ = change({"kind": "user", "username": member_name, "password": password}, account_api=True)
+    joined, _ = change({"kind": "user", "username": member_name, "name": "Fixture Ångström",
+                        "password": password}, account_api=True)
     member_id = joined["id"]
     change({"kind": "add_member", "scope": scope, "username": member_name})
+    for term in ("ÅNGSTRÖM", "MEMBERSHIP-WITHOUT-GRANT"):
+        page = member_page(admin, scope, {200}, query=term, limit=1)
+        fixture.need([row["id"] for row in page["items"]] == [member_id] and not page["next_cursor"],
+                     f"member directory search lost its case-insensitive match: {term}")
+        outside = member_page(admin, default, {200}, query=term)
+        fixture.need(not outside["items"], "member directory search crossed account membership")
     # Ordinary Policy bindings, not the built-in role identity, decide which
     # own-session actions the person may perform. Keep this separate from workspace grants.
     own_arn = "arn:acloud:iam:::user/" + member_id
