@@ -125,6 +125,9 @@ pub(super) fn accounts(g:&Graph,actor:&str,q:Page)->R<Value>{
     let matches=|scope:&Scope,query:&str|
         matches_query(query,&[&scope.name,&scope.slug,scope.public_id.as_deref().unwrap_or(""),&scope.description]);
     let query=q.validate(g,account_key);
+    if g.account_catalog_ids.len()>=128&&many_account_documents(g,actor,128){
+        return bounded_accounts(g,actor,q,query);
+    }
     if matches!(&query,Ok(search) if search.is_empty())&&g.access(actor,"system"){
         if let Some(page)=unfiltered_window(g,actor,&q)?{return Ok(page);}
     }
@@ -160,6 +163,49 @@ pub(super) fn accounts(g:&Graph,actor:&str,q:Page)->R<Value>{
     }
     Ok(json!({"revision":g.revision,"accounts":rows,"next_after":next}))
 }
+
+// Keep list admission independent of the search and cursor. The first
+// window shares system admission with row proofs. For the unfiltered
+// first page the same ordered, complete paired scan can witness admission.
+fn bounded_accounts(g:&Graph,actor:&str,q:Page,query:R<String>)->R<Value>{
+    use account_collection::Authority;
+    let mut candidates=account_candidates(g,actor,q.after()).filter(|id|{
+        let Ok(search)=&query else{return false;};
+        let s=&g.scopes[*id];
+        g.access(actor,id)&&matches_query(search,&[&s.name,&s.slug,s.public_id.as_deref().unwrap_or(""),&s.description])
+    });
+    let width=q.limit.min(50)+1+q.limit.min(50)/2;
+    let mut window=candidates.by_ref().take(width).collect::<Vec<_>>();
+    let domain=window.iter().map(|id|id.as_str()).collect();
+    let mut proof=Authority::directory_rows(g,actor,domain)?;
+    let system=proof.has_system_entry();
+    let unfiltered=q.after.is_none()&&matches!(&query,Ok(search) if search.is_empty());
+    if !system&&!unfiltered{Authority::require_account_witness(g,actor)?;}
+    // Invalid or stale pagination is surfaced only after independent admission.
+    query.as_ref().map_err(|e|Fault(e.0,e.1))?;
+    let mut rows=Vec::with_capacity(q.limit);
+    let mut last=None;
+    loop{
+        for id in window{
+            let scope=&g.scopes[id];
+            if !proof.contains(scope)?{continue;}
+            if rows.len()==q.limit{
+                return Ok(json!({"revision":g.revision,"accounts":rows,"next_after":last}));
+            }
+            rows.push(account_list_row(g,scope));
+            last=Some(id);
+        }
+        // Two decisions per compiled program, plus one common program.
+        let width=crate::iam_runtime::account_collection_projection::MAX_CHECKS/2-1;
+        window=candidates.by_ref().take(width).collect();
+        if window.is_empty(){break;}
+        let domain=window.iter().map(|id|id.as_str()).collect();
+        proof=Authority::paired_rows(g,actor,domain)?;
+    }
+    if !system&&unfiltered&&rows.is_empty(){return Err(forbidden());}
+    Ok(json!({"revision":g.revision,"accounts":rows,"next_after":null}))
+}
+
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

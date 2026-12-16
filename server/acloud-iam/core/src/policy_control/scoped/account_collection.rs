@@ -79,9 +79,19 @@ impl<'a> Authority<'a>{
     }
 
     pub(super) fn try_system_rows(g:&'a Graph,actor:&'a str,domain:BTreeSet<&'a str>)->R<Option<Self>>{
-        let scoped=Self::load_for_requester(g,actor,actor,Purpose::Directory,Some(domain))?;
+        let scoped=Self::directory_rows(g,actor,domain)?;
         Ok(scoped.system_entry.then_some(scoped))
     }
+
+    pub(super) fn directory_rows(g:&'a Graph,actor:&'a str,domain:BTreeSet<&'a str>)->R<Self>{
+        Self::load_for_requester(g,actor,actor,Purpose::Directory,Some(domain))
+    }
+
+    pub(super) fn paired_rows(g:&'a Graph,actor:&'a str,domain:BTreeSet<&'a str>)->R<Self>{
+        Self::load_for_requester(g,actor,actor,Purpose::ConsoleWitness,Some(domain))
+    }
+
+    pub(super) fn has_system_entry(&self)->bool{self.system_entry}
 
     // A standalone entry check already checked its exact system target.
     // Pair GetAccount and ViewAccountConsole on the same account in
