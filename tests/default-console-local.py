@@ -158,10 +158,12 @@ with tempfile.TemporaryDirectory(prefix="acloud-products-") as d,contextlib.Exit
                     (account,account+"/default",project))
                 cur.execute("INSERT INTO `acloud-dns`.acloud_dns_zone VALUES ('12345678901234567890123456789012','crud-resource.test',%s,'7723456800110001','',1)",(project,))
 
-        account_entry_proof=os.environ.get("ACLOUD_TEST_ACCOUNT_ENTRY_PROOF")=="1"
+        account_search_window=os.environ.get("ACLOUD_TEST_ACCOUNT_SEARCH_WINDOW")=="1"
+        account_entry_proof=os.environ.get("ACLOUD_TEST_ACCOUNT_ENTRY_PROOF")=="1" or account_search_window
         if account_entry_proof:
             import runpy
-            entry_fixture=runpy.run_path(str(repo/"tests/account-entry-proof-fixture.py"))
+            fixture_name="account-search-window-fixture.py" if account_search_window else "account-entry-proof-fixture.py"
+            entry_fixture=runpy.run_path(str(repo/"tests"/fixture_name))
             with pymysql.connect(host="127.0.0.1",port=mysql_port,user="root",database=test_db,
                                  ssl_disabled=True,autocommit=True) as db,db.cursor() as cur:
                 entry_fixture["seed"](cur)

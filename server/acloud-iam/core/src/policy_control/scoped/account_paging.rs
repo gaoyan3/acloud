@@ -77,16 +77,35 @@ pub(super) fn summary(g:&Graph,actor:&str)->R<Value>{
 }
 
 pub(super) fn accounts(g:&Graph,actor:&str,q:Page)->R<Value>{
-    let authority=account_collection::Authority::load(g,actor)?;
+    let matches=|scope:&Scope,query:&str|
+        matches_query(query,&[&scope.name,&scope.slug,scope.public_id.as_deref().unwrap_or(""),&scope.description]);
+    let query=q.validate(g,account_key);
+    let authority=match &query{
+        Ok(search) if !search.is_empty()&&g.access(actor,"system")=>{
+            let mut skipped=0;
+            let domain=account_candidates(g,actor,q.after()).filter(|id|{
+                let in_search=matches(&g.scopes[*id],search);
+                skipped+=usize::from(!in_search);
+                in_search
+            }).map(String::as_str).collect();
+            // A barely selective search doesn't justify a second catalogue
+            // request for users admitted through an account-level witness.
+            if skipped>=q.limit{
+                account_collection::Authority::for_searched_rows(g,actor,domain)?
+            }else{account_collection::Authority::load(g,actor)?}
+        }
+        // Preserve admission before reporting invalid/stale pagination and
+        // leave ordinary no-search and tenant-only admission unchanged.
+        _=>account_collection::Authority::load(g,actor)?,
+    };
     authority.require_console()?;
-    let query=q.validate(g,account_key)?;
+    let query=query?;
     let mut rows=Vec::with_capacity(q.limit);
     let mut last=None;
     let mut next=None;
     for id in account_candidates(g,actor,q.after()){
         let scope=&g.scopes[id];
-        if !matches_query(&query,&[&scope.name,&scope.slug,scope.public_id.as_deref().unwrap_or(""),&scope.description])
-            || !authority.contains(scope)?{continue;}
+        if !matches(scope,&query)||!authority.contains(scope)?{continue;}
         if rows.len()==q.limit{next=last;break;}
         rows.push(json!({"id":id,"name":scope.name,"slug":scope.slug,"kind":scope.kind,"public_id":scope.public_id,
             "description":scope.description,"arn":g.scope_arn(scope)}));

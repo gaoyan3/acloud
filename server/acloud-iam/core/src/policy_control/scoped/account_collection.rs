@@ -46,6 +46,13 @@ impl<'a> Authority<'a>{
         Self::load_for(g,actor,Purpose::Directory)
     }
 
+    /// A search domain may constrain row visibility, never the separate
+    /// paired proof that admits callers through an account outside the search.
+    pub(super) fn for_searched_rows(g:&'a Graph,actor:&'a str,domain:BTreeSet<&'a str>)->R<Self>{
+        let scoped=Self::load_for_requester(g,actor,actor,Purpose::Directory,Some(domain))?;
+        if scoped.system_entry{Ok(scoped)}else{Self::load(g,actor)}
+    }
+
     // A standalone entry check already checked its exact system target.
     // Compile only account-scope programs in its fallback, not that same
     // exact request again, and do not submit individual candidate accounts.
