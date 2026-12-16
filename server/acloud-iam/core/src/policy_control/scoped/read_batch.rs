@@ -256,7 +256,7 @@ pub(super) fn collection_owners<'a>(
     g: &'a Graph, actor: &'a str, active: Option<&'a ActiveRole>, page_size: usize,
     action: &'static str, owners: impl Iterator<Item = (&'a str, Option<&'a Scope>)> + 'a,
 ) -> impl Iterator<Item = R<&'a str>> + 'a {
-    collection_owners_impl(g,actor,active,page_size,action,owners,false)
+    collection_owners_impl(g,actor,active,page_size,action,owners,false,false)
 }
 
 /// For an admitted directory, avoid compiling overrides for projects beyond
@@ -265,39 +265,65 @@ pub(super) fn windowed_collection_owners<'a>(
     g: &'a Graph, actor: &'a str, active: Option<&'a ActiveRole>, page_size: usize,
     action: &'static str, owners: impl Iterator<Item = (&'a str, Option<&'a Scope>)> + 'a,
 ) -> impl Iterator<Item = R<&'a str>> + 'a {
-    collection_owners_impl(g,actor,active,page_size,action,owners,true)
+    collection_owners_impl(g,actor,active,page_size,action,owners,true,false)
+}
+
+pub(super) fn searching_collection_owners<'a>(
+    g: &'a Graph, actor: &'a str, active: Option<&'a ActiveRole>, page_size: usize,
+    action: &'static str, owners: impl Iterator<Item = (&'a str, Option<&'a Scope>)> + 'a,
+) -> impl Iterator<Item = R<&'a str>> + 'a {
+    collection_owners_impl(g,actor,active,page_size,action,owners,true,true)
 }
 
 fn collection_owners_impl<'a>(
     g: &'a Graph, actor: &'a str, active: Option<&'a ActiveRole>, page_size: usize,
     action: &'static str, owners: impl Iterator<Item = (&'a str, Option<&'a Scope>)> + 'a,
-    windowed:bool,
+    windowed:bool, grow_search:bool,
 ) -> impl Iterator<Item = R<&'a str>> + 'a {
-    let batch_size = page_size.saturating_add(1).clamp(if windowed{32}else{16}, 64);
+    let first_batch = page_size.saturating_add(1).clamp(if windowed{32}else{16}, 64);
+    let mut advanced_projects=false;
+    let mut grow_search=grow_search&&active.is_none();
+    let mut replay=std::collections::VecDeque::new();
     let mut owners = owners.peekable();
     let mut authority=workspace_project_authority::Authority::for_collection(g,actor,active,action);
     let mut reusable=BTreeMap::new();
     let mut pending = Vec::new().into_iter();
     std::iter::from_fn(move || loop {
         if let Some(item) = pending.next() { return Some(Ok(item)); }
-        if owners.peek().is_some_and(|(_, child)| child.is_none()) {
+        if replay.is_empty()&&owners.peek().is_some_and(|(_, child)| child.is_none()) {
             return owners.next().map(|(id, _)| Ok(id));
         }
-        let Some((_,Some(first)))=owners.peek() else{return None;};
+        let Some((_,Some(first)))=replay.front().or_else(||owners.peek()) else{return None;};
         let projects=first.kind=="project";
+        // Keep the first query window small. Only widen once the page needs
+        // more authorized owners; no reading group labels before Policy.
+        let widened=grow_search&&advanced_projects&&projects&&first_batch<64;
+        let batch_size=if widened{64}else{first_batch};
         let mut chunk=Vec::new();
         for _ in 0..batch_size {
-            let Some((id, Some(child)))=owners.next_if(|(_,child)|
-                child.is_some_and(|scope|(scope.kind=="project")==projects)) else{break;};
+            let entry=if replay.is_empty(){owners.next_if(|(_,child)|
+                child.is_some_and(|scope|(scope.kind=="project")==projects))}else{replay.pop_front()};
+            let Some((id,Some(child)))=entry else{break;};
             chunk.push((id,child));
         }
         if chunk.is_empty(){return None;}
         let result=if projects{
+            advanced_projects=true;
             let mut bounded=workspace_project_authority::Authority::for_collection(g,actor,active,action);
             let compiled=if windowed{
                 let scopes=chunk.iter().map(|&(_,scope)|scope).collect::<Vec<_>>();
                 workspace_project_authority::Authority::picker_window(&mut authority,&mut bounded,&scopes,&mut reusable)
             }else{authority.compile(chunk.iter().map(|&(_,p)|p))};
+            if widened&&matches!(compiled,Err(Fault(StatusCode::SERVICE_UNAVAILABLE,reason)) if reason!=POLICY_EDGE_ADVANCED){
+                // A larger window can hit the Policy budget where the
+                // original width still works. Retry in original order
+                // without retaining state from the incomplete projection.
+                replay.extend(chunk.into_iter().map(|(id,scope)|(id,Some(scope))));
+                authority=workspace_project_authority::Authority::for_collection(g,actor,active,action);
+                reusable.clear();
+                grow_search=false;
+                continue;
+            }
             compiled.and_then(|()|{
                 chunk.into_iter().filter_map(|(id,scope)|match
                     if reusable.get(scope.parent.as_str())==Some(&false){bounded.visible(scope)}

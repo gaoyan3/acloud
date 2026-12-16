@@ -12,6 +12,10 @@ from urllib.request import Request, urlopen
 ACCOUNT = "a/relation-batch"
 NUMBER = "778800000000"
 PROJECTS = [(f"{ACCOUNT}/p{i:02}", f"77880000000000{i:02}") for i in range(36)]
+GROUP_SEARCH_SCALE=os.getenv("ACLOUD_TEST_GROUP_SEARCH_SCALE")=="1"
+if GROUP_SEARCH_SCALE:
+    PROJECTS=[(f"{ACCOUNT}/p{i:03}",str(7788100000000000+i)) for i in range(160)]
+
 VIEWER = "relation-auditor"
 ROLE = ACCOUNT + "/shared-role"
 POLICY = ACCOUNT + "/shared-policy"
@@ -51,6 +55,8 @@ def seed(cur):
         {"Effect":"Allow","Action":allow,"Resource":"*"},
         {"Effect":"Deny","Action":"iam:ListUsers","Resource":arn(1)},
         *([{"Effect":"Deny","Action":"iam:ListGroups","Resource":arn(9)}] if groups_mode else []),
+        *([{"Effect":"Deny","Action":"iam:ListGroups","Resource":f"arn:acloud:iam::{NUMBER}:account/{NUMBER}"}]
+            if GROUP_SEARCH_SCALE and os.getenv("ACLOUD_GROUP_SEARCH_PARENT_DENIED")=="1" else []),
         *([{"Effect":"Deny","Action":["iam:ListRoles","iam:ListPolicies"],"Resource":arn(9)}] if catalog_mode else []),
         *([{"Effect":"Deny","Action":"iam:ListRoles","Resource":arn(9)}] if noise else []),
         {"Effect":"Deny","Action":"iam:ListRoleSubjects","Resource":f"arn:acloud:iam::{NUMBER}:role/shared-role",
@@ -83,6 +89,13 @@ def seed(cur):
                 json.dumps({"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"docs:Get","Resource":"*"}]})))
         cur.execute("INSERT INTO scoped_group VALUES (%s,%s,%s)", (group,project,f"Group {i:02}"))
         cur.execute("INSERT INTO scoped_role_policy VALUES (%s,%s)", (role,POLICY))
+        if GROUP_SEARCH_SCALE:
+            distinct=project+"/distinct-group-projection"
+            cur.execute("INSERT INTO scoped_policy VALUES (%s,%s,%s,FALSE,%s)",(distinct,project,"Distinct group fixture",
+                json.dumps({"Version":"2012-10-17","Statement":[{"Effect":"Deny","Action":"iam:ListUsers",
+                    "Resource":f"arn:acloud:iam::{NUMBER}:project/{public_id}"}]})))
+            cur.execute("INSERT INTO scoped_role_policy VALUES (%s,%s)",(role,distinct))
+            cur.execute("INSERT INTO scoped_grant VALUES ('user',%s,%s,%s)",(VIEWER,role,project))
         cur.execute("INSERT INTO scoped_grant VALUES ('user','gaoyan',%s,%s),('group',%s,%s,%s)", (ROLE,project,group,ROLE,project))
 
     if noise or catalog_mode:
@@ -197,6 +210,60 @@ def verify(backend,password,log,wait):
             for kind in ("role","policy"):
                 call(route,{"workspace":workspace,"kind":kind,"limit":15,"search":"local-"+kind},cookie,status)
         return check_outage
+
+    if GROUP_SEARCH_SCALE:
+        route="/api/scoped/groups-page"
+        query=workspace|{"limit":15}
+        selected={"account":ACCOUNT,"role":ACCOUNT+"/auditor"}
+        fallback=os.getenv("ACLOUD_GROUP_SEARCH_PARENT_DENIED")=="1"
+        def group_page(**changes):
+            return call(route,query|changes,cookie)[0]
+        def measured(search,active=None):
+            options={"query":search}
+            if active:
+                options["active_role"]=active
+            offset=log.stat().st_size
+            result=group_page(**options)
+            time.sleep(.15)
+            with log.open() as stream:
+                stream.seek(offset)
+                events=[json.loads(line) for line in stream if line.startswith("{") and line.rstrip().endswith("}")]
+            rpc=sum(e.get("event")=="http_request" and e.get("method")=="POST" and e.get("route")=="/v1/scoped/evaluate" for e in events)
+            programs=sum(e["evaluation_programs"] for e in events if e.get("event")=="workspace_project_projection" and e.get("username")==VIEWER)
+            assert not any(e.get("event")=="policy_decision" and e.get("username")==VIEWER and e.get("action")=="iam:GetGroup" for e in events)
+            return result,(rpc,programs)
+
+        first,first_counts=measured("")
+        assert len(first["items"])==15 and first["next_cursor"]
+        empty,empty_counts=measured("does-not-exist")
+        denied,denied_counts=measured("Group 09")
+        last,last_counts=measured("Group 159")
+        scoped_last,selected_counts=measured("Group 159",selected)
+        assert not empty["items"] and not denied["items"] and empty["next_cursor"] is None
+        assert [r["owner"] for r in last["items"]]==[PROJECTS[-1][0]] and last["next_cursor"] is None
+        assert last["items"]==scoped_last["items"]
+        assert empty_counts==denied_counts==last_counts,(empty_counts,denied_counts,last_counts)
+        if not fallback:
+            assert first_counts==(2,33) and last_counts==(4,163),(first_counts,last_counts)
+        grouped_first=group_page(query="Group")
+        assert grouped_first["items"]==first["items"] and grouped_first["next_cursor"]
+        for size in (15,30,50):
+            payload={"limit":size,"query":"Group"}
+            page=group_page(**payload)
+            owners=[r["owner"] for r in page["items"]]
+            while cursor:=page["next_cursor"]:
+                page=group_page(cursor=cursor,**payload)
+                assert page["items"]
+                owners.extend(r["owner"] for r in page["items"])
+                assert len(owners)<=159
+            assert owners==[project for i,(project,_) in enumerate(PROJECTS) if i!=9]
+        call(route,query|{"query":"different","cursor":grouped_first["next_cursor"]},cookie,400)
+        call(route,query|{"scope":"a/unrelated"},cookie,403)
+        if fallback:
+            call(route,query|{"all_projects":False},cookie,403)
+        print(json.dumps({"group_directory":160,"first":first_counts,"empty":empty_counts,
+            "denied":denied_counts,"last":last_counts,"selected":selected_counts,"fallback":fallback},sort_keys=True),flush=True)
+        return lambda status:call(route,query|{"query":"Group 159"},cookie,status)
 
     if os.getenv("ACLOUD_TEST_GROUP_DIRECTORY_WINDOW")=="1":
         route="/api/scoped/groups-page"

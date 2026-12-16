@@ -89,7 +89,9 @@ pub(super) fn page(g:&Graph,actor:&str,q:Query)->R<Value>{
     let cursor=after.as_ref();
     let eligible=scopes.into_iter().filter(|(owner,_)|!local
         ||(cursor.is_none_or(|k|*owner>=k.0.as_str())&&g.catalog_index.groups_in(owner).is_some()));
-    let owners:Box<dyn Iterator<Item=R<&str>>>=if local&&q.all_projects{
+    let owners:Box<dyn Iterator<Item=R<&str>>>=if local&&q.all_projects&&!query.is_empty(){
+        Box::new(read_batch::searching_collection_owners(g,actor,active,q.limit,"iam:ListGroups",eligible))
+    }else if local&&q.all_projects{
         Box::new(read_batch::windowed_collection_owners(g,actor,active,q.limit,"iam:ListGroups",eligible))
     }else{
         Box::new(read_batch::collection_owners(g,actor,active,q.limit,"iam:ListGroups",eligible))
