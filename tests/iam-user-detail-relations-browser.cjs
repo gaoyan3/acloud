@@ -456,11 +456,25 @@ const scope='a/default';
     selectedUrl.searchParams.set('role',selected);
     await page.goto(selectedUrl.href);
     await panel().getByRole('button',{name:'授予角色',exact:true}).waitFor();
-    await press(panel(),'授予角色');
-    await grant.getByTestId('grant-target-mode').click();
+    const pickerCalls=[];
+    const observePicker=req=>{
+      if(new URL(req.url()).pathname==='/api/scoped/grant-options-page')pickerCalls.push(req.postDataJSON());
+    };
+    page.on('request',observePicker);
+    async function chooseGrantAccount(){
+      await press(panel(),'授予角色');
+      await grant.getByTestId('grant-target-mode').click();
+      await page.getByRole('option',{name:'账号：default',exact:true}).click();
+    }
+    await chooseGrantAccount();
+    // Allow the picker mount and debounced effects to settle without opening it.
+    await page.waitForTimeout(350);
+    assert.deepEqual(pickerCalls,[],'cancelled grant never loaded unopened role options');
+    await press(grant,'取消');
+    await grant.waitFor({state:'hidden'});
+    await chooseGrantAccount();
     const options=page.waitForResponse(r=>new URL(r.url()).pathname==='/api/scoped/grant-options-page'
       &&r.request().postDataJSON()?.kind==='role');
-    await page.getByRole('option',{name:'账号：default',exact:true}).click();
     await grant.getByTestId('grant-subject-role').click();
     const response=await options;
     assert.equal(response.status(),200,await response.text());
@@ -477,7 +491,9 @@ const scope='a/default';
     await page.keyboard.press('Escape');
     await press(grant,'取消');
     await grant.waitFor({state:'hidden'});
-    console.log('Selected role and exact user sent from the grant dialog; existing grant omitted.');
+    page.off('request',observePicker);
+    assert.deepEqual(pickerCalls.map(({query})=>query),['',grantName]);
+    console.log('Opening role choices loads once, cancelling unopened choices loads none; selected role, exact user and existing grant exclusion preserved.');
 
     await page.goto(at('groups'));
     await page.getByRole('link',{name:'relation-smoke',exact:true}).waitFor();

@@ -15,8 +15,9 @@ export function groupOwnerLabel(group){
   return level?[level,group.owner_name].filter(Boolean).join(' · '):'';
 }
 
-export function RemoteOptions({endpoint,params,label,testId,placeholder,selected,pick,disabled,multiple=false,format,renderOption,include,emptyText,queryParam="query",clearSearchOnPick=false}){
+export function RemoteOptions({endpoint,params,label,testId,placeholder,selected,pick,disabled,multiple=false,format,renderOption,include,emptyText,queryParam="query",clearSearchOnPick=false,loadOnOpen=false}){
   const [text,setText]=useState('');
+  const [activated,setActivated]=useState(false);
   const [query,setQuery]=useState('');
   const [trail,setTrail]=useState([null]);
   const [state,setState]=useState(null);
@@ -24,6 +25,7 @@ export function RemoteOptions({endpoint,params,label,testId,placeholder,selected
   const payload=JSON.stringify({...params,[queryParam]:query,limit:15,cursor:trail.at(-1)});
   const key=JSON.stringify([endpoint,payload,attempt]);
   const current=state?.key===key?state:null;
+  const shouldLoad=Boolean(params)&&(!loadOnOpen||activated);
   const entries=(current?.result?.items??[]).filter(entry=>!include||include(entry));
   const next=current?.result?.next_cursor;
   const revision=current?.result?.revision;
@@ -39,22 +41,28 @@ export function RemoteOptions({endpoint,params,label,testId,placeholder,selected
     return()=>clearTimeout(delay);
   },[text,query]);
   useEffect(()=>{
-    if(!params)return;
+    if(!shouldLoad)return;
     const ctrl=new AbortController();
     api(endpoint,{method:'POST',body:payload,signal:ctrl.signal})
       .then(result=>{if(!ctrl.signal.aborted)setState({key,result});})
       .catch(error=>{if(!ctrl.signal.aborted)setState({key,error:errorText(error)});});
     return()=>ctrl.abort();
-  },[endpoint,key,payload,Boolean(params)]);
+  },[endpoint,key,payload,shouldLoad]);
   return <>
     <Select aria-label={label} data-testid={testId} mode={multiple?'multiple':undefined} showSearch filterOption={false} inputValue={text}
-      disabled={disabled||!params} loading={Boolean(params)&&!current} allowClear placeholder={placeholder}
+      disabled={disabled||!params} loading={shouldLoad&&!current} allowClear placeholder={placeholder}
       value={multiple?previouslySelected.map(p=>p.id):previouslySelected[0]?.id}
       {...(emptyText&&current?.result?{notFoundContent:emptyText(query)}:{})}
       options={Array.from(options.values(),item=>({value:item.id,label:renderOption?renderOption(item):format?format(item):item.name}))}
       {...(renderOption?{renderFormat:(_,id)=>options.has(id)?(format?format(options.get(id)):options.get(id).name):id,
         virtualListProps:{isStaticItemHeight:false}}:{})}
-      onInputValueChange={(value,reason)=>{if(!reason||reason==='manual')setText(value);}}
+      onVisibleChange={open=>{if(loadOnOpen&&open)setActivated(true);}}
+      onInputValueChange={(value,reason)=>{
+        if(!reason||reason==='manual'){
+          if(loadOnOpen&&value)setActivated(true);
+          setText(value);
+        }
+      }}
       onChange={value=>{
         const chosen=(Array.isArray(value)?value:value?[value]:[]).map(id=>options.get(id)).filter(Boolean);
         pick(multiple?chosen:chosen[0]??null);
@@ -158,7 +166,7 @@ export function GrantScopeForm({account,scope,scopes,activeRole,submit,close,sub
         </Form.Item>
         {mode==='account'&&<p className="scope-wide scope-ownership-hint">授权覆盖账号级资源及其项目，包括此账号以后新建的项目。Policy 的资源和条件仍需匹配。</p>}
         {mode==='projects'&&<Form.Item label="项目（可多选）" className="scope-wide" required>
-          <RemoteOptions key={JSON.stringify([account.id,activeRole])} endpoint="/scoped/grant-project-options-page"
+          <RemoteOptions loadOnOpen key={JSON.stringify([account.id,activeRole])} endpoint="/scoped/grant-project-options-page"
             params={{account:account.id,...(activeRole?{active_role:activeRole}:{})}} label="选择项目" testId="grant-target-projects"
             selected={projects} pick={items=>{clearChoices();setProjects(items);}} multiple
             format={item=>item.name+' · '+item.slug} disabled={locked} placeholder="只授权勾选的项目"/>
@@ -170,12 +178,12 @@ export function GrantScopeForm({account,scope,scopes,activeRole,submit,close,sub
             onChange={value=>{clearChoices();setKind(value);}}/>
         </Form.Item>}
         <Form.Item label={kind==='group'?'用户组':fixedRole?'用户':'现有用户名'} required>
-          {kind==='group'?<RemoteOptions key={'group'+optionKey} endpoint="/scoped/grant-options-page"
+          {kind==='group'?<RemoteOptions loadOnOpen key={'group'+optionKey} endpoint="/scoped/grant-options-page"
             params={params&&{...params,kind:'group',...(fixedRole?{fixed_role:fixedRole.id}:{})}} label="用户组" testId="grant-target-group"
             selected={group} pick={setGroup} disabled={locked}
             format={fixedRole?item=>[item.name,groupOwnerLabel(item)].filter(Boolean).join(' · '):undefined}
             placeholder="选择所有目标都可用的用户组"/>
-            :fixedRole?<RemoteOptions key={'user'+optionKey} endpoint="/scoped/grant-user-options-page"
+            :fixedRole?<RemoteOptions loadOnOpen key={'user'+optionKey} endpoint="/scoped/grant-user-options-page"
               params={target?{account:account.id,role:fixedRole.id,target,active_role:activeRole??null}:null}
               label="选择用户" testId="grant-target-user" selected={pickedUser} pick={setPickedUser}
               format={item=>item.name===item.username?item.username:item.name+' · '+item.username}
@@ -183,7 +191,7 @@ export function GrantScopeForm({account,scope,scopes,activeRole,submit,close,sub
             :<Input name="subject" value={username} onChange={setUsername} disabled={locked} placeholder="填写已有用户的登录名"/>}
         </Form.Item></>}
         {fixedRole?<Form.Item label="角色"><strong>{fixedRole.name||fixedRole.id}</strong></Form.Item>:<Form.Item label="角色" required>
-          <RemoteOptions key={'role'+optionKey} endpoint="/scoped/grant-options-page"
+          <RemoteOptions loadOnOpen key={'role'+optionKey} endpoint="/scoped/grant-options-page"
             params={params&&{...params,kind:'role',...exactUser}} label="角色" testId={subjectUser?'grant-subject-role':'grant-target-role'}
             selected={role} pick={setRole} disabled={locked} placeholder="选择所有目标范围都可引用的角色"/>
         </Form.Item>}
