@@ -1,4 +1,4 @@
-"""Search should not compile unrelated accounts' authorization programs."""
+"""Account lists should not compile authorization for unrelated scopes."""
 import json
 import time
 from urllib.error import HTTPError
@@ -7,7 +7,12 @@ from urllib.request import Request, urlopen
 from console_split_fixture import add_identity_fixture
 
 owner="entry-window-budget"
-known=[f"a/window-match-{i:03}" for i in range(18) if i!=2]
+def account_slug(i):
+    return f"window-{'match' if i<18 else 'unrelated'}-{i:03}"
+
+
+known=[f"a/{account_slug(i)}" for i in range(18) if i!=2]
+sparse="entry-window-sparse"
 
 
 def seed(cur):
@@ -23,8 +28,13 @@ def seed(cur):
     cur.execute("INSERT INTO scoped_grant VALUES ('user',%s,'system/personal-self-service','system')",(owner,))
     bind("system","entry-window-console",[{"Effect":"Allow","Action":"iam:ViewAccountConsole",
         "Resource":"arn:acloud:iam:::workspace/system"}])
+    add_identity_fixture(cur,sparse,sparse)
+    cur.execute("INSERT INTO scoped_user_login VALUES (%s,%s)",(sparse,sparse))
+    cur.execute("INSERT INTO scoped_grant VALUES ('user',%s,'system/personal-self-service','system')",(sparse,))
+    bind("system","entry-window-sparse-console",[{"Effect":"Allow","Action":"iam:ViewAccountConsole",
+        "Resource":"arn:acloud:iam:::workspace/system"}],sparse)
     for i in range(110):
-        slug=f"window-{'match' if i<18 else 'unrelated'}-{i:03}"
+        slug=account_slug(i)
         scope="a/"+slug
         n=773800100000+100*i
         cur.execute("INSERT INTO scoped_scope VALUES (%s,'system','account',%s,%s)",(scope,slug,slug))
@@ -37,6 +47,10 @@ def seed(cur):
         rules=[{"Effect":"Allow","Action":["iam:GetAccount","iam:ViewAccountConsole"],"Resource":res} for res in resources]
         if i==2: rules.append({"Effect":"Deny","Action":"iam:GetAccount","Resource":resources[0]})
         bind(scope,"window-role",rules)
+        if i<28 or i>=107:
+            cur.execute("INSERT INTO scoped_member (user_id,scope_id) VALUES (%s,%s)",(sparse,scope))
+            bind(scope,"window-sparse-role",[{"Effect":"Allow","Action":["iam:GetAccount","iam:ViewAccountConsole"],
+                "Resource":resources[0 if i>=107 else 1]}],sparse)
     # Neither a current search nor results define account-console admission.
     only_other="entry-window-elsewhere"
     split="entry-window-split"
@@ -92,6 +106,25 @@ def verify(backend, account_backend, password, log):
     assert first["next_after"]==known[14] and second["next_after"] is None
     _,none=page({"limit":15,"query":"no-account-matches"},[])
     assert 0<a<=40 and 0<b<=8 and none==0,(a,b,none)
+    expected=[f"a/{account_slug(i)}" for i in range(110) if i!=2]
+    actual=[]
+    base_page={"limit":15}
+    unfiltered=[15,15,15,15,15,15,15,4]
+    for count in unfiltered:
+        chunk=expected[len(actual):len(actual)+count]
+        data,checks=page(base_page,chunk)
+        actual.extend(chunk)
+        assert 0<checks<=48,checks
+        if data["next_after"] is None:
+            assert count==4
+            break
+        assert data["next_after"]==chunk[-1]
+        base_page={"limit":15,"after":data["next_after"],"revision":data["revision"]}
+    assert actual==expected
+    sparse_rows,_=call("/api/account/accounts-page",{"limit":15},200,login(sparse))
+    assert [r["id"] for r in sparse_rows["accounts"]]==[f"a/{account_slug(i)}" for i in range(107,110)]
+    assert sparse_rows["next_after"] is None
+    print(json.dumps({"unfiltered_pages":unfiltered,"unfiltered_policy_rpcs":1,"sparse_not_truncated":True},sort_keys=True),flush=True)
     search={"limit":15,"query":"window-match"}
     elsewhere=login("entry-window-elsewhere")
     empty,_=call("/api/account/accounts-page",search,200,elsewhere)

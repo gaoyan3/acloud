@@ -76,10 +76,58 @@ pub(super) fn summary(g:&Graph,actor:&str)->R<Value>{
         "user":{"id":actor,"arn":g.user_arn(actor),"username":user.username,"display_name":user.name}}))
 }
 
+fn account_list_row(g:&Graph,scope:&Scope)->Value{
+    json!({"id":scope.id,"name":scope.name,"slug":scope.slug,"kind":scope.kind,"public_id":scope.public_id,
+        "description":scope.description,"arn":g.scope_arn(scope)})
+}
+
+fn many_account_documents(g:&Graph,actor:&str,minimum:usize)->bool{
+    let mut documents=BTreeSet::new();
+    for (role,scope) in g.bindings(actor){
+        if !g.account_catalog_ids.contains(scope){continue;}
+        let Some(entry)=g.roles.get(role)else{continue;};
+        for id in g.linked_policy_ids(entry){
+            if let Some((_,document))=g.policies.get(id){
+                documents.insert(document.as_str());
+                if documents.len()>=minimum{return true;}
+            }
+        }
+    }
+    false
+}
+
+fn unfiltered_window(g:&Graph,actor:&str,q:&Page)->R<Option<Value>>{
+    // For high-cardinality local policies, prove a bounded ordered prefix.
+    // The extra authorized row, not the candidate count, determines whether
+    // there's another page. If the window is sparse, use the complete path.
+    let size=q.limit+1+q.limit/2;
+    if !many_account_documents(g,actor,size){return Ok(None);}
+    let mut candidates=account_candidates(g,actor,q.after());
+    let window=candidates.by_ref().take(size).collect::<Vec<_>>();
+    let complete=candidates.next().is_none();
+    let domain=window.iter().map(|id|id.as_str()).collect();
+    let Some(authority)=account_collection::Authority::try_system_rows(g,actor,domain)? else{return Ok(None);};
+    let mut rows=Vec::with_capacity(q.limit);
+    let mut last=None;
+    for id in window{
+        let scope=&g.scopes[id];
+        if !authority.contains(scope)?{continue;}
+        if rows.len()==q.limit{
+            return Ok(Some(json!({"revision":g.revision,"accounts":rows,"next_after":last})));
+        }
+        rows.push(account_list_row(g,scope));
+        last=Some(id);
+    }
+    Ok(complete.then(||json!({"revision":g.revision,"accounts":rows,"next_after":null})))
+}
+
 pub(super) fn accounts(g:&Graph,actor:&str,q:Page)->R<Value>{
     let matches=|scope:&Scope,query:&str|
         matches_query(query,&[&scope.name,&scope.slug,scope.public_id.as_deref().unwrap_or(""),&scope.description]);
     let query=q.validate(g,account_key);
+    if matches!(&query,Ok(search) if search.is_empty())&&g.access(actor,"system"){
+        if let Some(page)=unfiltered_window(g,actor,&q)?{return Ok(page);}
+    }
     let authority=match &query{
         Ok(search) if !search.is_empty()&&g.access(actor,"system")=>{
             let mut skipped=0;
@@ -107,8 +155,7 @@ pub(super) fn accounts(g:&Graph,actor:&str,q:Page)->R<Value>{
         let scope=&g.scopes[id];
         if !matches(scope,&query)||!authority.contains(scope)?{continue;}
         if rows.len()==q.limit{next=last;break;}
-        rows.push(json!({"id":id,"name":scope.name,"slug":scope.slug,"kind":scope.kind,"public_id":scope.public_id,
-            "description":scope.description,"arn":g.scope_arn(scope)}));
+        rows.push(account_list_row(g,scope));
         last=Some(id);
     }
     Ok(json!({"revision":g.revision,"accounts":rows,"next_after":next}))
