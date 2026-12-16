@@ -108,12 +108,22 @@ fn first_default_account<'a>(g:&'a Graph,actor:&'a str,kube:bool,mut candidates:
         let (visible,_,default)=kube_account_entry(g,actor,first,false)?;
         if visible{return Ok(Some((first,default)));}
     }else if read_scope(g,actor,first)?{return Ok(Some((first,None)));}
-    let Some(next)=candidates.next()else{return Ok(None);};
-    let labels=account_collection::Authority::workspace_metadata(g,actor)?;
-    for scope in std::iter::once(next).chain(candidates){
-        if labels.contains(scope)?{return Ok(Some((scope,None)));}
+    // Keep a small first fallback, since the next readable account is
+    // usually near the front. Grow to bounded windows rather than compile
+    // every account binding, including accounts after the selected one.
+    let mut width=8;
+    loop{
+        let window:Vec<_>=candidates.by_ref().take(width).collect();
+        if window.is_empty(){return Ok(None);}
+        let domain=window.iter().map(|scope|scope.id.as_str()).collect();
+        let labels=account_collection::Authority::workspace_metadata_window(g,actor,domain)?;
+        // Preserve preference order: an indeterminate earlier account must
+        // not be skipped in favor of a later Allow.
+        for scope in window{
+            if labels.contains(scope)?{return Ok(Some((scope,None)));}
+        }
+        width=crate::iam_runtime::account_collection_projection::MAX_CHECKS/2;
     }
-    Ok(None)
 }
 
 fn first_default_project<'a>(g:&'a Graph,actor:&'a str,mut candidates:impl Iterator<Item=&'a Scope>)
