@@ -1,5 +1,6 @@
 //! Mixed system/account/project picker; not a permission to mutate the target.
 use super::*;
+use std::collections::VecDeque;
 use std::ops::Bound::{Excluded,Unbounded};
 
 #[derive(Deserialize)]
@@ -14,8 +15,25 @@ pub(super) struct Query{
     include_ancestors:bool,
 }
 
-fn metadata(labels:Option<&account_collection::Authority<'_>>,scope:&Scope)->R<bool>{
-    labels.map(|proof|proof.contains(scope)).transpose().map(|v|v.unwrap_or(false))
+type Labels<'a>=BTreeMap<&'a str,R<bool>>;
+
+fn metadata(labels:&Labels<'_>,scope:&Scope,accessible:bool)->R<bool>{
+    match labels.get(scope.id.as_str()){
+        Some(Ok(readable))=>Ok(*readable),
+        Some(Err(Fault(status,reason)))=>Err(Fault(*status,*reason)),
+        None if !accessible=>Ok(false),
+        None=>Err(Fault(StatusCode::SERVICE_UNAVAILABLE,"无法确认账号目录权限")),
+    }
+}
+
+fn prime_labels<'a>(g:&'a Graph,actor:&'a str,labels:&mut Labels<'a>,
+                    accounts:impl Iterator<Item=&'a Scope>)->R<()>{
+    let ids:BTreeSet<_>=accounts.filter(|scope|g.access(actor,&scope.id))
+        .map(|scope|scope.id.as_str()).filter(|id|!labels.contains_key(id)).collect();
+    if ids.is_empty(){return Ok(());}
+    let proof=account_collection::Authority::workspace_metadata_window(g,actor,ids.clone())?;
+    for id in ids{labels.insert(id,proof.contains(&g.scopes[id]));}
+    Ok(())
 }
 
 pub(super) fn page(g:&Graph,actor:&str,q:Query)->R<Value>{
@@ -35,7 +53,7 @@ pub(super) fn page(g:&Graph,actor:&str,q:Query)->R<Value>{
     let mut items=Vec::with_capacity(q.limit);
     let mut next=None;
     let mut last=None;
-    let mut labels=None;
+    let mut labels=Labels::new();
     let mut witnesses=workspace_project_authority::Authority::new(g,actor,None);
     let mut shared=workspace_project_authority::Authority::new(g,actor,None);
     let mut reusable=BTreeMap::new();
@@ -76,11 +94,23 @@ pub(super) fn page(g:&Graph,actor:&str,q:Query)->R<Value>{
         (own_match||parent.is_some_and(|a|[a.name.as_str(),a.slug.as_str()]
             .into_iter().any(|v|v.to_lowercase().contains(&query)))).then_some((s,parent,own_match))
     });
+    let mut pending=VecDeque::new();
     'pages:loop{
-        let chunk:Vec<_>=candidates.by_ref().take((q.limit-items.len()+8).clamp(16,64)).collect();
-        if chunk.is_empty(){break;}
-        if labels.is_none()&&chunk.iter().any(|(s,_,_)|s.kind=="account"){
-            labels=Some(account_collection::Authority::workspace_metadata(g,actor)?);
+        let width=(q.limit-items.len()+8).clamp(16,64);
+        pending.extend(candidates.by_ref().take(width.saturating_sub(pending.len())));
+        let count=width.min(pending.len());
+        if count==0{break;}
+        let chunk:Vec<_>=pending.drain(..count).collect();
+        let account_labels=|scope:&Scope|scope.kind=="account"&&g.access(actor,&scope.id);
+        if chunk.iter().any(|(scope,_,_)|account_labels(scope)&&!labels.contains_key(scope.id.as_str())){
+            if !labels.is_empty(){
+                // Widen only after reaching another readable account
+                // candidate; do not compile unrelated tenants on a search.
+                let followup=crate::iam_runtime::account_collection_projection::MAX_CHECKS/2;
+                pending.extend(candidates.by_ref().take(followup.saturating_sub(pending.len()+count)));
+            }
+            prime_labels(g,actor,&mut labels,chunk.iter().chain(&pending)
+                .map(|(scope,_,_)|*scope).filter(|scope|account_labels(scope)))?;
         }
         // Account navigation needs one readable child. Try the first
         // two in their original order, reusing the same projected proof
@@ -96,7 +126,7 @@ pub(super) fn page(g:&Graph,actor:&str,q:Query)->R<Value>{
         let mut current:Vec<_>=chunk.iter().map(|(scope,_,_)|*scope)
             .filter(|scope|scope.kind=="project"&&!witnesses.covers_parent(scope)).collect();
         for &(scope,_,_) in &chunk{
-            if scope.kind!="account"||!g.account_visible(actor,&scope.id)||!matches!(metadata(labels.as_ref(),scope),Ok(false)){
+            if scope.kind!="account"||!g.account_visible(actor,&scope.id)||!matches!(metadata(&labels,scope,g.access(actor,&scope.id)),Ok(false)){
                 continue;
             }
             let mut seen=BTreeSet::new();
@@ -135,11 +165,18 @@ pub(super) fn page(g:&Graph,actor:&str,q:Query)->R<Value>{
         // A bounded proof cannot answer for the rest of a parent. Only
         // a definite denial of the prefix triggers the full fallback.
         witnesses.compile(remaining.into_iter())?;
+        let project_visible=|scope:&Scope|{
+            let proof=if witnesses.covers_parent(scope){&witnesses}
+                else if reusable.get(scope.parent.as_str())==Some(&true){&shared}else{&bounded};
+            proof.visible(scope)
+        };
+        let mut parents=Some(chunk.iter().filter_map(|(scope,parent,_)|parent.map(|p|(*scope,p)))
+            .collect::<Vec<_>>());
         for (s,parent,own_match) in chunk{
             let id=&s.id;
             let (visible,direct)=match s.kind.as_str(){
                 "account"=>{
-                    let direct=metadata(labels.as_ref(),s)?;
+                    let direct=metadata(&labels,s,g.access(actor,&s.id))?;
                     let mut visible=direct;
                     if !direct&&g.account_visible(actor,id){
                         if let Some(proof)=decisions.remove(id.as_str()){
@@ -154,9 +191,7 @@ pub(super) fn page(g:&Graph,actor:&str,q:Query)->R<Value>{
                     (visible,direct)
                 },
                 "project"=>{
-                    let proof=if witnesses.covers_parent(s){&witnesses}
-                        else if reusable.get(s.parent.as_str())==Some(&true){&shared}else{&bounded};
-                    let visible=proof.visible(s)?;
+                    let visible=project_visible(s)?;
                     (visible,visible)
                 },
                 "system"=>{let visible=workspace_context::read_scope(g,actor,s)?;(visible,visible)},
@@ -164,10 +199,16 @@ pub(super) fn page(g:&Graph,actor:&str,q:Query)->R<Value>{
             };
             if !visible{continue;}
             let parent_name=if let Some(a)=parent{
-                // A denied child needs no parent metadata. Delay the
-                // proof until the first visible project outside accounts.
-                if labels.is_none(){labels=Some(account_collection::Authority::workspace_metadata(g,actor)?);}
-                Some(workspace_context::name(a,metadata(labels.as_ref(),a)?))
+                // A denied child needs no parent metadata. Only the
+                // first missing visible parent triggers the window proof.
+                if g.access(actor,&a.id)&&!labels.contains_key(a.id.as_str()){
+                    if let Some(parents)=parents.take(){
+                        prime_labels(g,actor,&mut labels,parents.into_iter()
+                            .filter(|(scope,parent)|g.access(actor,&parent.id)&&matches!(project_visible(scope),Ok(true)))
+                            .map(|(_,parent)|parent))?;
+                    }
+                }
+                Some(workspace_context::name(a,metadata(&labels,a,g.access(actor,&a.id))?))
             }else{None};
             let visible_match=own_match&&(direct||[s.slug.as_str(),id]
                 .into_iter().any(|v|v.to_lowercase().contains(&query)));
