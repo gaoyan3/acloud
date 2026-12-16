@@ -8,19 +8,19 @@ import secrets
 import shutil
 
 HERE = Path(__file__).resolve().parent
-console = runpy.run_path(str(HERE / "four-service-console-local.py"))
-fixture = console["fixture"]
-request = console["request"]
-expect = console["expect"]
+helpers = runpy.run_path(str(HERE / "workspace-role-version-local.py"))
+console, fixture = helpers["console"], helpers["f"]
+request, expect, Relay = console.request, console.expect, helpers["Relay"]
 
 
 def run(binaries, out, mysqld, mysql):
     password = secrets.token_urlsafe(24)
     actor = "account-entry-scale-reader"
-    log = out / "policy.log"
+    relay = Relay(trace_actor=actor, include_projected_actions=False)
     with fixture.servers(mysqld=mysqld, mysql=mysql) as nodes:
         credentials = fixture.bootstrap(nodes, admin_hash=fixture.fixture_argon2id(password))
-        with console["serve"](binaries, nodes, credentials, out, fixture_password=password) as (ports, unavailable):
+        with console.serve(binaries, nodes, credentials, out, fixture_password=password,
+                           policy_proxy=relay.listen) as (ports, unavailable):
             iam, account = ports["iam"], ports["account"]
 
             def login(username):
@@ -38,7 +38,7 @@ def run(binaries, out, mysqld, mysql):
                 doc, _ = expect(request(account if account_api else iam, path, method="POST", cookie=admin,
                     intent="account-admin" if account_api else None,
                     payload={"expected_revision":session["revision"],"change":value}), {201}, value["kind"])
-                console["wait_policy_revision"](ports["policy"], doc["revision"])
+                console.wait_policy_revision(ports["policy"], doc["revision"])
                 return doc["id"] if "id" in doc else None
 
             owner = change({"kind":"user","username":actor,"password":password}, account_api=True)
@@ -71,7 +71,7 @@ def run(binaries, out, mysqld, mysql):
                 if kind == "preview" and status != 503:
                     session,_=expect(request(iam,"/api/session",cookie=admin),{200},"current fixture revision")
                     revision = session["revision"]
-                offset = log.stat().st_size
+                offset = len(relay.trace)
                 url,payload,expected = {
                     "directory": ("system-role-directory-page", {"limit":15,"query":name}, [role]),
                     "members": ("system-role-members-page", {"limit":15,"role":role}, [owner]),
@@ -81,21 +81,15 @@ def run(binaries, out, mysqld, mysql):
                 }[kind]
                 data, _ = expect(request(account,"/api/account/"+url,method="POST",
                     cookie=observer,intent="account-admin",payload=payload), {status}, kind)
-                with log.open("rb") as stream:
-                    stream.seek(offset)
-                    events=[json.loads(line) for line in stream if line.startswith(b"{") and line.rstrip().endswith(b"}")]
-                decisions=[event for event in events if event.get("event")=="policy_decision" and event.get("username")==actor]
-                ids={event["policy_request_id"] for event in decisions}
-                actual=[event for event in events if event.get("event")=="http_request"
-                    and event.get("route")=="/v1/scoped/evaluate" and event.get("method")=="POST"]
-                # This fixture has no browser refresh or concurrent API user.
-                fixture.need(status==503 or {event.get("policy_request_id") for event in actual}>=ids, "missing Policy HTTP trace")
+                # Record the transport before its response is released, so the
+                # asynchronous Policy log writer cannot move a check to the next measurement.
+                actual=relay.trace[offset:]
                 if status==200:
                     result=data if kind=="preview" else [item["id"] for item in data["items"]]
                     fixture.need(result==expected, f"{kind} result changed")
                 else:
                     fixture.need(set(data)=={"error"}, "rejection returned authorization data")
-                return {"http":len(actual),"view_console_named":sum(e["action"]=="iam:ViewAccountConsole" for e in decisions)}
+                return {"http":len(actual),"view_console_named":sum(a=="iam:ViewAccountConsole" for _,actions,_,_ in actual for a in actions)}
 
             def all_reads(status):
                 return {kind:measure(kind,status) for kind in ("directory","members","options","preview")}

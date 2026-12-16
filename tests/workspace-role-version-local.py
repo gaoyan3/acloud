@@ -23,8 +23,10 @@ HINT = "x-acloud-policy-active-revision"
 
 
 class Relay:
-    def __init__(self, baseline=False):
+    def __init__(self, baseline=False, *, trace_actor=ACTOR, include_projected_actions=True):
         self.admission_action = "iam:getrole" if baseline else "iam:getproject"
+        self.trace_actor = trace_actor
+        self.include_projected_actions = include_projected_actions
         self.pending = []
         self.trace = []
         self.lock = threading.Lock()
@@ -47,7 +49,7 @@ class Relay:
                 assert self.path == "/v1/scoped/evaluate"
                 raw = self.rfile.read(int(self.headers["Content-Length"]))
                 doc = json.loads(raw)
-                actor = self.headers.get("x-acloud-policy-requester-username") == ACTOR
+                actor = self.headers.get("x-acloud-policy-requester-username") == relay.trace_actor
                 actions = [q["action"] for q in doc["checks"]]
                 admission = any(action.lower() == relay.admission_action for action in actions)
                 gate = None
@@ -76,7 +78,10 @@ class Relay:
                     conn.close()
                 if actor:
                     with relay.lock:
-                        relay.trace.append((doc["revision"], actions, status, hint))
+                        # Collection projection accepts input actions, but
+                        # they are not ordinary named Policy decisions.
+                        traced = [] if doc.get("account_collections") and not relay.include_projected_actions else actions
+                        relay.trace.append((doc["revision"], traced, status, hint))
                 self.send_response(status)
                 if hint:
                     self.send_header(HINT, hint)
