@@ -7,14 +7,14 @@ const CONSOLE:&str="iam:ViewAccountConsole";
 const METADATA:&str="iam:GetAccount";
 
 #[derive(Clone,Copy)]
-enum Purpose<'a>{Directory,ProjectManagement,ConsoleWitness,ProductWitness,WorkspaceMetadata,WorkspaceWindowMetadata,DnsNavigation,ViewerRelation(&'a str),InspectedRelation(&'a str,Option<super::relation_authority::Collection>)}
+enum Purpose<'a>{Directory,ProjectManagement,ConsoleWitness,ProductWitness,WorkspaceMetadata,WorkspaceWindowMetadata,SubjectMetadata,DnsNavigation,ViewerRelation(&'a str),InspectedRelation(&'a str,Option<super::relation_authority::Collection>)}
 impl Purpose<'_>{
     fn actions(self)->&'static [(&'static str,&'static str)]{
         match self{
             Self::Directory|Self::ConsoleWitness=> &[(METADATA,"account"),(CONSOLE,"iam-target")],
             Self::ProductWitness=> &[(CONSOLE,"iam-target")],
             Self::ProjectManagement=> &[("iam:ListProjects","iam-target"),(METADATA,"account")],
-            Self::WorkspaceMetadata|Self::WorkspaceWindowMetadata=> &[(METADATA,"account")],
+            Self::WorkspaceMetadata|Self::WorkspaceWindowMetadata|Self::SubjectMetadata=> &[(METADATA,"account")],
             Self::DnsNavigation=> &[("dns:ListZones","dns-scope")],
             Self::ViewerRelation(_)|Self::InspectedRelation(_,None)=> &[(METADATA,"account"),("iam:GetUser","user"),("iam:ViewMemberPermissions","iam-target")],
             Self::InspectedRelation(_,Some(super::relation_authority::Collection::Groups))=>
@@ -161,7 +161,7 @@ impl<'a> Authority<'a>{
     }
 
     pub(super) fn subject_metadata(g:&'a Graph,viewer:&'a str,subject:&'a str,domain:BTreeSet<&'a str>)->R<Self>{
-        Self::load_for_requester(g,subject,viewer,Purpose::WorkspaceMetadata,Some(domain))
+        Self::load_for_requester(g,subject,viewer,Purpose::SubjectMetadata,Some(domain))
     }
 
     pub(super) fn viewer_relation(g:&'a Graph,viewer:&'a str,subject_arn:&str,domain:BTreeSet<&'a str>)->R<Self>{
@@ -262,7 +262,7 @@ impl<'a> Authority<'a>{
                 }
             }
         }
-        if requests.is_empty()&&admission.is_empty()&&matches!(purpose,Purpose::ProjectManagement|Purpose::WorkspaceMetadata|Purpose::WorkspaceWindowMetadata|Purpose::DnsNavigation|Purpose::ViewerRelation(_)|Purpose::InspectedRelation(..)){
+        if requests.is_empty()&&admission.is_empty()&&matches!(purpose,Purpose::ProjectManagement|Purpose::WorkspaceMetadata|Purpose::WorkspaceWindowMetadata|Purpose::SubjectMetadata|Purpose::DnsNavigation|Purpose::ViewerRelation(_)|Purpose::InspectedRelation(..)){
             // Project-only actors need no account metadata proof. Their
             // separate self and child-project checks still use Policy.
             return Ok(Self{g,actor,overrides,common,programs:Vec::new(),label_programs:Vec::new(),system_entry:false,domain});
@@ -271,7 +271,9 @@ impl<'a> Authority<'a>{
         // reverse index. Never constrain the common program: unbound accounts
         // also use it. Scope IDs come from the same pinned graph as the checks.
         let mut domains=BTreeMap::new();
-        if matches!(purpose,Purpose::Directory|Purpose::ConsoleWitness|Purpose::ProductWitness|Purpose::ProjectManagement|Purpose::WorkspaceWindowMetadata){
+        if matches!(purpose,Purpose::Directory|Purpose::ConsoleWitness|Purpose::ProductWitness
+            |Purpose::ProjectManagement|Purpose::WorkspaceWindowMetadata
+            |Purpose::ViewerRelation(_)|Purpose::SubjectMetadata){
             let mut local_domains=BTreeMap::<usize,Vec<String>>::new();
             for (&scope,&program) in &overrides{
                 let (Some(index),Some(number))=(program,g.scopes[scope].public_id.as_ref()) else{continue;};
