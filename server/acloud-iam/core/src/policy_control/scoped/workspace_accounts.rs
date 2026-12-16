@@ -32,6 +32,7 @@ pub(super) fn page(g:&Graph,actor:&str,q:Query)->R<Value>{
     let mut next=None;
     let mut last=None;
     let mut children=workspace_project_authority::Authority::new(g,actor,None);
+    let mut reusable=BTreeMap::new();
     let labels=account_collection::Authority::workspace_metadata(g,actor)?;
 
     let mut accounts=g.account_catalog_ids.range::<str,_>((Excluded(after.as_str()),Unbounded)).filter_map(|id|{
@@ -63,22 +64,44 @@ pub(super) fn page(g:&Graph,actor:&str,q:Query)->R<Value>{
                 continue;
             }
             let (inherited,explicit)=candidate_children(id);
-            let first=explicit.and_then(|p|p.iter().copied().find(|p|p.public_id.is_some()&&g.access(actor,&p.id)))
-                .or_else(||inherited.then(||g.catalog_index.projects_in(id).into_iter().flatten()
-                    .filter_map(|id|g.scopes.get(id)).find(|p|p.public_id.is_some()&&g.access(actor,&p.id))).flatten());
-            if let Some(first)=first{seeds.push(first);}
+            let mut seen=BTreeSet::new();
+            seeds.extend(explicit.into_iter().flatten().copied().chain(
+                inherited.then(||g.catalog_index.projects_in(id)).flatten().into_iter().flatten()
+                    .filter_map(|id|g.scopes.get(id))
+            ).filter(|p|p.public_id.is_some()&&g.access(actor,&p.id)&&seen.insert(p.id.as_str())).take(2));
         }
-        children.compile(seeds.into_iter())?;
+        // Batch the first eligible children across accounts before
+        // compiling an entire parent's program set. A single readable
+        // child is sufficient for navigation, not for account metadata.
+        let mut bounded=workspace_project_authority::Authority::new(g,actor,None);
+        workspace_project_authority::Authority::picker_window(&mut children,&mut bounded,&seeds,&mut reusable)?;
+        let mut first_decisions=BTreeMap::new();
+        for first in seeds{
+            let owner=first.parent.as_str();
+            if reusable.get(owner)!=Some(&false){continue;}
+            let (_,decision)=first_decisions.entry(owner).or_insert((first,Ok(false)));
+            if matches!(decision,Ok(false)){*decision=bounded.visible(first);}
+        }
+        // Only definite denials require more candidates. Do not let an
+        // allowed sibling mask an earlier indeterminate witness.
+        children.compile(first_decisions.values().filter_map(|(first,decision)|
+            matches!(decision,Ok(false)).then_some(*first)))?;
         for (id,s) in chunk{
             let readable=direct.contains(id);
             // Search only fields this actor can receive; a nonmatching
             // navigation-only account does not consume a result or cursor slot.
             if !readable&&![s.slug.as_str(),id].into_iter().any(|v|v.to_lowercase().contains(&query)){continue;}
             if !readable{
+                let mut child_has_access=match first_decisions.remove(id.as_str()).map(|(_,decision)|decision){
+                    Some(Ok(true))=>true,
+                    Some(Err(error))=>return Err(error),
+                    _=>false,
+                };
                 let (inherited,explicit)=candidate_children(id);
-                let mut child_has_access=false;
-                for project in explicit.into_iter().flatten().copied(){
-                    if children.visible(project)?{child_has_access=true;break;}
+                if !child_has_access{
+                    for project in explicit.into_iter().flatten().copied(){
+                        if children.visible(project)?{child_has_access=true;break;}
+                    }
                 }
                 if !child_has_access&&inherited{
                     for project in g.catalog_index.projects_in(id).into_iter().flatten().filter_map(|id|g.scopes.get(id)){

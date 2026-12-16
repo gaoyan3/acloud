@@ -1,0 +1,129 @@
+#!/usr/bin/env python3
+"""Regression for batched, ordered account navigation through project grants."""
+import argparse
+import json
+import os
+from pathlib import Path
+import runpy
+import secrets
+import shutil
+
+helpers=runpy.run_path(str(Path(__file__).resolve().with_name("workspace-role-version-local.py")))
+console,Relay=helpers["console"],helpers["Relay"]
+f=console.fixture
+MODES=("usual","second-witness","late-witness","no-witness","unknown-second")
+
+
+def run(bins,out,mode):
+    n=160
+    out.mkdir(parents=True,exist_ok=True)
+    password=secrets.token_urlsafe(26)
+    actor="audit-picker-only-reader"
+    relay=Relay(trace_actor=actor)
+    with f.servers(mysqld=os.environ["ACLOUD_REVIEW_MYSQLD"],mysql=os.environ["ACLOUD_REVIEW_MYSQL"]) as dbs:
+        creds=f.bootstrap(dbs,admin_hash=f.fixture_argon2id(password))
+        dbs["account"].root(f"""USE `acloud-account`;
+            INSERT INTO scoped_user (id,name,password_hash)
+             SELECT '{actor}','Picker-only synthetic reader',u.password_hash FROM scoped_user u
+              JOIN scoped_user_login l ON l.user_id=u.id AND l.username='admin';
+            INSERT INTO scoped_user_login VALUES ('{actor}','{actor}');
+        """)
+        iam=dbs["iam"]
+        iam.root(f"""USE `acloud-iam`;
+           INSERT INTO scoped_user VALUES ('{actor}','Picker-only synthetic reader');
+           INSERT INTO scoped_user_login VALUES ('{actor}','{actor}');
+           INSERT INTO scoped_grant VALUES ('user','{actor}','system/personal-self-service','system');
+        """)
+        rows=[]
+        for i in range(n):
+            k=f"p{i:03}"; scope=f"a/default/{k}"; role=f"{scope}/reader"; number=f"188900000000{i:04}"
+            stmts=[{"Effect":"Allow","Action":"iam:GetProject","Resource":"*",
+                    "Condition":{"StringEquals":{"acloud:workspaceproject":number}}}]
+            if (mode=="usual" and i==1) or (mode=="second-witness" and i!=1) or (mode=="late-witness" and i!=n-1) or mode=="no-witness":
+                stmts+=[{"Effect":"Deny","Action":"iam:GetProject","Resource":"*"}]
+            if mode=="unknown-second":
+                if i==0:
+                    stmts+=[{"Effect":"Deny","Action":"iam:GetProject","Resource":"*"}]
+                if i==1:
+                    stmts+=[{"Effect":"Deny","Action":"iam:GetProject","Resource":"*",
+                             "Condition":{"StringEquals":{"aws:username":"${acloud:missing-test-value}"}}}]
+            doc=json.dumps({"Version":"2012-10-17","Statement":stmts})
+            rows.extend([
+                f"INSERT INTO scoped_scope VALUES ('{scope}','a/default','project','{k}','Picker Scope {i:03}');",
+                f"INSERT INTO scoped_workspace_number VALUES ('{number}','{scope}');",
+                f"INSERT INTO scoped_member VALUES ('{actor}','{scope}');",
+                f"INSERT INTO scoped_role VALUES ('{role}','{scope}','Picker Role {i:03}',0);",
+                f"INSERT INTO scoped_policy VALUES ('{role}','{scope}','Picker Policy {i:03}',0,'{doc}');",
+                f"INSERT INTO scoped_role_policy VALUES ('{role}','{role}');",
+                f"INSERT INTO scoped_grant VALUES ('user','{actor}','{role}','{scope}');",
+            ])
+        for start in range(0,len(rows),100):
+            iam.root("USE `acloud-iam`; "+"\n".join(rows[start:start+100]))
+        if mode=="usual":
+            # A second parent with independent project proof. Both account
+            # candidates must use one projection RPC, and continue by cursor.
+            iam.root(f"""USE `acloud-iam`;
+                INSERT INTO scoped_scope VALUES ('a/zz-picker','system','account','zz-picker','Restricted account label'),
+                    ('a/zz-picker/default','a/zz-picker','project','default','Visible project');
+                INSERT INTO scoped_workspace_number VALUES ('199900000000','a/zz-picker'),
+                    ('1999000000000000','a/zz-picker/default');
+                INSERT INTO scoped_member VALUES ('{actor}','a/zz-picker/default');
+                INSERT INTO scoped_role VALUES ('a/zz-picker/default/read','a/zz-picker/default','Project reader',0);
+                INSERT INTO scoped_policy VALUES ('a/zz-picker/default/read','a/zz-picker/default','Project read policy',0,
+                    '{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","Action":"iam:GetProject","Resource":"*"}}]}}');
+                INSERT INTO scoped_role_policy VALUES ('a/zz-picker/default/read','a/zz-picker/default/read');
+                INSERT INTO scoped_grant VALUES ('user','{actor}','a/zz-picker/default/read','a/zz-picker/default');
+            """)
+        with console.serve(bins,dbs,creds,out,fixture_password=password,policy_proxy=relay.listen) as (ports,unavailable):
+            request=console.request; expect=console.expect
+            _,headers=expect(request(ports["iam"],"/api/login",method="POST",payload={"username":actor,"password":password}),{200},"fixture login")
+            cookie=headers["set-cookie"].split(";")[0]
+
+            def page(**payload):
+                start=len(relay.trace)
+                status,data,_=request(ports["iam"],"/api/scoped/workspace-accounts-page",
+                                      method="POST",cookie=cookie,payload=payload)
+                trace=relay.trace[start:]
+                return status,data,[len(row[1]) for row in trace]
+            status,data,widths=page(limit=1,query="a/default")
+            expected_status=503 if mode=="unknown-second" else 200
+            expected_ids=[] if mode in ("unknown-second","no-witness") else ["a/default"]
+            assert status==expected_status and [row["id"] for row in data.get("items",[])]==expected_ids,(status,data)
+            if expected_status==503:
+                assert set(data)=={"error"},data
+            for row in data.get("items",[]):
+                assert row["name"]=="default" and not row.get("public_id") and not row.get("arn"),row
+            assert widths==([1,1,3,128,33] if mode in ("late-witness","no-witness") else [1,1,3]),widths
+            print(json.dumps({"mode":mode,"status":status,"items":expected_ids,"policy_batch_widths":widths}),flush=True)
+            status,data,widths=page(limit=15,query="100000000000")
+            assert status==200 and not data["items"] and widths==[1,1],(status,data,widths)
+            if mode=="usual":
+                status,first,widths=page(limit=1)
+                assert status==200 and [row["id"] for row in first["items"]]==["a/default"] and first["next_cursor"],first
+                assert widths==[1,1,5],widths
+                status,second,widths=page(limit=1,cursor=first["next_cursor"])
+                assert status==200 and [row["id"] for row in second["items"]]==["a/zz-picker"],second
+                assert second["next_cursor"] is None and not second["items"][0].get("public_id"),second
+                with unavailable("policy"):
+                    status,blocked,_=page(limit=1)
+                    assert status==503 and set(blocked)=={"error"},(status,blocked)
+                status,recovered,_=page(limit=1)
+                assert status==200 and recovered==first,recovered
+
+def main():
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--bin-dir",type=Path,required=True)
+    parser.add_argument("--out",type=Path,required=True)
+    parser.add_argument("--mode",choices=MODES)
+    args=parser.parse_args()
+    for key,tool in (("ACLOUD_REVIEW_MYSQLD","mysqld"),("ACLOUD_REVIEW_MYSQL","mysql")):
+        if not os.environ.get(key):
+            executable=shutil.which(tool)
+            if executable is None: parser.error(f"{tool} is required")
+            os.environ[key]=executable
+    for mode in (args.mode,) if args.mode else MODES:
+        run(args.bin_dir.resolve(),args.out.resolve()/mode,mode)
+
+
+if __name__=="__main__":
+    main()
