@@ -8,7 +8,7 @@ from pathlib import Path
 parser=argparse.ArgumentParser()
 parser.add_argument("--bin-dir",type=Path,required=True)
 parser.add_argument("--out",type=Path,required=True)
-parser.add_argument("--mode",choices=("first","second","last","none","unknown-second","project-only"),required=True)
+parser.add_argument("--mode",choices=("first","second","last","none","unknown-second","project-only","picker"),required=True)
 args=parser.parse_args()
 helpers=runpy.run_path(str(Path(__file__).with_name("workspace-role-version-local.py").resolve()))
 console,Relay=helpers["console"],helpers["Relay"]
@@ -30,15 +30,17 @@ with console.fixture.servers(mysqld=os.environ["ACLOUD_REVIEW_MYSQLD"],mysql=os.
       INSERT INTO scoped_user_login VALUES ('{actor}','{actor}');
       INSERT INTO scoped_grant VALUES ('user','{actor}','system/personal-self-service','system');
     """)
-    chosen={"first":0,"second":1,"last":n-1,"none":None,"unknown-second":2,"project-only":None}[args.mode]
+    chosen={"first":0,"second":1,"last":n-1,"none":None,"unknown-second":2,"project-only":None,"picker":None}[args.mode]
+    picker_visible=(1,3,7,21,45,99,154,159)
     sql=[]
     for i in range(n):
         slug=f"cold-scale-{i:03}"; scope="a/"+slug; p=scope+"/default"; num=773900000000+i*100; role=scope+"/query"
         target=f"arn:acloud:iam::{num}:account/{num}"
         # Variable exact labels avoid a single identical shared program.
         rules=[{"Effect":"Allow","Action":"iam:GetAccount","Resource":f"arn:acloud:iam::{num+j}:account/{num+j}"}
-               for j in range(1,25)]
-        if i==chosen or (i==1 and args.mode=="unknown-second"):
+               for j in range(1,33 if args.mode=="picker" else 25)]
+        if (i==chosen or (i==1 and args.mode=="unknown-second")
+                or (args.mode=="picker" and i in picker_visible)):
             rules.append({"Effect":"Allow","Action":"iam:GetAccount","Resource":target})
         if i==0 and args.mode!="first":
             rules.extend({"Effect":effect,"Action":"iam:GetAccount","Resource":target}
@@ -63,7 +65,35 @@ with console.fixture.servers(mysqld=os.environ["ACLOUD_REVIEW_MYSQLD"],mysql=os.
         _,headers=console.expect(console.request(ports["iam"],"/api/login",method="POST",
             payload={"username":actor,"password":password}),{200},"fixture login")
         cookie=headers["set-cookie"].split(";",1)[0]
-        for product in ("iam","kubernetes"):
+        if args.mode=="picker":
+            # The account directory's preexisting self-service permission
+            # does not authorize either account details or hidden metadata.
+            def page(query="",cursor=None):
+                mark=len(relay.trace)
+                status,response,_=console.request(ports["iam"],"/api/scoped/workspace-accounts-page",
+                    method="POST",cookie=cookie,payload={"query":query,"cursor":cursor,"limit":3})
+                assert status==200,(status,response)
+                ids=[row["id"] for row in response["items"]]
+                trace=relay.trace[mark:]
+                widths=[len(row[1]) for row in trace]
+                print(json.dumps(dict(query=query,ids=ids,widths=widths,next=bool(response["next_cursor"]))),
+                      flush=True)
+                return ids,response["next_cursor"],widths
+            expected=[f"a/cold-scale-{i:03}" for i in picker_visible]
+            cursor=None
+            for start in range(0,len(expected),3):
+                ids,cursor,widths=page(cursor=cursor)
+                assert ids==expected[start:start+3],ids
+                assert bool(cursor)==(start+3<len(expected)),cursor
+                if start==0:
+                    assert widths[:2]==[1,17],widths
+            ids,cursor,widths=page("cold-scale-001")
+            assert ids==expected[:1] and not cursor and widths==[1,2],(ids,cursor,widths)
+            ids,cursor,widths=page("not-a-fixture-match")
+            assert ids==[] and not cursor and widths==[1],(ids,cursor,widths)
+            ids,cursor,widths=page("773900000000")
+            assert ids==[] and not cursor,(ids,cursor,widths)
+        for product in (() if args.mode=="picker" else ("iam","kubernetes")):
             mark=len(relay.trace)
             status,response,_=console.request(ports["iam"],"/api/scoped/workspace-context",method="POST",
                 cookie=cookie,payload={"product":product})

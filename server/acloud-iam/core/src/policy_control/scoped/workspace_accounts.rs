@@ -1,5 +1,6 @@
 //! IAM's own available accounts. Not the system Account administration directory.
 use super::*;
+use std::collections::VecDeque;
 use std::ops::Bound::{Excluded,Unbounded};
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -33,7 +34,6 @@ pub(super) fn page(g:&Graph,actor:&str,q:Query)->R<Value>{
     let mut last=None;
     let mut children=workspace_project_authority::Authority::new(g,actor,None);
     let mut reusable=BTreeMap::new();
-    let labels=account_collection::Authority::workspace_metadata(g,actor)?;
 
     let mut accounts=g.account_catalog_ids.range::<str,_>((Excluded(after.as_str()),Unbounded)).filter_map(|id|{
         let s=&g.scopes[id];
@@ -42,9 +42,29 @@ pub(super) fn page(g:&Graph,actor:&str,q:Query)->R<Value>{
             .into_iter().any(|v|v.to_lowercase().contains(&query)){return None;}
         Some((id,s))
     });
+    let mut pending=VecDeque::<(&String,&Scope)>::new();
+    let mut labels:Option<account_collection::Authority<'_>>=None;
+    let mut covered=0;
     'pages:loop{
-        let chunk:Vec<_>=accounts.by_ref().take((q.limit-items.len()+1).clamp(16,64)).collect();
-        if chunk.is_empty(){break;}
+        let width=(q.limit-items.len()+1).clamp(16,64);
+        pending.extend(accounts.by_ref().take(width.saturating_sub(pending.len())));
+        let count=width.min(pending.len());
+        if count==0{break;}
+        if covered<count{
+            // A searched/cursored account page should not compile labels
+            // for unrelated accounts. If visibility is sparse, reuse a
+            // larger bounded proof across the following navigation chunks.
+            if labels.is_some(){
+                let followup=crate::iam_runtime::account_collection_projection::MAX_CHECKS/2;
+                pending.extend(accounts.by_ref().take(followup.saturating_sub(pending.len())));
+            }
+            let domain=pending.iter().map(|(id,_)|id.as_str()).collect();
+            labels=Some(account_collection::Authority::workspace_metadata_window(g,actor,domain)?);
+            covered=pending.len();
+        }
+        let labels=labels.as_ref().ok_or_else(forbidden)?;
+        let chunk:Vec<_>=pending.drain(..count).collect();
+        covered-=count;
         let mut direct=BTreeSet::new();
         for &(id,scope) in &chunk{
             if labels.contains(scope)?{direct.insert(id);}
