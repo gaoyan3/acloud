@@ -208,10 +208,10 @@ impl Graph {
             Evaluator::Review(_)=>Err(Fault(StatusCode::SERVICE_UNAVAILABLE,POLICY_UNAVAILABLE)),
         }
     }
-    fn account_collection_plans(&self,checks:Vec<Value>,admission:Vec<Value>,log:DecisionLogContext<'_>)
+    fn account_collection_plans(&self,checks:Vec<Value>,admission:Vec<Value>,domains:BTreeMap<usize,Vec<String>>,log:DecisionLogContext<'_>)
         ->R<(Vec<Option<crate::iam_runtime::account_collection_projection::AccountProof>>,Vec<Decision>)>{
         match &self.evaluator{
-            Evaluator::Remote{client,hash,..}=>client.account_collections(self.revision,hash,checks,admission,log)
+            Evaluator::Remote{client,hash,..}=>client.account_collections(self.revision,hash,checks,admission,domains,log)
                 .map_err(|error|Fault(StatusCode::SERVICE_UNAVAILABLE,match error{
                     RemoteError::Unavailable=>POLICY_UNAVAILABLE,
                     RemoteError::EdgeAdvanced=>POLICY_EDGE_ADVANCED,

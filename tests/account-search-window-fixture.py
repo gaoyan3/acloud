@@ -47,10 +47,11 @@ def seed(cur):
         rules=[{"Effect":"Allow","Action":["iam:GetAccount","iam:ViewAccountConsole"],"Resource":res} for res in resources]
         if i==2: rules.append({"Effect":"Deny","Action":"iam:GetAccount","Resource":resources[0]})
         bind(scope,"window-role",rules)
-        if i<28 or i>=107:
-            cur.execute("INSERT INTO scoped_member (user_id,scope_id) VALUES (%s,%s)",(sparse,scope))
-            bind(scope,"window-sparse-role",[{"Effect":"Allow","Action":["iam:GetAccount","iam:ViewAccountConsole"],
-                "Resource":resources[0 if i>=107 else 1]}],sparse)
+        cur.execute("INSERT INTO scoped_member (user_id,scope_id) VALUES (%s,%s)",(sparse,scope))
+        # Most ARN selectors are valid but belong to no row using this local
+        # signature. The fallback must find the three real, deep matches.
+        bind(scope,"window-sparse-role",[{"Effect":"Allow","Action":["iam:GetAccount","iam:ViewAccountConsole"],
+            "Resource":resource} for resource in (resources if i>=107 else resources[1:])],sparse)
     # Neither a current search nor results define account-console admission.
     only_other="entry-window-elsewhere"
     split="entry-window-split"
@@ -125,9 +126,17 @@ def verify(backend, account_backend, password, log):
             args={"limit":limit,"after":data["next_after"],"revision":data["revision"]}
         assert actual==expected
         page_sizes[str(limit)]=counts
-    sparse_rows,_=call("/api/account/accounts-page",{"limit":15},200,login(sparse))
+    sparse_cookie=login(sparse)
+    offset=log.stat().st_size
+    sparse_rows,_=call("/api/account/accounts-page",{"limit":15},200,sparse_cookie)
     assert [r["id"] for r in sparse_rows["accounts"]]==[f"a/{account_slug(i)}" for i in range(107,110)]
     assert sparse_rows["next_after"] is None
+    time.sleep(.12)
+    events=[json.loads(line) for line in log.read_bytes()[offset:].splitlines()
+            if line.startswith(b"{") and line.endswith(b"}")]
+    sparse_proofs=[e["evaluation_programs"] for e in events if e.get("event")=="account_collection_projection"]
+    assert sparse_proofs==[48,222] and not any(e.get("action")=="iam:GetAccount" for e in events),events
+    print(json.dumps({"high_complexity_sparse":200,"programs":sparse_proofs,"rows":3}),flush=True)
     print(json.dumps({"unfiltered_pages":page_sizes,"unfiltered_policy_rpcs":1,"sparse_not_truncated":True},sort_keys=True),flush=True)
     search={"limit":15,"query":"window-match"}
     elsewhere=login("entry-window-elsewhere")

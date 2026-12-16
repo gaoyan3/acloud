@@ -6,7 +6,7 @@ use serde::{Deserialize,Serialize};
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd,Serialize,Deserialize)]
 #[serde(try_from="String",into="String")]
-struct AccountId(u64);
+pub(crate) struct AccountId(u64);
 const LEGACY_MIN:u64=1_000_000_000_000_000;
 
 impl AccountId {
@@ -344,6 +344,23 @@ mod tests{
     }
 
     #[test]
+    fn restrict_local_proof_preserves_allow_deny_and_uncertainty() {
+        let [allowed,denied,unknown,unrelated]=["123456789012","123456789013",
+            "1234567890123456","1234567890123457"].map(|n|AccountId::parse(n).unwrap());
+        let proof=AccountProof{
+            allow:AccountSet::whole().subtract(&AccountSet::one(denied)),
+            indeterminate:AccountSet::one(unknown),
+        };
+        let scoped=proof.clone().restrict(&[allowed,denied,unknown]);
+        for id in [allowed,denied,unknown]{
+            let number=String::from(id);
+            assert_eq!(scoped.admits(&number),proof.admits(&number));
+        }
+        assert_eq!(scoped.admits(&String::from(unrelated)),Ok(false));
+        assert_eq!(scoped.admits(&String::from(unknown)),Err(()));
+    }
+
+    #[test]
     fn account_permissions_cannot_be_borrowed_across_accounts(){
         let a=AccountSet::one(account(A));
         let b=AccountSet::one(account(B));
@@ -391,6 +408,12 @@ impl AccountProof {
         if self.indeterminate.contains(account){return Err(());}
         Ok(self.allow.contains(account))
     }
+    // Restrict the proof, not the policy: no new Allow and no unknown
+    // decision can become known for a requested account.
+    pub(crate) fn restrict(self, ids:&[AccountId])->Self{
+        let domain=AccountSet{outside:false,outside_legacy:false,flips:ids.iter().copied().collect()};
+        Self{allow:self.allow.intersect(&domain),indeterminate:self.indeterminate.intersect(&domain)}
+    }
     pub(crate) fn terms(&self)->usize{self.allow.flips.len()+self.indeterminate.flips.len()}
 }
 
@@ -405,6 +428,7 @@ pub(super) fn relevant_fixed_user_rule(rule:&super::Rule)->bool{
 }
 
 pub(crate) const MAX_CHECKS:usize=512;
+pub(crate) const MAX_LOCAL_DOMAIN:usize=4;
 pub(crate) const MAX_RESPONSE_TERMS:usize=4096;
 pub(crate) use proof::{plan_account,Budget};
 

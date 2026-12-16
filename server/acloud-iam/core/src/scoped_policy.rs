@@ -149,7 +149,7 @@ pub(crate) struct Remote {
 #[cfg(feature="control")]
 enum Projection {
     Kubernetes(Vec<Value>),
-    Account(Vec<Value>),
+    Account(Vec<Value>,BTreeMap<usize,Vec<String>>),
     GroupSources,
     WorkspaceProjects,
 }
@@ -174,8 +174,9 @@ impl Remote {
         Ok((data.kube_collections.ok_or(RemoteError::Unavailable)?,data.decisions))
     }
     pub(crate) fn account_collections(&self,revision:u64,hash:&str,requests:Vec<Value>,admission:Vec<Value>,
+                           domains:BTreeMap<usize,Vec<String>>,
                            log:DecisionLogContext<'_>)->Result<(Vec<Option<AccountProof>>,Vec<Decision>),RemoteError>{
-        let data=self.send(revision,hash,requests,&[],Some(Projection::Account(admission)),log)?;
+        let data=self.send(revision,hash,requests,&[],Some(Projection::Account(admission,domains)),log)?;
         Ok((data.account_collections.ok_or(RemoteError::Unavailable)?,data.decisions))
     }
     pub(crate) fn group_sources(&self,revision:u64,hash:&str,requests:Vec<Value>,log:DecisionLogContext<'_>)
@@ -192,11 +193,11 @@ impl Remote {
                            log:DecisionLogContext<'_>)->Result<Verdicts,RemoteError>{
         let count=requests.len();
         let kube=matches!(projection,Some(Projection::Kubernetes(_)));
-        let account=matches!(projection,Some(Projection::Account(_)));
+        let account=matches!(projection,Some(Projection::Account(..)));
         let groups=matches!(projection,Some(Projection::GroupSources));
         let projects=matches!(projection,Some(Projection::WorkspaceProjects));
         let decision_count=match &projection{
-            Some(Projection::Kubernetes(admission)|Projection::Account(admission))=>admission.len(),
+            Some(Projection::Kubernetes(admission)|Projection::Account(admission,_))=>admission.len(),
             Some(Projection::GroupSources|Projection::WorkspaceProjects)=>0,
             None=>count,
         };
@@ -216,7 +217,10 @@ impl Remote {
             if let Some(projection)=projection {
                 let (key,admission_key,admission)=match projection{
                     Projection::Kubernetes(admission)=>("kube_collections","kube_admission",admission),
-                    Projection::Account(admission)=>("account_collections","account_admission",admission),
+                    Projection::Account(admission,domains)=>{
+                        if !domains.is_empty(){input["account_local_domains"]=json!(domains);}
+                        ("account_collections","account_admission",admission)
+                    },
                     Projection::GroupSources=>("group_sources","",Vec::new()),
                     Projection::WorkspaceProjects=>("workspace_projects","",Vec::new()),
                 };
@@ -259,6 +263,8 @@ struct Checks {
     account_collections:bool,
     #[serde(default)]
     account_admission:Vec<EvalRequest>,
+    #[serde(default)]
+    account_local_domains:BTreeMap<usize,Vec<account_collection_projection::AccountId>>,
     #[serde(default)]
     group_sources:bool,
     #[serde(default)]
@@ -376,6 +382,9 @@ async fn handler(State(s):State<Arc<Edge>>,req:Request)->Response {
         ||(q.account_collections&&!q.dns_children.is_empty())
         ||(q.group_sources&&(q.kube_collections||q.account_collections||!q.dns_children.is_empty()))
         ||(q.workspace_projects&&(q.kube_collections||q.account_collections||q.group_sources||!q.dns_children.is_empty()))
+        ||(!q.account_collections&&!q.account_local_domains.is_empty())
+        ||q.account_local_domains.iter().any(|(i,ids)|*i>=q.checks.len()
+            ||ids.is_empty()||ids.len()>account_collection_projection::MAX_LOCAL_DOMAIN)
         ||q.account_admission.len()>1||(!q.account_collections&&!q.account_admission.is_empty())
         ||q.kube_admission.len()>2||(!q.kube_collections&&!q.kube_admission.is_empty())
         ||q.dns_children.len()>2||q.dns_children.windows(2).any(|pair|pair[0]>=pair[1])
@@ -469,7 +478,10 @@ async fn handler(State(s):State<Arc<Edge>>,req:Request)->Response {
             continue;
         }
         if let Some(collections)=&mut account_collections{
-            let result=account_collection_projection::plan_account(&check,&mut account_budget).ok();
+            let result=account_collection_projection::plan_account(&check,&mut account_budget).ok()
+                .map(|proof|match q.account_local_domains.get(&index){
+                    Some(ids)=>proof.restrict(ids),None=>proof,
+                });
             account_terms+=result.as_ref().map_or(0,AccountProof::terms);
             let limit=if account_budget.exhausted(){Some(PolicyFailureReason::AccountCollectionComputeLimit)}
                 else if account_terms>account_collection_projection::MAX_RESPONSE_TERMS{Some(PolicyFailureReason::AccountCollectionResponseLimit)}
@@ -1054,20 +1066,22 @@ mod reuse_tests{
             cache:Mutex::new(crate::sqlite_store::ScopedReviewCache::open_console_policy(&dir.join("policy.sqlite")).unwrap()),
             detail_log:false,
         });
-        let query=|count,policy:&str|{
+        let query=|count,policy:&str,domain:Option<Value>|{
             let check=json!({"action":action,
                 "caller":{"kind":"user","id":format!("arn:aws:iam::{owner}:user/fixture"),"account":owner,"identity_scopes":[policy]},
                 "checks":[{"action":action,"resource":target,"resource_type":"account","resource_account":owner,
                     "attributes":{"acloud:resourcearn":target,"acloud:workspaceaccount":owner}}]});
+            let mut body=json!({"revision":57,"fingerprint":fingerprint,
+                "account_collections":true,"checks":vec![check;count]});
+            if let Some(domain)=domain{body["account_local_domains"]=domain;}
             let req=Request::builder().method(Method::POST).uri("/v1/scoped/evaluate")
                 .header(header::AUTHORIZATION,"Bearer test-only-credential")
-                .body(axum::body::Body::from(json!({"revision":57,"fingerprint":fingerprint,
-                    "account_collections":true,"checks":vec![check;count]}).to_string())).unwrap();
+                .body(axum::body::Body::from(body.to_string())).unwrap();
             handler(State(edge.clone()),req)
         };
         for (policy,reason) in [("fixture/compute","account_collection_compute_limit"),
                                 ("fixture/response","account_collection_response_limit")]{
-            let response=query(96,policy).await;
+            let response=query(96,policy,None).await;
             assert_eq!(response.status(),StatusCode::SERVICE_UNAVAILABLE);
             assert!(!response.headers().contains_key(ACTIVE_REVISION));
             let log=serde_json::to_value(response.extensions().get::<DecisionCounts>().unwrap()).unwrap();
@@ -1078,7 +1092,22 @@ mod reuse_tests{
             let line=log.to_string();
             assert!(!line.contains(&fingerprint)&&!line.contains(&target)&&!line.contains(policy)&&!line.contains("test-only-credential"));
             assert!(to_bytes(response.into_body(),1024).await.unwrap().is_empty());
-            assert_eq!(query(1,policy).await.status(),StatusCode::OK);
+            assert_eq!(query(1,policy,None).await.status(),StatusCode::OK);
+        }
+        for domain in [json!({"1":[owner]}),json!({"0":[]}),json!({"0":["not-an-account"]}),
+            json!({"0":[owner,owner,owner,owner,owner]})]{
+            assert_eq!(query(1,"fixture/response",Some(domain)).await.status(),StatusCode::BAD_REQUEST);
+        }
+        let domains:BTreeMap<_,_>=(0..96).map(|i|(i.to_string(),vec![owner])).collect();
+        let compact=query(96,"fixture/response",Some(json!(domains))).await;
+        assert_eq!(compact.status(),StatusCode::OK);
+        let body=to_bytes(compact.into_body(),128*1024).await.unwrap();
+        let verdicts:Verdicts=serde_json::from_slice(&body).unwrap();
+        for proof in verdicts.account_collections.unwrap(){
+            let proof=proof.unwrap();
+            assert_eq!(proof.terms(),1);
+            assert_eq!(proof.admits(owner),Ok(true));
+            assert_eq!(proof.admits("123456789013"),Ok(false));
         }
         drop(edge);
         std::fs::remove_dir_all(dir).unwrap();

@@ -1,7 +1,7 @@
 //! Policy-backed account directory: compile actor binding groups, never
 //! submit selected result rows to the PDP as individual resources.
 use super::*;
-use crate::iam_runtime::account_collection_projection::{AccountProof,MAX_CHECKS};
+use crate::iam_runtime::account_collection_projection::{AccountProof,MAX_CHECKS,MAX_LOCAL_DOMAIN};
 
 const CONSOLE:&str="iam:ViewAccountConsole";
 const METADATA:&str="iam:GetAccount";
@@ -203,8 +203,25 @@ impl<'a> Authority<'a>{
             // separate self and child-project checks still use Policy.
             return Ok(Self{g,actor,overrides,common,programs:Vec::new(),system_entry:false,domain});
         }
+        // Local override programs are only consumed at the accounts in this
+        // reverse index. Never constrain the common program: unbound accounts
+        // also use it. Scope IDs come from the same pinned graph as the checks.
+        let mut domains=BTreeMap::new();
+        if matches!(purpose,Purpose::Directory){
+            let mut local_domains=BTreeMap::<usize,Vec<String>>::new();
+            for (&scope,&program) in &overrides{
+                let (Some(index),Some(number))=(program,g.scopes[scope].public_id.as_ref()) else{continue;};
+                let ids=local_domains.entry(index).or_default();
+                if ids.len()<=MAX_LOCAL_DOMAIN{ids.push(number.clone());}
+            }
+            for (index,ids) in local_domains{
+                if ids.len()<=MAX_LOCAL_DOMAIN{
+                    for offset in 0..width{domains.insert(index*width+offset,ids.clone());}
+                }
+            }
+        }
         let bases="a".repeat(requests.len());
-        let (proof,system)=g.account_collection_plans(requests,admission,g.decision_log(requester,None,&bases))?;
+        let (proof,system)=g.account_collection_plans(requests,admission,domains,g.decision_log(requester,None,&bases))?;
         let system_entry=default_roles::check_outcome(&system)?;
         if proof.len()%width!=0{return Err(unavailable());}
         let programs=if strict{
