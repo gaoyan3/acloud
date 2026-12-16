@@ -6,7 +6,7 @@
 | --- | --- |
 | 登录与登出 | IAM 校验个人密码、签发或清除会话；未登录的 session 查询只返回匿名状态 |
 | 会话和可切换工作区 | `iam:GetOwnSession`、`iam:ListOwnWorkspaces`，只针对已验证的本人 |
-| Account 账号和个人目录 | `iam:ViewAccountConsole`、`iam:ListPersonalUsers` 与逐个 `iam:GetUser`；写入走管理动作 |
+| Account 账号和个人目录 | 账号控制台入口受 `iam:ViewAccountConsole` 约束；个人目录使用 `iam:ListPersonalUsers`。查看具体个人身份时单独检查 `iam:GetUser`，写入使用对应的管理动作。 |
 | IAM 工作区和对象 | `iam:ListWorkspace` 和对象对应的 `iam:GetAccount/GetProject/GetUser/GetGroup/GetRole/GetPolicy/GetResource` |
 | IAM 权限、授权目录、邀请 | `iam:ViewEntitlements`、`iam:ListGrantOptions`、`iam:ListRoleGrants`、本人或成员权限动作；发出的邀请按管理范围过滤，接收和回应只针对本人 |
 | IAM 创建、修改、删除、授予或撤销 | 逐操作 IAM Action，在事务锁定的同一版本上求值，额外检查跨账号、成员资格、角色可引用性和负责人保护 |
@@ -28,13 +28,13 @@
 
 同一事务提交用户/角色/策略变化及修订号后，IAM 立即唤醒 Policy 的长轮询，返回当时最新策略快照。快照不含密码哈希、用户资料、Cookie 或 MySQL 凭据。Policy 原子交换经过验证的索引，持久化到独立 SQLite。判定请求携带 MySQL 修订号和快照内容校验值；滞后、超前或不同内容的节点不能代为放行。写操作提交时仍检查数据库版本，防止拿旧 Allow 提交。DNS 能力和 Kubernetes 资源判定以批为单位调用 Policy。
 
-`deploy/k3s/server/acloud-iam-policy.yaml` 和合并的 `deploy/k3s/acloud.yaml` 均已改为该模式。需一并更新 IAM API 和 Policy 镜像，并为已有 Secret 填写两个不同的至少 32 字符随机值：`scoped-policy-sync-token` 与 `scoped-policy-check-token`。不要改掉既有 MySQL 密码。新缓存是 `scoped-policy.sqlite`，不会覆盖旧 `policy.sqlite`；边缘不用连 MySQL，也不需要手工初始化 SQLite。旧 `sync` CLI 和独立发布接口仍供历史协议测试/迁移，但不作为这些业务接口的回退。
+部署文件在 `deploy/k3s/server/`，不再使用合并的 YAML。滚动更新时先更新 IAM Policy，再更新 IAM API；回滚时顺序相反。新版 Policy 可处理旧 API 请求，旧 Policy 遇到新增字段会拒绝，相关 API 返回 503。为 Secret 配置两个不同的至少 32 字符随机值：`scoped-policy-sync-token` 与 `scoped-policy-check-token`。不要改掉既有 MySQL 密码。新缓存是 `scoped-policy.sqlite`，不会覆盖旧 `policy.sqlite`；边缘不用连 MySQL，也不需要手工初始化 SQLite。旧 `sync` CLI 和独立发布接口仍供历史协议测试/迁移，但不作为这些业务接口的回退。
 
 这是**全量策略快照 + 事件唤醒**，不是策略增量分发；也还没验证百万级权限目录或多 IAM 写主并发。Policy 短时追赶可以在有界等待内完成；无法确认该版本时返回 503，不用上一版权限放行。
 
 ### 资源 ARN
 
-IAM 项目、用户、用户组、角色、策略按各自 ARN 读取和过滤；修改现有项目按项目 ARN，给角色改策略要同时允许操作角色和挂载/移除指定策略。新增对象仍先检查其创建归属。DNS 列表返回真实策略 ARN：域名是 `...:scope/project/{项目ID}/zone/{域名内部ID}`，记录是 `.../zone/{域名ID}/record/{记录ID}`。创建域名匹配 `.../zone-name/{规范化域名}`；创建记录检查父域名。项目、父域名、目标的显式拒绝都优先，列表需要集合读取权限后再逐项过滤。前端按钮的默认展示仍按范围能力，能否针对具体对象写入以后端判定为准。
+IAM 项目、用户、用户组、角色、策略按各自 ARN 读取和过滤；修改现有项目按项目 ARN，给角色改策略要同时允许操作角色和挂载/移除指定策略。新增对象仍先检查其创建归属。DNS 列表返回真实策略 ARN：域名是 `...:scope/project/{项目ID}/zone/{域名内部ID}`，记录是 `.../zone/{域名ID}/record/{记录ID}`。创建域名匹配 `.../zone-name/{规范化域名}`；创建记录检查父域名。项目、父域名、目标的显式拒绝都优先。集合列表按范围向 Policy 请求过滤条件，在分页前应用，不对每条返回记录发起独立鉴权请求。具体对象的读写仍按相应动作检查。
 
 ## 控制台操作按钮
 
@@ -49,8 +49,6 @@ IAM、Kubernetes 和 DNS 把所选账号、项目及角色带到业务 API。没
 
 ### IAM 用户目录
 
-工作区用户列表、用户组内的用户列表以及角色关联用户列表，要先对实际作用域通过
-`iam:ListUsers`，再对每个输出项检查 `iam:GetUser`。适用的明确拒绝优先，切换角色不会绕过。
-旧聚合目录对缺少 `ListUsers` 的调用方省略这些用户集合；其他业务关系仍使用各自的独立权限。
-项目选择器是个人工作区发现接口，只列本人可访问而且通过 `iam:GetProject` 的项目；
-账号个人用户目录则继续使用 `iam:ListPersonalUsers`。
+工作区用户列表使用实际作用域的 `iam:ListUsers`，不对每行调用 `iam:GetUser`。用户组成员列表另外检查所选的具体用户组，角色关联列表检查相应的关系权限；这不等于逐个检查成员详情。查看具体用户时仍单独鉴权，明确拒绝优先，切换角色不会绕过。
+
+个人用户目录使用 `iam:ListPersonalUsers`。项目选择器只返回本人可访问的工作区，所需的项目读取权限按真实范围交给 Policy 判定。列表、详情与写入的权限不能互相替代，见[列表鉴权接口约定](acloud-list-policy-review.md)。
