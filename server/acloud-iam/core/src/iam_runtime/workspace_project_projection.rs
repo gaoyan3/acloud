@@ -147,7 +147,7 @@ mod scoped_engine {
     use crate::aws::AccountClauseAtoms;
 
     pub(super) const PROJECT:&str="acloud:workspaceproject";
-    const RESOURCE:&str="acloud:resourcearn";
+    pub(super) const RESOURCE:&str="acloud:resourcearn";
 
     fn leaf(value:&str,exact:bool)->Result<Option<&str>,()>{
         let bare=if exact{value}else{value.strip_suffix('*').unwrap_or(value)};
@@ -270,11 +270,18 @@ mod scoped_engine {
 
 #[cfg(feature="scoped-policy")]
 #[derive(PartialEq,Eq,Hash)]
+enum ProjectResourceKey{
+    VaryingFamily(String),
+    FixedArn(String),
+}
+
+#[cfg(feature="scoped-policy")]
+#[derive(PartialEq,Eq,Hash)]
 struct ProgramKey {
     caller_id:String,
     caller_account:Option<String>,
     action:String,
-    resource:String,
+    resource:ProjectResourceKey,
     resource_type:String,
     resource_account:Option<String>,
     attrs:Vec<(String,super::Value)>,
@@ -416,10 +423,18 @@ fn compile_project(plan:&super::Plan<'_>,budget:&mut usize,
         // Rule::applies reads the prepared attributes and action/resource.
         // Principal-sensitive rules are not supported by this projection.
         if rules.iter().any(|rule|rule.principal.is_some()){return Err(());}
-        let mut attrs:Vec<_>=target.attrs.iter().map(|(k,v)|(k.clone(),v.clone())).collect();
+        // These two prepared values have already passed consistency
+        // validation above. Only omit a value which project() overwrites
+        // for every representative. Fixed ARNs and other attributes stay
+        // distinct even when their rules have the same identity.
+        let mut attrs:Vec<_>=target.attrs.iter().filter(|(key,_)|
+            key.as_str()!=scoped_engine::PROJECT&&(family.is_none()||key.as_str()!=scoped_engine::RESOURCE))
+            .map(|(k,v)|(k.clone(),v.clone())).collect();
         attrs.sort_unstable_by(|a,b|a.0.cmp(&b.0));
+        let resource=if let Some(family)=family{ProjectResourceKey::VaryingFamily(family.into())}
+            else{ProjectResourceKey::FixedArn(tuple.resource.clone())};
         let key=ProgramKey{caller_id:plan.caller.id.clone(),caller_account:plan.caller.account.clone(),
-            action:tuple.action.clone(),resource:tuple.resource.clone(),resource_type:tuple.resource_type.clone(),
+            action:tuple.action.clone(),resource,resource_type:tuple.resource_type.clone(),
             resource_account:tuple.resource_account.clone(),attrs,
             // These are identities of immutable compiled rules, not dereferenced
             // pointers, and cannot escape this snapshot and request.
@@ -465,6 +480,34 @@ fn project_leaf_and_arn_conditions_are_checked_against_the_real_policy(){
     let mut req=make("1000000000000000");
     let base=snapshot.prepare_scoped_at(&mut req,7).unwrap();
     let program=compile_scoped(&base,&mut 0).unwrap();
+
+    let mut compiler=Compiler::new(&snapshot);
+    let first=compiler.compile(&base).unwrap();
+    let first_cost=compiler.work;
+    assert!(first_cost>0);
+    // The seed project differs, including an exact Deny. The symbolic
+    // output has to retain that distinction without redoing the work.
+    let mut denied_seed=make("1000000000000001");
+    let denied_base=snapshot.prepare_scoped_at(&mut denied_seed,7).unwrap();
+    let second=compiler.compile(&denied_base).unwrap();
+    assert_eq!(compiler.programs.len(),1);
+    assert_eq!(compiler.work,first_cost);
+    assert_eq!(first.lookup("1000000000000001"),Some(Visibility::Deny));
+    assert_eq!(second.lookup("1000000000000000"),Some(Visibility::Allow));
+
+    let mut uncached_work=0;
+    let mut compiler=Compiler::new(&snapshot);
+    for offset in 0..32u64{
+        let id=(1_000_000_000_000_000u64+offset).to_string();
+        let mut seed=make(&id);
+        let prepared=snapshot.prepare_scoped_at(&mut seed,7).unwrap();
+        let old=compile_scoped(&prepared,&mut uncached_work).unwrap();
+        let new=compiler.compile(&prepared).unwrap();
+        assert_eq!(serde_json::to_value(old).unwrap(),serde_json::to_value(new).unwrap());
+    }
+    assert_eq!(compiler.work*32,uncached_work);
+    assert_eq!(compiler.programs.len(),1);
+    println!("32 valid seed projects, identical projected plans: work {uncached_work} -> {}",compiler.work);
     for i in 0u64..256 {
         for id in [
             1_000_000_000_000_000+i,100_000_000_000_000_000+i,
@@ -594,7 +637,27 @@ fn fixed_resource_project_projection_preserves_resource_account(action:&str,kind
                 })).unwrap()
             };
             let mut seed=req(p0,owner,&policy);
-            let plan=compile_scoped(&snapshot.prepare_scoped_at(&mut seed,7).unwrap(),&mut 0).unwrap();
+            let mut compiler=Compiler::new(&snapshot);
+            let plan=compiler.compile(&snapshot.prepare_scoped_at(&mut seed,7).unwrap()).unwrap();
+            let first_cost=compiler.work;
+            let mut another_seed=req(p1,owner,&policy);
+            let reused=compiler.compile(&snapshot.prepare_scoped_at(&mut another_seed,7).unwrap()).unwrap();
+            assert_eq!(compiler.work,first_cost);
+            assert_eq!(reused.lookup(p0),Some(Visibility::Allow));
+            assert_eq!(reused.lookup(p1),Some(Visibility::Deny));
+
+            let different_arn=format!("arn:acloud:iam::{canonical}:{segment}/OtherReader");
+            let different_arn=different_arn.to_ascii_lowercase();
+            let mut other_resource=req(p0,owner,&different_arn);
+            let different=compiler.compile(&snapshot.prepare_scoped_at(&mut other_resource,7).unwrap()).unwrap();
+            assert_eq!(compiler.programs.len(),2);
+            assert_eq!(different.lookup(p0),Some(Visibility::Deny));
+
+            if global{
+                let mut other_owner=req(p0,"300000000000",&policy);
+                compiler.compile(&snapshot.prepare_scoped_at(&mut other_owner,7).unwrap()).unwrap();
+                assert_eq!(compiler.programs.len(),3);
+            }
             for (id,verdict,want) in [(p0,Decision::Allow,Visibility::Allow),(p1,Decision::ExplicitDeny,Visibility::Deny)]{
                 let mut exact=req(id,owner,&policy);
                 assert_eq!(snapshot.prepare_scoped_at(&mut exact,7).unwrap().evaluate().decision,verdict);
