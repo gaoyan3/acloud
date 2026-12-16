@@ -1907,6 +1907,10 @@ pub(super) fn cluster_query(uri:&axum::http::Uri)->R<ClusterQuery>{
 // contract, but do not expand any workspace, membership or role collection.
 fn home_session(view:&Graph,actor:&str)->R<Value>{
     default_roles::require_self(view,actor,"iam:GetOwnSession")?;
+    home_session_payload(view,actor)
+}
+// Only for callers that have already checked GetOwnSession on this graph.
+fn home_session_payload(view:&Graph,actor:&str)->R<Value>{
     let user=view.users.get(actor).ok_or(Fault(StatusCode::UNAUTHORIZED,"会话无效或已过期"))?;
     Ok(json!({"authenticated":true,"mode":"scoped-db","session_view":"home-v1","revision":view.revision,
         "user":{"id":actor,"username":user.username,"display_name":user.name}}))

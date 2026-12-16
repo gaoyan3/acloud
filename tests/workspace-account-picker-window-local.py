@@ -28,7 +28,8 @@ def verify_exact(ports,unavailable,relay,cookie,mode):
         for scope,wanted in zip((p0,p1),expected):
             status,data,actions=select(product,scope)
             assert status==wanted,(mode,product,scope,status,data)
-            assert len(actions)==(4 if product=="iam" else 3),actions
+            assert len(actions)==(3 if product=="iam" else 2),actions
+            assert actions[0]==["iam:GetOwnSession","iam:ListOwnWorkspaces"],actions
             assert actions[-1]==["iam:GetProject","iam:GetAccount"],actions
             if status==503:
                 assert set(data)=={"error"},data
@@ -51,6 +52,64 @@ def verify_exact(ports,unavailable,relay,cookie,mode):
     assert select("kubernetes",p0)[0]==expected[0]
     print(json.dumps({"picker":"exact","mode":mode,"statuses":expected}),flush=True)
 
+
+def verify_self_admission(ports,relay,cookie,password,actor):
+    _,admin_headers=console.expect(console.request(ports["iam"],"/api/login",method="POST",
+        payload={"username":"admin","password":password}),{200},"fixture admin")
+    admin=admin_headers["set-cookie"].split(";")[0]
+    rev=console.request(ports["iam"],"/api/session",cookie=admin)[1]["revision"]
+    def change(data):
+        nonlocal rev
+        record,_=console.expect(console.request(ports["iam"],"/api/scoped/changes",method="POST",cookie=admin,
+            payload={"expected_revision":rev,"change":data}),{201},data["kind"])
+        rev=record["revision"]
+        console.wait_policy_revision(ports["policy"],rev)
+        return record
+    modes={
+        "both-allowed":(None,200,True),
+        "list-denied":([("iam:ListOwnWorkspaces",False)],200,False),
+        "list-indeterminate":([("iam:ListOwnWorkspaces",True)],503,False),
+        "session-denied":([("iam:GetOwnSession",False)],403,False),
+        "session-indeterminate":([("iam:GetOwnSession",True)],503,False),
+        "session-denied-list-indeterminate":([("iam:GetOwnSession",False),("iam:ListOwnWorkspaces",True)],403,False),
+    }
+    for lane,(denies,wanted,admitted) in modes.items():
+        binding=None
+        if denies:
+            statements=[]
+            for action,unknown in denies:
+                rule={"Effect":"Deny","Action":action,"Resource":"arn:acloud:iam:::user/*"}
+                if unknown:
+                    rule["Condition"]={"StringEquals":{"aws:username":"${acloud:missing-test-value}"}}
+                statements.append(rule)
+            policy=change({"kind":"policy","scope":"system","name":lane,
+               "document_json":json.dumps({"Version":"2012-10-17","Statement":statements})})["id"]
+            role=change({"kind":"role","scope":"system","name":lane,"policies":[policy]})["id"]
+            binding={"scope":"system","role":role,"subject":actor,"subject_kind":"user"}
+            change({"kind":"grant",**binding})
+        start=len(relay.trace)
+        home_status,home,_=console.request(ports["iam"],"/api/session",cookie=cookie)
+        expected_home=wanted if lane.startswith("session-") else 200
+        assert home_status==expected_home,(lane,home_status,home)
+        assert [row[1] for row in relay.trace[start:]]==[["iam:GetOwnSession"]]
+        if home_status==200:
+            assert home["authenticated"] and home["session_view"]=="home-v1" and "selected" not in home,home
+        else:
+            assert set(home)=={"error"},home
+        for product in ("iam","kubernetes"):
+            start=len(relay.trace)
+            got,info,_=console.request(ports["iam"],"/api/scoped/workspace-context",method="POST",cookie=cookie,
+                payload={"product":product,"scope":"a/default/p000"})
+            assert got==wanted,(lane,product,got,info)
+            if wanted==200:
+                assert info["authenticated"] and bool(info["selected"])==admitted,info
+                if not admitted: assert info["scope_unavailable"],info
+            else: assert set(info)=={"error"},info
+            actions=[row[1] for row in relay.trace[start:]]
+            assert actions[0]==["iam:GetOwnSession","iam:ListOwnWorkspaces"],actions
+            assert len(actions)==((3 if product=="iam" else 2) if admitted else 1),actions
+            print(json.dumps({"picker":"self-admission","lane":lane,"product":product,"status":got}),flush=True)
+        if binding: change({"kind":"revoke",**binding})
 
 def run(bins,out,mode):
     n=160
@@ -204,6 +263,7 @@ def run(bins,out,mode):
                 assert status==200 and recovered==first,recovered
                 status,recovered,_=mixed(limit=1,**opts)
                 assert status==200 and recovered==start,recovered
+                verify_self_admission(ports,relay,cookie,password,actor)
 
 def main():
     parser=argparse.ArgumentParser(description=__doc__)

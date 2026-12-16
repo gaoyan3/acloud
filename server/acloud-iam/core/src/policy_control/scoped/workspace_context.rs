@@ -174,11 +174,9 @@ fn explicit_project(g:&Graph,actor:&str,project:&Scope)->R<(bool,bool)>{
 pub(super) fn read(g:&Graph,actor:&str,q:Query)->R<Value>{
     if q.scope.as_ref().is_some_and(|s|s.is_empty()||s.len()>256)
         ||q.role.as_ref().is_some_and(|s|s.is_empty()||s.len()>512){return Err(bad("无效的工作区或角色"));}
-    let mut out=home_session(g,actor)?;
+    let allowed=default_roles::workspace_session(g,actor)?;
+    let mut out=home_session_payload(g,actor)?;
     out["session_view"]=json!("workspace-v1");
-    let allowed=match default_roles::require_self(g,actor,"iam:ListOwnWorkspaces"){
-        Ok(())=>true,Err(Fault(StatusCode::FORBIDDEN,_))=>false,Err(e)=>return Err(e),
-    };
     let system_available=matches!(q.product,Product::Iam)&&allowed&&can_list_system(g,actor)?;
     let mut explicit_parent_read=None;
     let selected=if !allowed{None}

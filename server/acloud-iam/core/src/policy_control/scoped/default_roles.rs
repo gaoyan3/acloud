@@ -43,16 +43,39 @@ pub(super) fn require(g:&Graph,actor:&str,scope:&str,action:&str,arn:Option<Stri
 // A signed-in person with no workspace still needs access to their own
 // session and account selection. The server, never the client, binds this policy to
 // the authenticated person's own ARN. Global policy denies still take priority.
-pub(super) fn require_self(g:&Graph,actor:&str,action:&str)->R<()>{
-    if !SELF.contains(&action)||!g.users.contains_key(actor){return Err(forbidden());}
+fn self_resource(g:&Graph,actor:&str)->R<Resource>{
+    if !g.users.contains_key(actor){return Err(forbidden());}
     let id=g.user_arn(actor).ok_or_else(forbidden)?;
-    let resource=Resource{id,owner:"system".into(),name:String::new(),resource_type:"iam-target".into()};
-    let scopes=g.own_session_policies(actor,&resource);
-    match super::evaluate_attachments(g,actor,action,&resource,&scopes)?{
-        Decision::Allow=>Ok(()),
-        Decision::ExplicitDeny|Decision::ImplicitDeny=>Err(forbidden()),
+    Ok(Resource{id,owner:"system".into(),name:String::new(),resource_type:"iam-target".into()})
+}
+
+fn self_allowed(decision:Decision)->R<bool>{
+    match decision{
+        Decision::Allow=>Ok(true),
+        Decision::ExplicitDeny|Decision::ImplicitDeny=>Ok(false),
         _=>Err(Fault(StatusCode::SERVICE_UNAVAILABLE,"Policy 未能完成权限判定")),
     }
+}
+
+pub(super) fn require_self(g:&Graph,actor:&str,action:&str)->R<()>{
+    if !SELF.contains(&action){return Err(forbidden());}
+    let resource=self_resource(g,actor)?;
+    let scopes=g.own_session_policies(actor,&resource);
+    if self_allowed(super::evaluate_attachments(g,actor,action,&resource,&scopes)?)?{Ok(())}
+    else{Err(forbidden())}
+}
+
+// A session is mandatory. Discovery is a separate permission: denial
+// leaves a valid session with no selected workspace, not a login failure.
+pub(super) fn workspace_session(g:&Graph,actor:&str)->R<bool>{
+    let resource=self_resource(g,actor)?;
+    let scopes=g.own_session_policies(actor,&resource);
+    let inputs=["iam:GetOwnSession","iam:ListOwnWorkspaces"].into_iter()
+        .map(|action|attachment_input(g,actor,action,&resource,&scopes)).collect();
+    let decisions=read_batch::run(g,actor,None,'a',inputs)?;
+    let [session,discovery]:[Decision;2]=decisions.try_into().map_err(|_|Fault(StatusCode::SERVICE_UNAVAILABLE,"Policy 未能完成权限判定"))?;
+    if !self_allowed(session)?{return Err(forbidden());}
+    self_allowed(discovery)
 }
 
 /// Use the very same scoped action checks for a write and its UI capability.

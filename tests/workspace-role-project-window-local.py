@@ -35,11 +35,11 @@ def verify_landing(ports, unavailable, relay, cookie, mode, n):
         if expected_status==503: assert set(data)=={"error"},data
         widths=[len(trace[1]) for trace in relay.trace[offset:]]
         if mode=="usual":
-            assert widths==[1]*(5 if product=="iam" else 4),(product,widths)
+            assert widths==[2]+[1]*(3 if product=="iam" else 2),(product,widths)
         if mode=="second-witness":
-            assert widths==([1,1,1,1,2,1] if product=="iam" else [1,1,1,2,1]),(product,widths)
+            assert widths==([2,1,1,2,1] if product=="iam" else [2,1,2,1]),(product,widths)
         if mode=="unknown-second":
-            assert widths==([1,1,1,1,2] if product=="iam" else [1,1,1,2]),(product,widths)
+            assert widths==([2,1,1,2] if product=="iam" else [2,1,2]),(product,widths)
         print(json.dumps({"mode":mode,"product":product,"selected":expected_id,
                           "status":status,"per_rpc_actions":widths}),flush=True)
     with unavailable("policy"):
