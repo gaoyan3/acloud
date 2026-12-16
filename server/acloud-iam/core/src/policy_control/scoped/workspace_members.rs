@@ -294,16 +294,15 @@ pub(super) fn page(g:&Graph,actor:&str,q:Query)->R<Value>{
     let mut next_cursor=None;
     let candidates=indexed_ids(g,obj,from,true).filter_map(|id|{
         // The search index can only be consulted for IDs in this authorized
-        // workspace. The group selector also searches descriptions and keeps
-        // its independent filtering and mutation permissions.
-        let matched=(!query.is_empty()&&q.for_group.is_none())
-            .then(||g.workspace_member_index.search_matches(id,&query)).flatten();
-        if matched==Some(false){return None;}
-        let u=g.users.get(id)?;
+        // workspace. The group selector also accepts description-only hits.
+        let matched=(!query.is_empty()).then(||g.workspace_member_index.search_matches(id,&query)).flatten();
         let details=q.for_group.as_ref().and_then(|_|g.personal_details.get(id));
+        let matches_description=||details.is_some_and(|d|d.description.to_lowercase().contains(&query));
+        if matched==Some(false)&&!matches_description(){return None;}
+        let u=g.users.get(id)?;
         if !query.is_empty()&&matched.is_none()
             &&!u.username.to_lowercase().contains(&query)&&!u.name.to_lowercase().contains(&query)
-            &&!details.is_some_and(|d|d.description.to_lowercase().contains(&query)){return None;}
+            &&!matches_description(){return None;}
         if let Some(group)=q.for_group.as_ref(){
             if !g.tenant_binding_recipient(id,scope)||g.members_by_group.get(group).is_some_and(|ids|ids.contains(id)){return None;}
         }

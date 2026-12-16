@@ -25,8 +25,9 @@ const editRole='system/builtin-account-admin',readRole='system/builtin-account-r
       assert.equal(response.status(),status,await response.text());
       return response.json();
     }
+    const description='Résumé du compte de test';
     const person=await post(platform,'/account/changes',{expected_revision:await rev(platform),
-      change:{kind:'user',username,name:'Group edit account owner',password}},'account-admin');
+      change:{kind:'user',username,name:'Group edit account owner',details:{description,email:'',phone:''},password}},'account-admin');
     assert.equal(person.status(),201,await person.text());
     const user=(await person.json()).id;
     await change(platform,{kind:'grant',scope:'system',role:'system/personal-self-service',subject_kind:'user',subject:user});
@@ -147,6 +148,15 @@ const editRole='system/builtin-account-admin',readRole='system/builtin-account-r
     await page.getByRole('dialog',{name:'添加用户'}).waitFor();
     await page.keyboard.press('Escape');
     await page.getByRole('dialog',{name:'添加用户'}).waitFor({state:'hidden'});
+    const descriptionMatch=await post(page,'/scoped/workspace-members-page',{
+      scope:project,for_group:projectGroup,active_role:{account,role:editRole},
+      limit:1,query:'RÉSUMÉ DU COMPTE',
+    });
+    assert.equal(descriptionMatch.status(),200,await descriptionMatch.text());
+    const descriptionPage=await descriptionMatch.json();
+    assert.deepEqual(descriptionPage.items.map(row=>row.id),[user]);
+    assert.equal(descriptionPage.items[0].description,description);
+    assert.equal(descriptionPage.next_cursor,null);
     const pickerInRole=(role,group)=>post(page,'/scoped/workspace-members-page',{
       scope:project,for_group:group,active_role:{account,role},limit:15,
     });
