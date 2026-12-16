@@ -171,8 +171,13 @@ pub(super) fn grant_user_page(g:&Graph,actor:&str,q:GrantUserQuery)->R<Value>{
     let mut last=None;
     let mut next_cursor=None;
     for id in indexed_ids(g,&g.scopes[*seed],after.as_deref().unwrap_or(""),false){
+        // Only consult names for IDs from the admitted scope's ordered index.
+        // Membership intersection and readable duplicate rules still apply below.
+        let matched=if search.is_empty(){None}else{g.workspace_member_index.search_matches(id,&search)};
+        if matched==Some(false){continue;}
         let Some(user)=g.users.get(id) else{continue;};
-        if !search.is_empty()&&!user.username.to_lowercase().contains(&search)&&!user.name.to_lowercase().contains(&search){
+        if !search.is_empty()&&matched.is_none()
+            &&!user.username.to_lowercase().contains(&search)&&!user.name.to_lowercase().contains(&search){
             continue;
         }
         if !scopes.iter().all(|scope|g.tenant_binding_recipient(id,scope)){continue;}

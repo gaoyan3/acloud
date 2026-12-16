@@ -832,7 +832,7 @@ const mockRole={id:'preview-fixture-role',owner:account.id,owner_kind:'account',
         const password=require('node:crypto').randomBytes(24).toString('base64url');
         const people={};
         for(const username of [memberA,memberB,memberC]){
-          people[username]=await write({kind:'user',username,password},true);
+          people[username]=await write({kind:'user',username,name:'Fixture Ångström',password},true);
           await write({kind:'add_member',username,scope:projectA});
           if(username!==memberA)await write({kind:'add_member',username,scope:projectB});
         }
@@ -852,6 +852,7 @@ const mockRole={id:'preview-fixture-role',owner:account.id,owner_kind:'account',
         };
         assert.deepEqual(await names(await lookup({kind:'projects',ids:[projectA]})),new Set([memberA,memberB,memberC]));
         assert.deepEqual(await names(await lookup(selected)),new Set([memberB]));
+        assert.deepEqual(await names(await lookup(selected,{query:'ÅNGSTRÖM'})),new Set([memberB]));
         assert.deepEqual(await names(await lookup({kind:'projects',ids:[projectB,projectA]})),new Set([memberB]));
         const short=await lookup({kind:'projects',ids:[projectA]},{limit:1});
         const cursor=(await short.json()).next_cursor;
@@ -880,11 +881,13 @@ const mockRole={id:'preview-fixture-role',owner:account.id,owner_kind:'account',
         }
         const picker=grant.getByTestId('grant-target-user');
         await picker.click();
-        await picker.locator('input').fill('grant-picker-joined-');
-        await page.getByRole('option',{name:memberB,exact:true}).waitFor();
-        assert.equal(await page.getByRole('option',{name:memberA,exact:true}).count(),0);
-        assert.equal(await page.getByRole('option',{name:memberC,exact:true}).count(),0);
-        await page.getByRole('option',{name:memberB,exact:true}).click();
+        await picker.locator('input').fill('ÅNGSTRÖM');
+        // Arco renders the dropdown outside the enclosing modal.
+        const option=username=>page.getByRole('option',{name:'Fixture Ångström · '+username,exact:true});
+        await option(memberB).waitFor();
+        assert.equal(await option(memberA).count(),0);
+        assert.equal(await option(memberC).count(),0);
+        await option(memberB).click();
         const saving=page.waitForResponse(r=>new URL(r.url()).pathname==='/api/scoped/changes');
         await grant.getByRole('button',{name:'确认授权',exact:true}).click();
         const result=await saving;
