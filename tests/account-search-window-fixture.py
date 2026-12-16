@@ -107,24 +107,28 @@ def verify(backend, account_backend, password, log):
     _,none=page({"limit":15,"query":"no-account-matches"},[])
     assert 0<a<=40 and 0<b<=8 and none==0,(a,b,none)
     expected=[f"a/{account_slug(i)}" for i in range(110) if i!=2]
-    actual=[]
-    base_page={"limit":15}
-    unfiltered=[15,15,15,15,15,15,15,4]
-    for count in unfiltered:
-        chunk=expected[len(actual):len(actual)+count]
-        data,checks=page(base_page,chunk)
-        actual.extend(chunk)
-        assert 0<checks<=48,checks
-        if data["next_after"] is None:
-            assert count==4
-            break
-        assert data["next_after"]==chunk[-1]
-        base_page={"limit":15,"after":data["next_after"],"revision":data["revision"]}
-    assert actual==expected
+    page_sizes={}
+    for limit in (15,30,50):
+        actual=[]
+        counts=[]
+        args={"limit":limit}
+        for _ in range((len(expected)+limit-1)//limit):
+            chunk=expected[len(actual):len(actual)+limit]
+            data,checks=page(args,chunk)
+            actual.extend(chunk)
+            counts.append(len(chunk))
+            assert 0<checks<=2*(limit+2+limit//2),checks
+            if data["next_after"] is None:
+                assert len(actual)==len(expected)
+                break
+            assert len(actual)<len(expected) and data["next_after"]==chunk[-1]
+            args={"limit":limit,"after":data["next_after"],"revision":data["revision"]}
+        assert actual==expected
+        page_sizes[str(limit)]=counts
     sparse_rows,_=call("/api/account/accounts-page",{"limit":15},200,login(sparse))
     assert [r["id"] for r in sparse_rows["accounts"]]==[f"a/{account_slug(i)}" for i in range(107,110)]
     assert sparse_rows["next_after"] is None
-    print(json.dumps({"unfiltered_pages":unfiltered,"unfiltered_policy_rpcs":1,"sparse_not_truncated":True},sort_keys=True),flush=True)
+    print(json.dumps({"unfiltered_pages":page_sizes,"unfiltered_policy_rpcs":1,"sparse_not_truncated":True},sort_keys=True),flush=True)
     search={"limit":15,"query":"window-match"}
     elsewhere=login("entry-window-elsewhere")
     empty,_=call("/api/account/accounts-page",search,200,elsewhere)
@@ -138,9 +142,11 @@ def verify(backend, account_backend, password, log):
     print(json.dumps({"pages":[15,2,0],"programs":[a,b,none],"policy_rpcs":[1,1,1],
         "explicit_deny":True,"scope_admission_independent":True},sort_keys=True),flush=True)
     def check(status):
-        data,_=call("/api/account/accounts-page",{"limit":15,"query":"window-match"},status,cookie)
-        if status==200:
-            assert [r["id"] for r in data["accounts"]]==known[:15]
-        else:
-            assert "accounts" not in data
+        for args in ({"limit":15,"query":"window-match"},{"limit":30},{"limit":50}):
+            data,_=call("/api/account/accounts-page",args,status,cookie)
+            if status==200:
+                rows=known if "query" in args else expected
+                assert [r["id"] for r in data["accounts"]]==rows[:args["limit"]]
+            else:
+                assert "accounts" not in data
     return check
