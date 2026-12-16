@@ -49,6 +49,9 @@ const REQUESTER_USERNAME:&str="x-acloud-policy-requester-username";
 const SELECTED_ROLE:&str="x-acloud-policy-selected-role";
 const POLICY_BASES:&str="x-acloud-policy-bases";
 const ACTIVE_REVISION:&str="x-acloud-policy-active-revision";
+// This authenticated transport hint cannot affect Policy evaluation.
+const WORKSPACE_PROJECT_FORMAT:&str="x-acloud-policy-workspace-project-format";
+const WORKSPACE_PROJECT_DICTIONARY:&str="dictionary-v1";
 
 #[cfg(feature="control")]
 #[derive(Debug)]
@@ -227,21 +230,22 @@ impl Remote {
                 input[key]=json!(true);
                 if !admission.is_empty(){input[admission_key]=json!(admission);}
             }
+            if projects{request=request.header(WORKSPACE_PROJECT_FORMAT,WORKSPACE_PROJECT_DICTIONARY);}
             let response=request.json(&input).send().await.map_err(|_|RemoteError::Unavailable)?;
             if response.status()!=StatusCode::OK{
                 return Err(if edge_advanced(response.status(), response.headers(), revision){
                     RemoteError::EdgeAdvanced
                 }else{RemoteError::Unavailable});
             }
-            let data=response.json::<Verdicts>().await.map_err(|_|RemoteError::Unavailable)?;
+            let mut data=response.json::<Verdicts>().await.map_err(|_|RemoteError::Unavailable)?;
             if data.revision!=revision||data.fingerprint!=hash||data.decisions.len()!=decision_count
                 ||data.kube_collections.as_ref().map(Vec::len)!=kube.then_some(count)
                 ||data.account_collections.as_ref().map(Vec::len)!=account.then_some(count)
                 ||data.group_sources.as_ref().map(Vec::len)!=groups.then_some(count)
-                ||data.workspace_projects.as_ref().map(Vec::len)!=projects.then_some(count)
                 ||!data.dns_children.keys().copied().eq(project.iter().copied()) {
                 return Err(RemoteError::Unavailable);
             }
+            data.validate_workspace_format(projects.then_some(count)).map_err(|_|RemoteError::Unavailable)?;
             Ok(data)
         }))
     }
@@ -286,6 +290,72 @@ struct Verdicts {
     group_sources:Option<Vec<Option<GroupSourceProof>>>,
     #[serde(default,skip_serializing_if="Option::is_none")]
     workspace_projects:Option<Vec<Option<WorkspaceProjectProof>>>,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    workspace_project_dictionary:Option<WorkspaceProjectDictionary>,
+}
+
+impl Verdicts{
+    #[cfg(any(feature="control",test))]
+    fn validate_workspace_format(&mut self,expected:Option<usize>)->Result<(),()>{
+        match (self.workspace_projects.as_ref(),self.workspace_project_dictionary.take(),expected){
+            (Some(plans),None,Some(count)) if plans.len()==count=>Ok(()),
+            (None,Some(dictionary),Some(count))=>{
+                self.workspace_projects=Some(dictionary.expand(count)?);
+                Ok(())
+            }
+            (None,None,None)=>Ok(()),
+            _=>Err(()),
+        }
+    }
+}
+
+#[derive(Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WorkspaceProjectDictionary{
+    plans:Vec<WorkspaceProjectProof>,
+    slots:Vec<Option<usize>>,
+}
+
+impl WorkspaceProjectDictionary{
+    fn compress(source:&[Option<WorkspaceProjectProof>])->Option<Self>{
+        let mut identities=BTreeMap::new();
+        let mut plans=Vec::new();
+        let mut references=0usize;
+        let slots=source.iter().map(|slot|slot.as_ref().map(|plan|{
+            references+=1;
+            // The source owns every plan throughout the request.
+            *identities.entry(plan.identity()).or_insert_with(||{
+                let index=plans.len();
+                plans.push(plan.clone());
+                index
+            })
+        })).collect();
+        (plans.len()<references).then_some(Self{plans,slots})
+    }
+
+    #[cfg(any(feature="control",test))]
+    fn expand(self,expected:usize)->Result<Vec<Option<WorkspaceProjectProof>>,()>{
+        if expected>workspace_projects::MAX_CHECKS||self.slots.len()!=expected||self.plans.len()>expected{
+            return Err(());
+        }
+        let sizes=self.plans.iter().map(WorkspaceProjectProof::nodes).collect::<Vec<_>>();
+        let mut used=0usize;
+        let mut nodes=0usize;
+        let mut output=Vec::with_capacity(expected);
+        for slot in self.slots{
+            if let Some(index)=slot{
+                let plan=self.plans.get(index).ok_or(())?;
+                // Canonical first appearance also ensures that the pool
+                // cannot carry unrelated plans that no requested slot uses.
+                if index>used{return Err(());}
+                if index==used{used+=1;}
+                nodes=nodes.checked_add(sizes[index]).ok_or(())?;
+                if nodes>workspace_projects::MAX_RESPONSE_NODES{return Err(());}
+                output.push(Some(plan.clone()));
+            }else{output.push(None);}
+        }
+        (used==self.plans.len()).then_some(output).ok_or(())
+    }
 }
 struct Installed{revision:u64,fingerprint:String,snapshot:Arc<Snapshot>}
 
@@ -371,6 +441,8 @@ async fn handler(State(s):State<Arc<Edge>>,req:Request)->Response {
         return StatusCode::UNAUTHORIZED.into_response();
     }
     let (parts,body)=req.into_parts();
+    let mut formats=parts.headers.get_all(WORKSPACE_PROJECT_FORMAT).iter();
+    let compact_workspace=formats.next().is_some_and(|v|v==WORKSPACE_PROJECT_DICTIONARY)&&formats.next().is_none();
     let Ok(raw)=to_bytes(body,512*1024).await else{return StatusCode::BAD_REQUEST.into_response()};
     let Ok(mut q)=serde_json::from_slice::<Checks>(&raw) else{return StatusCode::BAD_REQUEST.into_response()};
     let limit=if q.kube_collections{kube_collection_projection::MAX_CHECKS}
@@ -531,7 +603,12 @@ async fn handler(State(s):State<Arc<Edge>>,req:Request)->Response {
     }
     if let Some(ref mut details)=details{details.finish(&decisions);}
     let counts=decision_counts(v.revision,decisions.iter().copied());
-    let mut response=Json(Verdicts{revision:v.revision,fingerprint:v.fingerprint.clone(),decisions,dns_children,kube_collections,account_collections,group_sources,workspace_projects}).into_response();
+    let workspace_project_dictionary=if compact_workspace{
+        workspace_projects.as_deref().and_then(WorkspaceProjectDictionary::compress)
+    }else{None};
+    if workspace_project_dictionary.is_some(){workspace_projects=None;}
+    let mut response=Json(Verdicts{revision:v.revision,fingerprint:v.fingerprint.clone(),decisions,dns_children,kube_collections,
+        account_collections,group_sources,workspace_projects,workspace_project_dictionary}).into_response();
     response.extensions_mut().insert(counts);
     if let Some(details)=details{response.extensions_mut().insert(details);}
     response
@@ -1016,7 +1093,7 @@ mod reuse_tests{
             cache:Mutex::new(crate::sqlite_store::ScopedReviewCache::open_console_policy(&dir.join("policy.sqlite")).unwrap()),
             detail_log:true,
         });
-        let query=|count:usize,distinct:bool|{
+        let query=|count:usize,distinct:bool,format:&[&str]|{
             let checks:Vec<_>=(0..count).map(|i|json!({
                 "action":action,"caller":{"kind":"user","id":format!("arn:aws:iam::{owner}:user/fixture"),
                     "account":owner,"identity_scopes":["fixture/project"]},
@@ -1024,15 +1101,16 @@ mod reuse_tests{
                     "attributes":{"acloud:resourcearn":target,"acloud:workspaceaccount":owner,
                         "acloud:workspaceproject":base_id.to_string(),"acloud:fixture":if distinct{i}else{0}}}]
             })).collect();
-            let req=Request::builder().method(Method::POST).uri("/v1/scoped/evaluate")
-                .header(header::AUTHORIZATION,"Bearer test-only-credential")
-                .body(axum::body::Body::from(json!({"revision":51,"fingerprint":fingerprint,
+            let mut builder=Request::builder().method(Method::POST).uri("/v1/scoped/evaluate")
+                .header(header::AUTHORIZATION,"Bearer test-only-credential");
+            for value in format{builder=builder.header(WORKSPACE_PROJECT_FORMAT,*value);}
+            let req=builder.body(axum::body::Body::from(json!({"revision":51,"fingerprint":fingerprint,
                     "workspace_projects":true,"checks":checks}).to_string())).unwrap();
             handler(State(edge.clone()),req)
         };
         for (distinct,reason) in [(true,"workspace_project_compute_limit"),
                                     (false,"workspace_project_response_limit")]{
-            let response=query(110,distinct).await;
+            let response=query(110,distinct,&[WORKSPACE_PROJECT_DICTIONARY]).await;
             assert_eq!(response.status(),StatusCode::SERVICE_UNAVAILABLE);
             assert!(!response.headers().contains_key(ACTIVE_REVISION));
             let log=serde_json::to_value(response.extensions().get::<DecisionCounts>().unwrap()).unwrap();
@@ -1053,13 +1131,49 @@ mod reuse_tests{
             }
             assert!(to_bytes(response.into_body(),1024).await.unwrap().is_empty());
         }
-        let response=query(2,false).await;
+        let response=query(2,false,&[]).await;
         assert_eq!(response.status(),StatusCode::OK);
         let stats=response.extensions().get::<PolicyLogDetails>().unwrap().workspace_projection_stats.unwrap();
         assert_eq!((stats.compiled_programs,stats.reused_programs),(1,1));
         let wire:Value=serde_json::from_slice(&to_bytes(response.into_body(),1024*1024).await.unwrap()).unwrap();
         assert_eq!(wire["workspace_projects"].as_array().unwrap().len(),2);
         assert!(wire.get("compile_stats").is_none());
+
+        let plain=to_bytes(query(32,false,&[]).await.into_body(),1024*1024).await.unwrap();
+        let compact=to_bytes(query(32,false,&[WORKSPACE_PROJECT_DICTIONARY]).await.into_body(),1024*1024).await.unwrap();
+        let mut decoded:Verdicts=serde_json::from_slice(&compact).unwrap();
+        let dictionary=decoded.workspace_project_dictionary.as_ref().unwrap();
+        assert_eq!(dictionary.plans.len(),1);
+        assert_eq!(dictionary.slots,vec![Some(0);32]);
+        assert!(decoded.workspace_projects.is_none());
+        assert!(decoded.validate_workspace_format(Some(32)).is_ok());
+        assert_eq!(serde_json::to_vec(&decoded).unwrap(),plain.as_ref());
+        assert!(compact.len()*4<plain.len());
+        println!("32 identical workspace plans: {} -> {} response bytes",plain.len(),compact.len());
+
+        let proof=decoded.workspace_projects.unwrap().remove(0).unwrap();
+        let nullable=vec![None,Some(proof.clone()),None,Some(proof)];
+        let packed=WorkspaceProjectDictionary::compress(&nullable).unwrap();
+        assert_eq!(packed.slots,vec![None,Some(0),None,Some(0)]);
+        assert_eq!(serde_json::to_vec(&packed.expand(4).unwrap()).unwrap(),serde_json::to_vec(&nullable).unwrap());
+
+        for (slots,expected) in [(json!([0,1]),2),(json!([0,0]),1),(json!([null,null]),2)]{
+            let mut malformed:Value=serde_json::from_slice(&compact).unwrap();
+            malformed["workspace_project_dictionary"]["slots"]=slots;
+            let mut parsed:Verdicts=serde_json::from_value(malformed).unwrap();
+            assert!(parsed.validate_workspace_format(Some(expected)).is_err());
+        }
+        let mut mixed:Value=serde_json::from_slice(&compact).unwrap();
+        mixed["workspace_projects"]=wire["workspace_projects"].clone();
+        let mut decoded:Verdicts=serde_json::from_value(mixed).unwrap();
+        assert!(decoded.validate_workspace_format(Some(32)).is_err());
+
+        let both_formats=[WORKSPACE_PROJECT_DICTIONARY,WORKSPACE_PROJECT_DICTIONARY];
+        for hint in [&both_formats[..],&["unknown"][..]]{
+            let encoded=to_bytes(query(32,false,hint).await.into_body(),1024*1024).await.unwrap();
+            assert_eq!(plain,encoded);
+        }
+        assert_eq!(query(2,true,&[WORKSPACE_PROJECT_DICTIONARY]).await.status(),StatusCode::OK);
         drop(edge);
         std::fs::remove_dir_all(dir).unwrap();
     }

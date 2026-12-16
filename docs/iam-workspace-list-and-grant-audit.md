@@ -60,6 +60,8 @@ IAM 用户目录以当前登录用户和账号或项目为范围，使用 `iam:L
 
 这些字段只用于服务日志，不改变 503 响应、重试或鉴权结果。
 
+项目范围的批量鉴权在 IAM Server 和 Policy 都支持时，可以用计划字典传输：同一份计划只写一次，按检查顺序引用。单独更新任一服务仍使用原格式；两种格式都绑定请求的修订号和指纹，鉴权结果、请求次数上限和展开后的节点上限不变。长度不符、引用无效或混用两种格式时不返回授权数据。
+
 如果是 **Policy 拉取快照** 失败，查看 `event=policy_sync status=unavailable`。先看 `phase` 再看 `reason`：`request` 的 `connect_failed` / `timeout` 表示上游连接或等待失败；`headers` 的 `upstream_http_error` 带 HTTP 状态码（如 401）；`body` 表示读取失败或包过大；`validate`、`persist` 分别指快照无效或降版本、SQLite 写入失败。日志保留当前已装载的 `active_revision`（未装载时为 null），不记录 URL、指纹、令牌、响应正文或编译错误原文。失败不会替换现有快照；原有重试和请求鉴权不变。
 
 ### DNS 产品内的角色选择

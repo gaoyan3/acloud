@@ -127,6 +127,7 @@ impl PlanNode {
 
 impl Plan{
     pub(crate) fn nodes(&self)->usize{self.0.nodes()}
+    pub(crate) fn identity(&self)->usize{std::sync::Arc::as_ptr(&self.0) as usize}
     fn compile(root:&Trie,anchor:&mut Vec<u8>,eval:&mut impl FnMut(&str)->Visibility)->Self{
         Self(std::sync::Arc::new(PlanNode::compile(root,anchor,eval)))
     }
