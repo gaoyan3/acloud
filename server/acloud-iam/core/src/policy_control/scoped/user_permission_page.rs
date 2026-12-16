@@ -131,7 +131,10 @@ impl<'a> View<'a> {
             // Related projects with a small number of distinct programs can
             // share the same compiled proof without changing the three gates.
             let window=workspace_project_authority::Authority::inspection_window(graph,viewer,active,scope,targets.len());
-            windowed_relations=targets.len()>64
+            // A scoped search does not need proofs for related projects
+            // that cannot contribute a result. The handlers still require
+            // independent local collection admission to use this window.
+            windowed_relations=(targets.len()>64||!terms(&q.query).is_empty())
                 &&graph.member_scope_for_inspection(viewer,actor,scope);
             if windowed_relations{projects.extend(targets);}
             else{
@@ -276,6 +279,9 @@ impl<'a> View<'a> {
                         &&self.graph.member_scope_for_inspection(self.viewer,self.actor,&group.owner))?)
                 }else{None};
                 let missing=self.unmatched(tokens,role,bound,group);
+                // With no linked policy there is no possible label match.
+                // Do not read any policy label until ListPolicies allows it.
+                if !missing.is_empty()&&self.policy_links(&role.id).is_none_or(|links|links.is_empty()){return None;}
                 if !self.graph.can_reference(role,view){return None;}
                 Some(RoleRow{source:kind,source_id:id,bound,all_projects,role,group,missing})
             })
