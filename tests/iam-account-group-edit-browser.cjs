@@ -147,6 +147,30 @@ const editRole='system/builtin-account-admin',readRole='system/builtin-account-r
     await page.getByRole('dialog',{name:'添加用户'}).waitFor();
     await page.keyboard.press('Escape');
     await page.getByRole('dialog',{name:'添加用户'}).waitFor({state:'hidden'});
+    const pickerInRole=(role,group)=>post(page,'/scoped/workspace-members-page',{
+      scope:project,for_group:group,active_role:{account,role},limit:15,
+    });
+    // New coded groups share the same ARN spelling. Add a readable code to
+    // an existing ID to exercise both distinct resource names.
+    const imported=(await change(platform,{kind:'group',scope:project,id:'fixture-group-id',name:'Imported group fixture'})).id;
+    const prefix=childArn.slice(0,childArn.lastIndexOf('/')+1);
+    const alias=prefix+'fixture-group-id', canonical=prefix+'fixture-group-code';
+    assert.equal((await pickerInRole(editRole,imported)).status(),200,'group without a code');
+    await change(platform,{kind:'edit_group',group:imported,code:'fixture-group-code',name:'Imported group fixture'});
+    const changedDirectory=await post(page,'/scoped/groups-page',{scope:project,active_role:{account,role:editRole},limit:30});
+    assert.equal(changedDirectory.status(),200,await changedDirectory.text());
+    assert.equal((await changedDirectory.json()).items.find(row=>row.id===imported)?.arn,canonical);
+    for(const [suffix,action,resource] of [
+      ['canonical','iam:AddGroupMember',canonical],['alias','iam:AddGroupMember',alias],
+      ['directory','iam:ListUsers','*'],
+    ]){
+      const role=await roleFor('Group picker deny '+suffix,[{Effect:'Deny',Action:action,Resource:resource}]);
+      const binding={scope:account,role,subject_kind:'user',subject:user};
+      await change(platform,{kind:'grant',...binding});
+      assert.equal((await pickerInRole(editRole,imported)).status(),403,'picker ignored '+suffix+' denial');
+      await change(platform,{kind:'revoke',...binding});
+      assert.equal((await pickerInRole(editRole,imported)).status(),200,'picker did not recover after '+suffix);
+    }
     const exactEditor=await roleFor('Exact group editor without menu access',[
       {Effect:'Allow',Action:['iam:GetAccount','iam:GetProject','iam:GetRole'],Resource:'*'},
       {Effect:'Allow',Action:'iam:GetGroup',Resource:parentArn},
