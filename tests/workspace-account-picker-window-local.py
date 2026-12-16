@@ -165,6 +165,30 @@ def verify_kube_account(ports,unavailable,relay,cookie,password,actor):
                         "default-indeterminate":2,"earlier-project-indeterminate":3}
         if lane in expected_calls: assert len(actions)==expected_calls[lane],(lane,actions)
         print(json.dumps({"picker":"kube-account","lane":lane,"status":got,"policy":actions}),flush=True)
+
+        # Omitting scope is not equivalent to explicit account navigation.
+        # A readable child never promotes its hidden parent to the default.
+        mark=len(relay.trace)
+        cold_status,cold,_=console.request(ports["iam"],"/api/scoped/workspace-context",method="POST",
+            cookie=cookie,payload={"product":"kubernetes"})
+        expected_scope={
+            "metadata-and-default":"a/default",
+            "metadata-hidden-default-readable":"a/default/default",
+            "metadata-visible-default-denied":"a/default",
+            "only-navigation-witness":"a/default/p000",
+        }.get(lane)
+        assert cold_status==(200 if expected_scope else 503),(lane,cold_status,cold)
+        if expected_scope:
+            assert cold["selected"]["id"]==expected_scope,cold
+            assert bool(cold.get("default_project"))==(lane=="metadata-and-default"),cold
+            assert bool(cold["account"]["public_id"])==direct,cold
+        else:
+            assert set(cold)=={"error"},cold
+        cold_actions=[row[1] for row in relay.trace[mark:]]
+        if lane in ("metadata-and-default","metadata-visible-default-denied","default-indeterminate"):
+            assert cold_actions==[["iam:GetOwnSession","iam:ListOwnWorkspaces"],["iam:GetAccount","iam:GetProject"]],cold_actions
+        print(json.dumps({"picker":"kube-cold","lane":lane,"status":cold_status,"selected":expected_scope,
+                          "policy_calls":len(cold_actions)}),flush=True)
         if binding: change({"kind":"revoke",**binding})
     with unavailable("policy"):
         status,data,_=console.request(ports["iam"],"/api/scoped/workspace-context",method="POST",cookie=cookie,payload=payload)

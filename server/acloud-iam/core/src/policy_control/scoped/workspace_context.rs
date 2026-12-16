@@ -101,28 +101,32 @@ fn first_project<'a>(g:&'a Graph,actor:&'a str,candidates:impl Iterator<Item=&'a
     Ok(matched)
 }
 
-fn first_scope<'a>(g:&'a Graph,actor:&'a str,kind:IamKind,mut candidates:impl Iterator<Item=&'a Scope>)
-    ->R<Option<&'a Scope>>{
-    // Retain the fast exact check for the ordinary landing destination.
-    // A later fallback is resolved from Policy's authorized scope set.
-    if let Some(candidate)=candidates.next(){
-        if read_scope(g,actor,candidate)?{return Ok(Some(candidate));}
+fn first_default_account<'a>(g:&'a Graph,actor:&'a str,kube:bool,mut candidates:impl Iterator<Item=&'a Scope>)
+    ->R<Option<(&'a Scope,Option<bool>)>>{
+    let Some(first)=candidates.next()else{return Ok(None);};
+    if kube{
+        let (visible,_,default)=kube_account_entry(g,actor,first,false)?;
+        if visible{return Ok(Some((first,default)));}
+    }else if read_scope(g,actor,first)?{return Ok(Some((first,None)));}
+    let Some(next)=candidates.next()else{return Ok(None);};
+    let labels=account_collection::Authority::workspace_metadata(g,actor)?;
+    for scope in std::iter::once(next).chain(candidates){
+        if labels.contains(scope)?{return Ok(Some((scope,None)));}
     }
-    match kind{
-        IamKind::Account=>{
-            let Some(first)=candidates.next()else{return Ok(None);};
-            let labels=account_collection::Authority::workspace_metadata(g,actor)?;
-            for scope in std::iter::once(first).chain(candidates){
-                if labels.contains(scope)?{return Ok(Some(scope));}
-            }
-            Ok(None)
-        },
-        IamKind::Project=>first_project(g,actor,candidates),
-        _=>Err(bad("无效的默认工作区类型")),
-    }
+    Ok(None)
 }
 
-fn default_scope<'a>(g:&'a Graph,actor:&'a str,system_available:bool)->R<Option<(&'a Scope,bool)>>{
+fn first_default_project<'a>(g:&'a Graph,actor:&'a str,mut candidates:impl Iterator<Item=&'a Scope>)
+    ->R<Option<&'a Scope>>{
+    if let Some(first)=candidates.next(){
+        if read_scope(g,actor,first)?{return Ok(Some(first));}
+    }
+    first_project(g,actor,candidates)
+}
+
+// The optional value is the exact default-project read for a selected
+// account. A rejected first account's project decision is never used.
+fn default_scope<'a>(g:&'a Graph,actor:&'a str,system_available:bool,kube:bool)->R<Option<(&'a Scope,Option<bool>)>>{
     let system=Resource{id:"arn:acloud:iam:::workspace/system".into(),owner:"system".into(),
         name:String::new(),resource_type:"iam-target".into()};
     // Membership still determines the small local domain. Only a potential
@@ -139,8 +143,8 @@ fn default_scope<'a>(g:&'a Graph,actor:&'a str,system_available:bool)->R<Option<
     let account_ids:Box<dyn Iterator<Item=&str>>=if wide_accounts{
         Box::new(g.account_catalog_ids.iter().map(String::as_str))
     }else{Box::new(accounts.iter().copied())};
-    if let Some(account)=first_scope(g,actor,IamKind::Account,account_ids.map(|id|&g.scopes[id]))?{
-        return Ok(Some((account,true)));
+    if let Some(account)=first_default_account(g,actor,kube,account_ids.map(|id|&g.scopes[id]))?{
+        return Ok(Some(account));
     }
     let project_scopes:Box<dyn Iterator<Item=&Scope>>=if wide_projects{
         Box::new(g.scopes.values().filter(|s|s.kind=="project"))
@@ -152,9 +156,9 @@ fn default_scope<'a>(g:&'a Graph,actor:&'a str,system_available:bool)->R<Option<
             }else{Box::new(projects.get(account).into_iter().flatten().copied())}
         }))
     };
-    if let Some(project)=first_scope(g,actor,IamKind::Project,project_scopes)?{return Ok(Some((project,true)));}
+    if let Some(project)=first_default_project(g,actor,project_scopes)?{return Ok(Some((project,None)));}
     // This permission controls the IAM system workspace alone, not any account.
-    Ok(system_available.then(||g.scopes.get("system").map(|s|(s,true))).flatten())
+    Ok(system_available.then(||g.scopes.get("system").map(|s|(s,None))).flatten())
 }
 
 fn read_visibility(decision:Decision)->R<bool>{
@@ -172,11 +176,12 @@ fn kube_default_project<'a>(g:&'a Graph,account:&Scope)->Option<&'a Scope>{
 // The Kubernetes account entry optionally exposes its default project.
 // Account visibility, account metadata and project metadata remain three
 // different results, even when both exact reads share one Policy request.
-fn explicit_kube_account(g:&Graph,actor:&str,account:&Scope)->R<(bool,bool,Option<bool>)>{
+fn kube_account_entry(g:&Graph,actor:&str,account:&Scope,allow_navigation:bool)->R<(bool,bool,Option<bool>)>{
     let Some(project)=kube_default_project(g,account).filter(|p|
         g.access(actor,&account.id)&&g.access(actor,&p.id))
     else{
-        let (visible,direct)=read_account(g,actor,account)?;
+        let direct=read_scope(g,actor,account)?;
+        let visible=direct||(allow_navigation&&account_witness(g,actor,account)?);
         return Ok((visible,direct,None));
     };
     let account_check=read_batch::Check::one(&account.id,IamKind::Account,g.scope_arn(account));
@@ -185,7 +190,7 @@ fn explicit_kube_account(g:&Graph,actor:&str,account:&Scope)->R<(bool,bool,Optio
     let direct=read_visibility(decisions[0])?;
     // Keep the original ordered project witness search for an account with
     // hidden metadata. A default project cannot mask an earlier unknown.
-    if !direct&&!account_witness(g,actor,account)?{return Ok((false,false,None));}
+    if !direct&&(!allow_navigation||!account_witness(g,actor,account)?){return Ok((false,false,None));}
     Ok((true,direct,Some(read_visibility(decisions[1])?)))
 }
 
@@ -210,14 +215,14 @@ pub(super) fn read(g:&Graph,actor:&str,q:Query)->R<Value>{
     out["session_view"]=json!("workspace-v1");
     let system_available=matches!(q.product,Product::Iam)&&allowed&&can_list_system(g,actor)?;
     let mut explicit_parent_read=None;
-    let mut explicit_default_read=None;
+    let mut prepared_default_read=None;
     let selected=if !allowed{None}
     else if let Some(id)=q.scope.as_deref(){
         match g.scopes.get(id){
             Some(s) if s.kind=="account"=>{
                 let (visible,direct)=if matches!(q.product,Product::Kubernetes){
-                    let (visible,direct,default)=explicit_kube_account(g,actor,s)?;
-                    explicit_default_read=default;
+                    let (visible,direct,default)=kube_account_entry(g,actor,s,true)?;
+                    prepared_default_read=default;
                     (visible,direct)
                 }else{read_account(g,actor,s)?};
                 visible.then_some((s,direct))
@@ -230,7 +235,10 @@ pub(super) fn read(g:&Graph,actor:&str,q:Query)->R<Value>{
             },
             _=>None,
         }
-    }else{default_scope(g,actor,system_available)?};
+    }else{
+        default_scope(g,actor,system_available,matches!(q.product,Product::Kubernetes))?
+            .map(|(scope,default)|{prepared_default_read=default;(scope,true)})
+    };
     if system_available{
         out["system_available"]=json!(true);
     }
@@ -240,7 +248,7 @@ pub(super) fn read(g:&Graph,actor:&str,q:Query)->R<Value>{
         out["selected"]=row(g,s,direct);
         if matches!(q.product,Product::Kubernetes)&&s.kind=="account"{
             if let Some(p)=kube_default_project(g,s){
-                let read=if let Some(read)=explicit_default_read{read}else{read_scope(g,actor,p)?};
+                let read=if let Some(read)=prepared_default_read{read}else{read_scope(g,actor,p)?};
                 if read{out["default_project"]=row(g,p,true);}
             }
         }
