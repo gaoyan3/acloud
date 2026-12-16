@@ -1,5 +1,6 @@
 //! Roles the signed-in person may select in one current workspace.
 use super::*;
+use crate::iam_runtime::workspace_project_projection;
 use std::ops::Bound::{Excluded,Unbounded};
 
 #[derive(Deserialize,Serialize)]
@@ -25,8 +26,45 @@ fn read_scope(g:&Graph,actor:&str,scope:&Scope)->R<bool>{
     };
     g.iam_read_checked(actor,&scope.id,None,kind,g.scope_arn(scope).as_deref())
 }
+// Reuse a whole-account proof only for a few interchangeable policy
+// sets. Distinct project-local policies are evaluated in bounded windows;
+// cache ordered results (including errors) for this response only.
+struct ProjectLabels<'a>{
+    g:&'a Graph,
+    actor:&'a str,
+    shared:workspace_project_authority::Authority<'a>,
+    reusable:BTreeMap<&'a str,bool>,
+    checked:BTreeMap<&'a str,R<bool>>,
+}
+impl<'a> ProjectLabels<'a>{
+    fn new(g:&'a Graph,actor:&'a str)->Self{
+        Self{g,actor,shared:workspace_project_authority::Authority::new(g,actor,None),
+            reusable:BTreeMap::new(),checked:BTreeMap::new()}
+    }
+    fn prime(&mut self,scopes:impl Iterator<Item=&'a Scope>)->R<()>{
+        let scopes:BTreeSet<_>=scopes.filter(|scope|!self.checked.contains_key(scope.id.as_str())
+            &&self.g.access(self.actor,&scope.id)).map(|scope|scope.id.as_str()).collect();
+        let scopes:Vec<_>=scopes.into_iter().map(|id|&self.g.scopes[id]).collect();
+        // One common program can accompany one per project.
+        for window in scopes.chunks(workspace_project_projection::MAX_CHECKS-1){
+            let mut bounded=workspace_project_authority::Authority::new(self.g,self.actor,None);
+            workspace_project_authority::Authority::picker_window(
+                &mut self.shared,&mut bounded,window,&mut self.reusable)?;
+            for &scope in window{
+                let authority=if self.reusable.get(scope.parent.as_str())==Some(&true){&self.shared}else{&bounded};
+                self.checked.insert(scope.id.as_str(),authority.visible(scope));
+            }
+        }
+        Ok(())
+    }
+    fn visible(&self,scope:&Scope)->R<bool>{
+        self.checked.get(scope.id.as_str()).map(|result|result.as_ref().copied().map_err(|e|Fault(e.0,e.1)))
+            .unwrap_or(Ok(false))
+    }
+}
+
 fn workspace<'a>(g:&'a Graph,actor:&str,q:&Query,
-    projects:&mut workspace_project_authority::Authority<'a>)->R<(&'a Scope,bool)>{
+    projects:&mut ProjectLabels<'a>)->R<(&'a Scope,bool)>{
     let account=g.scopes.get(&q.account).filter(|s|s.kind=="account").ok_or_else(forbidden)?;
     let scope=g.scopes.get(&q.scope).filter(|s|s.id==account.id||s.kind=="project"&&s.parent==account.id)
         .ok_or_else(forbidden)?;
@@ -47,9 +85,20 @@ fn workspace<'a>(g:&'a Graph,actor:&str,q:&Query,
         let direct_children=||g.members.get(actor).into_iter().flat_map(|m|m.keys())
             .filter_map(|id|g.scopes.get(id))
             .filter(|s|s.kind=="project"&&s.parent==account.id&&g.access(actor,&s.id));
-        projects.compile(direct_children().take(1))?;
-        for child in direct_children(){
-            if projects.visible(child)?{return Ok((scope,false));}
+        let mut children=direct_children();
+        // The normal first page can reuse the entry window, including
+        // lookahead for a few denied projects. A sparse search starts narrow.
+        let mut width=if q.query.trim().is_empty(){q.limit.saturating_add(8).clamp(16,64)}else{16};
+        loop{
+            let window:Vec<_>=children.by_ref().take(width).collect();
+            if window.is_empty(){break;}
+            projects.prime(window.iter().copied())?;
+            for child in window{
+                if projects.visible(child)?{return Ok((scope,false));}
+            }
+            // A late or absent witness should not require one RPC per
+            // short page window. Retain the ordered per-scope decisions.
+            width=workspace_project_projection::MAX_CHECKS-1;
         }
     }
     Err(forbidden())
@@ -85,7 +134,7 @@ pub(super) fn visible<'a>(g:&'a Graph,actor:&'a str,at:&Scope,role:&Entry,
 
 fn compile_labels<'a>(g:&'a Graph,actor:&'a str,
     labels:&mut Option<account_collection::Authority<'a>>,
-    projects:&mut workspace_project_authority::Authority<'a>,
+    projects:&mut ProjectLabels<'a>,
     cache:&mut BTreeMap<String,bool>,missing:BTreeSet<&str>)->R<()>{
     prime_labels(g,actor,labels,projects,&missing)?;
     for scope in missing.into_iter().filter_map(|id|g.scopes.get(id)){
@@ -96,16 +145,16 @@ fn compile_labels<'a>(g:&'a Graph,actor:&'a str,
 }
 fn prime_labels<'a>(g:&'a Graph,actor:&'a str,
     labels:&mut Option<account_collection::Authority<'a>>,
-    projects:&mut workspace_project_authority::Authority<'a>,missing:&BTreeSet<&str>)->R<()>{
+    projects:&mut ProjectLabels<'a>,missing:&BTreeSet<&str>)->R<()>{
     let scopes=||missing.iter().filter_map(|key|g.scopes.get(*key));
-    projects.compile(scopes().filter(|s|s.kind=="project"))?;
+    projects.prime(scopes().filter(|s|s.kind=="project"))?;
     if labels.is_none()&&scopes().any(|s|s.kind=="account"&&g.access(actor,&s.id)){
         *labels=Some(account_collection::Authority::workspace_metadata(g,actor)?);
     }
     Ok(())
 }
 fn label_visible(g:&Graph,actor:&str,labels:Option<&account_collection::Authority<'_>>,
-    projects:&workspace_project_authority::Authority<'_>,scope:&Scope)->R<bool>{
+    projects:&ProjectLabels<'_>,scope:&Scope)->R<bool>{
     if !g.access(actor,&scope.id){return Ok(false);}
     match scope.kind.as_str(){
         "system"=>Ok(true),
@@ -147,7 +196,7 @@ pub(super) fn page(g:&Graph,actor:&str,q:&Query)->R<Value>{
     if !(1..=100).contains(&q.limit)||q.query.len()>256
         ||q.selected_role.as_ref().is_some_and(|r|r.len()>512){return Err(bad("分页或搜索参数无效"));}
     default_roles::require_self(g,actor,"iam:ListOwnWorkspaces")?;
-    let mut projects=workspace_project_authority::Authority::new(g,actor,None);
+    let mut projects=ProjectLabels::new(g,actor);
     let (at,direct)=workspace(g,actor,q,&mut projects)?;
     let query=q.query.trim().to_lowercase();
     let key=if q.product.is_some(){json!([actor,&q.account,&q.scope,&query,&q.product])}
