@@ -115,12 +115,14 @@ def session(port, cookie):
     return connection, send
 
 
-def sample_run(port, password, changes, profile):
+def sample_run(port, password, changes, profile, reader_role="selected"):
     login = console.request(port, "/api/login", method="POST", payload={"username": "admin", "password": password})
     if login[0] != 200 or "set-cookie" not in login[2]:
         raise RuntimeError(f"synthetic admin login failed (HTTP {login[0]})")
     cookie = login[2]["set-cookie"].split(";", 1)[0]
-    options = {"scope": SCOPE, "active_role": ROLE, "limit": 30}
+    options = {"scope": SCOPE, "limit": 30}
+    if reader_role == "selected":
+        options["active_role"] = ROLE
     first, _ = console.expect(console.request(port, ENDPOINT, method="POST", payload=options, cookie=cookie),
                                    {200}, "synthetic baseline list")
     initial, expected = first.get("revision"), first.get("items")
@@ -192,7 +194,7 @@ def sample_run(port, password, changes, profile):
             and len(updates) == changes and len(observed) == changes
             and all(s == 201 and rev == initial + i + 1 for i, (_, _, s, rev) in enumerate(updates)))
     return {
-        "profile": profile, "passed": good, "reads_per_second_offered": READS_PER_SECOND,
+        "profile": profile, "reader_role": reader_role, "passed": good, "reads_per_second_offered": READS_PER_SECOND,
         "policies_added": DOCUMENTS, "synthetic_role_attachments": ATTACHED if profile == "dense" else 0,
         "updates_planned": changes, "updates_committed": sum(s == 201 for _, _, s, _ in updates),
         "updates_observed_in_authorized_list": len(observed), "unobserved_revisions": sorted(expected_revisions - observed),
@@ -210,6 +212,8 @@ def main():
     parser.add_argument("--mysql-image", help="run a disposable Docker MySQL image instead of local binaries")
     parser.add_argument("--order", choices=("sparse-dense", "dense-sparse"), default="sparse-dense")
     parser.add_argument("--writes", type=int, default=16, choices=range(2, 33), metavar="2–32")
+    parser.add_argument("--reader-role", choices=("selected", "unselected"), default="selected",
+                        help="role selection on list reads only; writes keep the same explicit role")
     args = parser.parse_args()
     binaries, out = args.bin_dir.resolve(), args.out.resolve()
     for name in ("acloud-iam-api", "acloud-iam-policy", "acloud-dns-server"):
@@ -231,7 +235,7 @@ def main():
             creds = fixture.bootstrap(nodes, admin_hash=fixture.fixture_argon2id(password))
             seed(nodes["iam"], profile)
             with console.serve(binaries, nodes, creds, path, fixture_password=password) as (ports, _):
-                result = sample_run(ports["iam"], password, args.writes, profile)
+                result = sample_run(ports["iam"], password, args.writes, profile, args.reader_role)
         results.append(result)
         print(json.dumps(result, sort_keys=True), flush=True)
         if not result["passed"]:

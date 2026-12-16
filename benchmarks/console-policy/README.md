@@ -10,6 +10,8 @@ python3 benchmarks/console-policy/run.py --bin-dir target/release --mysql-image 
 python3 benchmarks/console-policy/run.py --bin-dir target/release --mysql-image mysql:8.4 --order dense-sparse --out /tmp/acloud-console-ba
 ```
 
+要比较同一版本选中角色与不选角色的开销，用新的空输出目录再运行一次，加入 `--reader-role unselected`。默认是 `selected`。这个选项只改变列表请求；策略写入仍使用同一个显式角色，两种模式都校验每次读取及每个已发布版本。比较同类负载并交换两种模式的先后顺序再判断尾延迟。每组结果在 `summary.json` 记录读取模式。
+
 需要 Python 3.10+、`argon2-cffi` 和 Docker。也可使用本机 MySQL 8.4 的 `mysqld`、`mysql`，这时省略 `--mysql-image`。先用 `--writes 2` 可以检查本地环境。输出目录必须为空。
 
 - 两组都有 5,015 条合成策略；密集组把其中 2,000 条绑定到同一个角色，混入通配符、反向资源和条件。稀疏组不绑定这些策略。默认匀速发起每秒 36 次 IAM 用户列表请求，每 2 秒真实提交一次不影响列表结果的策略更新，共 16 次。
