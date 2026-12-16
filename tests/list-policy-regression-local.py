@@ -7,6 +7,7 @@ Uses local mysqld and mysql. No external database is needed.
 import argparse
 import json
 import os
+import shutil
 from pathlib import Path
 import subprocess
 import sys
@@ -46,17 +47,33 @@ CASES = {
 }
 
 
+# These fixtures reuse the actual IAM API and Policy binaries. Each case
+# starts its own disposable databases and asserts output as well as budgets.
+SCALE_CASES = {
+    "scale-account-directory-paged": ("account-directory-windows-local.py", "paged"),
+    "scale-account-directory-unknown": ("account-directory-windows-local.py", "unknown-second"),
+    "scale-account-inspection-dense": ("account-inspected-relations-windows-local.py", "dense"),
+    "scale-account-picker-sparse": ("workspace-account-picker-window-local.py", "late-witness"),
+    "scale-inherited-group-source-dense": ("inherited-group-source-domain-local.py", "dense"),
+    "scale-inherited-group-source-unknown": ("inherited-group-source-domain-local.py", "unknown"),
+}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bin-dir", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True, help="Parent path for a new regression report")
-    parser.add_argument("--case", choices=CASES, action="append", help="Run only these cases; repeat to select more")
+    selection = parser.add_mutually_exclusive_group()
+    selection.add_argument("--scale", action="store_true", help="Run the larger directory and proof fixtures")
+    selection.add_argument("--case", choices=[*CASES, *SCALE_CASES], action="append",
+                           help="Run only these cases; repeat to select more")
     args = parser.parse_args()
     bins = args.bin_dir.resolve()
+    cases = list(dict.fromkeys(args.case or (SCALE_CASES if args.scale else CASES)))
+    uses_scale = any(name in SCALE_CASES for name in cases)
     for binary in ("acloud-iam-api", "acloud-iam-policy", "acloud-dns-server"):
         if not os.access(bins / binary, os.X_OK):
             parser.error(f"missing executable: {bins / binary}")
-    cases = list(dict.fromkeys(args.case or CASES))
     root = args.out.resolve()
     root.mkdir(parents=True, exist_ok=True)
     # Keep deployment inputs out of the fixtures. These switches are owned
@@ -65,6 +82,12 @@ def main():
              "ACLOUD_OVERVIEW_", "ACLOUD_ACCOUNT_OBJECT_")
     env = {key: value for key, value in os.environ.items() if not key.startswith(owned) and key != "PYTHONOPTIMIZE"}
     env.update(ACLOUD_TEST_PRODUCT_DOMAINS="1", ACLOUD_TEST_MYSQL_TCP_ONLY="1")
+    if uses_scale:
+        for key, command in (("ACLOUD_REVIEW_MYSQLD", "mysqld"), ("ACLOUD_REVIEW_MYSQL", "mysql")):
+            executable = shutil.which(env.get(key) or command)
+            if executable is None:
+                parser.error(f"install MySQL 8.4 or set {key} to an executable")
+            env[key] = str(Path(executable).resolve())
     suite = Path(__file__).with_name("default-console-local.py").resolve()
     report = {"cases": []}
     try:
@@ -74,7 +97,11 @@ def main():
     with handle as summary:
         for name in cases:
             start = time.monotonic()
-            if name == SYSTEM_ROLE_CASE:
+            if name in SCALE_CASES:
+                script, mode = SCALE_CASES[name]
+                args_for_case = [str(suite.with_name(script)), "--bin-dir", str(bins),
+                                 "--out", str(root / name), "--mode", mode]
+            elif name == SYSTEM_ROLE_CASE:
                 args_for_case = [str(suite.with_name("account-role-entry-scale-local.py")),
                                  "--bin-dir", str(bins), "--out", str(root / name)]
             else:
@@ -82,7 +109,7 @@ def main():
             with (root / f"{name}.log").open("x", encoding="utf-8") as log:
                 code = subprocess.run(
                     [sys.executable, "-u", *args_for_case],
-                    env=env | CASES[name], stdout=log, stderr=subprocess.STDOUT, check=False,
+                    env=env | CASES.get(name, {}), stdout=log, stderr=subprocess.STDOUT, check=False,
                 ).returncode
             report["cases"].append({"name": name, "passed": code == 0,
                                     "seconds": round(time.monotonic() - start, 2), "log": f"{name}.log"})
