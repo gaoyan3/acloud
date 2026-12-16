@@ -364,15 +364,24 @@ impl<'a> View<'a> {
             row["revocable_here"]=json!(local&&row["source"]=="user");
         }
         let mut response=self.output(items,next)?;
+        let scopes:Vec<_>=self.ancestors.iter().copied().filter(|id|graph.access(self.viewer,id))
+            .map(|id|&graph.scopes[id]).collect();
+        // The fixed ancestor labels are separate from role-list admission.
+        // Batch their independent checks without promoting a successful row
+        // or exposing the parent via a project decision.
+        let checks:Vec<_>=scopes.iter().filter(|scope|scope.id!="system").map(|scope|{
+            let kind=if scope.kind=="project"{IamKind::Project}else{IamKind::Account};
+            read_batch::Check::one(&scope.id,kind,graph.scope_arn(scope))
+        }).collect();
+        let decisions=read_batch::visibility(graph,self.viewer,active,&checks.iter().collect::<Vec<_>>())?;
+        let mut decisions=decisions.iter();
         let mut choices=Vec::new();
-        for target in &self.ancestors{
-            let scope=&self.graph.scopes[*target];
-            if !self.graph.access(self.viewer,target){continue;}
-            let visible=if *target=="system"{true}else{
-                let kind=if scope.kind=="project"{IamKind::Project}else{IamKind::Account};
-                self.graph.iam_read_checked(self.viewer,target,self.request.active_role.as_ref(),kind,self.graph.scope_arn(scope).as_deref())?
+        for scope in scopes{
+            let visible=if scope.id=="system"{true}else{
+                let decision=decisions.next().ok_or_else(||Fault(StatusCode::SERVICE_UNAVAILABLE,"Policy 判定不完整"))?;
+                default_roles::check_outcome(std::slice::from_ref(decision))?
             };
-            if visible{choices.push(json!({"value":target,"label":scope.name,"kind":scope.kind}));}
+            if visible{choices.push(json!({"value":scope.id,"label":scope.name,"kind":scope.kind}));}
         }
         response["scope_choices"]=json!(choices);
         Ok(response)
