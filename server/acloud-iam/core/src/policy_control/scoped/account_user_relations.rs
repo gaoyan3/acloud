@@ -31,10 +31,29 @@ struct GroupSourcePlan {
     positive_only:Option<Option<DecisionNode>>,
 }
 
-fn group_source_plans(g:&Graph,viewer:&str,owners:BTreeSet<&str>)->R<BTreeMap<String,GroupSourcePlan>>{
+fn group_leaves(g:&Graph,group:&Entry)->R<Option<(String,Option<String>)>>{
+    let Some(primary)=g.entry_arn(IamKind::Group,group)else{return Ok(None);};
+    let alias=if g.group_codes.contains_key(&group.id){
+        g.entry_arn_leaf(IamKind::Group,group,None).filter(|v|v!=&primary)
+    }else{None};
+    fn leaf(arn:&str)->R<String>{
+        IamName::parse(arn).filter(|name|name.kind==IamKind::Group)
+            .map(|name|name.id.to_owned()).ok_or_else(sources_unavailable)
+    }
+    Ok(Some((leaf(&primary)?,alias.as_deref().map(leaf).transpose()?)))
+}
+
+fn group_source_plans<'a>(g:&Graph,viewer:&str,groups:impl Iterator<Item=&'a Entry>)->R<BTreeMap<String,GroupSourcePlan>>{
+    let mut owners=BTreeMap::<&str,BTreeSet<String>>::new();
+    for group in groups{
+        let Some((primary,alias))=group_leaves(g,group)? else{continue;};
+        owners.entry(&group.owner).or_default().extend(std::iter::once(primary).chain(alias));
+    }
     let mut requests=Vec::new();
+    let mut domains=BTreeMap::new();
     let mut slots=BTreeMap::new();
-    for owner in owners {
+    for (owner,leaves) in owners {
+        let leaves:Vec<_>=leaves.into_iter().collect();
         let resource=Resource{id:IamName{
             account:g.account_of(owner).and_then(|id|g.scopes[id].public_id.as_deref()),
             project:g.scopes.get(owner).filter(|s|s.kind=="project").and_then(|s|s.public_id.as_deref()),
@@ -43,9 +62,11 @@ fn group_source_plans(g:&Graph,viewer:&str,owners:BTreeSet<&str>)->R<BTreeMap<St
         let attached=g.resolve(viewer,&resource,None);
         if attached.is_empty()||!g.registry_action("iam:GetGroup"){continue;}
         let primary=requests.len();
+        domains.insert(primary,leaves.clone());
         requests.push(attachment_input(g,viewer,"iam:GetGroup",&resource,&attached));
         let positive=attached.iter().any(|id|g.not_resource_allows.contains(*id)).then(||{
             let pos=requests.len();
+            domains.insert(pos,leaves);
             let complement_free:Vec<_>=attached.iter().copied().filter(|id|!g.not_resource_allows.contains(*id)).collect();
             requests.push(attachment_input(g,viewer,"iam:GetGroup",&resource,&complement_free));
             pos
@@ -55,7 +76,7 @@ fn group_source_plans(g:&Graph,viewer:&str,owners:BTreeSet<&str>)->R<BTreeMap<St
     }
     if requests.is_empty(){return Ok(BTreeMap::new());}
     let bases="a".repeat(requests.len());
-    let mut plans=g.group_source_plans(requests,g.decision_log(viewer,None,&bases))?;
+    let mut plans=g.group_source_plans(requests,domains,g.decision_log(viewer,None,&bases))?;
     slots.into_iter().map(|(owner,(primary,positive))|{
         let original=plans.get_mut(primary).ok_or_else(sources_unavailable)?.take();
         let alternate=positive.map(|slot|plans.get_mut(slot).ok_or_else(sources_unavailable).map(Option::take)).transpose()?;
@@ -91,23 +112,18 @@ fn visible_scope<'a>(g:&Graph,viewer:&str,arn:&str,window:&Window<'a>,known:&mut
 
 fn group_visible(g:&Graph,group:&Entry,plans:&BTreeMap<String,GroupSourcePlan>)->R<bool>{
         let Some(plan)=plans.get(&group.owner) else{return Ok(false);};
-        let Some(primary)=g.entry_arn(IamKind::Group,group)else{return Ok(false);};
-        let alias=if g.group_codes.contains_key(&group.id){
-            g.entry_arn_leaf(IamKind::Group,group,None).filter(|v|v!=&primary)
-        }else{None};
-        fn leaf(arn:&str)->Option<&str>{IamName::parse(arn).filter(|name|name.kind==IamKind::Group).map(|name|name.id)}
-        let id=leaf(&primary).ok_or_else(sources_unavailable)?;
-        let alias=alias.as_deref().map(|arn|leaf(arn).ok_or_else(sources_unavailable)).transpose()?;
+        let Some((id,alias))=group_leaves(g,group)? else{return Ok(false);};
+        let alias=alias.as_deref();
         let original=plan.primary.as_ref().ok_or_else(sources_unavailable)?;
         // Explicit Deny short-circuits here, even if the optional
         // complement-free program could not be projected.
-        if !group_source::visible_source(original,None,id,alias).map_err(|_|sources_unavailable())?{
+        if !group_source::visible_source(original,None,&id,alias).map_err(|_|sources_unavailable())?{
             return Ok(false);
         }
         let positive=if alias.is_some(){
             plan.positive_only.as_ref().map(|p|p.as_ref().ok_or_else(sources_unavailable)).transpose()?
         }else{None};
-        group_source::visible_source(original,positive,id,alias).map_err(|_|sources_unavailable())
+        group_source::visible_source(original,positive,&id,alias).map_err(|_|sources_unavailable())
     }
 
 enum RoleEvent<'a>{
@@ -202,8 +218,6 @@ impl View<'_>{
         });
         let mut rows=Vec::with_capacity(self.limit);
         let mut last=None;
-        let mut source_plans=BTreeMap::new();
-        let mut loaded_owners=BTreeSet::new();
         let mut source_access=BTreeMap::new();
         let mut grant_access=BTreeMap::new();
         let mut inherited_visible=false;
@@ -218,12 +232,13 @@ impl View<'_>{
                 RoleEvent::Grant{scope,..} if !grant_access.contains_key(scope.id.as_str())=>Some(scope.id.as_str()),
                 _=>None,
             }).collect();
-            let source_scope=Window::load(g,viewer,arn,None,source_owners.clone())?;
+            let source_scope=Window::load(g,viewer,arn,None,source_owners)?;
             let roles=Some(Collection::Roles);
             let grants=Window::load(g,viewer,arn,roles,grant_scopes)?;
-            let new_owner:BTreeSet<_>=source_owners.difference(&loaded_owners).copied().collect();
-            source_plans.extend(group_source_plans(g,viewer,new_owner.clone())?);
-            loaded_owners.extend(new_owner);
+            let source_plans=group_source_plans(g,viewer,batch.iter().filter_map(|event|match event{
+                RoleEvent::Source(group,_)=>Some(*group),
+                _=>None,
+            }))?;
             for event in batch{
                 match event{
                     RoleEvent::Source(group,scope)=>{

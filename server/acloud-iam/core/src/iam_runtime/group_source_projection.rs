@@ -9,6 +9,7 @@ use serde::{Deserialize,Serialize};
 const MAX_ID: usize = 48;
 const MAX_NODES: usize = 4096;
 pub(crate) const MAX_CHECKS:usize=128;
+pub(crate) const MAX_LEAF_DOMAIN:usize=64;
 pub(crate) const MAX_RESPONSE_NODES:usize=4096;
 const ALPHABET: &[u8] = b"-0123456789_abcdefghijklmnopqrstuvwxyz";
 
@@ -52,7 +53,7 @@ impl Node {
         }
     }
 }
-fn domain(id: &str) -> bool {
+pub(crate) fn domain(id: &str) -> bool {
     !id.is_empty() && id.len() <= MAX_ID && id.bytes().all(|b| ALPHABET.contains(&b))
 }
 #[cfg(test)]
@@ -114,7 +115,7 @@ mod tests {
 #[serde(rename_all="snake_case")]
 pub(crate) enum Outcome { Allow, ExplicitDeny, ImplicitDeny, Indeterminate }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct DecisionNode {
     exact: Option<Outcome>,
@@ -143,6 +144,17 @@ impl DecisionNode {
             (b, compiled)
         }).collect();
         Self{exact,untracked,children}
+    }
+
+    fn exact_domain(leaves:&[String],evaluate:&mut impl FnMut(&str)->Outcome)->Result<Self,()>{
+        let mut result=Self::default();
+        for leaf in leaves{
+            let mut node=&mut result;
+            for byte in leaf.bytes(){node=node.children.entry(byte).or_default();}
+            if node.exact.is_some(){return Err(());}
+            node.exact=Some(evaluate(leaf));
+        }
+        Ok(result)
     }
 
     pub(crate) fn get(&self,id:&str)->Result<Outcome,()> {
@@ -375,7 +387,7 @@ pub(crate) mod scoped_rule_projection {
     const VAR:&str="acloud:resourcearn";
     const MAX_CELL_WORK:usize=16_384;
 
-    fn insert_rule_boundaries(root:&mut Node,nodes:&mut usize,rule:&Rule,family:&str)->Result<(),()> {
+    fn visit_rule_boundaries(rule:&Rule,family:&str,mut visit:impl FnMut(&[u8])->Result<(),()>)->Result<(),()> {
         if rule.principal.is_some(){return Err(());}
         let selector=rule.resource.as_ref().ok_or(())?;
         for pattern in &selector.items{
@@ -384,7 +396,7 @@ pub(crate) mod scoped_rule_projection {
                 Pattern::Template(t)=>&t.source,
             };
             if let Some(boundary)=boundaries_for_resource(source,family)?{
-                root.insert(boundary.as_bytes(),nodes)?;
+                visit(boundary.as_bytes())?;
             }
         }
         for clause in rule.conditions.iter(){
@@ -393,14 +405,14 @@ pub(crate) mod scoped_rule_projection {
                 AccountClauseAtoms::Exact(atoms)=>{
                     for atom in atoms {
                         if let Some(leaf)=atom.strip_prefix(family).filter(|id|domain(id)){
-                            root.insert(leaf.as_bytes(),nodes)?;
+                            visit(leaf.as_bytes())?;
                         }
                     }
                 },
                 AccountClauseAtoms::Arn(atoms)=>{
                     for atom in atoms {
                         if let Some(boundary)=boundaries_for_resource(&atom,family)?{
-                            root.insert(boundary.as_bytes(),nodes)?;
+                            visit(boundary.as_bytes())?;
                         }
                     }
                 },
@@ -410,9 +422,9 @@ pub(crate) mod scoped_rule_projection {
     }
 
     // Validate the trusted owner / context representer and only gather the
-    // engine's admitted identity-policy attachment groups. No candidates from
-    // a result page are sent into this compiler.
-    pub(crate) fn compile_scoped(plan:&super::super::Plan<'_>,budget:&mut usize)->Result<DecisionNode,()>{
+    // engine's admitted identity-policy attachment groups. An optional
+    // finite domain limits only the group-source proof, not attached rules.
+    pub(crate) fn compile_scoped(plan:&super::super::Plan<'_>,budget:&mut usize,leaves:Option<&[String]>)->Result<DecisionNode,()>{
         use super::super::{AccessMode,CallerKind,KeyKind};
         let [target]=plan.tuples.as_slice() else{return Err(());};
         let t=target.tuple;
@@ -459,27 +471,34 @@ pub(crate) mod scoped_rule_projection {
                 }
             }
         }
-        compile(&family,t,&target.attrs,plan.caller,&rules,budget)
+        compile(&family,t,&target.attrs,plan.caller,&rules,budget,leaves)
     }
 
-    pub(super) fn compile(family:&str,tuple:&Tuple,attrs:&Attributes,caller:&Caller,rules:&[&Rule],budget:&mut usize)->Result<DecisionNode,()>{
+    pub(super) fn compile(family:&str,tuple:&Tuple,attrs:&Attributes,caller:&Caller,rules:&[&Rule],budget:&mut usize,leaves:Option<&[String]>)->Result<DecisionNode,()>{
         if tuple.action!="iam:getgroup"||tuple.resource_type!="group"
             ||!tuple.resource.strip_prefix(family).is_some_and(domain)
             ||!matches!(attrs.get(VAR),Some(Value::Text(arn)) if arn==&tuple.resource){
+            return Err(());
+        }
+        if leaves.is_some_and(|ids|ids.is_empty()||ids.len()>MAX_LEAF_DOMAIN||ids.iter().any(|id|!domain(id))){
             return Err(());
         }
         let mut root=Node::default();
         let mut nodes=1;
         let mut rule_weight=0usize;
         for rule in rules {
-            insert_rule_boundaries(&mut root,&mut nodes,rule,family)?;
+            // Retain the projection's validation on every attached rule
+            // even when unrelated identifier boundaries aren't needed.
+            visit_rule_boundaries(rule,family,|boundary|
+                if leaves.is_some(){Ok(())}else{root.insert(boundary,&mut nodes)})?;
             rule_weight=rule_weight.checked_add(1+rule.conditions.len()+rule.resource.as_ref().map_or(0,|r|r.items.len())).ok_or(())?;
         }
-        let cost=2usize.saturating_mul(nodes).saturating_mul(rule_weight.max(1));
+        let cells=leaves.map_or(2usize.saturating_mul(nodes),|ids|1+ids.len());
+        let cost=cells.saturating_mul(rule_weight.max(1));
         if cost>MAX_CELL_WORK{return Err(());}
         *budget=budget.checked_add(cost).ok_or(())?;
         if *budget>65_536{return Err(());}
-        let program=DecisionNode::compile(&root,&mut String::new(),&mut |id|{
+        let mut evaluate=|id:&str|{
             let mut tuple=tuple.clone();
             tuple.resource=format!("{family}{id}");
             let mut attrs=attrs.clone();
@@ -499,8 +518,9 @@ pub(crate) mod scoped_rule_projection {
             }
             if uncertain_deny||(!allow&&uncertain_allow){Outcome::Indeterminate}
             else if allow {Outcome::Allow} else {Outcome::ImplicitDeny}
-        });
-        Ok(program)
+        };
+        if let Some(ids)=leaves{DecisionNode::exact_domain(ids,&mut evaluate)}
+        else{Ok(DecisionNode::compile(&root,&mut String::new(),&mut evaluate))}
     }
 }
 
@@ -545,14 +565,18 @@ mod real_rule_tests {
         };
         let mut wrong_context=make("representative","1000000000000001",&["group-source-authority"]);
         assert!(scoped_rule_projection::compile_scoped(
-            &snapshot.prepare_scoped_at(&mut wrong_context,7).unwrap(),&mut 0).is_err());
+            &snapshot.prepare_scoped_at(&mut wrong_context,7).unwrap(),&mut 0,None).is_err());
         let mut no_bindings=make("representative",project,&[]);
         let restricted=scoped_rule_projection::compile_scoped(
-            &snapshot.prepare_scoped_at(&mut no_bindings,7).unwrap(),&mut 0).unwrap();
+            &snapshot.prepare_scoped_at(&mut no_bindings,7).unwrap(),&mut 0,None).unwrap();
         assert_eq!(restricted.get("allow-team"),Ok(Outcome::ImplicitDeny));
         let mut representative=make("representative",project,&["group-source-authority"]);
         let plan=snapshot.prepare_scoped_at(&mut representative,7).unwrap();
-        let typed=scoped_rule_projection::compile_scoped(&plan,&mut 0).unwrap();
+        let typed=scoped_rule_projection::compile_scoped(&plan,&mut 0,None).unwrap();
+        let leaves=["allow-suspended","allow-secret-a","allow-team","guard-team","unbound"].map(str::to_owned);
+        let bounded=scoped_rule_projection::compile_scoped(&plan,&mut 0,Some(&leaves)).unwrap();
+        assert!(bounded.get("allow-other").is_err());
+        assert!(scoped_rule_projection::compile_scoped(&plan,&mut 0,Some(&[String::from("bad/leaf")])).is_err());
         for (leaf,expected) in [
             ("allow-suspended",Outcome::ExplicitDeny),
             ("allow-secret-a",Outcome::ExplicitDeny),
@@ -561,6 +585,7 @@ mod real_rule_tests {
             ("unbound",Outcome::ImplicitDeny),
         ]{
             assert_eq!(typed.get(leaf),Ok(expected));
+            assert_eq!(bounded.get(leaf),Ok(expected));
         }
         for leaf in ["allow-","allow-secret-","allow-suspended","guard-","unbound"]{
             let ids=std::iter::once(leaf.to_owned()).chain((0..256).map(|i|format!("{leaf}{i}")));

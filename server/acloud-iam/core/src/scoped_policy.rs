@@ -153,7 +153,7 @@ pub(crate) struct Remote {
 enum Projection {
     Kubernetes(Vec<Value>),
     Account(Vec<Value>,BTreeMap<usize,Vec<String>>),
-    GroupSources,
+    GroupSources(BTreeMap<usize,Vec<String>>),
     WorkspaceProjects,
 }
 
@@ -182,9 +182,9 @@ impl Remote {
         let data=self.send(revision,hash,requests,&[],Some(Projection::Account(admission,domains)),log)?;
         Ok((data.account_collections.ok_or(RemoteError::Unavailable)?,data.decisions))
     }
-    pub(crate) fn group_sources(&self,revision:u64,hash:&str,requests:Vec<Value>,log:DecisionLogContext<'_>)
+    pub(crate) fn group_sources(&self,revision:u64,hash:&str,requests:Vec<Value>,domains:BTreeMap<usize,Vec<String>>,log:DecisionLogContext<'_>)
         ->Result<Vec<Option<GroupSourceProof>>,RemoteError>{
-        self.send(revision,hash,requests,&[],Some(Projection::GroupSources),log)?
+        self.send(revision,hash,requests,&[],Some(Projection::GroupSources(domains)),log)?
             .group_sources.ok_or(RemoteError::Unavailable)
     }
     pub(crate) fn workspace_projects(&self,revision:u64,hash:&str,requests:Vec<Value>,log:DecisionLogContext<'_>)
@@ -197,11 +197,11 @@ impl Remote {
         let count=requests.len();
         let kube=matches!(projection,Some(Projection::Kubernetes(_)));
         let account=matches!(projection,Some(Projection::Account(..)));
-        let groups=matches!(projection,Some(Projection::GroupSources));
+        let groups=matches!(projection,Some(Projection::GroupSources(_)));
         let projects=matches!(projection,Some(Projection::WorkspaceProjects));
         let decision_count=match &projection{
             Some(Projection::Kubernetes(admission)|Projection::Account(admission,_))=>admission.len(),
-            Some(Projection::GroupSources|Projection::WorkspaceProjects)=>0,
+            Some(Projection::GroupSources(_)|Projection::WorkspaceProjects)=>0,
             None=>count,
         };
         // Scoped read helpers are synchronous; park their worker while the
@@ -224,7 +224,10 @@ impl Remote {
                         if !domains.is_empty(){input["account_local_domains"]=json!(domains);}
                         ("account_collections","account_admission",admission)
                     },
-                    Projection::GroupSources=>("group_sources","",Vec::new()),
+                    Projection::GroupSources(domains)=>{
+                        if !domains.is_empty(){input["group_local_domains"]=json!(domains);}
+                        ("group_sources","",Vec::new())
+                    },
                     Projection::WorkspaceProjects=>("workspace_projects","",Vec::new()),
                 };
                 input[key]=json!(true);
@@ -271,6 +274,8 @@ struct Checks {
     account_local_domains:BTreeMap<usize,Vec<account_collection_projection::AccountId>>,
     #[serde(default)]
     group_sources:bool,
+    #[serde(default)]
+    group_local_domains:BTreeMap<usize,Vec<String>>,
     #[serde(default)]
     workspace_projects:bool,
 }
@@ -457,6 +462,10 @@ async fn handler(State(s):State<Arc<Edge>>,req:Request)->Response {
         ||(!q.account_collections&&!q.account_local_domains.is_empty())
         ||q.account_local_domains.iter().any(|(i,ids)|*i>=q.checks.len()
             ||ids.is_empty()||ids.len()>account_collection_projection::MAX_LOCAL_DOMAIN)
+        ||(!q.group_sources&&!q.group_local_domains.is_empty())
+        ||q.group_local_domains.iter().any(|(i,ids)|*i>=q.checks.len()
+            ||ids.is_empty()||ids.len()>group_sources::MAX_LEAF_DOMAIN||ids.iter().any(|id|!group_sources::domain(id))
+            ||ids.windows(2).any(|pair|pair[0]>=pair[1]))
         ||q.account_admission.len()>1||(!q.account_collections&&!q.account_admission.is_empty())
         ||q.kube_admission.len()>2||(!q.kube_collections&&!q.kube_admission.is_empty())
         ||q.dns_children.len()>2||q.dns_children.windows(2).any(|pair|pair[0]>=pair[1])
@@ -568,7 +577,7 @@ async fn handler(State(s):State<Arc<Edge>>,req:Request)->Response {
             continue;
         }
         if let Some(collections)=&mut group_sources {
-            let result=group_sources::scoped_rule_projection::compile_scoped(&check,&mut groups_work).ok();
+            let result=group_sources::scoped_rule_projection::compile_scoped(&check,&mut groups_work,q.group_local_domains.get(&index).map(Vec::as_slice)).ok();
             if groups_work>65_536{return StatusCode::SERVICE_UNAVAILABLE.into_response();}
             groups_nodes+=result.as_ref().map_or(0,GroupSourceProof::nodes);
             if groups_nodes>group_sources::MAX_RESPONSE_NODES{return StatusCode::SERVICE_UNAVAILABLE.into_response();}
