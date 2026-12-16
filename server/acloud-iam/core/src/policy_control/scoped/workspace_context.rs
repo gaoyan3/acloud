@@ -73,18 +73,25 @@ pub(super) fn metadata_candidates(statements:&Value)->(bool,bool){
     (any(IamKind::Account.action()),any(IamKind::Project.action()))
 }
 
-fn first_project<'a>(g:&'a Graph,actor:&'a str,mut candidates:impl Iterator<Item=&'a Scope>)
+fn first_project<'a>(g:&'a Graph,actor:&'a str,candidates:impl Iterator<Item=&'a Scope>)
     ->R<Option<&'a Scope>>{
-    let mut projects=workspace_project_authority::Authority::new(g,actor,None);
+    let mut shared=workspace_project_authority::Authority::new(g,actor,None);
+    let mut reusable=BTreeMap::new();
     let mut matched=None;
-    // This evaluates membership in Policy-derived sets, not raw resource
-    // checks. Keep the previous ordered first witness / fail-closed behavior.
-    read_batch::first_witness(candidates.by_ref(),|chunk|{
-        projects.compile(chunk.iter().copied())?;
-        Ok(chunk.iter().map(|project|match projects.visible(project){
-            Ok(true)=>{if matched.is_none(){matched=Some(*project);}Decision::Allow},
-            Ok(false)=>Decision::ImplicitDeny,
-            Err(_)=>Decision::Indeterminate,
+    // The exact first landing check is made by first_scope. For its next
+    // candidate, keep unrelated local project policies out of the proof.
+    // If the witness is further away, use large but bounded windows.
+    let width=crate::iam_runtime::workspace_project_projection::MAX_CHECKS-1;
+    read_batch::first_witness(candidates,width,|window|{
+        let mut bounded=workspace_project_authority::Authority::new(g,actor,None);
+        workspace_project_authority::Authority::picker_window(&mut shared,&mut bounded,window,&mut reusable)?;
+        Ok(window.iter().map(|&project|{
+            let authority=if reusable.get(project.parent.as_str())==Some(&true){&shared}else{&bounded};
+            match authority.visible(project){
+                Ok(true)=>{if matched.is_none(){matched=Some(project);}Decision::Allow},
+                Ok(false)=>Decision::ImplicitDeny,
+                Err(_)=>Decision::Indeterminate,
+            }
         }).collect())
     })?;
     Ok(matched)

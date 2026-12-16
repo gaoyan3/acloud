@@ -212,7 +212,7 @@ pub(super) fn rows<'a, T: 'a>(
 
 /// Keep the common first witness a single check, then grow bounded batches.
 pub(super) fn first_witness<T>(
-    mut options:impl Iterator<Item=T>,mut evaluate:impl FnMut(&[T])->R<Vec<Decision>>,
+    mut options:impl Iterator<Item=T>,followup_width:usize,mut evaluate:impl FnMut(&[T])->R<Vec<Decision>>,
 )->R<bool>{
     let mut width=1;
     loop{
@@ -229,7 +229,7 @@ pub(super) fn first_witness<T>(
                 _=>return Err(Fault(StatusCode::SERVICE_UNAVAILABLE,"Policy 未能完成权限判定")),
             }
         }
-        width=if width==1{8}else{(width*4).min(64)};
+        width=followup_width.max(1);
     }
 }
 
@@ -369,18 +369,18 @@ mod witness_tests {
     fn witness_short_circuits_first_and_orders_terminal_decisions() {
         use Decision::*;
         let mut widths=Vec::new();
-        let proof=first_witness([Allow,Indeterminate].into_iter(),|chunk|{
+        let proof=first_witness([Allow,Indeterminate].into_iter(),8,|chunk|{
             widths.push(chunk.len());
             Ok(chunk.to_vec())
         });
         assert!(matches!(proof,Ok(true)));
         assert_eq!(widths,[1]);
 
-        let proof=first_witness([ImplicitDeny,Allow,Indeterminate].into_iter(),|c|Ok(c.to_vec()));
+        let proof=first_witness([ImplicitDeny,Allow,Indeterminate].into_iter(),8,|c|Ok(c.to_vec()));
         assert!(matches!(proof,Ok(true)));
-        let proof=first_witness([ImplicitDeny,Indeterminate,Allow].into_iter(),|c|Ok(c.to_vec()));
+        let proof=first_witness([ImplicitDeny,Indeterminate,Allow].into_iter(),8,|c|Ok(c.to_vec()));
         assert!(matches!(proof,Err(Fault(StatusCode::SERVICE_UNAVAILABLE,_))));
-        let incomplete=first_witness([Allow].into_iter(),|_|Ok(vec![]));
+        let incomplete=first_witness([Allow].into_iter(),8,|_|Ok(vec![]));
         assert!(matches!(incomplete,Err(Fault(StatusCode::SERVICE_UNAVAILABLE,_))));
     }
 
@@ -388,11 +388,11 @@ mod witness_tests {
     fn witness_has_no_total_scan_cap() {
         use Decision::*;
         let mut widths=Vec::new();
-        let proof=first_witness((0..170).map(|i|if i==169{Allow}else{ExplicitDeny}),|chunk|{
+        let proof=first_witness((0..170).map(|i|if i==169{Allow}else{ExplicitDeny}),64,|chunk|{
             widths.push(chunk.len());
             Ok(chunk.to_vec())
         });
         assert!(matches!(proof,Ok(true)));
-        assert_eq!(widths,[1,8,32,64,64,1]);
+        assert_eq!(widths,[1,64,64,41]);
     }
 }

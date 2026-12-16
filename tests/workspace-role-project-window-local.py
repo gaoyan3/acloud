@@ -17,6 +17,37 @@ console, Relay = helpers["console"], helpers["Relay"]
 f = console.fixture
 
 
+def verify_landing(ports, unavailable, relay, cookie, mode, n):
+    expected_id = {"usual":"a/default/p000","second-witness":"a/default/p001",
+                   "late-witness":f"a/default/p{n-1:03}"}.get(mode)
+    expected_status = 503 if mode.startswith("unknown-") else 200
+
+    def context(product):
+        return console.request(ports["iam"],"/api/scoped/workspace-context",
+                               method="POST",cookie=cookie,payload={"product":product})
+
+    for product in ("iam","kubernetes"):
+        offset=len(relay.trace)
+        status, data, _=context(product)
+        assert status==expected_status,(mode,product,status,data)
+        selected=data.get("selected")
+        assert (selected and selected.get("id"))==expected_id,(mode,product,selected)
+        if expected_status==503: assert set(data)=={"error"},data
+        widths=[len(trace[1]) for trace in relay.trace[offset:]]
+        if mode=="usual":
+            assert widths==[1]*(5 if product=="iam" else 4),(product,widths)
+        if mode=="second-witness":
+            assert widths==([1,1,1,1,2,1] if product=="iam" else [1,1,1,2,1]),(product,widths)
+        if mode=="unknown-second":
+            assert widths==([1,1,1,1,2] if product=="iam" else [1,1,1,2]),(product,widths)
+        print(json.dumps({"mode":mode,"product":product,"selected":expected_id,
+                          "status":status,"per_rpc_actions":widths}),flush=True)
+    with unavailable("policy"):
+        status,data,_=context("iam")
+        assert status==503 and set(data)=={"error"},(status,data)
+    assert context("iam")[0]==expected_status
+
+
 def run(bins, out, mysqld, mysql, mode):
     n = 160
     expected = {"no-witness":403,"unknown-first":503}.get(mode,200)
@@ -43,9 +74,12 @@ def run(bins, out, mysqld, mysql, mode):
             k=f"p{i:03}"; scope=f"a/default/{k}"; role=f"{scope}/reader"; number=f"188900000000{i:04}"
             stmts=[{"Effect":"Allow","Action":"iam:GetProject","Resource":"*",
                     "Condition":{"StringEquals":{"acloud:workspaceproject":number}}}]
-            if (mode=="usual" and i==1) or (mode=="late-witness" and i!=n-1) or mode=="no-witness":
+            denied=((mode=="usual" and i==1) or (mode=="late-witness" and i!=n-1)
+                    or (mode=="second-witness" and i!=1) or (mode=="unknown-second" and i==0)
+                    or mode=="no-witness")
+            if denied:
                 stmts+=[{"Effect":"Deny","Action":"iam:GetProject","Resource":"*"}]
-            if mode=="unknown-first" and i==0:
+            if (mode=="unknown-first" and i==0) or (mode=="unknown-second" and i==1):
                 stmts.append({"Effect":"Deny","Action":"iam:GetProject","Resource":"*",
                               "Condition":{"StringEquals":{"aws:username":"${acloud:missing-test-value}"}}})
             doc=json.dumps({"Version":"2012-10-17","Statement":stmts})
@@ -64,6 +98,9 @@ def run(bins, out, mysqld, mysql, mode):
             request=console.request; expect=console.expect
             _,headers=expect(request(ports["iam"],"/api/login",method="POST",payload={"username":actor,"password":password}),{200},"fixture login")
             cookie=headers["set-cookie"].split(";")[0]
+            verify_landing(ports,unavailable,relay,cookie,mode,n)
+            if mode in {"second-witness","unknown-second"}:
+                return
             last=f"a/default/p{n-1:03}/reader"
             queries=[("first",{},1),("wide",{},15),("missing",{"query":"No matching role"},15),
                      ("late",{"query":f"Picker Role {n-1:03}"},15),("denied",{"query":"Picker Role 001"},15),
@@ -122,7 +159,7 @@ def main():
     args=parser.parse_args()
     if not args.mysqld or not args.mysql:
         parser.error("MySQL 8.4 server and client are required")
-    for mode in ("usual","late-witness","no-witness","unknown-first"):
+    for mode in ("usual","late-witness","no-witness","unknown-first","second-witness","unknown-second"):
         run(args.bin_dir.resolve(),args.out.resolve()/mode,args.mysqld,args.mysql,mode)
 
 
