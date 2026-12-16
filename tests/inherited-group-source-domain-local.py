@@ -68,6 +68,10 @@ with console.fixture.servers(mysqld=os.environ["ACLOUD_REVIEW_MYSQLD"],mysql=os.
                 rules.append({"Effect":"Deny","Action":"iam:GetGroup","Resource":"*"})
             if i==14:
                 rules.append({"Effect":"Deny","Action":"iam:ListRoles","Resource":"*"})
+        if args.mode=="unknown" and i==15:
+            rules.append({"Effect":"Deny","Action":"iam:GetAccount","Resource":target})
+            rules.append({"Effect":"Deny","Action":"iam:GetGroup","Resource":exact_group,
+                          "Condition":{"StringEquals":{"aws:username":"${acloud:missing-test-value}"}}})
         if i==2:rules.append({"Effect":"Deny","Action":"iam:GetAccount","Resource":target})
         if i in (0,3,6):
             rules.append({"Effect":"Deny","Action":{0:"iam:GetGroup",3:"iam:ListGroups",6:"iam:ListRoles"}[i],"Resource":"*"})
@@ -126,6 +130,10 @@ with console.fixture.servers(mysqld=os.environ["ACLOUD_REVIEW_MYSQLD"],mysql=os.
             assert page("inspection-cold-012/inherited")[1]==[]
             page("inspection-cold-013/inherited",503)
             page("inspection-cold-014/inherited",503)
+            # The previously denied account has no observable source.
+            # Its group proof is not sent even when the document is unknown.
+            _,rows,widths=page("inspection-cold-015/inherited")
+            assert rows==[] and widths==[2,8],(rows,widths)
         else:
             wanted=[(f"a/inspection-cold-{n:03}/inherited",n==5) for n in range(40)
                     if n not in (0,2,6,7,8)]

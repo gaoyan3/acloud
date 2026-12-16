@@ -218,7 +218,7 @@ impl View<'_>{
         });
         let mut rows=Vec::with_capacity(self.limit);
         let mut last=None;
-        let mut source_access=BTreeMap::new();
+        let mut source_access=BTreeMap::<&str,bool>::new();
         let mut grant_access=BTreeMap::new();
         let mut inherited_visible=false;
         loop{
@@ -244,7 +244,25 @@ impl View<'_>{
                     Window::load(g,viewer,arn,roles,grant_scopes)?)
             };
             let source_plans=group_source_plans(g,viewer,batch.iter().filter_map(|event|match event{
-                RoleEvent::Source(group,_)=>Some(*group),
+                RoleEvent::Source(group,scope)=>{
+                    // Only a proven denial can remove a source from the
+                    // proof domain. A missing or unresolved proof is not
+                    // a denial; the ordered event loop still handles it.
+                    let denied=if let Some(&known)=source_access.get(scope.id.as_str()){
+                        !known
+                    }else if scope.kind=="system"{
+                        false
+                    }else{
+                        let lookup=if let Some(source_scope)=&source_scope{
+                            source_scope.contains(scope)
+                        }else{grants.contains_account_source(scope)};
+                        if let Ok(allowed)=lookup{
+                            source_access.insert(scope.id.as_str(),allowed);
+                            !allowed
+                        }else{false}
+                    };
+                    (!denied).then_some(*group)
+                }
                 _=>None,
             }))?;
             for event in batch{
