@@ -1,6 +1,6 @@
 //! Trusted console-to-PDP protocol. The console resolves identity and ownership;
 //! only the Policy process evaluates the supplied, version-bound policy inputs.
-use crate::{http_access::{AccessLog,DecisionCounts,PolicyFailure,PolicyFailureReason,PolicyLogDetails,PolicyLogRow,Route,access},iam_http::decision_counts,iam_runtime::{Decision,Request as EvalRequest,Snapshot,dns_collection_projection::{self,Coverage},kube_collection_projection::{self,Collection},account_collection_projection::{self,AccountProof},group_source_projection::{self as group_sources,DecisionNode as GroupSourceProof},workspace_project_projection::{self as workspace_projects,Plan as WorkspaceProjectProof}}};
+use crate::{http_access::{AccessLog,DecisionCounts,PolicyFailure,PolicyFailureReason,PolicyLogDetails,PolicyLogRow,Route,WorkspaceProjectionStats,access},iam_http::decision_counts,iam_runtime::{Decision,Request as EvalRequest,Snapshot,dns_collection_projection::{self,Coverage},kube_collection_projection::{self,Collection},account_collection_projection::{self,AccountProof},group_source_projection::{self as group_sources,DecisionNode as GroupSourceProof},workspace_project_projection::{self as workspace_projects,Plan as WorkspaceProjectProof}}};
 use arc_swap::ArcSwapOption;
 use axum::{body::to_bytes,extract::{Request,State},http::{HeaderMap,Method,StatusCode,header},response::{Response,IntoResponse},Json,Router};
 use serde::{Deserialize,Serialize};
@@ -110,7 +110,7 @@ impl PolicyLogDetails{
             username:log_hint(headers,REQUESTER_USERNAME,48).map(str::to_owned),
             selected_role:log_hint(headers,SELECTED_ROLE,200).map(str::to_owned),
             requested_revision:revision,
-            rows:Vec::new(),omitted:0,account_collection_programs:None,group_source_programs:None,workspace_project_programs:None,
+            rows:Vec::new(),omitted:0,account_collection_programs:None,group_source_programs:None,workspace_project_programs:None,workspace_projection_stats:None,
         }
     }
     fn capture(&mut self,checks:&[EvalRequest],bases:Option<&str>){
@@ -506,6 +506,12 @@ async fn handler(State(s):State<Arc<Edge>>,req:Request)->Response {
         if let (Some(collections),Some(compiler))=(&mut workspace_projects,&mut projects_compiler) {
             let result=compiler.compile(&check).ok();
             projects_nodes+=result.as_ref().map_or(0,WorkspaceProjectProof::nodes);
+            if let Some(ref mut detail)=details{
+                let (compiled_programs,reused_programs,compile_work_units)=compiler.stats();
+                detail.workspace_projection_stats=Some(WorkspaceProjectionStats{
+                    compiled_programs,reused_programs,compile_work_units,projected_nodes:projects_nodes,
+                });
+            }
             let limit=if compiler.exhausted(){Some(PolicyFailureReason::WorkspaceProjectComputeLimit)}
                 else if projects_nodes>workspace_projects::MAX_RESPONSE_NODES{Some(PolicyFailureReason::WorkspaceProjectResponseLimit)}
                 else{None};
@@ -1008,7 +1014,7 @@ mod reuse_tests{
         let edge=Arc::new(Edge{
             active:ArcSwapOption::new(Some(Arc::new(installed))),key:"test-only-credential".into(),signal,
             cache:Mutex::new(crate::sqlite_store::ScopedReviewCache::open_console_policy(&dir.join("policy.sqlite")).unwrap()),
-            detail_log:false,
+            detail_log:true,
         });
         let query=|count:usize,distinct:bool|{
             let checks:Vec<_>=(0..count).map(|i|json!({
@@ -1036,9 +1042,24 @@ mod reuse_tests{
             assert_eq!(log["allow"],0);
             let line=log.to_string();
             assert!(!line.contains(&fingerprint)&&!line.contains(&target)&&!line.contains("test-only-credential"));
+            let stats=response.extensions().get::<PolicyLogDetails>().unwrap().workspace_projection_stats.unwrap();
+            assert!(stats.compile_work_units>0&&stats.projected_nodes>0);
+            if distinct{
+                assert!(stats.compiled_programs>1);
+                assert_eq!(stats.reused_programs,0);
+            }else{
+                assert_eq!(stats.compiled_programs,1);
+                assert!(stats.reused_programs>0);
+            }
             assert!(to_bytes(response.into_body(),1024).await.unwrap().is_empty());
         }
-        assert_eq!(query(1,false).await.status(),StatusCode::OK);
+        let response=query(2,false).await;
+        assert_eq!(response.status(),StatusCode::OK);
+        let stats=response.extensions().get::<PolicyLogDetails>().unwrap().workspace_projection_stats.unwrap();
+        assert_eq!((stats.compiled_programs,stats.reused_programs),(1,1));
+        let wire:Value=serde_json::from_slice(&to_bytes(response.into_body(),1024*1024).await.unwrap()).unwrap();
+        assert_eq!(wire["workspace_projects"].as_array().unwrap().len(),2);
+        assert!(wire.get("compile_stats").is_none());
         drop(edge);
         std::fs::remove_dir_all(dir).unwrap();
     }

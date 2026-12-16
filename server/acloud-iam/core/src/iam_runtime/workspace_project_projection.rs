@@ -296,19 +296,28 @@ pub(crate) struct Compiler<'a> {
     snapshot:&'a super::Snapshot,
     programs:std::collections::HashMap<ProgramKey,Plan>,
     work:usize,
+    reused:usize,
 }
 
 #[cfg(feature="scoped-policy")]
 impl<'a> Compiler<'a> {
     pub(crate) fn new(snapshot:&'a super::Snapshot)->Self{
-        Self{snapshot,programs:std::collections::HashMap::new(),work:0}
+        Self{snapshot,programs:std::collections::HashMap::new(),work:0,reused:0}
     }
 
     pub(crate) fn exhausted(&self)->bool{self.work>MAX_TOTAL_WORK}
 
     pub(crate) fn compile(&mut self,plan:&super::Plan<'_>)->Result<Plan,()>{
         if self.exhausted()||!std::ptr::eq(self.snapshot,plan.snapshot){return Err(());}
-        compile_project(plan,&mut self.work,Some(&mut self.programs))
+        let before=self.work;
+        let result=compile_project(plan,&mut self.work,Some(&mut self.programs));
+        // Successful cache misses always charge at least three work units.
+        if result.is_ok()&&self.work==before{self.reused+=1;}
+        result
+    }
+
+    pub(crate) fn stats(&self)->(usize,usize,usize){
+        (self.programs.len(),self.reused,self.work)
     }
 }
 
