@@ -81,7 +81,7 @@ fn account_list_row(g:&Graph,scope:&Scope)->Value{
         "description":scope.description,"arn":g.scope_arn(scope)})
 }
 
-fn many_account_documents(g:&Graph,actor:&str,minimum:usize)->bool{
+pub(super) fn many_account_documents(g:&Graph,actor:&str,minimum:usize)->bool{
     let mut documents=BTreeSet::new();
     for (role,scope) in g.bindings(actor){
         if !g.account_catalog_ids.contains(scope){continue;}
