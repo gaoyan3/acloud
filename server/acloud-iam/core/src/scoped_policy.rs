@@ -215,7 +215,7 @@ impl Remote {
                 (SELECTED_ROLE,log.selected_role,200),(POLICY_BASES,log.bases,256)]{
                 if let Some(value)=value.and_then(|v|safe_label(v,max)){request=request.header(name,value);}
             }
-            let mut input=json!({"revision":revision,"fingerprint":hash,"checks":requests});
+            let mut input=scoped_request_body(revision,hash,requests);
             if !project.is_empty(){input["dns_children"]=json!(project);}
             if let Some(projection)=projection {
                 let (key,admission_key,admission)=match projection{
@@ -234,7 +234,7 @@ impl Remote {
                     },
                 };
                 input[key]=json!(true);
-                if !admission.is_empty(){input[admission_key]=json!(admission);}
+                if !admission.is_empty(){input[admission_key]=Value::Array(admission);}
             }
             if projects{request=request.header(WORKSPACE_PROJECT_FORMAT,WORKSPACE_PROJECT_DICTIONARY);}
             let response=request.json(&input).send().await.map_err(|_|RemoteError::Unavailable)?;
@@ -255,6 +255,14 @@ impl Remote {
             Ok(data)
         }))
     }
+}
+
+fn scoped_request_body(revision:u64,hash:&str,checks:Vec<Value>)->Value{
+    // The caller already owns complete JSON values. Move their array into
+    // the envelope rather than serializing to a second JSON value tree.
+    let mut payload=json!({"revision":revision,"fingerprint":hash});
+    payload["checks"]=Value::Array(checks);
+    payload
 }
 
 #[derive(Deserialize)]
@@ -1115,6 +1123,17 @@ mod reuse_tests{
         assert_eq!(evaluate(true,true,"test-only-credential",42).await.status(),StatusCode::BAD_REQUEST);
         assert_eq!(evaluate(true,false,"bad-key",42).await.status(),StatusCode::UNAUTHORIZED);
         assert_eq!(evaluate(true,false,"test-only-credential",41).await.status(),StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[test]
+    fn owned_scoped_request_body_preserves_wire_bytes() {
+        for checks in [vec![],vec![json!({"action":"iam:ListUsers","caller":{
+            "kind":"user","identity_scopes":["scope-a","scope-b"]},"checks":[{"attributes":{
+            "roles":["example"],"limit":30,"skip":false,"optional":null}}]})]] {
+            let expected=json!({"revision":7,"fingerprint":"fixed","checks":checks});
+            let bytes=serde_json::to_vec(&expected).unwrap();
+            assert_eq!(serde_json::to_vec(&scoped_request_body(7,"fixed",checks)).unwrap(),bytes);
+        }
     }
 
     #[tokio::test]
