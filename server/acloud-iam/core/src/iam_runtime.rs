@@ -2810,6 +2810,11 @@ impl Snapshot {
         Ok(plan)
     }
     fn load_header<R:BufRead>(source:BindingInput<'_,R>,h:Header,build_started:Instant,instrument:bool)->Result<Self,String>{
+        let (revision,actions,required)=Self::checked_header(h)?;
+        Self::load_rows(source,revision,Arc::new(actions),Arc::new(required),build_started,instrument)
+    }
+
+    fn checked_header(h:Header)->Result<(u64,HashMap<String,Action>,Vec<String>),String>{
         if h.revision == 0 || h.actions.is_empty() {
             return Err("invalid IAM bundle header".into());
         }
@@ -2868,8 +2873,44 @@ impl Snapshot {
                 return Err("unknown or self-referential dependent action".into());
             }
         }
-        Self::load_rows(source,h.revision,Arc::new(actions),Arc::new(required),build_started,instrument)
+        Ok((h.revision,actions,required))
     }
+    fn compile_binding_rules(
+        document:&str,kind:Kind,binding_seq:u64,line:usize,conditions:&mut ConditionPool,selectors:&mut SelectorPool,
+        globs:&mut HashMap<String,Arc<String>>,mut push:impl FnMut(Rule),
+    )->Result<(),String>{
+        let doc=iam_syntax::parse(document.as_bytes(),kind,false).map_err(|e|format!("line {line}: {e}"))?;
+        let modern=doc.modern();
+        for statement in doc.statements {
+            let mut rule=Rule::build(statement,kind,modern,conditions,selectors,globs)
+                .map_err(|e|format!("line {line}: {e}"))?;
+            rule.binding_seq=binding_seq;
+            push(rule);
+        }
+        Ok(())
+    }
+
+    #[cfg(feature="control")]
+    pub(crate) fn validate_scoped(header:serde_json::Value,policies:&BTreeMap<String,String>)->Result<(),String>{
+        let h:Header=serde_json::from_value(header).map_err(|e|e.to_string())?;
+        Self::checked_header(h)?;
+        // A scoped map contributes one Identity document per unique scope.
+        // Use the same scope and statement validation as the full loader.
+        let mut source:BindingInput<'_,std::io::Empty>=BindingInput::Scoped{
+            rows:Box::new(policies.iter()),keep_spans:false,previous:None,
+        };
+        let mut buffer=Vec::new();
+        let mut conditions=ConditionPool::new();
+        let mut selectors=SelectorPool::default();
+        let mut globs=HashMap::new();
+        let mut line=2;
+        while let Some(row)=source.next(&mut buffer,line)? {
+            Self::compile_binding_rules(row.doc,row.kind,row.binding_seq,line,&mut conditions,&mut selectors,&mut globs, |_|{})?;
+            line+=1;
+        }
+        Ok(())
+    }
+
     pub(crate) fn load_page(&self,r:impl BufRead,revision:u64)->Result<Self,String>{
         Self::load_rows(BindingInput::JsonLines(r),revision,self.actions.clone(),self.required.clone(),Instant::now(),false)
     }
@@ -2926,21 +2967,8 @@ impl Snapshot {
                 rules.extend_from_slice(compiled);
             } else {
                 parsed_docs += 1;
-                let doc = iam_syntax::parse(binding.doc.as_bytes(), kind, false)
-                    .map_err(|e| format!("line {l}: {e}"))?;
-                let modern = doc.modern();
-                for statement in doc.statements {
-                    let mut rule = Rule::build(
-                        statement,
-                        kind,
-                        modern,
-                        &mut condition_pool,
-                        &mut selector_pool,
-                        &mut glob_pool,
-                    ).map_err(|e| format!("line {l}: {e}"))?;
-                    rule.binding_seq = binding.binding_seq;
-                    rules.push(rule);
-                }
+                Self::compile_binding_rules(binding.doc, kind, binding.binding_seq, l, &mut condition_pool, &mut selector_pool, &mut glob_pool,
+                    |rule| rules.push(rule))?;
             }
             if let Some((spans, key)) = scoped_spans.as_mut().zip(span_key) {
                 spans.insert(key, first..rules.len());
@@ -3910,6 +3938,40 @@ mod tests {
             (a, b) => panic!("request validation diverged: {a:?} vs {b:?}"),
         }
         tuned.map(|v| v.decision)
+    }
+
+    #[cfg(feature="control")]
+    #[test]
+    fn scoped_validation_agrees_with_serving_compile() {
+        let valid=json!({"Version":"2012-10-17","Statement":[
+            {"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:aws:s3:::bucket/alice/*"},
+            {"Effect":"Deny","Action":"s3:GetObject","Resource":"arn:aws:s3:::bucket/alice/private",
+             "Condition":{"StringEquals":{"team":"restricted"}}}
+        ]}).to_string();
+        let corpus=[
+            (BTreeMap::new(),true),
+            (BTreeMap::from([("alice".to_owned(),valid.clone())]),true),
+            (BTreeMap::from([("bad scope".to_owned(),valid.clone())]),false),
+            (BTreeMap::from([("alice".to_owned(),"{".to_owned())]),false),
+            (BTreeMap::from([("alice".to_owned(),valid.replace("Deny","Broken"))]),false),
+            (BTreeMap::from([("alice".to_owned(),valid.replace("StringEquals","NoSuchOperator"))]),false),
+            (BTreeMap::from([("alice".to_owned(),valid.clone()),("z".to_owned(),"{".to_owned())]),false),
+        ];
+        for (policies,valid) in corpus {
+            let full=Snapshot::load_scoped(header(),&policies).map(|_|());
+            assert_eq!(full.is_ok(),valid);
+            assert_eq!(Snapshot::validate_scoped(header(),&policies),full);
+        }
+        let policies=BTreeMap::from([("alice".to_owned(),valid)]);
+        for h in [json!({}),json!({"revision":0,"actions":{}}), {
+            let mut broken=header();
+            broken["actions"]["s3:GetObject"]["dependencies"]=json!(["s3:NotRegistered"]);
+            broken
+        }] {
+            let full=Snapshot::load_scoped(h.clone(),&policies).map(|_|());
+            assert!(full.is_err());
+            assert_eq!(Snapshot::validate_scoped(h,&policies),full);
+        }
     }
 
     #[cfg(feature="scoped-policy")]

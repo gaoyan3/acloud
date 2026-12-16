@@ -660,7 +660,7 @@ fn load(db:&Db, head:&Value, remote:&Remote)->Result<Graph,String>{
     let wildcard_order=project_wildcard::index(&project_wildcards);
     let documents:BTreeMap<_,_>=policies.iter().map(|(id,(_,doc))|(id.clone(),doc.clone())).collect();
     let wire=Bundle{revision,registry:head.clone(),policies:documents};
-    wire.compile()?; // Validate before committing policy data; the console never evaluates it.
+    wire.validate()?; // Validate before commit; only Policy builds serving indexes.
     let bundle=wire.encode()?;
     let hash=crate::scoped_policy::fingerprint(&bundle);
     let actions=head["actions"].as_object().ok_or("missing action registry")?.keys().map(|key|key.to_ascii_lowercase()).collect();
