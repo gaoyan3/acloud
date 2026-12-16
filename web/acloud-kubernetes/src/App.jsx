@@ -277,7 +277,10 @@ export function App() {
     ? scopes.filter(s=>s.id===state.selected.id||state.selected.kind==='account'&&s.kind==='project'&&s.parent===state.selected.id)
     : [];
   const registrationAccount=compact&&state.selected?.kind==='account'&&state.selected.access?state.account:null;
-  const retrySession = () => setAttempt(value => value + 1);
+  const retrySession = () => {
+    setWorkspace(parseWorkspace(location.href));
+    setAttempt(value => value + 1);
+  };
   const scopeNames = useMemo(() => new Map(scopes.map(scope => [scope.id, scope.name])), [scopes]);
 
   useEffect(() => {
@@ -288,12 +291,16 @@ export function App() {
   }, []);
 
   useEffect(()=>{
-    if(data?.authenticated&&state.selected&&!data.scope_unavailable&&!data.role_unavailable&&
+    const live=parseWorkspace(location.href);
+    if(!live.error&&live.scope===workspace.scope&&live.role===workspace.role&&
+        data?.authenticated&&state.selected&&!data.scope_unavailable&&!data.role_unavailable&&
         (!workspace.role||state.roles.some(v=>v.id===workspace.role))){
       const next={scope:state.selected.id,role:workspace.role};
-      if(syncWorkspaceLocation(next)&&workspace.scope!==next.scope)setWorkspace(next);
+      // Compact sessions have already authorized next.scope. Only the
+      // address changes; an actual navigation or retry still rechecks it.
+      if(syncWorkspaceLocation(next)&&!compact&&workspace.scope!==next.scope)setWorkspace(next);
     }
-  },[data,state.selected,workspace.role,workspace.scope,state.roles]);
+  },[data,state.selected,workspace.role,workspace.scope,state.roles,compact]);
 
   function changeWorkspace(change) {
     const next = { ...requested, ...change };

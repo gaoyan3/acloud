@@ -29,7 +29,7 @@ CASES = ("iam-create-owner-account-browser.cjs", "iam-save-refresh-browser.cjs",
 
 
 @contextmanager
-def browser_origin(dist, ports, dns_dist=None, account_dist=None):
+def browser_origin(dist, ports, dns_dist=None, account_dist=None, kube_dist=None):
     """Replay console routing on loopback; never forward to a client-supplied host."""
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *_):
@@ -39,7 +39,8 @@ def browser_origin(dist, ports, dns_dist=None, account_dist=None):
             path = unquote(urlsplit(self.path).path)
             headers = []
             if path.startswith("/api/"):
-                service = "account" if path.startswith("/api/account/") else "dns" if path.startswith("/api/dns/") else "iam"
+                service = next((service for service in ("account", "dns", "kubernetes")
+                                if path.startswith(f"/api/{service}/")), "iam")
                 target = ports[service]
                 request_headers = {
                     name: self.headers[name] for name in ("Cookie", "Content-Type", "X-ACloud-Intent")
@@ -61,7 +62,7 @@ def browser_origin(dist, ports, dns_dist=None, account_dist=None):
                 finally:
                     connection.close()
             elif self.command == "GET" and (prefix_root := next(
-                ((prefix, root) for prefix, root in (("/iam/", dist), ("/dns/", dns_dist), ("/account/", account_dist))
+                ((prefix, root) for prefix, root in (("/iam/", dist), ("/dns/", dns_dist), ("/account/", account_dist), ("/kubernetes/", kube_dist))
                  if root is not None and path.startswith(prefix)), None
             )):
                 prefix, root = prefix_root
@@ -85,7 +86,10 @@ def browser_origin(dist, ports, dns_dist=None, account_dist=None):
                 self.send_header(name, value)
             self.send_header("Content-Length", str(len(payload)))
             self.end_headers()
-            self.wfile.write(payload)
+            try:
+                self.wfile.write(payload)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
 
         do_GET = do_POST = handle_request
 
@@ -107,6 +111,7 @@ def run():
     parser.add_argument("--dist", type=Path, default=ROOT / "web/acloud-iam/dist")
     parser.add_argument("--dns-dist", type=Path, help="Built DNS Web for the cross-product role test")
     parser.add_argument("--account-dist", type=Path, help="Built Account Web for system role management tests")
+    parser.add_argument("--kube-dist", type=Path, help="Built Kubernetes Web for workspace navigation tests")
     parser.add_argument("--mysql-image", help="Run one disposable MySQL container")
     args = parser.parse_args()
     dist = args.dist.resolve()
@@ -116,6 +121,9 @@ def run():
     account_dist = args.account_dist.resolve() if args.account_dist else None
     if account_dist and not (account_dist / "index.html").is_file():
         parser.error("build Account Web with --base=/account/ first")
+    kube_dist = args.kube_dist.resolve() if args.kube_dist else None
+    if kube_dist and not (kube_dist / "index.html").is_file():
+        parser.error("build Kubernetes Web with --base=/kubernetes/ first")
     binaries = args.bin_dir.resolve()
     out = args.out.resolve()
     dependency = Path(os.environ.get("PLAYWRIGHT_MODULE", ROOT / "tests/iam-browser/node_modules/playwright-core"))
@@ -151,13 +159,14 @@ def run():
         with database as nodes:
             credentials = fixture.bootstrap(nodes, admin_hash=fixture.fixture_argon2id(password))
             with console.serve(binaries, nodes, credentials, out, fixture_password=password) as (ports, _):
-                with browser_origin(dist, ports, dns_dist, account_dist) as origin:
+                with browser_origin(dist, ports, dns_dist, account_dist, kube_dist) as origin:
                     environment.update(ACLOUD_SCOPE_UI=origin, ACLOUD_CONSOLE_BROWSER_PASSWORD=password,
                                        ACLOUD_SCOPE_POLICY_LOG=str(out / "policy.log"))
                     environment["ACLOUD_TEST_ACCOUNT_WEB"] = "1" if account_dist else "0"
                     cases = CASES + ("inline-resource-names-browser.cjs",)
                     cases += (("dns-self-roles-browser.cjs",) if dns_dist else ())
                     cases += (("account-system-roles-browser.cjs",) if account_dist else ())
+                    cases += (("workspace-canonical-entry-browser.cjs",) if kube_dist and dns_dist else ())
                     for case in cases:
                         print(f"Running {case}", flush=True)
                         subprocess.run(["node", str(ROOT / "tests" / case)], check=True, env=environment, timeout=120)

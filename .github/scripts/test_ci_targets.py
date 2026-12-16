@@ -50,11 +50,11 @@ class Targets(unittest.TestCase):
         for path in [".github/workflows/ci.yml", "tests/iam-browser-smoke.py", "tests/iam-browser/package-lock.json",
                      "tests/iam-save-refresh-browser.cjs", "tests/iam-create-owner-account-browser.cjs",
                      "tests/iam-user-detail-table-browser.cjs", "tests/iam-entitlements-tabs-browser.cjs", "tests/iam-user-detail-relations-browser.cjs", "tests/iam-wildcard-role-browser.cjs", "tests/iam-group-wildcard-browser.cjs", "tests/iam-wildcard-role-local.py",
-                     "tests/four-service-console-local.py", "web/acloud-iam/src/scoped.jsx",
+                     "tests/four-service-console-local.py", "web/acloud-iam/src/scoped.jsx", "web/acloud-kubernetes/src/App.jsx",
                      "web/packages/console-shell/index.jsx", "server/acloud-iam/core/src/lib.rs",
                      "tools/sql/10-iam.sql"]:
             self.assertTrue(browser_smoke([path]), path)
-        for path in ["docs/iam.md", "web/acloud-home/src/main.jsx", "web/acloud-kubernetes/src/main.jsx",
+        for path in ["docs/iam.md", "web/acloud-home/src/main.jsx",
                      "tests/unrelated-browser.cjs", "deploy/k3s/web/acloud-iam-web.yaml"]:
             self.assertFalse(browser_smoke([path]), path)
         self.assertTrue(browser_smoke([], force=True))
@@ -65,6 +65,7 @@ class Targets(unittest.TestCase):
         for path in ("tests/iam-grant-audit-filter-browser.cjs",
                      "tests/iam-role-policy-preview-browser.cjs",
                      "tests/iam-future-regression-browser.cjs",
+                     "tests/workspace-canonical-entry-browser.cjs",
                      "tests/dns-self-roles-browser.cjs"):
             self.assertTrue(browser_smoke([path]), path)
             self.assert_images([path], [])

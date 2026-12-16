@@ -210,6 +210,7 @@ jobs:
             web/acloud-iam/package-lock.json
             web/acloud-dns/package-lock.json
             web/acloud-account/package-lock.json
+            web/acloud-kubernetes/package-lock.json
             tests/iam-browser/package-lock.json
       - name: Install fixture dependencies
         run: |
@@ -226,10 +227,12 @@ jobs:
           npm run --prefix web/acloud-dns build -- --base=/dns/
           npm ci --prefix web/acloud-account
           npm run --prefix web/acloud-account build -- --base=/account/
+          npm ci --prefix web/acloud-kubernetes
+          npm run --prefix web/acloud-kubernetes build -- --base=/kubernetes/
           cargo build --locked -p acloud-iam-api -p acloud-iam-policy -p acloud-dns-server
       - name: Exercise ownership and confirmed saves with Chromium
         run: |
-          /usr/bin/python3 tests/iam-browser-smoke.py --mysql-image mysql:8.4 --bin-dir target/debug --dns-dist web/acloud-dns/dist --account-dist web/acloud-account/dist --out "$RUNNER_TEMP/acloud-iam-browser"
+          /usr/bin/python3 tests/iam-browser-smoke.py --mysql-image mysql:8.4 --bin-dir target/debug --dns-dist web/acloud-dns/dist --account-dist web/acloud-account/dist --kube-dist web/acloud-kubernetes/dist --out "$RUNNER_TEMP/acloud-iam-browser"
           /usr/bin/python3 tests/iam-wildcard-role-local.py --mysql-image mysql:8.4 --bin-dir target/debug --out "$RUNNER_TEMP/acloud-iam-wildcard"
 
   test:

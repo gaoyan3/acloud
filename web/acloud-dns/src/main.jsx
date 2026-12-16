@@ -310,10 +310,18 @@ function App(){
     return()=>window.removeEventListener('popstate',listener);
   },[]);
   useEffect(()=>{
-    if(!nav.error&&!profileRequest.error&&profile?.current?.id===current?.id){
-      if(syncWorkspaceLocation({scope:current?.id,role:nav.role})&&nav.scope!==current?.id)setNav(readNav());
+    const live=readNav();
+    if(!nav.error&&!live.error&&live.scope===nav.scope&&live.role===nav.role&&live.zone===nav.zone&&
+        !profileRequest.error&&profile?.authenticated&&current?.id&&profile.current?.id===current.id){
+      // The current response already authorized this resolved scope.
+      // Replacing the address must not restart the profile or zone read.
+      syncWorkspaceLocation({scope:current.id,role:nav.role});
     }
-  },[nav.error,nav.role,nav.scope,current?.id,profile,profileRequest.error]);
+  },[nav.error,nav.role,nav.scope,nav.zone,current?.id,profile,profileRequest.error]);
+  function refreshProfile(){
+    setNav(readNav());
+    bumpProfile(value=>value+1);
+  }
   function navigate(scope,zone,role=workspaceAccount(scope)===accountId?nav.role:null){
     const url=new URL(location.href);
     url.search='';
@@ -349,10 +357,10 @@ function App(){
           <Alert type="error" title={profileRequest.error.status===401?'请先登录':profileRequest.error.status===403?'没有 DNS 管理权限':'DNS 管理暂不可用'}
             content={errorText(profileRequest.error)}/>
           {profileRequest.error.status===401?<a href={consoleLoginHref('dns')}>前往 ACloud 登录</a>
-            :<Button onClick={()=>bumpProfile(v=>v+1)}>重试</Button>}
+            :<Button onClick={refreshProfile}>重试</Button>}
         </div>
         :current?<Workspace key={JSON.stringify([current.id,nav.zone,nav.role])} scope={current} zoneId={nav.zone} role={nav.role}
-          navigate={navigate} refreshProfile={()=>bumpProfile(v=>v+1)}/>
+          navigate={navigate} refreshProfile={refreshProfile}/>
         :<div className="dns-unavailable"><Alert type="warning" title="没有可选账号或项目" content="请通过头像切换账号，或在顶栏选择项目。"/>
         </div>}
     </main>
