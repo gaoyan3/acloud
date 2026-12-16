@@ -540,7 +540,7 @@ fn has_group_created(db:&Db)->Result<bool,String>{
 fn has_group_member_added(db:&Db)->Result<bool,String>{
     Ok(db.one("SELECT 1 FROM information_schema.tables WHERE table_schema=DATABASE() AND table_name='scoped_group_member_added' LIMIT 1")?.is_some())
 }
-fn load(db:&Db, head:&Value, remote:&Remote)->Result<Graph,String>{
+fn load(db:&Db, head:&Value, remote:&Remote, previous:Option<&Graph>)->Result<Graph,String>{
     let revision=revision(db,false)?;
     let mut scopes=BTreeMap::new();
     each(db,"SELECT s.id,COALESCE(s.parent_id,''),s.kind,s.slug,s.name,COALESCE(m.description,''),COALESCE(n.public_id,'') FROM scoped_scope s LEFT JOIN scoped_scope_metadata m ON m.scope_id=s.id LEFT JOIN scoped_workspace_number n ON n.scope_id=s.id",|r|{
@@ -660,7 +660,10 @@ fn load(db:&Db, head:&Value, remote:&Remote)->Result<Graph,String>{
     let wildcard_order=project_wildcard::index(&project_wildcards);
     let documents:BTreeMap<_,_>=policies.iter().map(|(id,(_,doc))|(id.clone(),doc.clone())).collect();
     let wire=Bundle{revision,registry:head.clone(),policies:documents};
-    wire.validate()?; // Validate before commit; only Policy builds serving indexes.
+    // The publisher passes only the last successfully committed graph
+    // from this process. Each scope and header still passes validation;
+    // exact same-scope bytes can reuse the prior statement validation.
+    wire.validate(|id| previous.and_then(|p|p.policies.get(id)).map(|(_,old)|old.as_str()))?;
     let bundle=wire.encode()?;
     let hash=crate::scoped_policy::fingerprint(&bundle);
     let actions=head["actions"].as_object().ok_or("missing action registry")?.keys().map(|key|key.to_ascii_lowercase()).collect();
@@ -2326,7 +2329,7 @@ async fn core(s:&Arc<App>,req:Request)->R<Response>{
                 let rev=rev.checked_add(1).ok_or_else(conflict)?;
                 db.exec(&format!("INSERT INTO scoped_audit (revision,actor,operation,target) VALUES ({rev},{},{},{})",bin(actor),bin(op),bin(&target)))?;
                 db.exec(&format!("UPDATE scoped_revision SET revision={rev} WHERE id=1"))?;
-                let graph=load(&db,&s.registry,&s.remote).map_err(|_|bad("无法编译作用域或策略；整次写入已回滚"))?;
+                let graph=load(&db,&s.registry,&s.remote,Some(&g)).map_err(|_|bad("无法编译作用域或策略；整次写入已回滚"))?;
                 if s.role_policy_audit && matches!(op,"role"|"role_policies"){
                     role_policy_audit::record(&db,&g,&graph,&target)?;
                 }
@@ -2460,7 +2463,7 @@ fn serve_at(addr:SocketAddr,registry:&str,origin:String,host:String,dev_console:
         let role_policy_audit=role_policy_audit::available(&db)?;
         let group_role_batch=grant_audit::supports_batch(&db)?;
         startup.phase("iam_snapshot");
-        Ok::<_,String>((load(&db,&registry,&remote)?,role_policy_audit,group_role_batch))
+        Ok::<_,String>((load(&db,&registry,&remote,None)?,role_policy_audit,group_role_batch))
     })?;
     eprintln!("{}",json!({"event":"role_policy_audit_status","service":"acloud-iam-server",
         "status":if role_policy_audit{"enabled"}else{"legacy_schema"}}));

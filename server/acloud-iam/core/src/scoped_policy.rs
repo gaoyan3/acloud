@@ -18,10 +18,10 @@ pub(crate) struct Bundle {
 impl Bundle {
     pub fn encode(&self)->Result<Vec<u8>,String>{serde_json::to_vec(self).map_err(|e|e.to_string())}
     #[cfg(feature="control")]
-    pub(crate) fn validate(&self)->Result<(),String>{
+    pub(crate) fn validate<'p>(&self,prior_document:impl Fn(&str)->Option<&'p str>)->Result<(),String>{
         let mut header=self.registry.clone();
         header["revision"]=json!(self.revision);
-        Snapshot::validate_scoped(header,&self.policies)
+        Snapshot::validate_scoped(header,&self.policies,prior_document)
     }
     pub fn compile(&self)->Result<Snapshot,String>{
         let mut header=self.registry.clone();

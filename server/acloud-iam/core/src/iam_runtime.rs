@@ -2891,7 +2891,8 @@ impl Snapshot {
     }
 
     #[cfg(feature="control")]
-    pub(crate) fn validate_scoped(header:serde_json::Value,policies:&BTreeMap<String,String>)->Result<(),String>{
+    pub(crate) fn validate_scoped<'p>(header:serde_json::Value,policies:&BTreeMap<String,String>,
+                                  prior_document:impl Fn(&str)->Option<&'p str>)->Result<(),String>{
         let h:Header=serde_json::from_value(header).map_err(|e|e.to_string())?;
         Self::checked_header(h)?;
         // A scoped map contributes one Identity document per unique scope.
@@ -2905,7 +2906,9 @@ impl Snapshot {
         let mut globs=HashMap::new();
         let mut line=2;
         while let Some(row)=source.next(&mut buffer,line)? {
-            Self::compile_binding_rules(row.doc,row.kind,row.binding_seq,line,&mut conditions,&mut selectors,&mut globs, |_|{})?;
+            if prior_document(&row.scope)!=Some(row.doc) {
+                Self::compile_binding_rules(row.doc,row.kind,row.binding_seq,line,&mut conditions,&mut selectors,&mut globs, |_|{})?;
+            }
             line+=1;
         }
         Ok(())
@@ -3942,6 +3945,30 @@ mod tests {
 
     #[cfg(feature="control")]
     #[test]
+    fn scoped_validation_reuses_only_identical_prior_documents() {
+        let body=json!({"Version":"2012-10-17","Statement":[
+            {"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:aws:s3:::bucket/alice/*"}
+        ]}).to_string();
+        let prior=BTreeMap::from([("alice".to_owned(),body.clone())]);
+        let old=|id:&str|prior.get(id).map(String::as_str);
+        let changed=body.replace("Allow","Invalid");
+        for current in [
+            prior.clone(),
+            BTreeMap::from([("alice".to_owned(),changed.clone())]),
+            BTreeMap::from([("alice".to_owned(),body.clone()),("new-scope".to_owned(),changed)]),
+            BTreeMap::from([("bad scope".to_owned(),body.clone())]),
+            BTreeMap::new(),
+        ] {
+            let cold=Snapshot::validate_scoped(header(),&current,|_|None);
+            assert_eq!(Snapshot::validate_scoped(header(),&current,old),cold);
+        }
+        let mut invalid_header=header();
+        invalid_header["revision"]=json!(0);
+        assert!(Snapshot::validate_scoped(invalid_header,&prior,old).is_err());
+    }
+
+    #[cfg(feature="control")]
+    #[test]
     fn scoped_validation_agrees_with_serving_compile() {
         let valid=json!({"Version":"2012-10-17","Statement":[
             {"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:aws:s3:::bucket/alice/*"},
@@ -3960,7 +3987,7 @@ mod tests {
         for (policies,valid) in corpus {
             let full=Snapshot::load_scoped(header(),&policies).map(|_|());
             assert_eq!(full.is_ok(),valid);
-            assert_eq!(Snapshot::validate_scoped(header(),&policies),full);
+            assert_eq!(Snapshot::validate_scoped(header(),&policies,|_|None),full);
         }
         let policies=BTreeMap::from([("alice".to_owned(),valid)]);
         for h in [json!({}),json!({"revision":0,"actions":{}}), {
@@ -3970,7 +3997,7 @@ mod tests {
         }] {
             let full=Snapshot::load_scoped(h.clone(),&policies).map(|_|());
             assert!(full.is_err());
-            assert_eq!(Snapshot::validate_scoped(h,&policies),full);
+            assert_eq!(Snapshot::validate_scoped(h,&policies,|_|None),full);
         }
     }
 
