@@ -273,7 +273,7 @@ impl<'a> Authority<'a>{
         let mut domains=BTreeMap::new();
         if matches!(purpose,Purpose::Directory|Purpose::ConsoleWitness|Purpose::ProductWitness
             |Purpose::ProjectManagement|Purpose::WorkspaceWindowMetadata
-            |Purpose::ViewerRelation(_)|Purpose::SubjectMetadata){
+            |Purpose::ViewerRelation(_)|Purpose::InspectedRelation(..)|Purpose::SubjectMetadata){
             let mut local_domains=BTreeMap::<usize,Vec<String>>::new();
             for (&scope,&program) in &overrides{
                 let (Some(index),Some(number))=(program,g.scopes[scope].public_id.as_ref()) else{continue;};
