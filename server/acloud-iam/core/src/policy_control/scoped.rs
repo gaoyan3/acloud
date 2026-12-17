@@ -431,9 +431,28 @@ impl Graph {
             .flatten().filter(move|g|self.groups.get(*g).is_some_and(|g|self.tenant_binding_recipient(&user,&g.owner)))
             .map(|g|("group",g.clone())))
             .flat_map(move|(kind,id)|self.grants.get(&(kind.into(),id)).into_iter().flatten())
-            .filter(move|(role,scope)|self.roles.get(role).is_some_and(|entry|self.can_reference(entry,scope))
-                &&(scope=="system"||self.tenant_binding_recipient(&recipient,scope)))
-            .map(|(role,scope)|(role.as_str(),scope.as_str()))
+            .filter_map({
+                let mut last_tenant_scope = None;
+                move |(role, scope)| {
+                    if !self.roles.get(role).is_some_and(|entry| self.can_reference(entry, scope)) {
+                        return None;
+                    }
+                    if scope != "system" {
+                        // Bindings commonly share a tenant scope. The recipient
+                        // and grant graph stay fixed for this iterator.
+                        let eligible = match last_tenant_scope {
+                            Some((previous, eligible)) if previous == scope.as_str() => eligible,
+                            _ => {
+                                let eligible = self.tenant_binding_recipient(&recipient, scope);
+                                last_tenant_scope = Some((scope.as_str(), eligible));
+                                eligible
+                            }
+                        };
+                        if !eligible { return None; }
+                    }
+                    Some((role.as_str(), scope.as_str()))
+                }
+            })
     }
     fn role_bindings(&self,user:&str,account:&Scope,id:&str)->BTreeSet<&str>{
         if !self.account_visible(user,&account.id){return BTreeSet::new();}
