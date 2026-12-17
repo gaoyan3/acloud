@@ -304,6 +304,67 @@ mod tests {
     }
 
     #[test]
+    fn compact_inventory_slots_reconstruct_original_policy_checks() {
+        use crate::iam_runtime::kube_collection_projection::MAX_CHECKS;
+        let scope = |id:&str,parent:&str,kind:&str,public:Option<&str>| json!({
+            "id":id,"parent":parent,"kind":kind,"slug":id.rsplit('/').next().unwrap(),
+            "name":id,"public_id":public
+        });
+        let registry:serde_json::Map<String,Value>=CLUSTER_ACTIONS.iter().map(|action|(
+            (*action).to_owned(),json!({"resource_types":{"cluster":"arn:acloud:kubernetes:::cluster/*"},
+                "required_types":["cluster"]})
+        )).collect();
+        let wire:super::super::Wire=serde_json::from_value(json!({
+            "revision":5,"registry":{"actions":registry},
+            "scopes":{
+                "system":scope("system","","system",None),
+                "a":scope("a","system","account",Some("123456789012")),
+                "b":scope("b","system","account",Some("123456789013")),
+                "a/dev":scope("a/dev","a","project",Some("1234567890123456")),
+                "a/prod":scope("a/prod","a","project",Some("1234567890123457")),
+                "b/dev":scope("b/dev","b","project",Some("1234567890123458"))
+            },
+            "users":{},"members":{},"policies":{},"roles":{},"role_policies":{},
+            "resources":{},"groups":{},"user_groups":{},"grants":[]
+        })).unwrap();
+        let graph=wire.compile().unwrap();
+        let actor="fixture-user";
+        let (arn,resource_type,actions)=DirectoryKind::Node.descriptor();
+        // Include a non-project input and distinguish same-action checks by
+        // basis, attachment membership and the server-resolved tenant.
+        let checks=[("a/prod",b'a',0,&["p1","p2"][..]),
+            ("a",b'a',0,&["p1","p2"][..]),("a/dev",b'a',0,&["p1","p2"][..]),
+            ("a/dev",b's',0,&["p1","p2"][..]),("a/dev",b'a',1,&["p1","p2"][..]),
+            ("b/dev",b'a',0,&["p1","p2"][..]),("a/dev",b'a',0,&["p1"][..])];
+        for count in [0,checks.len(),MAX_CHECKS+1]{
+            let mut expected=vec![];
+            let requests=checks.iter().chain(checks.iter().filter(|(owner,_,_,_)|
+                *owner!="a").cycle()).take(count).map(|(owner,basis,action,ids)|{
+                expected.push((*basis,super::super::attachment_input(&graph,actor,actions[*action],
+                    &Resource{id:arn.clone(),owner:(*owner).into(),name:String::new(),resource_type:resource_type.into()},ids)));
+                CollectionCheck{action:actions[*action],owner:&graph.scopes[*owner],policy_ids:(*ids).into(),basis:*basis}
+            }).collect();
+            let (programs,bases,domains,slots)=compact_collection_requests(&graph,actor,&arn,resource_type,requests).unwrap();
+            if count<=MAX_CHECKS {
+                assert!(domains.is_empty()&&slots.is_empty());
+                assert_eq!(bases.bytes().zip(programs).collect::<Vec<_>>(),expected);
+                continue;
+            }
+            assert_eq!(domains.len(),1);
+            assert_eq!(programs.len(),6);
+            assert_eq!(slots.len(),expected.len());
+            for ((program,member),(basis,request)) in slots.into_iter().zip(expected) {
+                let mut expanded=programs[program].clone();
+                if let Some(member)=member {
+                    expanded["checks"][0]["attributes"]["acloud:workspaceproject"]=json!(domains[&program][member]);
+                }
+                assert_eq!(bases.as_bytes()[program],basis);
+                assert_eq!(expanded,request);
+            }
+        }
+    }
+
+    #[test]
     fn typed_batch_preserves_exact_policy_deny_and_generation() {
         let scope = |id: &str, parent: &str, kind: &str, public: Option<&str>| json!({
             "id":id, "parent":parent, "kind":kind, "slug":id.rsplit('/').next().unwrap(),
@@ -428,49 +489,59 @@ fn collection_unavailable()->Fault {
 
 type CollectionSlots=(Vec<Value>,String,std::collections::BTreeMap<usize,Vec<String>>,Vec<(usize,Option<usize>)>);
 
-fn compact_collection_requests(requests:Vec<Value>,bases:String)->R<CollectionSlots>{
+struct CollectionCheck<'a> {
+    action:&'static str,
+    owner:&'a Scope,
+    policy_ids:std::rc::Rc<[&'a str]>,
+    basis:u8,
+}
+
+fn compact_collection_requests(
+    graph:&Graph,actor:&str,arn:&str,resource_type:&str,requests:Vec<CollectionCheck<'_>>,
+)->R<CollectionSlots>{
     use crate::iam_runtime::kube_collection_projection::{MAX_CHECKS,MAX_DOMAIN_SLOTS,valid_project_domain};
-    if requests.len()<=MAX_CHECKS{return Ok((requests,bases,Default::default(),vec![]));}
-    if requests.len()>MAX_DOMAIN_SLOTS||requests.len()!=bases.len(){return Err(collection_unavailable());}
-    // Candidates must be identical except for one trusted project
-    // attribute. Policy, not this grouping, decides if they can share.
-    type Entries=std::collections::BTreeMap<String,Vec<usize>>;
-    let mut buckets=std::collections::BTreeMap::<(u8,String),Entries>::new();
+    use std::collections::BTreeMap;
+    let input=|request:&CollectionCheck<'_>|super::attachment_input(graph,actor,request.action,
+        &Resource{id:arn.into(),owner:request.owner.id.clone(),name:String::new(),resource_type:resource_type.into()},
+        &request.policy_ids);
+    if requests.len()<=MAX_CHECKS {
+        let bases=requests.iter().map(|r|char::from(r.basis)).collect();
+        return Ok((requests.iter().map(input).collect(),bases,Default::default(),vec![]));
+    }
+    if requests.len()>MAX_DOMAIN_SLOTS{return Err(collection_unavailable());}
+    // Actor and resource descriptor are constant for this collection.
+    // Partition by all remaining attachment-input fields except project ID.
+    // The original wire builder renders representatives; Policy alone proves
+    // whether a program can be evaluated across its exact project domain.
+    type Key<'a>=(u8,&'static str,Option<&'a str>,std::rc::Rc<[&'a str]>);
+    let mut buckets:BTreeMap<Key<'_>,BTreeMap<&str,Vec<usize>>>=BTreeMap::new();
     let mut programs=vec![];
     let mut program_bases=String::new();
     let mut slots=vec![(usize::MAX,None);requests.len()];
-    let key="acloud:workspaceproject";
-    for (i,(mut request,basis)) in requests.into_iter().zip(bases.bytes()).enumerate(){
-        let project=request.get_mut("checks").and_then(Value::as_array_mut)
-            .filter(|tuples|tuples.len()==1).and_then(|tuples|tuples[0].get_mut("attributes"))
-            .and_then(Value::as_object_mut).and_then(|attrs|attrs.remove(key));
-        match project {
-            Some(Value::String(owner))=>{
-                let shape=serde_json::to_string(&request).map_err(|_|collection_unavailable())?;
-                buckets.entry((basis,shape)).or_default().entry(owner).or_default().push(i);
-            },
-            Some(_)=>return Err(collection_unavailable()),
-            None=>{
-                slots[i]=(programs.len(),None);
-                programs.push(request);
-                program_bases.push(char::from(basis));
-            },
+    for (i,request) in requests.iter().enumerate(){
+        let project=request.owner.public_id.as_deref().filter(|_|request.owner.kind=="project");
+        if let Some(project)=project {
+            let account=graph.account_of(&request.owner.id).and_then(|id|graph.scopes[id].public_id.as_deref());
+            buckets.entry((request.basis,request.action,account,request.policy_ids.clone()))
+                .or_default().entry(project).or_default().push(i);
+        } else {
+            slots[i]=(programs.len(),None);
+            programs.push(input(request));
+            program_bases.push(char::from(request.basis));
         }
     }
-    let mut domains=std::collections::BTreeMap::new();
-    for ((basis,shape),owners) in buckets{
+    let mut domains=BTreeMap::new();
+    for ((basis,_,_,_),owners) in buckets{
         let index=programs.len();
-        let ids=owners.keys().cloned().collect::<Vec<_>>();
-        let first=ids.first().ok_or_else(collection_unavailable)?;
-        let mut representative:Value=serde_json::from_str(&shape).map_err(|_|collection_unavailable())?;
-        representative["checks"][0]["attributes"][key]=json!(first);
+        let first=owners.values().next().and_then(|v|v.first()).ok_or_else(collection_unavailable)?;
+        let ids=owners.keys().map(|id|(*id).to_owned()).collect::<Vec<_>>();
         let grouped=ids.len()>1;
         if grouped&&!valid_project_domain(&ids){return Err(collection_unavailable());}
+        programs.push(input(&requests[*first]));
+        program_bases.push(char::from(basis));
         for (i,positions) in owners.into_values().enumerate(){
             for position in positions{slots[position]=(index,grouped.then_some(i));}
         }
-        programs.push(representative);
-        program_bases.push(char::from(basis));
         if grouped{domains.insert(index,ids);}
     }
     if programs.len()>MAX_CHECKS||slots.iter().any(|(i,_)|*i>=programs.len()){return Err(collection_unavailable());}
@@ -508,7 +579,6 @@ pub(super) fn collection(graph:&Graph,actor:&str,q:CollectionQuery)->R<Value> {
     if actions.iter().any(|action|!graph.registry_action(action)){return Err(collection_unavailable());}
     let mut requests=Vec::new();
     let mut ranges=Vec::new();
-    let mut bases=String::new();
     // Include descendants only for an account directory, and bind every
     // predicate to the exact immutable ID as well as its friendly scope ID.
     // A hint only prunes the same scope set used for the account directory.
@@ -546,14 +616,15 @@ pub(super) fn collection(graph:&Graph,actor:&str,q:CollectionQuery)->R<Value> {
         if all.is_empty(){continue;}
         let narrowed=workspace.selected.as_ref().map(|role|graph.resolve(actor,&target,Some(role)));
         if narrowed.as_ref().is_some_and(Vec::is_empty){continue;}
+        let narrowed=narrowed.filter(|selected|selected!=&all)
+            .map(std::rc::Rc::<[&str]>::from);
+        let all=std::rc::Rc::<[&str]>::from(all);
         let mut indices=Vec::with_capacity(actions.len());
-        for action in actions {
+        for &action in actions {
             let begin=requests.len();
-            requests.push(super::attachment_input(graph,actor,action,&target,&all));
-            bases.push('a');
-            if let Some(selected)=narrowed.as_ref().filter(|selected|**selected!=all) {
-                requests.push(super::attachment_input(graph,actor,action,&target,selected));
-                bases.push('s');
+            requests.push(CollectionCheck{action,owner,policy_ids:all.clone(),basis:b'a'});
+            if let Some(selected)=&narrowed {
+                requests.push(CollectionCheck{action,owner,policy_ids:selected.clone(),basis:b's'});
             }
             indices.push(begin..requests.len());
             if requests.len()>crate::iam_runtime::kube_collection_projection::MAX_DOMAIN_SLOTS{return Err(collection_unavailable());}
@@ -561,7 +632,7 @@ pub(super) fn collection(graph:&Graph,actor:&str,q:CollectionQuery)->R<Value> {
         ranges.push((owner.id.as_str(),scope_owner,indices));
     }
     // Even an empty access set must prove the installed Policy revision.
-    let (programs,bases,domains,slots)=compact_collection_requests(requests,bases)?;
+    let (programs,bases,domains,slots)=compact_collection_requests(graph,actor,&arn,resource_type,requests)?;
     let (plans,admitted)=graph.kube_collection_plans(programs,admission,domains,slots,
         graph.decision_log(actor,workspace.selected.as_ref(),&bases))?;
     for result in admitted {
