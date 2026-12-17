@@ -15,6 +15,69 @@ BENCH = runpy.run_path(str(ROOT / "benchmarks/console-policy/run.py"))
 console, fixture = BENCH["console"], BENCH["fixture"]
 
 
+def check_dns_records(c,sides,scope,peer,admin,reader,traced,change,p,n,policies):
+    dns_port,zones,_,selected_role,intent=sides["dns"]
+    zone_list,_=c.expect(c.request(dns_port,zones+"?"+urlencode({"scope":scope,"limit":16}),cookie=reader),{200},"fixture zones")
+    zone=zone_list["items"][0]
+    endpoint=zones+"/"+zone["id"]+"/records"
+    for i in range(16):
+        c.expect(c.request(dns_port,endpoint+"?"+urlencode({"scope":scope}),method="POST",cookie=admin,intent=intent,
+            payload={"name":f"probe-{i:02}","type":"A","value":"192.0.2.10","ttl":300}),{201},"synthetic record")
+    calls=0
+    def records(*,limit=16,after=None,selected=True,revision=None,status=200,target=scope):
+        nonlocal calls
+        query={"scope":target,"limit":limit}
+        if after is not None: query["after"]=after
+        if selected: query["role"]=selected_role
+        start=len(traced)
+        data,_=c.expect(c.request(dns_port,endpoint+"?"+urlencode(query),cookie=reader),{status},"record access")
+        batch=traced[start:]
+        if revision is not None:
+            calls+=1
+            assert len(batch)==1,(status,batch)
+            code,actions,_,requested,evaluated,exact=batch[0]
+            assert code==200 and "dns:ListRecords" in actions
+            assert requested==evaluated==revision and exact,batch
+        if status!=200: assert not isinstance(data,dict) or "items" not in data
+        return data
+    baseline=records()
+    ids=[x["id"] for x in baseline["items"]]
+    assert len(ids)==len(set(ids))==16 and baseline["zone_name"]==zone["name"]
+    selected_ids={ids[i] for i in (0,4,5,15)}
+    targets=[x["arn"] for x in baseline["items"] if x["id"] in selected_ids]
+    old=records(limit=5)["next_after"]
+    assert old==ids[4]
+    def publish(action,resource,*,effect="Deny"):
+        doc=json.dumps({"Version":"2012-10-17","Statement":[
+            {"Effect":effect,"Action":action,"Resource":resource}]})
+        return change({"kind":"edit_policy","policy":p,"name":n,"description":"","document_json":doc},wait=False)["revision"]
+    v=publish("dns:ListRecords",targets)
+    for selected in (False,True):
+        rest=records(limit=5,after=old,selected=selected,revision=v)
+        assert [x["id"] for x in rest["items"]]==[id for id in ids[5:] if id not in selected_ids][:5]
+        after,seen=None,[]
+        for _ in range(len(ids)+1):
+            data=records(limit=5,after=after,selected=selected,revision=v)
+            seen.extend(x["id"] for x in data["items"])
+            after=data["next_after"]
+            if after is None: break
+        assert after is None and seen==[id for id in ids if id not in selected_ids]
+    v=publish("dns:ListRecords",zone["arn"])
+    for selected in (False,True):
+        records(selected=selected,revision=v,status=403)
+    v=publish("dns:ListZones",zone["arn"])
+    for selected in (False,True):
+        data=records(selected=selected,revision=v)
+        assert data["zone_name"] is None and [x["id"] for x in data["items"]]==ids
+    v=publish("dns:ListRecords","*",effect="Allow")
+    for selected in (False,True):
+        data=records(selected=selected,revision=v)
+        assert data["zone_name"]==zone["name"] and [x["id"] for x in data["items"]]==ids
+    records(status=403,target=peer)
+    print(json.dumps({"policies":policies,"record_page_and_denial_requests":calls,"policy_rpcs":calls,
+        "record_exclusion_cursor":True,"parent_deny_blocks_children":True,"zone_metadata_separate":True},sort_keys=True))
+
+
 def run(args):
     password = secrets.token_urlsafe(24)
     c, f = console, fixture
@@ -71,6 +134,9 @@ def run(args):
             role=change({"kind":"role","scope":scope,"name":n,"policies":[p]})["id"]
             change({"kind":"grant","scope":scope,"role":role,"subject_kind":"user","subject":identity})
             reader=login(user,pw)
+            if args.dns_records:
+                check_dns_records(c,sides,scope,peer,admin,reader,traced,change,p,n,args.policies)
+                return
             def read(tag,select,limit,target=scope,after=None):
                 port,route,action,active,_=sides[tag]
                 params={"scope":target,"limit":limit}
@@ -188,7 +254,10 @@ def main():
     parser.add_argument("--bin-dir", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True, help="new output directory for local evidence")
     parser.add_argument("--policies", type=int, default=512, choices=(512, 120000))
-    parser.add_argument("--partial-after-restore", action="store_true",
+    scenario=parser.add_mutually_exclusive_group()
+    scenario.add_argument("--dns-records", action="store_true",
+                          help="verify DNS record pagination, parent authorization and zone label visibility")
+    scenario.add_argument("--partial-after-restore", action="store_true",
                         help="run partial edits immediately after restarting Policy (strict cold-path diagnostic)")
     parser.add_argument("--mysql-image", help="use a disposable MySQL container instead of local binaries")
     parser.add_argument("--mysqld", default=os.environ.get("ACLOUD_REVIEW_MYSQLD") or shutil.which("mysqld"))
