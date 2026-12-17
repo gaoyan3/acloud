@@ -695,7 +695,15 @@ fn evaluate_installed(v:&Installed,mut q:Checks,mut details:Option<PolicyLogDeta
                         kube_exact_domains.insert(index,plans);
                         None
                     },
-                    Err(())=>return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+                    Err(kube_collection_projection::DomainProjectionFailure::CheckLimit)=>{
+                        let mut response=StatusCode::SERVICE_UNAVAILABLE.into_response();
+                        response.extensions_mut().insert(unavailability_counts(Some(v.revision),q.revision,
+                            PolicyFailureReason::KubernetesCollectionCheckLimit));
+                        if let Some(details)=details{response.extensions_mut().insert(details);}
+                        return response;
+                    },
+                    Err(kube_collection_projection::DomainProjectionFailure::Invalid)=>
+                        return StatusCode::SERVICE_UNAVAILABLE.into_response(),
                 }
             }else{
                 let Ok(plan)=v.snapshot.prepare_scoped_at(check,v.revision) else{return StatusCode::BAD_REQUEST.into_response()};

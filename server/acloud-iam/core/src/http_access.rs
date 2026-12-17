@@ -80,6 +80,7 @@ pub(crate) enum PolicyFailureReason {
     RevisionFloorAhead,
     WorkspaceProjectComputeLimit,
     WorkspaceProjectResponseLimit,
+    KubernetesCollectionCheckLimit,
     KubernetesCollectionComputeLimit,
     KubernetesCollectionResponseLimit,
     AccountCollectionComputeLimit,

@@ -196,26 +196,29 @@ pub(crate) fn valid_project_domain(ids:&[String])->bool{
 
 pub(crate) enum DomainProjection { Shared(Option<Collection>), Exact(Vec<Option<Collection>>) }
 
+#[derive(Debug,PartialEq,Eq)]
+pub(crate) enum DomainProjectionFailure { Invalid, CheckLimit }
+
 /// All other request fields are fixed. Compile once only when the
 /// installed policy proves independence from the substituted project.
 /// Per-project work is otherwise charged against the original check budget.
 pub(crate) fn project_domain(snapshot:&Snapshot,request:&mut Request,revision:u64,ids:&[String],
-    budget:&mut Budget,compiler:&mut Compiler<'_>,checks_used:&mut usize)->Result<DomainProjection,()>{
-    if !valid_project_domain(ids){return Err(());}
-    let [target]=request.checks.as_mut_slice() else{return Err(());};
-    if target.attributes.get(PROJECT_ATTR)!=Some(&Value::Text(ids[0].clone())){return Err(());}
+    budget:&mut Budget,compiler:&mut Compiler<'_>,checks_used:&mut usize)->Result<DomainProjection,DomainProjectionFailure>{
+    if !valid_project_domain(ids){return Err(DomainProjectionFailure::Invalid);}
+    let [target]=request.checks.as_mut_slice() else{return Err(DomainProjectionFailure::Invalid);};
+    if target.attributes.get(PROJECT_ATTR)!=Some(&Value::Text(ids[0].clone())){return Err(DomainProjectionFailure::Invalid);}
     let mut invariant=true;
-    let prepared=snapshot.prepare_scoped_at(request,revision).map_err(|_|())?;
+    let prepared=snapshot.prepare_scoped_at(request,revision).map_err(|_|DomainProjectionFailure::Invalid)?;
     let first=project_plan_checked(&prepared,budget,compiler,Some(&mut invariant)).ok();
     if invariant {return Ok(DomainProjection::Shared(first));}
     // The caller already charged the representative once.
-    *checks_used=checks_used.checked_add(ids.len()-1).ok_or(())?;
-    if *checks_used>MAX_CHECKS{return Err(());}
+    *checks_used=checks_used.checked_add(ids.len()-1).ok_or(DomainProjectionFailure::CheckLimit)?;
+    if *checks_used>MAX_CHECKS{return Err(DomainProjectionFailure::CheckLimit);}
     let mut result=Vec::with_capacity(ids.len());
     result.push(first);
     for id in &ids[1..]{
         request.checks[0].attributes.insert(PROJECT_ATTR.into(),Value::Text(id.clone()));
-        let prepared=snapshot.prepare_scoped_at(request,revision).map_err(|_|())?;
+        let prepared=snapshot.prepare_scoped_at(request,revision).map_err(|_|DomainProjectionFailure::Invalid)?;
         result.push(project_plan(&prepared,budget,compiler).ok());
     }
     Ok(DomainProjection::Exact(result))
@@ -449,7 +452,8 @@ mod tests {
             }
             assert_eq!(used,MAX_CHECKS);
             let mut first=request(PODS,"pod",&pod,&["conditional"]);
-            assert!(project_domain(&snap,&mut first,1,&ids,&mut Budget::default(),&mut compiler,&mut used).is_err());
+            assert!(matches!(project_domain(&snap,&mut first,1,&ids,&mut Budget::default(),&mut compiler,&mut used),
+                Err(DomainProjectionFailure::CheckLimit)));
             used=1;
             match project_domain(&snap,&mut first,1,&ids,&mut Budget::default(),&mut compiler,&mut used).unwrap(){
                 DomainProjection::Exact(plans)=>{
@@ -467,7 +471,8 @@ mod tests {
             assert_eq!(empty_budget,MAX_CHECKS);
             let mut wrong=request(PODS,"pod",&pod,&["conditional"]);
             wrong.checks[0].attributes.insert(PROJECT_ATTR.into(),Value::Text(second.into()));
-            assert!(project_domain(&snap,&mut wrong,1,&ids,&mut Budget::default(),&mut compiler,&mut used).is_err());
+            assert!(matches!(project_domain(&snap,&mut wrong,1,&ids,&mut Budget::default(),&mut compiler,&mut used),
+                Err(DomainProjectionFailure::Invalid)));
         }
     }
 
