@@ -8,6 +8,8 @@ from pathlib import Path
 import runpy
 import secrets
 import shutil
+from statistics import median
+from time import perf_counter_ns
 from urllib.parse import urlencode
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -363,7 +365,7 @@ def check_kube_whole_account(c,db,credentials,kube,scope,cluster,role,reader,adm
                       "selected_role_preserves_deny":True,"zero_checks_still_calls_policy":True},sort_keys=True))
 
 
-def check_dense_inventory(c,db,credentials,kube,scope,cluster,role,reader,identity,user,traced,change,unavailable,policies):
+def check_dense_inventory(c,db,credentials,kube,scope,cluster,role,reader,identity,user,traced,change,unavailable,policies,benchmark=None):
     account=scope.rsplit("/",1)[0]
     change({"kind":"add_member","scope":account,"username":user})
     change({"kind":"grant","scope":account,"role":role,"subject_kind":"user","subject":identity})
@@ -427,15 +429,37 @@ def check_dense_inventory(c,db,credentials,kube,scope,cluster,role,reader,identi
     denied=(protected,"dense-node")
     cursor="/".join(denied)
     expected.remove(denied)
+    project_condition={"StringEquals":{"acloud:workspaceproject":owners[f"{account}/{protected}"]}}
     def document(actions):
-        return json.dumps({"Version":"2012-10-17","Statement":[
-            {"Effect":"Deny","Action":actions,"Resource":"*",
-             "Condition":{"StringEquals":{"acloud:workspaceproject":owners[f"{account}/{protected}"]}}}]})
+        statements=[{"Effect":"Deny","Action":actions,"Resource":"*","Condition":project_condition}]
+        if benchmark=="complex":
+            # Resource patterns are representable but match no fixture rows.
+            # Only the protected owner could activate them, and that owner
+            # is already explicitly denied by the first statement.
+            statements.extend({"Effect":"Deny","Action":"kubernetes:ListNodes",
+                "Resource":[f"arn:acloud:kubernetes:::cluster/fixture-absent-{i}-{j}/node/*" for j in range(20)],
+                "Condition":project_condition} for i in range(4))
+        return json.dumps({"Version":"2012-10-17","Statement":statements})
     name="Dense exact project condition"
     listing=["kubernetes:ListNodes","kubernetes:ListPods"]
     policy=change({"kind":"policy","scope":account,"name":name,"document_json":document(listing)})["id"]
     deny=change({"kind":"role","scope":account,"name":name,"policies":[policy]})["id"]
     revision=change({"kind":"grant","scope":account,"role":deny,"subject_kind":"user","subject":identity},wait=False)["revision"]
+    if benchmark:
+        latency={}
+        for selected in (False,True):
+            for _ in range(4):
+                assert page(selected,revision=revision)[0]==expected[:16]
+            samples=[]
+            for _ in range(36):
+                begin=perf_counter_ns()
+                assert page(selected,revision=revision)[0]==expected[:16]
+                samples.append((perf_counter_ns()-begin)/1e6)
+            samples.sort()
+            latency["selected" if selected else "all_roles"]={
+                "p50_ms":round(median(samples),3),"p95_ms":round(samples[34],3),"samples":len(samples)}
+        print(json.dumps({"inventory_selector_benchmark":benchmark,"policies":policies,
+            "evaluated_revision":revision,"policy_rpcs_per_page":1,"http_latency":latency},sort_keys=True))
     for selected in (False,True):
         items,_=page(selected,after=cursor,revision=revision)
         assert items==[key for key in expected if key>denied][:16]
@@ -560,12 +584,13 @@ def run(args):
             role=change({"kind":"role","scope":scope,"name":n,"policies":[p]})["id"]
             change({"kind":"grant","scope":scope,"role":role,"subject_kind":"user","subject":identity})
             reader=login(user,pw)
-            if args.kube_dense_inventory:
+            if args.kube_dense_inventory or args.kube_inventory_selector_benchmark:
                 cluster=sorted(expected["kube"])[0]
                 kube_role=sides["kube"][3]
                 check_kube_inventory(c,db,creds,ports,scope,peer,cluster,kube_role,
                                      reader,traced,change,p,n,args.policies,unavailable)
-                check_dense_inventory(c,db,creds,kube,scope,cluster,kube_role,reader,identity,user,traced,change,unavailable,args.policies)
+                check_dense_inventory(c,db,creds,kube,scope,cluster,kube_role,reader,identity,user,traced,change,unavailable,args.policies,
+                                      benchmark=args.kube_inventory_selector_benchmark)
                 return
             if args.kube_inventory:
                 cluster=sorted(expected["kube"])[0]
@@ -710,6 +735,8 @@ def main():
     parser.add_argument("--policies", type=int, default=512, choices=(512, 120000))
     scenario=parser.add_mutually_exclusive_group()
     scenario.add_argument("--kube-dense-inventory", action="store_true", help="verify compact Policy domains in a dense Kubernetes account")
+    scenario.add_argument("--kube-inventory-selector-benchmark", choices=("ordinary","complex"),
+                          help="time dense authorized lists with simple or multi-ARN Policy selectors")
     scenario.add_argument("--kube-inventory", action="store_true", help="verify Kubernetes node and Pod list authorization")
     scenario.add_argument("--dns-records", action="store_true",
                           help="verify DNS record pagination, parent authorization and zone label visibility")
