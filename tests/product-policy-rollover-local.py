@@ -104,6 +104,94 @@ def check_dns_records(c,sides,scope,peer,admin,reader,traced,change,p,n,policies
         "record_exclusion_cursor":True,"search_preserves_partial_deny":True,"outage_preserves_partial_deny":True,"parent_deny_blocks_children":True,"zone_metadata_separate":True},sort_keys=True))
 
 
+def check_kube_inventory(c,db,credentials,ports,scope,peer,cluster,role,reader,traced,change,policy,name,policies):
+    # Inventory fixtures live only in the disposable Kubernetes schema.
+    assert cluster.isascii() and cluster.replace("-","").isalnum()
+    nodes=[f"fixture-node-{i:02}" for i in range(24)]
+    pods=[f"fixture-pod-{i:02}" for i in range(24)]
+    namespaces=["example-a"]*12+["example-b"]*12
+    node_rows=",".join(f"('{cluster}','{key}','{key}','ready')" for key in nodes)
+    pod_rows=",".join(f"('{cluster}','{ns}','{key}','{key}','Running','fixture-node-00')"
+                     for ns,key in zip(namespaces,pods))
+    db["kubernetes"].connect(*credentials["kubernetes"],
+        "USE `acloud-kubernetes`; "
+        "INSERT INTO kubernetes_node_inventory (cluster_id,node_id,name,status) VALUES "+node_rows+"; "
+        "INSERT INTO kubernetes_pod_inventory (cluster_id,namespace,pod_id,name,status,node) VALUES "+pod_rows+";")
+    checks={"nodes":set(),"pods":set()}
+    pages=0
+
+    def page(family,selected,limit,*,after=None,revision=None,namespace=None,target=scope,status=200):
+        nonlocal pages
+        params={"scope":target,"cluster":cluster,"limit":limit}
+        if selected: params["role"]=role
+        if after is not None: params["after"]=after
+        if namespace is not None: params["namespace"]=namespace
+        start=len(traced)
+        data,_=c.expect(c.request(ports["kubernetes"],"/api/kubernetes/"+family+"?"+urlencode(params),
+                                 cookie=reader),{status},"inventory page")
+        if status!=200:
+            assert not isinstance(data,dict) or "items" not in data
+            return data
+        calls=traced[start:]
+        assert len(calls)==1,(family,calls)
+        code,actions,_,requested,evaluated,exact=calls[0]
+        expected={"kubernetes:ListPods"} if family=="pods" else {
+            "kubernetes:ListNodes","kubernetes:CordonNode","kubernetes:UncordonNode"}
+        cap=2 if selected else 1
+        assert set(actions)==expected and all(1<=actions.count(a)<=cap for a in expected),actions
+        assert code==200 and exact and type(requested) is int and requested==evaluated==data["revision"]
+        if revision is not None: assert requested==revision,(requested,revision)
+        assert all(row["cluster"]==cluster and row["scope"]==scope for row in data["items"])
+        if family=="nodes":
+            assert all(not row["can_cordon"] and not row["can_uncordon"] for row in data["items"])
+        checks[family].add(len(actions))
+        pages+=1
+        return data
+
+    old={}
+    for family,ids in (("nodes",nodes),("pods",pods)):
+        for selected in (False,True):
+            for size in (1,16):
+                data=page(family,selected,size)
+                assert [row["id"] for row in data["items"]]==ids[:size]
+                if size==16: old[family]=data["next_cursor"]
+        assert old[family]
+    arn="arn:acloud:kubernetes:::cluster/"+cluster
+    hidden_nodes={nodes[i] for i in (0,8,15,16,23)}
+    revocations=[
+        {"Effect":"Deny","Action":"kubernetes:ListNodes","Resource":[arn+"/node/"+key for key in sorted(hidden_nodes)]},
+        {"Effect":"Deny","Action":"kubernetes:ListPods","Resource":arn+"/namespace/example-a/pod/*"},
+    ]
+    def publish(statements):
+        doc=json.dumps({"Version":"2012-10-17","Statement":statements})
+        return change({"kind":"edit_policy","policy":policy,"name":name,"description":"","document_json":doc},
+                      wait=False)["revision"]
+
+    rev=publish(revocations)
+    allowed={"nodes":[key for key in nodes if key not in hidden_nodes],"pods":pods[12:]}
+    for family,ids in (("nodes",nodes),("pods",pods)):
+        for selected in (False,True):
+            data=page(family,selected,5,after=old[family],revision=rev)
+            assert [row["id"] for row in data["items"]]==[key for key in ids[16:] if key in allowed[family]][:5]
+            after,seen=None,[]
+            for _ in range(len(ids)+1):
+                data=page(family,selected,5,after=after,revision=rev)
+                seen.extend(row["id"] for row in data["items"])
+                after=data["next_cursor"]
+                if after is None: break
+            assert after is None and seen==allowed[family]
+    for selected in (False,True):
+        assert page("pods",selected,16,namespace="example-a",revision=rev)["items"]==[]
+    rev=publish([{"Effect":"Allow","Action":["kubernetes:ListNodes","kubernetes:ListPods"],"Resource":"*"}])
+    for family,ids in (("nodes",nodes),("pods",pods)):
+        for selected in (False,True):
+            assert [r["id"] for r in page(family,selected,24,revision=rev)["items"]]==ids
+        page(family,False,1,target=peer,status=403)
+    print(json.dumps({"policies":policies,"inventory_pages":pages,"policy_rpcs":pages,
+        "policy_checks_per_request":{k:sorted(v) for k,v in checks.items()},
+        "old_cursors_refilter":True,"namespace_deny":True,"scope_isolated":True},sort_keys=True))
+
+
 def run(args):
     password = secrets.token_urlsafe(24)
     c, f = console, fixture
@@ -160,6 +248,10 @@ def run(args):
             role=change({"kind":"role","scope":scope,"name":n,"policies":[p]})["id"]
             change({"kind":"grant","scope":scope,"role":role,"subject_kind":"user","subject":identity})
             reader=login(user,pw)
+            if args.kube_inventory:
+                check_kube_inventory(c,db,creds,ports,scope,peer,sorted(expected["kube"])[0],sides["kube"][3],
+                                     reader,traced,change,p,n,args.policies)
+                return
             if args.dns_records:
                 check_dns_records(c,sides,scope,peer,admin,reader,traced,change,p,n,args.policies,unavailable)
                 return
@@ -294,6 +386,7 @@ def main():
     parser.add_argument("--out", type=Path, required=True, help="new output directory for local evidence")
     parser.add_argument("--policies", type=int, default=512, choices=(512, 120000))
     scenario=parser.add_mutually_exclusive_group()
+    scenario.add_argument("--kube-inventory", action="store_true", help="verify Kubernetes node and Pod list authorization")
     scenario.add_argument("--dns-records", action="store_true",
                           help="verify DNS record pagination, parent authorization and zone label visibility")
     scenario.add_argument("--partial-after-restore", action="store_true",
