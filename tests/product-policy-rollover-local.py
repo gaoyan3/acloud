@@ -18,6 +18,58 @@ BENCH = runpy.run_path(str(ROOT / "benchmarks/console-policy/run.py"))
 console, fixture = BENCH["console"], BENCH["fixture"]
 
 
+def check_dns_list_contract(c,dns,peer,admin,reader,user,identity,traced,change,policies):
+    change({"kind":"add_member","scope":peer,"username":user})
+    endpoint="/api/dns/zones"
+    ids=[]
+    for i in range(6):
+        data,_=c.expect(c.request(dns,endpoint+"?"+urlencode({"scope":peer}),method="POST",
+                        cookie=admin,intent="dns-mutation",payload={"name":f"list-contract-{i}.test"}),
+                        {201},"synthetic test zone")
+        ids.append(data["id"])
+    all_rows,_=c.expect(c.request(dns,endpoint+"?"+urlencode({"scope":peer,"limit":6}),cookie=admin),
+                        {200},"synthetic DNS zone ARNs")
+    rows=all_rows["items"]
+    assert {row["id"] for row in rows}==set(ids)
+    base=rows[0]["arn"].rsplit("/zone/",1)[0]
+    target=rows[2]["arn"]
+    def doc(resources,denied=None):
+        rules=[{"Effect":"Allow","Action":"dns:ListZones","Resource":resources}]
+        if denied:
+            rules.append({"Effect":"Deny","Action":"dns:ListZones","Resource":denied})
+        return json.dumps({"Version":"2012-10-17","Statement":rules})
+    label="DNS contract fixture"
+    db_policy=change({"kind":"policy","scope":peer,"name":label,"document_json":doc(target)})["id"]
+    dns_role=change({"kind":"role","scope":peer,"name":label,"policies":[db_policy]})["id"]
+    revision=change({"kind":"grant","scope":peer,"role":dns_role,"subject_kind":"user","subject":identity},
+                    wait=False)["revision"]
+    calls=0
+    def read(expect,revision,*,limit=6,after=None):
+        nonlocal calls
+        params={"scope":peer,"limit":limit,"role":dns_role}
+        if after is not None: params["after"]=after
+        off=len(traced)
+        result,_=c.expect(c.request(dns,endpoint+"?"+urlencode(params),cookie=reader),{expect},"DNS scope/row contract")
+        assert len(traced[off:])==1
+        status,actions,_,asked,used,exact=traced[off]
+        assert status==200 and set(actions)=={"dns:ListZones"} and 1<=len(actions)<=2 and asked==used==revision and exact,(status,actions,asked,used,revision,exact)
+        calls+=1
+        return result
+    def edit(resources,denied=None):
+        return change({"kind":"edit_policy","policy":db_policy,"name":label,"description":"",
+                       "document_json":doc(resources,denied)},wait=False)["revision"]
+    refused=read(403,revision)
+    assert "items" not in refused and "next_after" not in refused
+    allowed=edit([base,target])
+    assert [x["id"] for x in read(200,allowed)["items"]]==[x["id"] for x in rows]
+    old=read(200,allowed,limit=3)["next_after"]
+    assert old is not None
+    new=edit([base,target],target)
+    assert [x["id"] for x in read(200,new)["items"]]==[x["id"] for x in rows if x["arn"]!=target]
+    assert [x["id"] for x in read(200,new,after=old)["items"]]==[x["id"] for x in rows[3:]]
+    print(json.dumps({"dns_list_contract":True,"exact_calls":calls,"policies":policies},sort_keys=True))
+
+
 def check_dns_records(c,sides,scope,peer,admin,reader,traced,change,p,n,policies,unavailable):
     dns_port,zones,_,selected_role,intent=sides["dns"]
     zone_list,_=c.expect(c.request(dns_port,zones+"?"+urlencode({"scope":scope,"limit":16}),cookie=reader),{200},"fixture zones")
@@ -742,6 +794,9 @@ def run(args):
                 check_kube_inventory_account(c,db,creds,kube,scope,cluster,kube_role,reader,identity,user,traced,change,unavailable)
                 check_kube_whole_account(c,db,creds,kube,scope,cluster,kube_role,reader,admin,identity,traced,change,unavailable)
                 return
+            if args.dns_list_contract:
+                check_dns_list_contract(c,dns,peer,admin,reader,user,identity,traced,change,args.policies)
+                return
             if args.dns_records:
                 check_dns_records(c,sides,scope,peer,admin,reader,traced,change,p,n,args.policies,unavailable)
                 return
@@ -886,6 +941,8 @@ def main():
     scenario.add_argument("--kube-inventory-selector-benchmark", choices=("ordinary","complex"),
                           help="time dense authorized lists with simple or multi-ARN Policy selectors")
     scenario.add_argument("--kube-inventory", action="store_true", help="verify Kubernetes node and Pod list authorization")
+    scenario.add_argument("--dns-list-contract", action="store_true",
+                          help="verify DNS collection permission and single-zone Deny across pages")
     scenario.add_argument("--dns-records", action="store_true",
                           help="verify DNS record pagination, parent authorization and zone label visibility")
     scenario.add_argument("--partial-after-restore", action="store_true",
