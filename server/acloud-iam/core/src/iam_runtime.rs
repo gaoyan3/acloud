@@ -2347,16 +2347,27 @@ fn candidates<'a>(ids: &'a [Id], action: Option<ActionMask<'a>>) -> CandidateIte
         None => CandidateIter::List(ids.iter().copied()), // Diagnostic A/B only.
     }
 }
-const SCOPED_SHARD_COUNT: usize = 32;
+#[cfg(feature="scoped-policy")]
+const LARGE_SCOPED_SHARD_COUNT: usize = 64;
+#[cfg(feature="scoped-policy")]
+fn scoped_shard_count(documents:usize,previous_width:Option<usize>)->usize{
+    // Keep a promoted layout near the threshold to avoid rebuilding every
+    // shard when a small edit oscillates around 60,000 documents. A much
+    // smaller snapshot can safely return to the original layout.
+    if documents>=60_000 || (documents>=32_000 && previous_width==Some(LARGE_SCOPED_SHARD_COUNT)){
+        LARGE_SCOPED_SHARD_COUNT
+    }else{32}
+}
 
 struct ScopedShards {
+    width: usize,
     hash: std::collections::hash_map::RandomState,
     owners: Vec<Arc<Snapshot>>,
 }
 impl ScopedShards {
     fn slot(&self, name: &str) -> usize {
         use std::hash::BuildHasher;
-        (self.hash.hash_one(name) as usize) % SCOPED_SHARD_COUNT
+        (self.hash.hash_one(name) as usize) % self.width
     }
     fn identity<'a>(&'a self, name: &str) -> Option<PageRef<'a>> {
         let owner = &self.owners[self.slot(name)];
@@ -2783,21 +2794,37 @@ impl Snapshot {
         policies: &BTreeMap<String, String>,
         previous: Option<ScopedPrevious<'_>>,
     ) -> Result<Self, String> {
-        let old = previous.and_then(|(old, snapshot)| Some((old, snapshot.scoped_shards.as_ref()?)));
+        let previous_width=previous.and_then(|(_,snapshot)|snapshot.scoped_shards.as_ref()).map(|shards|shards.width);
+        Self::load_scoped_sharded_with_width(header,policies,previous,scoped_shard_count(policies.len(),previous_width))
+    }
+
+    #[cfg(feature="scoped-policy")]
+    fn load_scoped_sharded_with_width(
+        header:serde_json::Value,
+        policies:&BTreeMap<String,String>,
+        previous:Option<ScopedPrevious<'_>>,
+        width:usize,
+    )->Result<Self,String>{
+        let old=previous.and_then(|(old,snapshot)|{
+            let shards=snapshot.scoped_shards.as_ref()?;
+            // A slot only proves unchanged membership within the same layout.
+            (shards.width==width).then_some((old,shards))
+        });
         let empty = BTreeMap::new();
         let mut base = Self::load_scoped_cached(header, &empty, false, None)?;
         let instrument = std::env::var_os("IAM_BENCH_PHASES").is_some_and(|v| v != "0");
         let started = Instant::now();
         let mut shards = ScopedShards {
+            width,
             hash: old.map(|(_, s)| s.hash.clone()).unwrap_or_default(),
-            owners: Vec::with_capacity(SCOPED_SHARD_COUNT),
+            owners: Vec::with_capacity(width),
         };
-        let mut partitions: [_; SCOPED_SHARD_COUNT] = std::array::from_fn(|_| Vec::new());
+        let mut partitions: [_; LARGE_SCOPED_SHARD_COUNT] = std::array::from_fn(|_| Vec::new());
         for row in policies {
             partitions[shards.slot(row.0)].push(row);
         }
         let mut rebuilt = 0;
-        for (slot, rows) in partitions.into_iter().enumerate() {
+        for (slot, rows) in partitions.into_iter().take(width).enumerate() {
             let prior = old.map(|(old, s)| (old, &s.owners[slot]));
             if let Some((docs, owner)) = prior {
                 if owner.scoped_spans.as_ref().is_some_and(|spans| spans.len() == rows.len())
@@ -2817,7 +2844,7 @@ impl Snapshot {
                 base.actions.clone(), base.required.clone(), Instant::now(), instrument)?));
         }
         if instrument {
-            eprintln!("scoped_shards_rebuilt={rebuilt} shard_count={SCOPED_SHARD_COUNT} elapsed_us={}", started.elapsed().as_micros());
+            eprintln!("scoped_shards_rebuilt={rebuilt} shard_count={width} elapsed_us={}", started.elapsed().as_micros());
         }
         base.scoped_shards = Some(Box::new(shards));
         Ok(base)
@@ -2830,17 +2857,17 @@ impl Snapshot {
     )->Option<CompactScopedSource>{
         let shards=self.scoped_shards.as_ref()?;
         let row_bytes=std::mem::size_of::<(u32,u32)>();
-        let mut costs=[(0usize,0usize);SCOPED_SHARD_COUNT];
+        let mut costs=[(0usize,0usize);LARGE_SCOPED_SHARD_COUNT];
         for (id,doc) in docs{
             let cost=&mut costs[shards.slot(id)];
             cost.0=cost.0.saturating_add(id.len()).saturating_add(doc.len());
             cost.1=cost.1.saturating_add(1);
         }
-        let mut order:[usize;SCOPED_SHARD_COUNT]=std::array::from_fn(|i|i);
-        order.sort_unstable_by_key(|&i|(costs[i],i));
+        let mut order:[usize;LARGE_SCOPED_SHARD_COUNT]=std::array::from_fn(|i|i);
+        order[..shards.width].sort_unstable_by_key(|&i|(costs[i],i));
         let (mut bytes,mut rows)=(0usize,0usize);
-        let mut retain=[false;SCOPED_SHARD_COUNT];
-        for i in order{
+        let mut retain=[false;LARGE_SCOPED_SHARD_COUNT];
+        for i in order.into_iter().take(shards.width){
             let next_bytes=bytes.saturating_add(costs[i].0);
             let next_rows=rows.saturating_add(costs[i].1);
             if next_bytes.saturating_add(next_rows.saturating_mul(row_bytes))<=byte_limit
@@ -4221,12 +4248,24 @@ mod tests {
         let removed=Snapshot::load_scoped_sharded(header(),&docs,Some((&next,&shifted))).unwrap();
         let spans=|s:&Snapshot,id:&str| s.scoped_shards.as_ref().unwrap().owners[slot].scoped_spans.as_ref().unwrap()[id].start;
         assert_eq!((spans(&initial,target),spans(&shifted,target),spans(&removed,target)),(63,64,63));
-        for i in 0..SCOPED_SHARD_COUNT {
+        for i in 0..owners.width {
             let a=&initial.scoped_shards.as_ref().unwrap().owners[i];
             let b=&shifted.scoped_shards.as_ref().unwrap().owners[i];
             assert_eq!(Arc::ptr_eq(a,b),i!=slot);
         }
-        for (snapshot,input) in [(&initial,&docs),(&shifted,&next),(&removed,&docs)] {
+        assert_eq!((scoped_shard_count(59_999,None),scoped_shard_count(60_000,Some(32))),(32,64));
+        assert_eq!((scoped_shard_count(59_999,Some(64)),scoped_shard_count(32_000,Some(64))),(64,64));
+        assert_eq!(scoped_shard_count(31_999,Some(64)),32);
+        let widened=Snapshot::load_scoped_sharded_with_width(header(),&next,Some((&docs,&removed)),64).unwrap();
+        let narrowed=Snapshot::load_scoped_sharded_with_width(header(),&docs,Some((&next,&widened)),32).unwrap();
+        for (old,new) in [(&removed,&widened),(&widened,&narrowed)]{
+            let old=old.scoped_shards.as_ref().unwrap();
+            let new=new.scoped_shards.as_ref().unwrap();
+            assert_ne!(old.width,new.width);
+            assert!(!old.owners.iter().any(|a|new.owners.iter().any(|b|Arc::ptr_eq(a,b))));
+        }
+        for (snapshot,input) in [(&initial,&docs),(&shifted,&next),(&removed,&docs),
+            (&widened,&next),(&narrowed,&docs)] {
             let cold=Snapshot::load_scoped(header(),input).unwrap();
             for (path,expected) in [("alice/private-report",Decision::ExplicitDeny),("alice/public",Decision::Allow),
                                     ("alice/cross-report",Decision::ExplicitDeny),
