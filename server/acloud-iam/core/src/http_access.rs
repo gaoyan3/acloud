@@ -146,6 +146,10 @@ pub(crate) struct PolicyLogDetails {
     pub workspace_projection_stats: Option<WorkspaceProjectionStats>,
 }
 
+/// Local response metadata, never sent to the caller.
+#[derive(Clone, Copy)]
+pub(crate) struct PolicySnapshotWait(pub u64);
+
 static POLICY_REQUEST_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Serialize)]
@@ -156,6 +160,8 @@ struct Event {
     route: &'static str,
     status: u16,
     duration_us: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    snapshot_wait_us: Option<u64>,
     #[serde(flatten, skip_serializing_if = "Option::is_none")]
     decisions: Option<DecisionCounts>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -164,6 +170,18 @@ struct Event {
     policy_request_id: Option<u64>,
     #[serde(skip)]
     policy: Option<PolicyLogDetails>,
+}
+
+/// Timings from a completed installation; never contains bundle contents or fingerprints.
+#[cfg(feature = "scoped-policy")]
+#[derive(Clone, Copy, Serialize)]
+pub(crate) struct PolicyInstallTimings {
+    pub revision: u64,
+    pub bundle_bytes: usize,
+    pub body_read_us: u64,
+    pub worker_queue_us: u64,
+    pub verify_compile_us: u64,
+    pub persist_activate_us: u64,
 }
 
 enum Record {
@@ -180,6 +198,11 @@ enum Record {
     PolicySnapshotActive {
         service: &'static str,
         revision: u64,
+    },
+    #[cfg(feature = "scoped-policy")]
+    PolicyInstall {
+        service: &'static str,
+        timings: PolicyInstallTimings,
     },
 }
 
@@ -200,6 +223,9 @@ impl Record {
                     Self::PolicySnapshotActive { service, revision } =>
                         serde_json::json!({"event":"startup","service":service,"phase":"snapshot",
                                            "status":"active","revision":revision}),
+                    Self::PolicyInstall { service, timings } =>
+                        serde_json::json!({"event":"policy_snapshot_install","service":service,
+                                           "status":"installed","timings":timings}),
                     Self::Request(_) => unreachable!(),
                 };
                 if dropped != 0 {
@@ -344,6 +370,11 @@ impl AccessLog {
     }
 
     #[cfg(feature = "scoped-policy")]
+    pub(crate) fn policy_snapshot_installed(&self, timings: PolicyInstallTimings) {
+        self.send_policy_record(Record::PolicyInstall { service: self.service, timings });
+    }
+
+    #[cfg(feature = "scoped-policy")]
     fn send_policy_record(&self, record: Record) {
         if self.sender.try_send(record).is_err() {
             self.dropped.fetch_add(1, Ordering::Relaxed);
@@ -358,6 +389,7 @@ impl AccessLog {
         duration_us: u64,
         decisions: Option<DecisionCounts>,
         mut policy: Option<PolicyLogDetails>,
+        snapshot_wait: Option<PolicySnapshotWait>,
     ) {
         if route.quiet_on_success && (200..400).contains(&status) {
             return;
@@ -380,6 +412,7 @@ impl AccessLog {
                 route: route.name,
                 status,
                 duration_us,
+                snapshot_wait_us: snapshot_wait.map(|wait| wait.0),
                 decisions,
                 dropped_before: None,
                 policy_request_id: policy.as_ref().map(|_| POLICY_REQUEST_SEQUENCE.fetch_add(1, Ordering::Relaxed)),
@@ -421,6 +454,7 @@ pub async fn access(State(log): State<AccessLog>, request: Request, next: Next) 
         u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX),
         response.extensions().get::<DecisionCounts>().copied(),
         policy,
+        response.extensions().get::<PolicySnapshotWait>().copied(),
     );
     response
 }
@@ -450,7 +484,10 @@ mod tests {
         };
         log.policy_sync_failure("headers", "upstream_http_error", Some(503), Some(42));
         log.policy_snapshot_active(43); // full: must not wait
-        assert_eq!(log.dropped.load(Ordering::Relaxed), 1);
+        let timings = PolicyInstallTimings { revision: 43, bundle_bytes: 120, body_read_us: 10,
+            worker_queue_us: 5, verify_compile_us: 30, persist_activate_us: 15 };
+        log.policy_snapshot_installed(timings); // full: must not wait
+        assert_eq!(log.dropped.load(Ordering::Relaxed), 2);
         let mut lines = Vec::new();
         receiver.try_recv().unwrap().write(&mut lines, 1).unwrap();
         assert_eq!(
@@ -458,6 +495,15 @@ mod tests {
             serde_json::json!({"event":"policy_sync","service":"acloud-iam-policy","status":"unavailable",
                                "phase":"headers","reason":"upstream_http_error","http_status":503,
                                "active_revision":42,"dropped_before":1})
+        );
+        log.policy_snapshot_installed(timings);
+        let mut lines = Vec::new();
+        receiver.try_recv().unwrap().write(&mut lines, 0).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&lines).unwrap(),
+            serde_json::json!({"event":"policy_snapshot_install","service":"acloud-iam-policy","status":"installed",
+                "timings":{"revision":43,"bundle_bytes":120,"body_read_us":10,
+                           "worker_queue_us":5,"verify_compile_us":30,"persist_activate_us":15}})
         );
     }
 
@@ -473,10 +519,10 @@ mod tests {
             queued_policy_rows: Arc::new(AtomicUsize::new(0)),
         };
         let probe = Route::quiet("/ready");
-        log.record("GET", probe, 200, 1, None, None);
+        log.record("GET", probe, 200, 1, None, None, None);
         assert!(receiver.try_recv().is_err());
-        log.record("GET", probe, 503, 5, None, None);
-        log.record("GET", probe, 503, 6, None, None);
+        log.record("GET", probe, 503, 5, None, None, None);
+        log.record("GET", probe, 503, 6, None, None, None);
         assert_eq!(log.dropped.load(Ordering::Relaxed), 1);
         let json = serde_json::to_value(http_event(receiver.try_recv().unwrap())).unwrap();
         assert_eq!(
@@ -502,7 +548,7 @@ mod tests {
                 resource_type:"object".into(),policy_basis:"all_roles",decision:Some("allow")}],
             omitted:0, account_collection_programs:None,group_source_programs:None,group_source_projection_stats:None,workspace_project_programs:None,workspace_projection_stats:None,
         };
-        log.record("POST", Route::named("/check"), 200, 2, None, Some(details.clone()));
+        log.record("POST", Route::named("/check"), 200, 2, None, Some(details.clone()), None);
         let event = http_event(receiver.try_recv().unwrap());
         assert_eq!(event.policy.as_ref().unwrap().rows.len(), 0);
         let mut lines = Vec::new();
@@ -512,8 +558,8 @@ mod tests {
         assert_eq!(budget.load(Ordering::Relaxed), POLICY_ROWS_CAPACITY);
 
         budget.store(0, Ordering::Relaxed);
-        log.record("POST", Route::named("/check"), 200, 2, None, Some(details.clone()));
-        log.record("POST", Route::named("/check"), 200, 2, None, Some(details));
+        log.record("POST", Route::named("/check"), 200, 2, None, Some(details.clone()), None);
+        log.record("POST", Route::named("/check"), 200, 2, None, Some(details), None);
         assert_eq!(budget.load(Ordering::Relaxed), 1);
         assert_eq!(log.dropped.load(Ordering::Relaxed), 1);
     }
@@ -588,6 +634,7 @@ mod tests {
                 ..Default::default()
             }),
             None,
+            Some(PolicySnapshotWait(6)),
         );
         let mut lines = Vec::new();
         receiver.try_recv().unwrap().write(&mut lines, 0).unwrap();
@@ -596,6 +643,7 @@ mod tests {
         assert_eq!(json["status"], 503);
         assert_eq!(json["revision"], 4);
         assert_eq!(json["requested_revision"], 4);
+        assert_eq!(json["snapshot_wait_us"], 6);
         assert_eq!(json["policy_failure_reason"], "snapshot_fingerprint_mismatch");
         assert!(json.get("fingerprint").is_none());
         assert!(json.get("policy_request_id").is_none());
@@ -626,11 +674,13 @@ mod tests {
                 ..Default::default()
             }),
             None,
+            None,
         );
         let json = serde_json::to_value(http_event(receiver.try_recv().unwrap())).unwrap();
         assert_eq!(json["revision"], 4);
         assert_eq!(json["explicit_deny"], 2);
         assert!(json.get("stale").is_none());
+        assert!(json.get("snapshot_wait_us").is_none());
         assert!(json.get("decisions").is_none());
     }
 }

@@ -122,9 +122,35 @@ def run(binary):
                             assert record["http_status"] == 503 and record["active_revision"] == rev
                             return True
                 poll(sync_diagnostic)
-                assert check_token.encode() not in path.read_bytes() and sync_token.encode() not in path.read_bytes()
+
+                def timing_diagnostics():
+                    records = [json.loads(line) for line in path.read_bytes().splitlines(keepends=True)
+                               if line.endswith(b"\n")]
+                    installs = [x["timings"] for x in records if x["event"] == "policy_snapshot_install"]
+                    evaluations = [x for x in records if x.get("route") == bench["EVALUATE"]]
+                    lagged = [x for x in evaluations if x.get("policy_failure_reason") == "snapshot_behind"]
+                    current = [x for x in evaluations if x["status"] == 200 and x.get("revision") == rev + 1]
+                    if len(installs) < 2 or not lagged or not current:
+                        return False
+                    assert [(x["revision"], x["bundle_bytes"]) for x in installs] == [
+                        (rev, len(old)), (rev + 1, len(new))]
+                    phases = {"body_read_us", "worker_queue_us", "verify_compile_us", "persist_activate_us"}
+                    for item in installs:
+                        assert set(item) == {"revision", "bundle_bytes", *phases}
+                        assert all(type(item[key]) is int and item[key] >= 0 for key in phases)
+                    assert len(lagged) == 1 and lagged[0]["status"] == 503
+                    assert lagged[0]["requested_revision"] == rev + 1
+                    assert 0 < lagged[0]["snapshot_wait_us"] <= lagged[0]["duration_us"]
+                    assert all("snapshot_wait_us" not in x for x in current)
+                    return True
+
+                poll(timing_diagnostics)
+                emitted = path.read_bytes()
+                for private in (check_token, sync_token, expected["fingerprint"], want["fingerprint"]):
+                    assert private.encode() not in emitted
                 return {"recovered_before_collector_resumed": True, "old_revision": rev,
-                        "new_revision": rev + 1, "exact_evaluations": 15, "stale_or_future_rejected": 2}
+                        "new_revision": rev + 1, "exact_evaluations": 15, "stale_or_future_rejected": 2,
+                        "install_and_wait_metrics_verified": True}
             finally:
                 conn.close()
                 if proc.poll() is None:

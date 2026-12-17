@@ -49,4 +49,6 @@ python3 benchmarks/console-policy/logging-bench.py target/release/acloud-iam-pol
 CI 使用 `python3 benchmarks/console-policy/sync-log-recovery.py target/debug/acloud-iam-policy` 在本机 Linux 回归同步恢复。它检查测试上游短暂不可用时仍按当前快照鉴权、拒绝尚未发布的版本，以及日志采集恢复前已能安装新版本并按新规则鉴权。运行中的同步诊断与请求日志共用有界队列；采集器持续不可用时允许丢弃诊断并统计丢弃量，不将日志写入作为恢复条件。
 
 
+Policy 安装不同的快照后写一条 `policy_snapshot_install`，记录版本、字节数和四个阶段的微秒数：响应体读取、编译线程排队、验证与编译、持久化与激活。读取耗时不包括等待上游长轮询返回响应头。鉴权请求实际等待指定快照时，请求摘要另外记录 `snapshot_wait_us`；快照已就绪的请求没有这个字段。日志不改变授权结果，不包含快照指纹，而且在队列满时可能丢弃。
+
 双副本回归：`python3 tests/policy-replica-convergence.py target/debug/acloud-iam-policy`。它使用真实 Policy 进程、两个独立的临时 SQLite 及本地合成快照，分别核对连续发布中请求的版本与指纹、滞后副本仍使用其已安装版本、追上后旧请求被拒绝、重启且上游仍不可用时恢复最新已持久化版本。连续发布可以合并中间版本；测试不要求每个副本逐个安装所有中间版本，也不把本地耗时当作生产承诺。

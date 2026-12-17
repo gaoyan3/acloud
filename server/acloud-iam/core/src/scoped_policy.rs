@@ -1,6 +1,6 @@
 //! Trusted console-to-PDP protocol. The console resolves identity and ownership;
 //! only the Policy process evaluates the supplied, version-bound policy inputs.
-use crate::{http_access::{AccessLog,DecisionCounts,GroupSourceProjectionStats,PolicyFailure,PolicyFailureReason,PolicyLogDetails,PolicyLogRow,Route,WorkspaceProjectionStats,access},iam_http::decision_counts,iam_runtime::{Decision,Request as EvalRequest,Snapshot,dns_collection_projection::{self,Coverage},kube_collection_projection::{self,Collection},account_collection_projection::{self,AccountProof},group_source_projection::{self as group_sources,DecisionNode as GroupSourceProof},workspace_project_projection::{self as workspace_projects,Plan as WorkspaceProjectProof}}};
+use crate::{http_access::{AccessLog,DecisionCounts,GroupSourceProjectionStats,PolicyFailure,PolicyFailureReason,PolicyInstallTimings,PolicyLogDetails,PolicySnapshotWait,PolicyLogRow,Route,WorkspaceProjectionStats,access},iam_http::decision_counts,iam_runtime::{Decision,Request as EvalRequest,Snapshot,dns_collection_projection::{self,Coverage},kube_collection_projection::{self,Collection},account_collection_projection::{self,AccountProof},group_source_projection::{self as group_sources,DecisionNode as GroupSourceProof},workspace_project_projection::{self as workspace_projects,Plan as WorkspaceProjectProof}}};
 use arc_swap::ArcSwapOption;
 use axum::{body::to_bytes,extract::{Request,State},http::{HeaderMap,Method,StatusCode,header},response::{Response,IntoResponse},Json,Router};
 use serde::{Deserialize,Serialize};
@@ -515,7 +515,7 @@ async fn handler(State(s):State<Arc<Edge>>,req:Request)->Response {
     let mut formats=parts.headers.get_all(WORKSPACE_PROJECT_FORMAT).iter();
     let compact_workspace=formats.next().is_some_and(|v|v==WORKSPACE_PROJECT_DICTIONARY)&&formats.next().is_none();
     let Ok(raw)=to_bytes(body,512*1024).await else{return StatusCode::BAD_REQUEST.into_response()};
-    let Ok(mut q)=serde_json::from_slice::<Checks>(&raw) else{return StatusCode::BAD_REQUEST.into_response()};
+    let Ok(q)=serde_json::from_slice::<Checks>(&raw) else{return StatusCode::BAD_REQUEST.into_response()};
     let limit=if q.kube_collections{kube_collection_projection::MAX_CHECKS}
         else if q.account_collections{account_collection_projection::MAX_CHECKS}
         else if q.group_sources{group_sources::MAX_CHECKS}
@@ -540,7 +540,7 @@ async fn handler(State(s):State<Arc<Edge>>,req:Request)->Response {
         ||q.dns_children.last().is_some_and(|index|*index>=q.checks.len()){
         return StatusCode::BAD_REQUEST.into_response();
     }
-    let mut details=(s.detail_log&&!q.kube_collections).then(||{
+    let details=(s.detail_log&&!q.kube_collections).then(||{
         let mut details=PolicyLogDetails::bind(&parts.headers,q.revision);
         if q.account_collections{
             details.account_collection_programs=Some(q.checks.len());
@@ -559,6 +559,7 @@ async fn handler(State(s):State<Arc<Edge>>,req:Request)->Response {
     });
     let mut changes=s.signal.subscribe();
     let deadline=tokio::time::Instant::now()+Duration::from_millis(1200);
+    let mut wait_started=None;
     let current=loop{
         if let Some(v)=s.active.load_full(){
             if v.revision==q.revision&&v.fingerprint==q.fingerprint{break Some(v);}
@@ -567,9 +568,13 @@ async fn handler(State(s):State<Arc<Edge>>,req:Request)->Response {
         let _=*changes.borrow_and_update();
         if s.active.load().as_ref().is_some_and(|v|v.revision>q.revision
             ||v.revision==q.revision&&v.fingerprint==q.fingerprint){continue;}
+        wait_started.get_or_insert_with(std::time::Instant::now);
         if tokio::time::timeout_at(deadline,changes.changed()).await.is_err(){break None;}
     };
-    let Some(v)=current else{
+    let waited=wait_started.map(elapsed_us);
+    let mut response=if let Some(v)=current{
+        evaluate_installed(&v,q,details,compact_workspace)
+    }else{
         let mut response=StatusCode::SERVICE_UNAVAILABLE.into_response();
         let active=s.active.load_full();
         response.extensions_mut().insert(unavailability_counts(
@@ -584,8 +589,13 @@ async fn handler(State(s):State<Arc<Edge>>,req:Request)->Response {
             }
         }
         if let Some(details)=details{response.extensions_mut().insert(details);}
-        return response;
+        response
     };
+    if let Some(us)=waited{response.extensions_mut().insert(PolicySnapshotWait(us));}
+    response
+}
+
+fn evaluate_installed(v:&Installed,mut q:Checks,mut details:Option<PolicyLogDetails>,compact_workspace:bool)->Response{
     let mut decisions=Vec::with_capacity(if q.kube_collections{q.kube_admission.len()}else{q.checks.len()});
     for admission in q.kube_admission.iter_mut().chain(&mut q.account_admission) {
         if admission.revision_floor.is_some_and(|n|n>v.revision){
@@ -740,6 +750,10 @@ impl SyncError {
     }
 }
 
+fn elapsed_us(started:std::time::Instant)->u64{
+    u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX)
+}
+
 async fn sync(http:&reqwest::Client,upstream:&reqwest::Url,token:&str,edge:&Arc<Edge>,
               inputs:&mut Option<Arc<ReuseInputs>>,log:&AccessLog)->Result<(),SyncError>{
     let prior=edge.active.load_full();
@@ -752,6 +766,7 @@ async fn sync(http:&reqwest::Client,upstream:&reqwest::Url,token:&str,edge:&Arc<
         Some(status)=>SyncError::UpstreamStatus(status.as_u16()),
         None=>SyncError::RequestFailed(transport_reason(&e)),
     })?;
+    let body_started=std::time::Instant::now();
     let mut raw=Vec::new();
     while let Some(chunk)=r.chunk().await.map_err(|e|SyncError::BodyReadFailed(transport_reason(&e)))?{
         if raw.len().saturating_add(chunk.len())>64*1024*1024{return Err(SyncError::SnapshotTooLarge);}
@@ -759,7 +774,11 @@ async fn sync(http:&reqwest::Client,upstream:&reqwest::Url,token:&str,edge:&Arc<
     }
     let edge=edge.clone();
     let previous=inputs.clone();
-    let changed=tokio::task::spawn_blocking(move||->Result<Option<(Option<Arc<ReuseInputs>>,Option<u64>)>,SyncError>{
+    let body_read_us=elapsed_us(body_started);
+    let queued=std::time::Instant::now();
+    let changed=tokio::task::spawn_blocking(move||->Result<Option<(Option<Arc<ReuseInputs>>,bool,PolicyInstallTimings)>,SyncError>{
+        let worker_queue_us=elapsed_us(queued);
+        let verify_started=std::time::Instant::now();
         let hash=fingerprint(&raw);
         if prior.as_ref().is_some_and(|v|v.fingerprint==hash){return Ok(None);}
         let (next,parsed)=compile(&raw,hash,prior.as_deref().zip(previous.as_deref())).map_err(|_|SyncError::InvalidSnapshot)?;
@@ -767,13 +786,18 @@ async fn sync(http:&reqwest::Client,upstream:&reqwest::Url,token:&str,edge:&Arc<
         let version=next.revision;
         let first=prior.is_none();
         let json=std::str::from_utf8(&raw).map_err(|_|SyncError::InvalidSnapshot)?;
+        let verify_compile_us=elapsed_us(verify_started);
+        let activation_started=std::time::Instant::now();
         activate(&edge,next,||edge.cache.lock().map_err(|_|"Policy cache unavailable")?
             .save_console_policy(version,json)).map_err(|_|SyncError::CacheWriteFailed)?;
-        Ok(Some((parsed,first.then_some(version))))
+        let timings=PolicyInstallTimings{revision:version,bundle_bytes:raw.len(),body_read_us,worker_queue_us,
+            verify_compile_us,persist_activate_us:elapsed_us(activation_started)};
+        Ok(Some((parsed,first,timings)))
     }).await.map_err(|_|SyncError::WorkerFailed)??;
-    if let Some((parsed,activated))=changed{
+    if let Some((parsed,first,timings))=changed{
         *inputs=parsed;
-        if let Some(revision)=activated{log.policy_snapshot_active(revision);}
+        if first{log.policy_snapshot_active(timings.revision);}
+        log.policy_snapshot_installed(timings);
     }
     Ok(())
 }
