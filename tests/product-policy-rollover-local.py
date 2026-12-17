@@ -15,7 +15,7 @@ BENCH = runpy.run_path(str(ROOT / "benchmarks/console-policy/run.py"))
 console, fixture = BENCH["console"], BENCH["fixture"]
 
 
-def check_dns_records(c,sides,scope,peer,admin,reader,traced,change,p,n,policies):
+def check_dns_records(c,sides,scope,peer,admin,reader,traced,change,p,n,policies,unavailable):
     dns_port,zones,_,selected_role,intent=sides["dns"]
     zone_list,_=c.expect(c.request(dns_port,zones+"?"+urlencode({"scope":scope,"limit":16}),cookie=reader),{200},"fixture zones")
     zone=zone_list["items"][0]
@@ -62,6 +62,13 @@ def check_dns_records(c,sides,scope,peer,admin,reader,traced,change,p,n,policies
             after=data["next_after"]
             if after is None: break
         assert after is None and seen==[id for id in ids if id not in selected_ids]
+    # An outage must not widen the last acknowledged partial Deny.
+    with unavailable("policy"):
+        for selected in (False,True):
+            records(selected=selected,status=503)
+    for selected in (False,True):
+        data=records(selected=selected,revision=v)
+        assert [x["id"] for x in data["items"]]==[key for key in ids if key not in selected_ids]
     v=publish("dns:ListRecords",zone["arn"])
     for selected in (False,True):
         records(selected=selected,revision=v,status=403)
@@ -75,7 +82,7 @@ def check_dns_records(c,sides,scope,peer,admin,reader,traced,change,p,n,policies
         assert data["zone_name"]==zone["name"] and [x["id"] for x in data["items"]]==ids
     records(status=403,target=peer)
     print(json.dumps({"policies":policies,"record_page_and_denial_requests":calls,"policy_rpcs":calls,
-        "record_exclusion_cursor":True,"parent_deny_blocks_children":True,"zone_metadata_separate":True},sort_keys=True))
+        "record_exclusion_cursor":True,"outage_preserves_partial_deny":True,"parent_deny_blocks_children":True,"zone_metadata_separate":True},sort_keys=True))
 
 
 def run(args):
@@ -135,7 +142,7 @@ def run(args):
             change({"kind":"grant","scope":scope,"role":role,"subject_kind":"user","subject":identity})
             reader=login(user,pw)
             if args.dns_records:
-                check_dns_records(c,sides,scope,peer,admin,reader,traced,change,p,n,args.policies)
+                check_dns_records(c,sides,scope,peer,admin,reader,traced,change,p,n,args.policies,unavailable)
                 return
             def read(tag,select,limit,target=scope,after=None):
                 port,route,action,active,_=sides[tag]
