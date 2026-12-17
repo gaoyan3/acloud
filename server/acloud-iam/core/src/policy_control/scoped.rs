@@ -491,10 +491,19 @@ impl Graph {
         if !self.access(user,&resource.owner) {return vec![];}
         if selection.is_some_and(|s|self.account_of(&resource.owner)!=Some(s.account.as_str())){return vec![];}
         let ancestors=self.ancestry(&resource.owner);
+        // The owner just passed access(). Cache only that same graph lookup
+        // for each ancestor inside this resolution, never a Policy verdict.
+        // Normal system/account/project chains fit without heap allocation.
+        let mut ancestor_access=[Some(true),None,None];
         let mut scopes=BTreeSet::new();
         for (role,scope) in self.bindings(user) {
             if selection.is_some_and(|s|s.role!=role){continue;}
-            if ancestors.contains(&scope) && self.access(user,scope) {
+            let Some(index)=ancestors.iter().position(|id|*id==scope) else{continue;};
+            let allowed=match ancestor_access.get_mut(index){
+                Some(cached)=>*cached.get_or_insert_with(||self.access(user,scope)),
+                None=>self.access(user,scope),
+            };
+            if allowed {
                 if let Some(entry)=self.roles.get(role){
                     scopes.extend(self.linked_policy_ids(entry));
                 }
