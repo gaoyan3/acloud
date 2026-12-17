@@ -2800,6 +2800,35 @@ impl Snapshot {
         Ok(base)
     }
 
+    // Keep whole shards only: the existing hot compiler can then verify
+    // exact membership and bytes. Unretained inputs are compiled normally.
+    #[cfg(feature="scoped-policy")]
+    pub(crate) fn retain_scoped_shard_inputs(
+        &self,mut docs:BTreeMap<String,String>,byte_limit:usize,row_limit:usize,
+    )->BTreeMap<String,String>{
+        let Some(shards)=&self.scoped_shards else{return BTreeMap::new();};
+        let mut costs=[(0usize,0usize);SCOPED_SHARD_COUNT];
+        for (id,doc) in &docs{
+            let cost=&mut costs[shards.slot(id)];
+            cost.0=cost.0.saturating_add(id.capacity().saturating_add(doc.capacity()).saturating_add(64));
+            cost.1=cost.1.saturating_add(1);
+        }
+        let mut order:[usize;SCOPED_SHARD_COUNT]=std::array::from_fn(|i|i);
+        order.sort_unstable_by_key(|&i|(costs[i].0,i));
+        let (mut bytes,mut rows)=(byte_limit,row_limit);
+        let mut retain=[false;SCOPED_SHARD_COUNT];
+        for i in order{
+            let (b,n)=costs[i];
+            if b<=bytes&&n<=rows{
+                bytes-=b;
+                rows-=n;
+                retain[i]=true;
+            }
+        }
+        docs.retain(|id,_|retain[shards.slot(id)]);
+        docs
+    }
+
     #[cfg(feature="scoped-policy")]
     pub(crate) fn prepare_scoped_at<'a>(&'a self,q:&'a mut Request,revision:u64)->Result<Plan<'a>,String>{
         // Only the exact installed edge revision may be passed by the

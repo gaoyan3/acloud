@@ -413,29 +413,35 @@ const REUSE_POLICY_LIMIT:usize=52_000;
 fn retains_reuse_metadata(wire_bytes:usize,documents:usize)->bool{
     wire_bytes<=REUSE_WIRE_LIMIT&&documents<=REUSE_POLICY_LIMIT
 }
-fn compile(raw:&[u8],hash:String,previous:Option<(&Installed,&Bundle)>)
-    ->Result<(Installed,Option<Arc<Bundle>>),String>{
-    let doc=serde_json::from_slice::<Bundle>(raw).map_err(|e|e.to_string())?;
+// Partial inputs can prove a shard unchanged but never the whole snapshot.
+struct ReuseInputs{doc:Bundle,complete:bool}
+const PARTIAL_REGISTRY_LIMIT:usize=256*1024;
+fn compile(raw:&[u8],hash:String,previous:Option<(&Installed,&ReuseInputs)>)
+    ->Result<(Installed,Option<Arc<ReuseInputs>>),String>{
+    let mut doc=serde_json::from_slice::<Bundle>(raw).map_err(|e|e.to_string())?;
     if doc.revision==0{return Err("zero policy revision".into());}
     let keep=retains_reuse_metadata(raw.len(),doc.policies.len());
     let revision=doc.revision;
-    let previous = previous.filter(|(live,old)| keep && old.revision == live.revision
-        && revision > live.revision && doc.registry == old.registry);
-    let snapshot = match previous {
-        Some((live,old)) if doc.policies == old.policies => Arc::clone(&live.snapshot),
-        _ if keep => {
-            let mut header = doc.registry.clone();
-            header["revision"] = json!(revision);
-            let previous = previous.map(|(v,b)| (&b.policies, v.snapshot.as_ref()));
-            if doc.policies.len() >= 256 {
-                Arc::new(Snapshot::load_scoped_sharded(header, &doc.policies, previous)?)
-            } else {
-                Arc::new(Snapshot::load_scoped_cached(header, &doc.policies, true, previous)?)
-            }
+    let sharded=doc.policies.len()>=256;
+    let previous=previous.filter(|(live,old)| (keep||sharded)&&old.doc.revision==live.revision
+        &&revision>live.revision&&doc.registry==old.doc.registry);
+    let snapshot=match previous{
+        Some((live,old)) if old.complete&&doc.policies==old.doc.policies=>Arc::clone(&live.snapshot),
+        _ if keep||sharded=>{
+            let mut header=doc.registry.clone();
+            header["revision"]=json!(revision);
+            let previous=previous.map(|(v,b)|(&b.doc.policies,v.snapshot.as_ref()));
+            if sharded{Arc::new(Snapshot::load_scoped_sharded(header,&doc.policies,previous)?)}
+            else{Arc::new(Snapshot::load_scoped_cached(header,&doc.policies,true,previous)?)}
         },
-        _ => Arc::new(doc.compile()?),
+        _=>Arc::new(doc.compile()?),
     };
-    Ok((Installed{revision,fingerprint:hash,snapshot},keep.then(||Arc::new(doc))))
+    let inputs=if keep{Some(Arc::new(ReuseInputs{doc,complete:true}))}
+        else if sharded&&serde_json::to_vec(&doc.registry).map_err(|e|e.to_string())?.len()<=PARTIAL_REGISTRY_LIMIT {
+            doc.policies=snapshot.retain_scoped_shard_inputs(doc.policies,REUSE_WIRE_LIMIT-PARTIAL_REGISTRY_LIMIT,REUSE_POLICY_LIMIT);
+            (!doc.policies.is_empty()).then(||Arc::new(ReuseInputs{doc,complete:false}))
+        }else{None};
+    Ok((Installed{revision,fingerprint:hash,snapshot},inputs))
 }
 fn activate(edge:&Edge,installed:Installed,save:impl FnOnce()->Result<(),String>)->Result<(),String>{
     // Durable state is authoritative across restart. Readers never see a
@@ -726,7 +732,7 @@ impl SyncError {
 }
 
 async fn sync(http:&reqwest::Client,upstream:&reqwest::Url,token:&str,edge:&Arc<Edge>,
-              inputs:&mut Option<Arc<Bundle>>,log:&AccessLog)->Result<(),SyncError>{
+              inputs:&mut Option<Arc<ReuseInputs>>,log:&AccessLog)->Result<(),SyncError>{
     let prior=edge.active.load_full();
     let rev=prior.as_ref().map_or(0,|g|g.revision);
     let mut url=upstream.join(&format!("/internal/policy/bundle/{rev}")).map_err(|_|SyncError::InvalidBundleUrl)?;
@@ -744,7 +750,7 @@ async fn sync(http:&reqwest::Client,upstream:&reqwest::Url,token:&str,edge:&Arc<
     }
     let edge=edge.clone();
     let previous=inputs.clone();
-    let changed=tokio::task::spawn_blocking(move||->Result<Option<(Option<Arc<Bundle>>,Option<u64>)>,SyncError>{
+    let changed=tokio::task::spawn_blocking(move||->Result<Option<(Option<Arc<ReuseInputs>>,Option<u64>)>,SyncError>{
         let hash=fingerprint(&raw);
         if prior.as_ref().is_some_and(|v|v.fingerprint==hash){return Ok(None);}
         let (next,parsed)=compile(&raw,hash,prior.as_deref().zip(previous.as_deref())).map_err(|_|SyncError::InvalidSnapshot)?;
@@ -852,7 +858,7 @@ mod reuse_tests{
         assert!(encode_validated_bundle(old.revision,&old.registry,&changed,|id|old.policies.get(id).map(String::as_str)).is_err());
     }
 
-    fn built(b:Bundle,previous:Option<(&Installed,&Bundle)>)->(Installed,Arc<Bundle>){
+    fn built(b:Bundle,previous:Option<(&Installed,&ReuseInputs)>)->(Installed,Arc<ReuseInputs>){
         let raw=b.encode().unwrap();
         let (next,doc)=compile(&raw,fingerprint(&raw),previous).unwrap();
         (next,doc.unwrap())
@@ -894,6 +900,49 @@ mod reuse_tests{
 
         let (restored,_)=built(padded(45,DENY,8*1024*1024),None);
         assert_eq!(decide(&restored,45),(45,Decision::ExplicitDeny));
+    }
+
+    #[test]
+    fn partial_inputs_rebuild_changed_and_omitted_shards_and_never_reuse_subsets(){
+        fn named(v:&Installed, name:&str)->Result<Decision,String>{
+            let mut q=serde_json::from_value(json!({
+                "action":"s3:GetObject","caller":{"kind":"user","id":"arn:aws:iam::111111111111:user/reader",
+                    "account":"111111111111","identity_scopes":[name]},
+                "checks":[{"action":"s3:GetObject","resource":"arn:aws:s3:::bucket/report",
+                    "resource_type":"object","resource_account":"111111111111"}]
+            })).unwrap();
+            Ok(v.snapshot.prepare_scoped_at(&mut q,v.revision)?.evaluate().decision)
+        }
+        let body=format!("{ALLOW}{}"," ".repeat(35_000));
+        let doc=bundle(50,ALLOW,PATTERN);
+        let rows:BTreeMap<_,_>=(0..320).map(|i|(format!("demo/p-{i:03}"),body.clone())).collect();
+        let (old,prior)=built(Bundle{revision:50,registry:doc.registry.clone(),policies:rows.clone()},None);
+        assert!(!prior.complete);
+        assert!(!prior.doc.policies.is_empty()&&prior.doc.policies.len()<rows.len());
+        let bytes=prior.doc.policies.iter().map(|(k,v)|k.capacity()+v.capacity()+64).sum::<usize>();
+        assert!(bytes<=REUSE_WIRE_LIMIT-PARTIAL_REGISTRY_LIMIT);
+        let kept=prior.doc.policies.keys().next().unwrap().clone();
+        let omitted=rows.keys().find(|id|!prior.doc.policies.contains_key(*id)).unwrap().clone();
+        assert_eq!(named(&old,&kept),Ok(Decision::Allow));
+        assert_eq!(named(&old,&omitted),Ok(Decision::Allow));
+        let mut changed=rows.clone();
+        changed.insert(kept.clone(),DENY.to_owned());
+        changed.remove(&omitted);
+        changed.insert("demo/new".into(),ALLOW.into());
+        let (next,_)=built(Bundle{revision:51,registry:doc.registry.clone(),policies:changed},Some((&old,&prior)));
+        assert_eq!(named(&next,&kept),Ok(Decision::ExplicitDeny));
+        assert_eq!(named(&next,&omitted),Err(format!("active policy scope missing: Identity/{omitted}")));
+        assert_eq!(named(&next,"demo/new"),Ok(Decision::Allow));
+        assert_eq!(named(&old,&omitted),Ok(Decision::Allow));
+
+        // These bytes exactly match the partial predecessor cache, but the
+        // published graph removed every uncached policy.
+        let (subset,subset_inputs)=built(Bundle{revision:52,registry:doc.registry,policies:prior.doc.policies.clone()},
+            Some((&old,&prior)));
+        assert!(subset_inputs.complete);
+        assert!(!Arc::ptr_eq(&subset.snapshot,&old.snapshot));
+        assert_eq!(named(&subset,&kept),Ok(Decision::Allow));
+        assert_eq!(named(&subset,&omitted),Err(format!("active policy scope missing: Identity/{omitted}")));
     }
 
     #[tokio::test]
