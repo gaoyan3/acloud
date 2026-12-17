@@ -104,7 +104,7 @@ def check_dns_records(c,sides,scope,peer,admin,reader,traced,change,p,n,policies
         "record_exclusion_cursor":True,"search_preserves_partial_deny":True,"outage_preserves_partial_deny":True,"parent_deny_blocks_children":True,"zone_metadata_separate":True},sort_keys=True))
 
 
-def check_kube_inventory(c,db,credentials,ports,scope,peer,cluster,role,reader,traced,change,policy,name,policies):
+def check_kube_inventory(c,db,credentials,ports,scope,peer,cluster,role,reader,traced,change,policy,name,policies,unavailable):
     # Inventory fixtures live only in the disposable Kubernetes schema.
     assert cluster.isascii() and cluster.replace("-","").isalnum()
     nodes=[f"fixture-node-{i:02}" for i in range(24)]
@@ -120,7 +120,7 @@ def check_kube_inventory(c,db,credentials,ports,scope,peer,cluster,role,reader,t
     checks={"nodes":set(),"pods":set()}
     pages=0
 
-    def page(family,selected,limit,*,after=None,revision=None,namespace=None,target=scope,status=200):
+    def page(family,selected,limit,*,after=None,revision=None,namespace=None,target=scope,status=200,cordon_ids=()):
         nonlocal pages
         params={"scope":target,"cluster":cluster,"limit":limit}
         if selected: params["role"]=role
@@ -143,7 +143,8 @@ def check_kube_inventory(c,db,credentials,ports,scope,peer,cluster,role,reader,t
         if revision is not None: assert requested==revision,(requested,revision)
         assert all(row["cluster"]==cluster and row["scope"]==scope for row in data["items"])
         if family=="nodes":
-            assert all(not row["can_cordon"] and not row["can_uncordon"] for row in data["items"])
+            assert all(row["can_cordon"]==(row["id"] in cordon_ids) and not row["can_uncordon"]
+                       for row in data["items"])
         checks[family].add(len(actions))
         pages+=1
         return data
@@ -187,9 +188,27 @@ def check_kube_inventory(c,db,credentials,ports,scope,peer,cluster,role,reader,t
         for selected in (False,True):
             assert [r["id"] for r in page(family,selected,24,revision=rev)["items"]]==ids
         page(family,False,1,target=peer,status=403)
+    # A different role may carry scheduling rights; selecting the reader
+    # must not inherit them, but the same list still returns all read rows.
+    cordon_ids={nodes[0],nodes[-1]}
+    rev=publish([{"Effect":"Allow","Action":"kubernetes:CordonNode",
+                  "Resource":[arn+"/node/"+key for key in sorted(cordon_ids)]}])
+    for selected in (False,True):
+        expected_cordon=() if selected else cordon_ids
+        data=page("nodes",selected,24,revision=rev,cordon_ids=expected_cordon)
+        assert [row["id"] for row in data["items"]]==nodes
+    with unavailable("policy"):
+        for family in ("nodes","pods"):
+            for selected in (False,True):
+                page(family,selected,1,status=503)
+    for selected in (False,True):
+        for family,ids in (("nodes",nodes),("pods",pods)):
+            data=page(family,selected,24,revision=rev,cordon_ids=() if selected else cordon_ids)
+            assert [row["id"] for row in data["items"]]==ids
     print(json.dumps({"policies":policies,"inventory_pages":pages,"policy_rpcs":pages,
         "policy_checks_per_request":{k:sorted(v) for k,v in checks.items()},
-        "old_cursors_refilter":True,"namespace_deny":True,"scope_isolated":True},sort_keys=True))
+        "old_cursors_refilter":True,"namespace_deny":True,"scope_isolated":True,
+        "role_narrows_scheduling":True,"outage_fail_closed":True},sort_keys=True))
 
 
 def run(args):
@@ -250,7 +269,7 @@ def run(args):
             reader=login(user,pw)
             if args.kube_inventory:
                 check_kube_inventory(c,db,creds,ports,scope,peer,sorted(expected["kube"])[0],sides["kube"][3],
-                                     reader,traced,change,p,n,args.policies)
+                                     reader,traced,change,p,n,args.policies,unavailable)
                 return
             if args.dns_records:
                 check_dns_records(c,sides,scope,peer,admin,reader,traced,change,p,n,args.policies,unavailable)
