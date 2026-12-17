@@ -119,6 +119,26 @@ impl Db{
     }
 }
 impl Rows<'_>{
+    // Copy each policy column directly into its final UTF-8 buffer. MariaDB
+    // owns the input row; no borrowed column escapes this function.
+    fn next_utf8<const N:usize>(&mut self)->Result<Option<[String;N]>,String>{
+        let row=unsafe{mysql_fetch_row(self.p.as_ptr())};
+        if row.is_null(){
+            return if unsafe{mysql_errno(self.db.0.as_ptr())}==0{Ok(None)}else{Err(self.db.err())};
+        }
+        if unsafe{mysql_num_fields(self.p.as_ptr())} as usize!=N{return Err("policy row shape".into());}
+        let len=unsafe{mysql_fetch_lengths(self.p.as_ptr())};
+        if len.is_null(){return Err("database row has no column lengths".into());}
+        let mut columns=std::array::from_fn(|_|String::new());
+        for (i,dst) in columns.iter_mut().enumerate(){
+            let data=unsafe{*row.add(i)};
+            if data.is_null(){return Err("unexpected NULL in policy database".into());}
+            let n=unsafe{*len.add(i)} as usize;
+            *dst=utf8(unsafe{std::slice::from_raw_parts(data.cast::<u8>(),n)})?.to_owned();
+        }
+        Ok(Some(columns))
+    }
+
     pub fn next(&mut self)->Result<Option<Vec<Vec<u8>>>,String>{
         let row=unsafe{mysql_fetch_row(self.p.as_ptr())};
         if row.is_null(){
