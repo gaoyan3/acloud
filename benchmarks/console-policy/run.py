@@ -27,7 +27,6 @@ ATTACHED = 2_000
 READS_PER_SECOND = 36
 WRITE_INTERVAL = 2
 WARM_EPOCHS = 4
-TARGET = SCOPE + "/bench-5000"
 
 
 def policy_doc(statement):
@@ -51,17 +50,17 @@ def identity_doc(i):
                                            "Effect": "Deny" if i % 2 == 0 else "Allow"}))
 
 
-def seed(node, profile):
-    # All SQL values here come only from constants and counters, not from flags or live data.
-    for start in range(0, DOCUMENTS, 250):
+def seed(node, profile, documents, attached):
+    # SQL uses only fixed fixture templates and bounded integer counters.
+    for start in range(0, documents, 250):
         rows = []
-        for i in range(start, min(DOCUMENTS, start + 250)):
-            doc = identity_doc(i) if i < ATTACHED else unrelated(i)
+        for i in range(start, min(documents, start + 250)):
+            doc = identity_doc(i) if i < attached else unrelated(i)
             rows.append(f"('{SCOPE}/bench-{i}','{SCOPE}','Synthetic {i}',FALSE,'{doc}')")
         node.root("INSERT INTO `acloud-iam`.scoped_policy (id,owner,name,reusable,doc) VALUES " + ",".join(rows))
     if profile == "dense":
-        for start in range(0, ATTACHED, 250):
-            rows = [f"('{ROLE['role']}','{SCOPE}/bench-{i}')" for i in range(start, min(ATTACHED, start + 250))]
+        for start in range(0, attached, 250):
+            rows = [f"('{ROLE['role']}','{SCOPE}/bench-{i}')" for i in range(start, min(attached, start + 250))]
             node.root("INSERT INTO `acloud-iam`.scoped_role_policy(role_id,policy_id) VALUES " + ",".join(rows))
 
 
@@ -115,7 +114,9 @@ def session(port, cookie):
     return connection, send
 
 
-def sample_run(port, password, changes, profile, reader_role="selected"):
+def sample_run(port, password, changes, profile, reader_role, documents, attached):
+    # Keep the original target in the default workload; always edit an unattached document.
+    target = f"{SCOPE}/bench-{max(attached, min(documents - 1, 5000))}"
     login = console.request(port, "/api/login", method="POST", payload={"username": "admin", "password": password})
     if login[0] != 200 or "set-cookie" not in login[2]:
         raise RuntimeError(f"synthetic admin login failed (HTTP {login[0]})")
@@ -168,8 +169,8 @@ def sample_run(port, password, changes, profile, reader_role="selected"):
                 sent = time.monotonic()
                 status, body = send("/api/scoped/changes", {
                     "expected_revision": initial + i, "active_role": ROLE,
-                    "change": {"kind": "edit_policy", "policy": TARGET, "name": "Synthetic edited",
-                               "description": "Synthetic unrelated policy", "document_json": unrelated(DOCUMENTS + i)},
+                    "change": {"kind": "edit_policy", "policy": target, "name": "Synthetic edited",
+                               "description": "Synthetic unrelated policy", "document_json": unrelated(documents + i)},
                 })
                 elapsed = time.monotonic() - sent
                 result = body.get("revision")
@@ -195,7 +196,7 @@ def sample_run(port, password, changes, profile, reader_role="selected"):
             and all(s == 201 and rev == initial + i + 1 for i, (_, _, s, rev) in enumerate(updates)))
     return {
         "profile": profile, "reader_role": reader_role, "passed": good, "reads_per_second_offered": READS_PER_SECOND,
-        "policies_added": DOCUMENTS, "synthetic_role_attachments": ATTACHED if profile == "dense" else 0,
+        "policies_added": documents, "synthetic_role_attachments": attached if profile == "dense" else 0,
         "updates_planned": changes, "updates_committed": sum(s == 201 for _, _, s, _ in updates),
         "updates_observed_in_authorized_list": len(observed), "unobserved_revisions": sorted(expected_revisions - observed),
         "write_dispatch_ms": percentiles(r[0] for r in updates), "write_latency_ms": percentiles(r[1] for r in updates),
@@ -214,7 +215,15 @@ def main():
     parser.add_argument("--writes", type=int, default=16, choices=range(2, 33), metavar="2–32")
     parser.add_argument("--reader-role", choices=("selected", "unselected"), default="selected",
                         help="role selection on list reads only; writes keep the same explicit role")
+    parser.add_argument("--policies", type=int, default=DOCUMENTS, metavar="2–50000",
+                        help="number of synthetic policy documents per profile (default: %(default)s)")
+    parser.add_argument("--attachments", type=int, default=ATTACHED, metavar="1–2000",
+                        help="number bound to the dense reader role (default: %(default)s)")
     args = parser.parse_args()
+    if not 2 <= args.policies <= 50_000:
+        parser.error("--policies must be between 2 and 50000")
+    if not 1 <= args.attachments <= 2000 or args.attachments >= args.policies:
+        parser.error("--attachments must be between 1 and 2000 and leave at least one policy unattached")
     binaries, out = args.bin_dir.resolve(), args.out.resolve()
     for name in ("acloud-iam-api", "acloud-iam-policy", "acloud-dns-server"):
         if not os.access(binaries / name, os.X_OK):
@@ -233,9 +242,9 @@ def main():
         password = secrets.token_urlsafe(24)
         with database as nodes:
             creds = fixture.bootstrap(nodes, admin_hash=fixture.fixture_argon2id(password))
-            seed(nodes["iam"], profile)
+            seed(nodes["iam"], profile, args.policies, args.attachments)
             with console.serve(binaries, nodes, creds, path, fixture_password=password) as (ports, _):
-                result = sample_run(ports["iam"], password, args.writes, profile, args.reader_role)
+                result = sample_run(ports["iam"], password, args.writes, profile, args.reader_role, args.policies, args.attachments)
         results.append(result)
         print(json.dumps(result, sort_keys=True), flush=True)
         if not result["passed"]:

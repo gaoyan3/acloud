@@ -403,15 +403,21 @@ impl WorkspaceProjectDictionary{
 }
 struct Installed{revision:u64,fingerprint:String,snapshot:Arc<Snapshot>}
 
-// This limits reuse metadata, not the supported bundle size. Stored only by
-// the sync worker; authenticated read pins do not retain decoded wire docs.
-const REUSE_WIRE_LIMIT:usize=8*1024*1024;
-const REUSE_POLICY_LIMIT:usize=50_000;
+// Bound the decoded reuse metadata held by the sync worker. Authenticated
+// reads never pin it. Above either limit, compile without reuse as before;
+// neither limit changes which bundles or authorization requests are valid.
+// Leave room for the measured 50k-document fixture plus seeded policies.
+const REUSE_WIRE_LIMIT:usize=10*1024*1024;
+const REUSE_POLICY_LIMIT:usize=52_000;
+
+fn retains_reuse_metadata(wire_bytes:usize,documents:usize)->bool{
+    wire_bytes<=REUSE_WIRE_LIMIT&&documents<=REUSE_POLICY_LIMIT
+}
 fn compile(raw:&[u8],hash:String,previous:Option<(&Installed,&Bundle)>)
     ->Result<(Installed,Option<Arc<Bundle>>),String>{
     let doc=serde_json::from_slice::<Bundle>(raw).map_err(|e|e.to_string())?;
     if doc.revision==0{return Err("zero policy revision".into());}
-    let keep=raw.len()<=REUSE_WIRE_LIMIT&&doc.policies.len()<=REUSE_POLICY_LIMIT;
+    let keep=retains_reuse_metadata(raw.len(),doc.policies.len());
     let revision=doc.revision;
     let previous = previous.filter(|(live,old)| keep && old.revision == live.revision
         && revision > live.revision && doc.registry == old.registry);
@@ -866,6 +872,30 @@ mod reuse_tests{
         assert!(traced>0);
         (result.revision,result.decision)
     }
+    #[test]
+    fn large_snapshot_reuse_is_bounded_and_does_not_reuse_changed_policy(){
+        assert!(retains_reuse_metadata(REUSE_WIRE_LIMIT,REUSE_POLICY_LIMIT));
+        assert!(!retains_reuse_metadata(REUSE_WIRE_LIMIT+1,1));
+        assert!(!retains_reuse_metadata(1024,REUSE_POLICY_LIMIT+1));
+
+        let padded=|revision,body:&str,spaces|bundle(revision,&format!("{body}{}"," ".repeat(spaces)),PATTERN);
+        let (old,prior)=built(padded(42,ALLOW,8*1024*1024),None);
+        assert_eq!(decide(&old,42),(42,Decision::Allow));
+        let (same,same_doc)=built(padded(43,ALLOW,8*1024*1024),Some((&old,&prior)));
+        assert!(Arc::ptr_eq(&same.snapshot,&old.snapshot));
+        assert_ne!(same.fingerprint,old.fingerprint);
+        assert_eq!(decide(&same,43),(43,Decision::Allow));
+
+        let bytes=padded(44,DENY,REUSE_WIRE_LIMIT).encode().unwrap();
+        let (fallback,metadata)=compile(&bytes,fingerprint(&bytes),Some((&same,&same_doc))).unwrap();
+        assert!(metadata.is_none());
+        assert_eq!(decide(&fallback,44),(44,Decision::ExplicitDeny));
+        assert_eq!(decide(&same,43),(43,Decision::Allow));
+
+        let (restored,_)=built(padded(45,DENY,8*1024*1024),None);
+        assert_eq!(decide(&restored,45),(45,Decision::ExplicitDeny));
+    }
+
     #[tokio::test]
     async fn workspace_project_wire_returns_authorized_project_sets_only(){
         let action="iam:GetProject";
