@@ -24,6 +24,7 @@ def check_dns_records(c,sides,scope,peer,admin,reader,traced,change,p,n,policies
         c.expect(c.request(dns_port,endpoint+"?"+urlencode({"scope":scope}),method="POST",cookie=admin,intent=intent,
             payload={"name":f"probe-{i:02}","type":"A","value":"192.0.2.10","ttl":300}),{201},"synthetic record")
     calls=0
+    check_counts=set()
     def records(*,limit=16,after=None,selected=True,revision=None,status=200,target=scope,term=None,kind=None):
         nonlocal calls
         query={"scope":target,"limit":limit}
@@ -38,7 +39,11 @@ def check_dns_records(c,sides,scope,peer,admin,reader,traced,change,p,n,policies
             calls+=1
             assert len(batch)==1,(status,batch)
             code,actions,_,requested,evaluated,exact=batch[0]
-            assert code==200 and "dns:ListRecords" in actions
+            assert code==200 and set(actions)=={"dns:ListRecords","dns:ListZones"}
+            # Scope + parent per action, at most twice for the role bases.
+            for action in ("dns:ListRecords","dns:ListZones"):
+                assert 2<=actions.count(action)<=(4 if selected else 2),actions
+            check_counts.add(len(actions))
             assert requested==evaluated==revision and exact,batch
         if status!=200: assert not isinstance(data,dict) or "items" not in data
         return data
@@ -95,7 +100,7 @@ def check_dns_records(c,sides,scope,peer,admin,reader,traced,change,p,n,policies
         data=records(selected=selected,revision=v)
         assert data["zone_name"]==zone["name"] and [x["id"] for x in data["items"]]==ids
     records(status=403,target=peer)
-    print(json.dumps({"policies":policies,"record_page_and_denial_requests":calls,"policy_rpcs":calls,
+    print(json.dumps({"policies":policies,"record_page_and_denial_requests":calls,"policy_rpcs":calls,"policy_checks_per_request":sorted(check_counts),
         "record_exclusion_cursor":True,"search_preserves_partial_deny":True,"outage_preserves_partial_deny":True,"parent_deny_blocks_children":True,"zone_metadata_separate":True},sort_keys=True))
 
 
@@ -166,6 +171,16 @@ def run(args):
                 return tag,select,limit,c.request(port,route+"?"+urlencode(params),cookie=reader)
             jobs=[(tag,role,limit) for tag in sides for role in (False,True) for limit in (1,16)]
             policy_requests=0
+            checks_by_action={fields[2]:set() for fields in sides.values()}
+            def count_list_checks(action,actions,selected=None):
+                # One project collection; selected roles can add a second
+                # basis, never one check per item in the SQL page.
+                expected_actions={action}
+                if action=="kubernetes:ListClusters":
+                    expected_actions.update(("kubernetes:UpdateCluster","kubernetes:DeleteCluster"))
+                cap=1 if selected is False else 2
+                assert set(actions)==expected_actions and all(1<=actions.count(a)<=cap for a in expected_actions),actions
+                checks_by_action[action].add(len(actions))
             with ThreadPoolExecutor(max_workers=8) as pool:
                 for effect in ("Deny","Allow")*4:
                     # Acknowledge the mutation, then immediately hit both products
@@ -182,6 +197,7 @@ def run(args):
                         assert len(keys)==1,actions
                         action,=keys
                         kinds[action]+=1
+                        count_list_checks(action,actions)
                     assert all(n==len(jobs)//2 for n in kinds.values()),kinds
                     for tag,select,limit,(status,body,_) in batch:
                         expected_status=403 if tag=="dns" and effect=="Deny" else 200
@@ -216,7 +232,8 @@ def run(args):
                 calls=traced[start:]
                 assert len(calls)==1,(tag,calls)
                 status,actions,_,requested,evaluated,exact=calls[0]
-                assert status==200 and sides[tag][2] in actions,(tag,calls)
+                assert status==200,(tag,calls)
+                count_list_checks(sides[tag][2],actions,selected)
                 assert type(requested) is int and requested==evaluated and exact,(tag,calls)
                 if revision is not None: assert requested==revision,(tag,revision,calls)
                 if tag=="kube": assert data["revision"]==requested
@@ -267,7 +284,8 @@ def run(args):
             print(json.dumps({"policies":args.policies,"product_lists_witnessed":64,"policy_requests_for_lists":policy_requests,
                 "same_session_updates":8,"outage_fail_closed":True,"selected_and_unselected":True,"scope_isolation":True,
                 "partial_pages":partial_pages,"partial_page_policy_requests":partial_pages,"partial_updates":4,
-                "old_cursor_refilters_exact_version":True,"partial_after_restore":args.partial_after_restore},sort_keys=True))
+                "old_cursor_refilters_exact_version":True,"partial_after_restore":args.partial_after_restore,
+                "policy_checks_per_request":{action:sorted(counts) for action,counts in checks_by_action.items()}},sort_keys=True))
 
 
 def main():
