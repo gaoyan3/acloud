@@ -223,10 +223,11 @@ impl Graph {
             Evaluator::Review(_)=>Err(Fault(StatusCode::SERVICE_UNAVAILABLE,POLICY_UNAVAILABLE)),
         }
     }
-    fn kube_collection_plans(&self,checks:Vec<Value>,admission:Vec<Value>,log:DecisionLogContext<'_>)
+    fn kube_collection_plans(&self,checks:Vec<Value>,admission:Vec<Value>,
+        domains:BTreeMap<usize,Vec<String>>,slots:Vec<(usize,Option<usize>)>,log:DecisionLogContext<'_>)
         ->R<(Vec<Option<crate::iam_runtime::kube_collection_projection::Collection>>,Vec<Decision>)>{
         match &self.evaluator {
-            Evaluator::Remote{client,hash,..}=>client.kube_collections(self.revision,hash,checks,admission,log)
+            Evaluator::Remote{client,hash,..}=>client.kube_collections(self.revision,hash,checks,admission,domains,slots,log)
                 .map_err(|error|Fault(StatusCode::SERVICE_UNAVAILABLE,match error{
                     RemoteError::Unavailable=>POLICY_UNAVAILABLE,
                     RemoteError::EdgeAdvanced=>POLICY_EDGE_ADVANCED,

@@ -426,6 +426,57 @@ fn collection_unavailable()->Fault {
     Fault(StatusCode::SERVICE_UNAVAILABLE,"无法确认 Kubernetes 列表授权范围")
 }
 
+type CollectionSlots=(Vec<Value>,String,std::collections::BTreeMap<usize,Vec<String>>,Vec<(usize,Option<usize>)>);
+
+fn compact_collection_requests(requests:Vec<Value>,bases:String)->R<CollectionSlots>{
+    use crate::iam_runtime::kube_collection_projection::{MAX_CHECKS,MAX_DOMAIN_SLOTS,valid_project_domain};
+    if requests.len()<=MAX_CHECKS{return Ok((requests,bases,Default::default(),vec![]));}
+    if requests.len()>MAX_DOMAIN_SLOTS||requests.len()!=bases.len(){return Err(collection_unavailable());}
+    // Candidates must be identical except for one trusted project
+    // attribute. Policy, not this grouping, decides if they can share.
+    type Entries=std::collections::BTreeMap<String,Vec<usize>>;
+    let mut buckets=std::collections::BTreeMap::<(u8,String),Entries>::new();
+    let mut programs=vec![];
+    let mut program_bases=String::new();
+    let mut slots=vec![(usize::MAX,None);requests.len()];
+    let key="acloud:workspaceproject";
+    for (i,(mut request,basis)) in requests.into_iter().zip(bases.bytes()).enumerate(){
+        let project=request.get_mut("checks").and_then(Value::as_array_mut)
+            .filter(|tuples|tuples.len()==1).and_then(|tuples|tuples[0].get_mut("attributes"))
+            .and_then(Value::as_object_mut).and_then(|attrs|attrs.remove(key));
+        match project {
+            Some(Value::String(owner))=>{
+                let shape=serde_json::to_string(&request).map_err(|_|collection_unavailable())?;
+                buckets.entry((basis,shape)).or_default().entry(owner).or_default().push(i);
+            },
+            Some(_)=>return Err(collection_unavailable()),
+            None=>{
+                slots[i]=(programs.len(),None);
+                programs.push(request);
+                program_bases.push(char::from(basis));
+            },
+        }
+    }
+    let mut domains=std::collections::BTreeMap::new();
+    for ((basis,shape),owners) in buckets{
+        let index=programs.len();
+        let ids=owners.keys().cloned().collect::<Vec<_>>();
+        let first=ids.first().ok_or_else(collection_unavailable)?;
+        let mut representative:Value=serde_json::from_str(&shape).map_err(|_|collection_unavailable())?;
+        representative["checks"][0]["attributes"][key]=json!(first);
+        let grouped=ids.len()>1;
+        if grouped&&!valid_project_domain(&ids){return Err(collection_unavailable());}
+        for (i,positions) in owners.into_values().enumerate(){
+            for position in positions{slots[position]=(index,grouped.then_some(i));}
+        }
+        programs.push(representative);
+        program_bases.push(char::from(basis));
+        if grouped{domains.insert(index,ids);}
+    }
+    if programs.len()>MAX_CHECKS||slots.iter().any(|(i,_)|*i>=programs.len()){return Err(collection_unavailable());}
+    Ok((programs,program_bases,domains,slots))
+}
+
 pub(super) fn collection(graph:&Graph,actor:&str,q:CollectionQuery)->R<Value> {
     let workspace=workspace(graph,actor,&q.scope,q.role)?;
     let scope=workspace.scope;
@@ -505,12 +556,14 @@ pub(super) fn collection(graph:&Graph,actor:&str,q:CollectionQuery)->R<Value> {
                 bases.push('s');
             }
             indices.push(begin..requests.len());
-            if requests.len()>crate::iam_runtime::kube_collection_projection::MAX_CHECKS{return Err(collection_unavailable());}
+            if requests.len()>crate::iam_runtime::kube_collection_projection::MAX_DOMAIN_SLOTS{return Err(collection_unavailable());}
         }
         ranges.push((owner.id.as_str(),scope_owner,indices));
     }
     // Even an empty access set must prove the installed Policy revision.
-    let (plans,admitted)=graph.kube_collection_plans(requests,admission,graph.decision_log(actor,workspace.selected.as_ref(),&bases))?;
+    let (programs,bases,domains,slots)=compact_collection_requests(requests,bases)?;
+    let (plans,admitted)=graph.kube_collection_plans(programs,admission,domains,slots,
+        graph.decision_log(actor,workspace.selected.as_ref(),&bases))?;
     for result in admitted {
         match result {
             Decision::Allow=>{},

@@ -1,14 +1,17 @@
 //! Compile the exact set allowed by identity policies for one Kubernetes
 //! family in one authoritative owner scope. The plan consumes installed
 //! rules, never resource rows. Product SQL evaluates the resulting terms.
-use super::{AccessMode, Attributes, Effect, KeyKind, Pattern, Plan, Rule, Snapshot, Value};
+use super::{AccessMode, Attributes, Effect, KeyKind, Pattern, Plan, Request, Rule, Snapshot, Value};
 use crate::kube_names::{self, collection::{project, Family, Field, Selector}};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap,BTreeSet};
 
 const ARN_ATTR: &str = "acloud:resourcearn";
+const PROJECT_ATTR:&str="acloud:workspaceproject";
 const MAX_RULES: usize = 8192;
 pub(crate) const MAX_CHECKS: usize = 512;
+pub(crate) const MAX_DOMAIN_OWNERS:usize=512;
+pub(crate) const MAX_DOMAIN_SLOTS:usize=MAX_DOMAIN_OWNERS*6;
 pub(crate) const MAX_RESPONSE_TERMS: usize = 4096;
 const MAX_REQUEST_WORK: usize = 65536;
 
@@ -171,6 +174,55 @@ fn allow_plan(plan:&Plan<'_>,budget:&mut Budget)->Result<Collection,()>{
     project_plan(plan,budget,&mut Compiler::new(plan.snapshot))
 }
 pub(crate) fn project_plan(plan: &Plan<'_>,budget:&mut Budget,compiler:&mut Compiler<'_>) -> Result<Collection, ()> {
+    project_plan_checked(plan,budget,compiler,None)
+}
+
+/// This is not permission to share across callers or attachments. It only
+/// proves invariance with respect to the project attribute at this exact
+/// installed snapshot, for a request shape identical in every other field.
+#[cfg(test)]
+fn project_invariance_probe(plan:&Plan<'_>,budget:&mut Budget,compiler:&mut Compiler<'_>)->Result<(Collection,bool),()> {
+    let mut invariant=true;
+    let collection=project_plan_checked(plan,budget,compiler,Some(&mut invariant))?;
+    Ok((collection,invariant))
+}
+
+pub(crate) fn valid_project_domain(ids:&[String])->bool{
+    (2..=MAX_DOMAIN_OWNERS).contains(&ids.len())
+        &&ids.iter().all(|id| matches!(id.len(),16|18)
+            &&id.as_bytes()[0]!=b'0'&&id.bytes().all(|b|b.is_ascii_digit()))
+        &&ids.windows(2).all(|pair|pair[0]<pair[1])
+}
+
+pub(crate) enum DomainProjection { Shared(Option<Collection>), Exact(Vec<Option<Collection>>) }
+
+/// All other request fields are fixed. Compile once only when the
+/// installed policy proves independence from the substituted project.
+/// Per-project work is otherwise charged against the original check budget.
+pub(crate) fn project_domain(snapshot:&Snapshot,request:&mut Request,revision:u64,ids:&[String],
+    budget:&mut Budget,compiler:&mut Compiler<'_>,checks_used:&mut usize)->Result<DomainProjection,()>{
+    if !valid_project_domain(ids){return Err(());}
+    let [target]=request.checks.as_mut_slice() else{return Err(());};
+    if target.attributes.get(PROJECT_ATTR)!=Some(&Value::Text(ids[0].clone())){return Err(());}
+    let mut invariant=true;
+    let prepared=snapshot.prepare_scoped_at(request,revision).map_err(|_|())?;
+    let first=project_plan_checked(&prepared,budget,compiler,Some(&mut invariant)).ok();
+    if invariant {return Ok(DomainProjection::Shared(first));}
+    // The caller already charged the representative once.
+    *checks_used=checks_used.checked_add(ids.len()-1).ok_or(())?;
+    if *checks_used>MAX_CHECKS{return Err(());}
+    let mut result=Vec::with_capacity(ids.len());
+    result.push(first);
+    for id in &ids[1..]{
+        request.checks[0].attributes.insert(PROJECT_ATTR.into(),Value::Text(id.clone()));
+        let prepared=snapshot.prepare_scoped_at(request,revision).map_err(|_|())?;
+        result.push(project_plan(&prepared,budget,compiler).ok());
+    }
+    Ok(DomainProjection::Exact(result))
+}
+
+fn project_plan_checked(plan: &Plan<'_>,budget:&mut Budget,compiler:&mut Compiler<'_>,
+                        mut project_invariant:Option<&mut bool>) -> Result<Collection, ()> {
     if !std::ptr::eq(plan.snapshot,compiler.snapshot){return Err(());}
     let [target]=plan.tuples.as_slice() else{return Err(());};
     let t=target.tuple;
@@ -198,7 +250,19 @@ pub(crate) fn project_plan(plan: &Plan<'_>,budget:&mut Budget,compiler:&mut Comp
             if visited>MAX_RULES {return Err(());}
             for &id in ids {
                 let rule=&page.owner.rules[id];
+                let reads_project=|pattern:&Pattern|matches!(pattern,Pattern::Template(template) if template.reads_key(PROJECT_ATTR));
+                if let Some(independent)=project_invariant.as_deref_mut().filter(|value|**value){
+                    // An action selector itself might change under a
+                    // different project, even if it does not match here.
+                    *independent=!rule.action.items.iter().any(reads_project);
+                }
                 if rule.action.matches(&t.action,&target.attrs)!=Some(true) {continue;}
+                if let Some(independent)=project_invariant.as_deref_mut().filter(|value|**value){
+                    // Conditions on a statically nonmatching action cannot
+                    // affect this projection (e.g. ListNodes vs CordonNode).
+                    *independent=!rule.resource.iter().flat_map(|selector|&selector.items).any(reads_project)
+                        &&!rule.conditions.iter().any(|clause|clause.reads_key(PROJECT_ATTR));
+                }
                 let work=1+rule.resource.as_ref().map_or(0,|ss|ss.items.len())+rule.conditions.len();
                 budget.consume(work)?;
                 terms+=work;
@@ -325,6 +389,85 @@ mod tests {
             let mut q=request(PODS,"pod",&kube_names::pod_arn("fixture-00","default","p1"),&["test"]);
             let different_plan=different.prepare_scoped_at(&mut q,1).unwrap();
             assert!(project_plan(&different_plan,&mut actual_budget,&mut compiler).is_err());
+        }
+    }
+
+    #[test]
+    fn workspace_invariance_requires_snapshot_proof_not_matching_request_shape() {
+        let permit=json!({"Effect":"Allow","Action":[PODS,NODES],"Resource":"*"});
+        let static_deny=json!({"Effect":"Deny","Action":PODS,"Resource":
+            kube_names::pod_arn("alpha","secret","*")});
+        let dependent=vec![
+            json!({"Effect":"Deny","Action":PODS,"Resource":"*",
+                   "Condition":{"StringEquals":{"acloud:workspaceproject":PROJECT}}}),
+            json!({"Effect":"Deny","Action":PODS,"Resource":"*",
+                   "Condition":{"StringEquals":{"acloud:resourcearn":"${acloud:workspaceproject}"}}}),
+        ];
+        let mut kinds=vec![(static_deny,true)];
+        kinds.extend(dependent.into_iter().map(|rule|(rule,false)));
+        for sharded in [false,true]{
+            for (rule,expect_invariant) in &kinds {
+                let snap=snapshot(&[("test",json!({"Version":"2012-10-17","Statement":[permit.clone(),rule.clone()]}))],sharded);
+                let mut out=Vec::new();
+                let mut compiler=Compiler::new(&snap);
+                for id in [PROJECT,"1000000000000001"] {
+                    let mut request=request(PODS,"pod",&kube_names::pod_arn("alpha","default","seed"),&["test"]);
+                    request.checks[0].attributes.insert("acloud:workspaceproject".into(),Value::Text(id.into()));
+                    let plan=snap.prepare_scoped_at(&mut request,1).unwrap();
+                    let probe=project_invariance_probe(&plan,&mut Budget::default(),&mut compiler);
+                    if rule.to_string().contains("acloud:resourcearn") {
+                        assert!(probe.is_err(),"row-dependent condition must not compile to a shared plan");
+                        continue;
+                    }
+                    let (collection,invariant)=probe.unwrap();
+                    assert_eq!(invariant,*expect_invariant);
+                    assert_eq!(collection,allow_plan(&plan,&mut Budget::default()).unwrap());
+                    out.push(collection);
+                }
+                if !out.is_empty() { assert_eq!(out[0]==out[1],*expect_invariant); }
+            }
+        }
+    }
+
+    #[test]
+    fn compact_project_domain_reuses_only_proven_rules_and_charges_exact_fallback() {
+        let second="1000000000000001";
+        let ids=vec![PROJECT.to_string(),second.to_string()];
+        let pod=kube_names::pod_arn("alpha","default","seed");
+        let allow=json!({"Effect":"Allow","Action":PODS,"Resource":"*"});
+        let deny=json!({"Effect":"Deny","Action":PODS,"Resource":"*",
+            "Condition":{"StringEquals":{"acloud:workspaceproject":PROJECT}}});
+        for sharded in [false,true]{
+            let snap=snapshot(&[("shared",json!({"Version":"2012-10-17","Statement":[allow.clone()]})),
+                ("conditional",json!({"Version":"2012-10-17","Statement":[allow.clone(),deny.clone()]}))],sharded);
+            let mut compiler=Compiler::new(&snap);
+            let mut used=MAX_CHECKS;
+            let mut first=request(PODS,"pod",&pod,&["shared"]);
+            match project_domain(&snap,&mut first,1,&ids,&mut Budget::default(),&mut compiler,&mut used).unwrap(){
+                DomainProjection::Shared(Some(plan))=>assert!(admits(&plan,"alpha","default","seed")),
+                _=>panic!("static authorization must be shareable"),
+            }
+            assert_eq!(used,MAX_CHECKS);
+            let mut first=request(PODS,"pod",&pod,&["conditional"]);
+            assert!(project_domain(&snap,&mut first,1,&ids,&mut Budget::default(),&mut compiler,&mut used).is_err());
+            used=1;
+            match project_domain(&snap,&mut first,1,&ids,&mut Budget::default(),&mut compiler,&mut used).unwrap(){
+                DomainProjection::Exact(plans)=>{
+                    assert!(!admits(plans[0].as_ref().unwrap(),"alpha","default","seed"));
+                    assert!(admits(plans[1].as_ref().unwrap(),"alpha","default","seed"));
+                }
+                _=>panic!("project-specific Deny must stay exact"),
+            }
+            assert_eq!(used,2);
+            let mut node=request(NODES,"node",&kube_names::node_arn("alpha","n1"),&["conditional"]);
+            let mut empty_budget=MAX_CHECKS;
+            // A project-dependent Pod action cannot force Node expansion.
+            assert!(matches!(project_domain(&snap,&mut node,1,&ids,&mut Budget::default(),&mut compiler,&mut empty_budget),
+                Ok(DomainProjection::Shared(Some(_)))));
+            assert_eq!(empty_budget,MAX_CHECKS);
+            let mut wrong=request(PODS,"pod",&pod,&["conditional"]);
+            wrong.checks[0].attributes.insert(PROJECT_ATTR.into(),Value::Text(second.into()));
+            assert!(project_domain(&snap,&mut wrong,1,&ids,&mut Budget::default(),&mut compiler,&mut used).is_err());
         }
     }
 

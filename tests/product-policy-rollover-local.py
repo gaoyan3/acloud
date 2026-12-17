@@ -363,6 +363,108 @@ def check_kube_whole_account(c,db,credentials,kube,scope,cluster,role,reader,adm
                       "selected_role_preserves_deny":True,"zero_checks_still_calls_policy":True},sort_keys=True))
 
 
+def check_dense_inventory(c,db,credentials,kube,scope,cluster,role,reader,identity,user,traced,change,unavailable,policies):
+    account=scope.rsplit("/",1)[0]
+    change({"kind":"add_member","scope":account,"username":user})
+    change({"kind":"grant","scope":account,"role":role,"subject_kind":"user","subject":identity})
+    for i in range(170):
+        slug=f"inventory-dense-{i:03}"
+        change({"kind":"project","account":account,"code":slug,"name":slug})
+    # Only the disposable fixture reads the canonical IDs across test
+    # schemas; production Kubernetes never connects to the IAM database.
+    owners=dict(db["iam"].root("USE `acloud-iam`; SELECT scope_id,public_id FROM scoped_workspace_number "
+                               "WHERE scope_id LIKE 'a/default/inventory-dense-%';"))
+    statements=[]
+    for i in range(170):
+        key=f"inventory-dense-{i:03}"
+        tenant=f"{account}/{key}"
+        owner=owners[tenant]
+        assert owner.isascii() and owner.isdigit() and len(owner) in (16,18)
+        statements.extend((
+            "INSERT INTO kubernetes_cluster_directory(arn,account,scope,scope_owner,name,description,version,updated_by)"
+            f" VALUES ('arn:acloud:kubernetes:::cluster/{key}','{account}','{tenant}','{owner}','{key}','',0,'fixture');",
+            "INSERT INTO kubernetes_node_inventory(cluster_id,node_id,name,status)"
+            f" VALUES ('{key}','dense-node','dense-node','ready');",
+        ))
+    result=db["kubernetes"].connect(*credentials["kubernetes"],"USE `acloud-kubernetes`;"+" ".join(statements))
+    assert result.returncode==0,"dense inventory fixture creation failed"
+
+    pages=0
+    def page(selected,*,size=16,after=None,revision=None,status=200,edge_status=200):
+        nonlocal pages
+        query={"scope":account,"limit":size}
+        if selected: query["role"]=role
+        if after is not None: query["after"]=after
+        start=len(traced)
+        data,_=c.expect(c.request(kube,"/api/kubernetes/nodes?"+urlencode(query),cookie=reader),
+                        {status},"dense node list")
+        calls=traced[start:]
+        assert len(calls)==1,(status,calls)
+        code,actions,_,requested,evaluated,exact=calls[0]
+        assert code==edge_status and 1<=len(actions)<=9,(code,actions)
+        if status!=200:
+            assert "items" not in data
+            return None,None
+        assert exact and requested==evaluated==data["revision"]
+        if revision is not None: assert data["revision"]==revision
+        # The shared project fixture grants cordon for exactly two nodes
+        # through a separate role. Selecting the reader must remove it.
+        cordon_ids={"fixture-node-00","fixture-node-23"}
+        assert all(row["can_cordon"]==(not selected and row["cluster"]==cluster and row["id"] in cordon_ids)
+                   and not row["can_uncordon"] for row in data["items"])
+        pages+=1
+        return [(r["cluster"],r["id"]) for r in data["items"]],data["next_cursor"]
+
+    expected=sorted([(cluster,f"fixture-node-{i:02}") for i in range(24)]
+                    +[(f"inventory-dense-{i:03}","dense-node") for i in range(170)])
+    for selected in (False,True):
+        for size in (1,16):
+            items,_=page(selected,size=size)
+            assert items==expected[:size]
+    protected="inventory-dense-015"
+    denied=(protected,"dense-node")
+    cursor="/".join(denied)
+    expected.remove(denied)
+    def document(actions):
+        return json.dumps({"Version":"2012-10-17","Statement":[
+            {"Effect":"Deny","Action":actions,"Resource":"*",
+             "Condition":{"StringEquals":{"acloud:workspaceproject":owners[f"{account}/{protected}"]}}}]})
+    name="Dense exact project condition"
+    listing=["kubernetes:ListNodes"]
+    policy=change({"kind":"policy","scope":account,"name":name,"document_json":document(listing)})["id"]
+    deny=change({"kind":"role","scope":account,"name":name,"policies":[policy]})["id"]
+    revision=change({"kind":"grant","scope":account,"role":deny,"subject_kind":"user","subject":identity},wait=False)["revision"]
+    for selected in (False,True):
+        items,_=page(selected,after=cursor,revision=revision)
+        assert items==[key for key in expected if key>denied][:16]
+        seen=[]; after=None
+        for _ in range((len(expected)+15)//16):
+            items,after=page(selected,after=after,revision=revision)
+            seen.extend(items)
+            if after is None: break
+        assert after is None and seen==expected,(len(seen),len(expected))
+    def edit(actions):
+        return change({"kind":"edit_policy","policy":policy,"name":name,"description":"",
+                       "document_json":document(actions)},wait=False)["revision"]
+    # When all three node actions truly depend on the project, 171
+    # owners exceed the original exact-execution budget. Refuse, never
+    # re-use the representative result for all owners.
+    edit([*listing,"kubernetes:CordonNode","kubernetes:UncordonNode"])
+    for selected in (False,True):
+        page(selected,status=503,edge_status=503)
+    revision=edit(listing)
+    for selected in (False,True):
+        assert page(selected,revision=revision)[0]==expected[:16]
+    with unavailable("policy"):
+        for selected in (False,True):
+            page(selected,status=503,edge_status=502)
+    for selected in (False,True):
+        assert page(selected,revision=revision)[0]==expected[:16]
+    print(json.dumps({"policies":policies,"populated_extra_projects":170,"witnessed_pages":pages,
+        "max_programs_per_request":9,"project_condition_rows":len(expected),"exact_budget_fail_closed":True,
+        "outage_recovery":True},sort_keys=True))
+
+
 def run(args):
     password = secrets.token_urlsafe(24)
     c, f = console, fixture
@@ -419,6 +521,13 @@ def run(args):
             role=change({"kind":"role","scope":scope,"name":n,"policies":[p]})["id"]
             change({"kind":"grant","scope":scope,"role":role,"subject_kind":"user","subject":identity})
             reader=login(user,pw)
+            if args.kube_dense_inventory:
+                cluster=sorted(expected["kube"])[0]
+                kube_role=sides["kube"][3]
+                check_kube_inventory(c,db,creds,ports,scope,peer,cluster,kube_role,
+                                     reader,traced,change,p,n,args.policies,unavailable)
+                check_dense_inventory(c,db,creds,kube,scope,cluster,kube_role,reader,identity,user,traced,change,unavailable,args.policies)
+                return
             if args.kube_inventory:
                 cluster=sorted(expected["kube"])[0]
                 kube_role=sides["kube"][3]
@@ -561,6 +670,7 @@ def main():
     parser.add_argument("--out", type=Path, required=True, help="new output directory for local evidence")
     parser.add_argument("--policies", type=int, default=512, choices=(512, 120000))
     scenario=parser.add_mutually_exclusive_group()
+    scenario.add_argument("--kube-dense-inventory", action="store_true", help="verify compact Policy domains in a dense Kubernetes account")
     scenario.add_argument("--kube-inventory", action="store_true", help="verify Kubernetes node and Pod list authorization")
     scenario.add_argument("--dns-records", action="store_true",
                           help="verify DNS record pagination, parent authorization and zone label visibility")

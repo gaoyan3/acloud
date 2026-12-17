@@ -177,7 +177,7 @@ pub(crate) struct Remote {
 }
 #[cfg(feature="control")]
 enum Projection {
-    Kubernetes(Vec<Value>),
+    Kubernetes(Vec<Value>,BTreeMap<usize,Vec<String>>),
     Account(Vec<Value>,BTreeMap<usize,Vec<String>>),
     GroupSources(BTreeMap<usize,Vec<String>>),
     WorkspaceProjects(BTreeMap<usize,Vec<String>>),
@@ -198,9 +198,20 @@ impl Remote {
         self.send(revision,hash,requests,project,None,log).map(|data|(data.decisions,data.dns_children))
     }
     pub(crate) fn kube_collections(&self,revision:u64,hash:&str,requests:Vec<Value>,admission:Vec<Value>,
+                           domains:BTreeMap<usize,Vec<String>>,slots:Vec<(usize,Option<usize>)>,
                            log:DecisionLogContext<'_>)->Result<(Vec<Option<Collection>>,Vec<Decision>),RemoteError>{
-        let data=self.send(revision,hash,requests,&[],Some(Projection::Kubernetes(admission)),log)?;
-        Ok((data.kube_collections.ok_or(RemoteError::Unavailable)?,data.decisions))
+        let data=self.send(revision,hash,requests,&[],Some(Projection::Kubernetes(admission,domains)),log)?;
+        let compiled=data.kube_collections.ok_or(RemoteError::Unavailable)?;
+        if slots.is_empty(){return Ok((compiled,data.decisions));}
+        let plans=slots.into_iter().map(|(index,member)|{
+            if let Some(plans)=data.kube_exact_domains.get(&index){
+                let i=member.ok_or(RemoteError::Unavailable)?;
+                plans.get(i).cloned().ok_or(RemoteError::Unavailable)
+            }else{
+                compiled.get(index).cloned().ok_or(RemoteError::Unavailable)
+            }
+        }).collect::<Result<Vec<_>,_>>()?;
+        Ok((plans,data.decisions))
     }
     pub(crate) fn account_collections(&self,revision:u64,hash:&str,requests:Vec<Value>,admission:Vec<Value>,
                            domains:BTreeMap<usize,Vec<String>>,
@@ -221,12 +232,12 @@ impl Remote {
     fn send(&self,revision:u64,hash:&str,requests:Vec<Value>, project:&[usize], projection:Option<Projection>,
                            log:DecisionLogContext<'_>)->Result<Verdicts,RemoteError>{
         let count=requests.len();
-        let kube=matches!(projection,Some(Projection::Kubernetes(_)));
+        let kube=matches!(projection,Some(Projection::Kubernetes(..)));
         let account=matches!(projection,Some(Projection::Account(..)));
         let groups=matches!(projection,Some(Projection::GroupSources(_)));
         let projects=matches!(projection,Some(Projection::WorkspaceProjects(_)));
         let decision_count=match &projection{
-            Some(Projection::Kubernetes(admission)|Projection::Account(admission,_))=>admission.len(),
+            Some(Projection::Kubernetes(admission,_)|Projection::Account(admission,_))=>admission.len(),
             Some(Projection::GroupSources(_)|Projection::WorkspaceProjects(_))=>0,
             None=>count,
         };
@@ -243,9 +254,16 @@ impl Remote {
             }
             let mut input=scoped_request_body(revision,hash,requests);
             if !project.is_empty(){input["dns_children"]=json!(project);}
+            let kube_domains=match &projection{
+                Some(Projection::Kubernetes(_,domains))=>domains.clone(),
+                _=>BTreeMap::new(),
+            };
             if let Some(projection)=projection {
                 let (key,admission_key,admission)=match projection{
-                    Projection::Kubernetes(admission)=>("kube_collections","kube_admission",admission),
+                    Projection::Kubernetes(admission,domains)=>{
+                        if !domains.is_empty(){input["kube_project_domains"]=json!(domains);}
+                        ("kube_collections","kube_admission",admission)
+                    },
                     Projection::Account(admission,domains)=>{
                         if !domains.is_empty(){input["account_local_domains"]=json!(domains);}
                         ("account_collections","account_admission",admission)
@@ -272,6 +290,11 @@ impl Remote {
             let mut data=response.json::<Verdicts>().await.map_err(|_|RemoteError::Unavailable)?;
             if data.revision!=revision||data.fingerprint!=hash||data.decisions.len()!=decision_count
                 ||data.kube_collections.as_ref().map(Vec::len)!=kube.then_some(count)
+                ||data.kube_domains_proven!=!kube_domains.is_empty()
+                ||data.kube_exact_domains.iter().any(|(index,plans)|{
+                    kube_domains.get(index).is_none_or(|ids|ids.len()!=plans.len())
+                        ||data.kube_collections.as_ref().and_then(|base|base.get(*index)).is_none_or(Option::is_some)
+                })
                 ||data.account_collections.as_ref().map(Vec::len)!=account.then_some(count)
                 ||data.group_sources.as_ref().map(Vec::len)!=groups.then_some(count)
                 ||!data.dns_children.keys().copied().eq(project.iter().copied()) {
@@ -304,6 +327,8 @@ struct Checks {
     #[serde(default)]
     kube_admission:Vec<EvalRequest>,
     #[serde(default)]
+    kube_project_domains:BTreeMap<usize,Vec<String>>,
+    #[serde(default)]
     account_collections:bool,
     #[serde(default)]
     account_admission:Vec<EvalRequest>,
@@ -328,6 +353,10 @@ struct Verdicts {
     dns_children:BTreeMap<usize,Coverage>,
     #[serde(default,skip_serializing_if="Option::is_none")]
     kube_collections:Option<Vec<Option<Collection>>>,
+    #[serde(default,skip_serializing_if="BTreeMap::is_empty")]
+    kube_exact_domains:BTreeMap<usize,Vec<Option<Collection>>>,
+    #[serde(default,skip_serializing_if="is_false")]
+    kube_domains_proven:bool,
     #[serde(default,skip_serializing_if="Option::is_none")]
     account_collections:Option<Vec<Option<AccountProof>>>,
     #[serde(default,skip_serializing_if="Option::is_none")]
@@ -337,6 +366,8 @@ struct Verdicts {
     #[serde(default,skip_serializing_if="Option::is_none")]
     workspace_project_dictionary:Option<WorkspaceProjectDictionary>,
 }
+
+fn is_false(value:&bool)->bool{!*value}
 
 impl Verdicts{
     #[cfg(any(feature="control",test))]
@@ -555,6 +586,10 @@ async fn handler(State(s):State<Arc<Edge>>,req:Request)->Response {
         ||q.workspace_project_domains.iter().any(|(i,ids)|*i>=q.checks.len()||!workspace_projects::valid_domain(ids))
         ||q.account_admission.len()>1||(!q.account_collections&&!q.account_admission.is_empty())
         ||q.kube_admission.len()>2||(!q.kube_collections&&!q.kube_admission.is_empty())
+        ||(!q.kube_collections&&!q.kube_project_domains.is_empty())
+        ||q.kube_project_domains.iter().any(|(i,ids)|*i>=q.checks.len()
+            ||!kube_collection_projection::valid_project_domain(ids))
+        ||q.kube_project_domains.values().map(Vec::len).sum::<usize>()>kube_collection_projection::MAX_DOMAIN_SLOTS
         ||q.dns_children.len()>2||q.dns_children.windows(2).any(|pair|pair[0]>=pair[1])
         ||q.dns_children.last().is_some_and(|index|*index>=q.checks.len()){
         return StatusCode::BAD_REQUEST.into_response();
@@ -628,6 +663,8 @@ fn evaluate_installed(v:&Installed,mut q:Checks,mut details:Option<PolicyLogDeta
     let mut dns_children=BTreeMap::new();
     let mut kube_collections=q.kube_collections.then(||Vec::with_capacity(q.checks.len()));
     let mut kube_terms=0usize;
+    let mut kube_exact_domains=BTreeMap::new();
+    let mut kube_checks_used=q.checks.len();
     let mut kube_budget=kube_collection_projection::Budget::default();
     let mut kube_compiler=q.kube_collections.then(||kube_collection_projection::Compiler::new(&v.snapshot));
     let mut account_collections=q.account_collections.then(||Vec::with_capacity(q.checks.len()));
@@ -646,17 +683,32 @@ fn evaluate_installed(v:&Installed,mut q:Checks,mut details:Option<PolicyLogDeta
             if let Some(details)=details{response.extensions_mut().insert(details);}
             return response;
         }
-        let Ok(check)=v.snapshot.prepare_scoped_at(check,v.revision) else{return StatusCode::BAD_REQUEST.into_response()};
         if let (Some(collections),Some(compiler))=(&mut kube_collections,&mut kube_compiler) {
-            let result=kube_collection_projection::project_plan(&check,&mut kube_budget,compiler).ok();
-            kube_terms+=result.as_ref().map_or(0,|plan| plan.allow.iter().chain(&plan.deny)
-                .map(|rule|1+rule.any.len()).sum::<usize>());
+            let terms=|plan:&Collection|plan.allow.iter().chain(&plan.deny)
+                .map(|rule|1+rule.any.len()).sum::<usize>();
+            let result=if let Some(domain)=q.kube_project_domains.get(&index){
+                match kube_collection_projection::project_domain(&v.snapshot,check,v.revision,domain,&mut kube_budget,
+                                                                  compiler,&mut kube_checks_used){
+                    Ok(kube_collection_projection::DomainProjection::Shared(plan))=>plan,
+                    Ok(kube_collection_projection::DomainProjection::Exact(plans))=>{
+                        kube_terms+=plans.iter().filter_map(Option::as_ref).map(terms).sum::<usize>();
+                        kube_exact_domains.insert(index,plans);
+                        None
+                    },
+                    Err(())=>return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+                }
+            }else{
+                let Ok(plan)=v.snapshot.prepare_scoped_at(check,v.revision) else{return StatusCode::BAD_REQUEST.into_response()};
+                kube_collection_projection::project_plan(&plan,&mut kube_budget,compiler).ok()
+            };
+            kube_terms+=result.as_ref().map_or(0,terms);
             if let Some(response)=kubernetes_collection_limit_response(kube_budget.exhausted(),kube_terms,v.revision,q.revision){
                 return response;
             }
             collections.push(result);
             continue;
         }
+        let Ok(check)=v.snapshot.prepare_scoped_at(check,v.revision) else{return StatusCode::BAD_REQUEST.into_response()};
         if let Some(collections)=&mut account_collections{
             let domain=q.account_local_domains.get(&index).map(Vec::as_slice);
             let result=account_collection_projection::plan_account_domain(&check,&mut account_budget,domain).ok();
@@ -725,7 +777,8 @@ fn evaluate_installed(v:&Installed,mut q:Checks,mut details:Option<PolicyLogDeta
         workspace_projects.as_deref().and_then(WorkspaceProjectDictionary::compress)
     }else{None};
     if workspace_project_dictionary.is_some(){workspace_projects=None;}
-    let mut response=Json(Verdicts{revision:v.revision,fingerprint:v.fingerprint.clone(),decisions,dns_children,kube_collections,
+    let mut response=Json(Verdicts{revision:v.revision,fingerprint:v.fingerprint.clone(),decisions,dns_children,kube_collections,kube_exact_domains,
+        kube_domains_proven:!q.kube_project_domains.is_empty(),
         account_collections,group_sources,workspace_projects,workspace_project_dictionary}).into_response();
     response.extensions_mut().insert(counts);
     if let Some(details)=details{response.extensions_mut().insert(details);}
@@ -1313,7 +1366,7 @@ mod reuse_tests{
             cache:Mutex::new(crate::sqlite_store::ScopedReviewCache::open_console_policy(&dir.join("policy.sqlite")).unwrap()),
             detail_log:false,
         });
-        let evaluate=|mode:bool, dns:bool, token:&str, revision:u64|{
+        let evaluate=|mode:bool, dns:bool, token:&str, revision:u64, domain:Option<&[&str]>|{
             let mut body=json!({"revision":revision,"fingerprint":fp,"checks":[{
                 "action":a,"caller":{"kind":"user","id":"arn:aws:iam::111111111111:user/fixture",
                 "account":"111111111111","identity_scopes":["demo/kube"]},
@@ -1322,17 +1375,21 @@ mod reuse_tests{
             }]});
             if mode {body["kube_collections"]=json!(true);}
             if dns {body["dns_children"]=json!([0]);}
+            if let Some(ids)=domain{
+                body["kube_project_domains"]=json!({"0":ids});
+                body["checks"][0]["checks"][0]["attributes"]["acloud:workspaceproject"]=json!("1000000000000000");
+            }
             let req=Request::builder().method(Method::POST).uri("/v1/scoped/evaluate")
                 .header(header::AUTHORIZATION,format!("Bearer {token}"))
                 .body(axum::body::Body::from(body.to_string())).unwrap();
             handler(State(edge.clone()),req)
         };
-        let plain=evaluate(false,false,"test-only-credential",42).await;
+        let plain=evaluate(false,false,"test-only-credential",42,None).await;
         assert_eq!(plain.status(),StatusCode::OK);
         let plain:Value=serde_json::from_slice(&to_bytes(plain.into_body(),4096).await.unwrap()).unwrap();
         assert_eq!(plain["decisions"],json!(["implicit_deny"]));
         assert!(plain.get("kube_collections").is_none());
-        let projection=evaluate(true,false,"test-only-credential",42).await;
+        let projection=evaluate(true,false,"test-only-credential",42,None).await;
         assert_eq!(projection.status(),StatusCode::OK);
         let projection:Value=serde_json::from_slice(&to_bytes(projection.into_body(),4096).await.unwrap()).unwrap();
         assert_eq!(projection["revision"],42);
@@ -1340,9 +1397,21 @@ mod reuse_tests{
         assert_eq!(projection["decisions"],json!([]));
         assert_eq!(projection["kube_collections"][0]["allow"][0]["any"][0]["cluster"]["value"],"allowed");
         assert_eq!(projection["kube_collections"][0]["deny"][0]["any"][0]["item"],json!({"kind":"prefix","value":"hidden-"}));
-        assert_eq!(evaluate(true,true,"test-only-credential",42).await.status(),StatusCode::BAD_REQUEST);
-        assert_eq!(evaluate(true,false,"bad-key",42).await.status(),StatusCode::UNAUTHORIZED);
-        assert_eq!(evaluate(true,false,"test-only-credential",41).await.status(),StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(evaluate(true,true,"test-only-credential",42,None).await.status(),StatusCode::BAD_REQUEST);
+        assert_eq!(evaluate(true,false,"bad-key",42,None).await.status(),StatusCode::UNAUTHORIZED);
+        assert_eq!(evaluate(true,false,"test-only-credential",41,None).await.status(),StatusCode::SERVICE_UNAVAILABLE);
+        let ids=["1000000000000000","1000000000000001"];
+        let grouped=evaluate(true,false,"test-only-credential",42,Some(&ids)).await;
+        assert_eq!(grouped.status(),StatusCode::OK);
+        let grouped:Value=serde_json::from_slice(&to_bytes(grouped.into_body(),4096).await.unwrap()).unwrap();
+        assert_eq!(grouped["kube_domains_proven"],true);
+        assert_eq!(grouped["kube_collections"],projection["kube_collections"]);
+        assert!(grouped.get("kube_exact_domains").is_none());
+        assert_eq!(evaluate(false,false,"test-only-credential",42,Some(&ids)).await.status(),StatusCode::BAD_REQUEST);
+        assert_eq!(evaluate(true,false,"test-only-credential",42,Some(&[ids[1],ids[0]])).await.status(),StatusCode::BAD_REQUEST);
+        assert_eq!(evaluate(true,false,"test-only-credential",42,Some(&[ids[0],ids[0]])).await.status(),StatusCode::BAD_REQUEST);
+        assert_eq!(evaluate(true,false,"test-only-credential",41,Some(&ids)).await.status(),StatusCode::SERVICE_UNAVAILABLE);
+
     }
 
     #[test]
