@@ -2,6 +2,7 @@
 """Check product lists against newly committed Policy versions on disposable data."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier, Event
 import json
 import os
 from pathlib import Path
@@ -565,8 +566,42 @@ def check_dense_inventory(c,db,credentials,kube,scope,cluster,role,reader,identi
             revoke,restore="remove_group_member","group_member"
         else:
             revoke,restore="revoke","grant"
-        revoked=change(dict(binding,kind=revoke),wait=False)["revision"]
-        survivor_keys=[key for key in expected if key[0] in {retained,cluster}]
+        if group is None:
+            revoked=change(dict(binding,kind=revoke),wait=False)["revision"]
+            survivor_keys=[key for key in expected if key[0] in {retained,cluster}]
+        else:
+            survivor_keys=[key for key in expected if key[0] in {retained,cluster}]
+            ready,release=Barrier(9),Event()
+            def concurrent_page(item):
+                i,(selected,continuation)=item
+                if i<8:
+                    ready.wait(timeout=10)
+                    assert release.wait(timeout=30)
+                params={"scope":account,"limit":100}
+                old_cursor,last=cursors[selected]
+                if selected: params["role"]=role
+                if continuation: params["after"]=old_cursor
+                status,data,_=c.request(kube,"/api/kubernetes/nodes?"+urlencode(params),cookie=reader)
+                assert status==200 and data["revision"]==revoked,(status,selected,continuation)
+                wanted=[key for key in survivor_keys if not continuation or key>last]
+                assert [(row["cluster"],row["id"]) for row in data["items"]]==wanted
+                assert data["next_cursor"] is None
+            jobs=[(selected,continuation) for selected in (False,True) for continuation in (False,True)]*8
+            with ThreadPoolExecutor(max_workers=8) as pool:
+                results=[pool.submit(concurrent_page,item) for item in enumerate(jobs)]
+                ready.wait(timeout=10)
+                try:
+                    revoked=change(dict(binding,kind=revoke),wait=False)["revision"]
+                    concurrent_offset=len(traced)
+                finally:
+                    release.set()
+                for result in results: result.result()
+            concurrent_calls=traced[concurrent_offset:]
+            assert len(concurrent_calls)==len(jobs)
+            assert all(status==200 and "kubernetes:ListNodes" in actions and requested==evaluated==revoked and exact
+                       for status,actions,_,requested,evaluated,exact in concurrent_calls)
+            print(json.dumps({"group_revocation_first_burst":len(jobs),"policies":policies,
+                "observed_policy_calls":len(concurrent_calls),"same_session":True},sort_keys=True))
         for selected in (False,True):
             old_cursor,last=cursors[selected]
             allowed=[key for key in survivor_keys if key>last]
