@@ -112,7 +112,18 @@ fn rows(db:&Db,f:&Filters,kind:Kind,after:Option<&[String]>,batch:usize,policy:&
 async fn list(app:Arc<App>,uri:Uri,headers:HeaderMap,kind:Kind)->R<Response>{
     let filters=filters(&uri,kind,true)?;
     let family=if kind==Kind::Node{collection::Family::Node}else{collection::Family::Pod};
-    let (revision,policy)=collection::authorize(&app,&headers,&filters.workspace,family).await?;
+    cookie(&headers)?;
+    // The directory is product-owned. The incoming cluster ID selects a
+    // row, but never supplies its account/project or immutable owner.
+    let cluster_hint=match filters.cluster.as_deref() {
+        Some(cluster) if lifecycle::account_path(&filters.workspace.scope)==Some(filters.workspace.scope.as_str())=>{
+            find_target(&app,&format!("{CLUSTER_PREFIX}{cluster}")).await.ok().flatten().filter(|target|
+                lifecycle::account_path(&target.scope)==Some(filters.workspace.scope.as_str())
+                &&lifecycle::valid_scope_owner(&target.scope,&target.scope_owner))
+        }
+        _=>None,
+    };
+    let (revision,policy)=collection::authorize(&app,&headers,&filters.workspace,family,cluster_hint.as_ref()).await?;
     let limit=filters.page.limit;
     let config=app.config.clone();
     let mut visible=tokio::task::spawn_blocking(move||{

@@ -410,7 +410,12 @@ impl DirectoryKind {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct CollectionQuery { scope:String, role:Option<String>, kind:DirectoryKind }
+pub(super) struct CollectionQuery {
+    scope:String,
+    role:Option<String>,
+    kind:DirectoryKind,
+    cluster_hint:Option<AttestedResource>,
+}
 
 fn collection_unavailable()->Fault {
     Fault(StatusCode::SERVICE_UNAVAILABLE,"无法确认 Kubernetes 列表授权范围")
@@ -450,12 +455,19 @@ pub(super) fn collection(graph:&Graph,actor:&str,q:CollectionQuery)->R<Value> {
     let mut bases=String::new();
     // Include descendants only for an account directory, and bind every
     // predicate to the exact immutable ID as well as its friendly scope ID.
+    // A hint only prunes the same scope set used for the account directory.
+    // IAM rechecks its canonical owner; admission, role selection, Policy
+    // evaluation and the product SQL's owner fence still apply.
+    let exact_owner=q.cluster_hint.as_ref()
+        .filter(|hint| scope.kind=="account" && !matches!(q.kind,DirectoryKind::Cluster) && cluster_arn(&hint.arn))
+        .and_then(|hint| graph.scopes.get(&hint.scope)
+            .filter(|actual| matches_scope(actual,&workspace,&hint.scope_owner)));
     let project_prefix=format!("{}/",scope.id);
     let projects=graph.scopes.range(project_prefix.clone()..)
-        .take_while(|(id,_)|scope.kind=="account"&&id.starts_with(&project_prefix))
+        .take_while(|(id,_)|exact_owner.is_none()&&scope.kind=="account"&&id.starts_with(&project_prefix))
         .map(|(_,candidate)|candidate)
         .filter(|candidate|candidate.kind=="project"&&candidate.parent==scope.id);
-    for owner in std::iter::once(scope).chain(projects) {
+    for owner in std::iter::once(exact_owner.unwrap_or(scope)).chain(projects) {
         if !graph.access(actor,&owner.id)||workspace.selected.as_ref().is_some_and(|role|
             graph.selected_at(actor,role,&owner.id).is_err()){
             continue;

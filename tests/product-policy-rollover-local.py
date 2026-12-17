@@ -211,6 +211,70 @@ def check_kube_inventory(c,db,credentials,ports,scope,peer,cluster,role,reader,t
         "role_narrows_scheduling":True,"outage_fail_closed":True},sort_keys=True))
 
 
+def check_kube_inventory_account(c,db,credentials,kube,scope,cluster,role,reader,identity,user,traced,change,unavailable):
+    account=scope.rsplit("/",1)[0]
+    change({"kind":"add_member","scope":account,"username":user})
+    for i in range(40):
+        slug=f"inventory-other-{i:02}"
+        change({"kind":"project","account":account,"code":slug,"name":slug})
+    change({"kind":"grant","scope":account,"role":role,"subject_kind":"user","subject":identity})
+    sizes={}
+
+    def page(family,target,limit,selected,status=200,expect_target=True):
+        params={"scope":account,"cluster":target,"limit":limit}
+        if selected: params["role"]=role
+        start=len(traced)
+        data,_=c.expect(c.request(kube,"/api/kubernetes/"+family+"?"+urlencode(params),cookie=reader),
+                        {status},"account inventory with one cluster selected")
+        if status==503:
+            assert "items" not in data
+            return []
+        calls=traced[start:]
+        assert len(calls)==1 and calls[0][-1] and calls[0][3]==calls[0][4]==data["revision"]
+        if target==cluster and expect_target:
+            assert all(row["cluster"]==cluster and row["scope"]==scope for row in data["items"])
+            count=len(calls[0][1])
+            assert count==(3 if family=="nodes" else 1)*(2 if selected else 1),calls
+            sizes[f"{family}-role{int(selected)}-{limit}"]=count
+        return [row["id"] for row in data["items"]]
+
+    missing="fixture-no-such-cluster"
+    for family,prefix in (("nodes","fixture-node-"),("pods","fixture-pod-")):
+        for selected in (False,True):
+            for size in (1,16):
+                assert page(family,cluster,size,selected)==[f"{prefix}{i:02}" for i in range(size)]
+        assert page(family,missing,16,True)==[]
+    with unavailable("policy"):
+        for family in ("nodes","pods"):
+            for target in (cluster,missing):
+                page(family,target,16,True,status=503)
+    for family,prefix in (("nodes","fixture-node-"),("pods","fixture-pod-")):
+        assert page(family,cluster,16,True)==[f"{prefix}{i:02}" for i in range(16)]
+    # A directory record left from an older workspace generation is
+    # structurally related but not owned by the current incarnation.
+    assert cluster.isascii() and cluster.replace("-","").isalnum()
+    store=db["kubernetes"]
+    access=credentials["kubernetes"]
+    def kube_sql(sql):
+        result=store.connect(*access,"USE `acloud-kubernetes`; "+sql)
+        assert result.returncode==0,"fixture inventory SQL failed"
+        return result.stdout.splitlines()
+    key=f"arn='arn:acloud:kubernetes:::cluster/{cluster}'"
+    original=kube_sql("SELECT scope_owner FROM kubernetes_cluster_directory WHERE "+key)[-1]
+    assert original.isascii() and original.isdigit() and len(original) in (16,18)
+    stale=("9" if original[0]!="9" else "8")+original[1:]
+    kube_sql(f"UPDATE kubernetes_cluster_directory SET scope_owner='{stale}' WHERE "+key)
+    try:
+        for family in ("nodes","pods"):
+            assert page(family,cluster,16,True,expect_target=False)==[]
+    finally:
+        kube_sql(f"UPDATE kubernetes_cluster_directory SET scope_owner='{original}' WHERE "+key)
+    for family,prefix in (("nodes","fixture-node-"),("pods","fixture-pod-")):
+        assert page(family,cluster,16,True)==[f"{prefix}{i:02}" for i in range(16)]
+    print(json.dumps({"account_exact_cluster_checks":sizes,"extra_projects":40,
+                      "missing_cluster_empty":True,"account_filter_outage_fail_closed":True,"stale_owner_hidden":True},sort_keys=True))
+
+
 def run(args):
     password = secrets.token_urlsafe(24)
     c, f = console, fixture
@@ -268,8 +332,11 @@ def run(args):
             change({"kind":"grant","scope":scope,"role":role,"subject_kind":"user","subject":identity})
             reader=login(user,pw)
             if args.kube_inventory:
-                check_kube_inventory(c,db,creds,ports,scope,peer,sorted(expected["kube"])[0],sides["kube"][3],
+                cluster=sorted(expected["kube"])[0]
+                kube_role=sides["kube"][3]
+                check_kube_inventory(c,db,creds,ports,scope,peer,cluster,kube_role,
                                      reader,traced,change,p,n,args.policies,unavailable)
+                check_kube_inventory_account(c,db,creds,kube,scope,cluster,kube_role,reader,identity,user,traced,change,unavailable)
                 return
             if args.dns_records:
                 check_dns_records(c,sides,scope,peer,admin,reader,traced,change,p,n,args.policies,unavailable)

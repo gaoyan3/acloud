@@ -1,6 +1,6 @@
 //! Translate bounded, typed IAM directory permissions into MySQL predicates.
 //! Column identifiers come exclusively from the resource family below.
-use super::{bin, conflict, cookie, forbidden, lifecycle, unavailable, App, Error, R, Workspace};
+use super::{bin, conflict, cookie, forbidden, lifecycle, unavailable, App, Error, R, Target, Workspace};
 use axum::http::{header, HeaderMap, StatusCode};
 use serde_json::json;
 use crate::{iam_runtime::kube_collection_projection::{Collection, Predicate, RuleSet, Term, MAX_CHECKS, MAX_RESPONSE_TERMS},kube_names};
@@ -135,10 +135,12 @@ impl Plan {
     }
 }
 
-pub(super) async fn authorize(app:&App,headers:&HeaderMap,w:&Workspace,family:Family)->R<(u64,Vec<String>)>{
+pub(super) async fn authorize(app:&App,headers:&HeaderMap,w:&Workspace,family:Family,cluster:Option<&Target>)->R<(u64,Vec<String>)>{
     let endpoint=app.iam.join("collection").map_err(|_|unavailable())?;
+    let mut query=json!({"scope":w.scope,"role":w.role,"kind":family.wire()});
+    if let Some(target)=cluster { query["cluster_hint"]=json!(target); }
     let response=app.http.post(endpoint).bearer_auth(&app.iam_token).header(header::COOKIE,cookie(headers)?.clone())
-        .json(&json!({"scope":w.scope,"role":w.role,"kind":family.wire()}))
+        .json(&query)
         .send().await.map_err(|_|unavailable())?;
     let plan:Plan=match response.status(){
         StatusCode::OK=>response.json().await.map_err(|_|unavailable())?,

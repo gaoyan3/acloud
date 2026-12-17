@@ -118,7 +118,7 @@ async fn list(State(app):State<Arc<App>>,uri:Uri,headers:HeaderMap)->R<Response>
     let mut fields=paging::params(&uri,&["scope","role","limit","after","q"])?;
     let w=parsed_workspace(&mut fields)?;
     let page=Page::take(&mut fields,cluster_id_valid)?;
-    let (revision,policy)=collection::authorize(&app,&headers,&w,collection::Family::Cluster).await?;
+    let (revision,policy)=collection::authorize(&app,&headers,&w,collection::Family::Cluster,None).await?;
     let config=app.config.clone();
     let after=page.after.as_ref().map(|id|format!("{ARN_PREFIX}{id}"));
     let limit=page.limit;
