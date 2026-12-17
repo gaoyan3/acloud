@@ -86,11 +86,12 @@ Kubernetes 节点和 Pod 场景加 `--kube-inventory`。用临时数据库中的
 
 使用 `--kube-dense-inventory` 复测大量项目都有库存的账号。IAM 仅合并其他鉴权字段完全相同的输入，Policy 核对精确策略版本并证明与项目无关后才复用判定；依赖项目的规则仍逐项目计算。170 个有库存项目用例包括角色切换、跨页、按项目拒绝、旧游标、精确计算超预算以及停机恢复。超过原有精确计算预算仍返回 503、不返回数据。滚动升级先更新 IAM Policy，再更新 IAM API；内层升级不涉及数据库迁移。
 
-使用 `--kube-inventory-role-revocation` 验证全账号角色绑定撤销后旧分页游标仍按当前权限过滤。保持同一会话，保留两个项目的独立授权；撤销后只有这两个项目仍可读取，恢复绑定后旧游标可继续翻页。选中角色和使用全部角色两种模式均验证：8 次列表请求各调用一次 Policy，并核对实际策略版本和指纹。 `--kube-inventory-group-revocation` 改为移除用户组成员关系，验证继承的权限立即失效，同时保留直接授予的两个项目。 用户组场景在撤权写入返回后，立即放行 8 个等待中的读请求；总计验证 32 次并发列表请求，每次都必须使用新策略版本。
+使用 `--kube-inventory-role-revocation` 验证全账号角色绑定撤销后旧分页游标仍按当前权限过滤。保持同一会话，保留两个项目的独立授权；撤销后只有这两个项目仍可读取，恢复绑定后旧游标可继续翻页。选中角色和使用全部角色两种模式均验证：8 次列表请求各调用一次 Policy，并核对实际策略版本和指纹。 `--kube-inventory-group-revocation` 改为移除用户组成员关系，验证继承的权限立即失效，同时保留直接授予的两个项目。 用户组场景在撤权写入返回后，立即放行 8 个等待中的读请求；总计验证 32 次并发列表请求，每次都必须使用新策略版本。 `--product-group-revocation` 同时发起 DNS 和 Kubernetes 列表：DNS 的唯一列表授权被撤销后返回 403 且不返回数据，Kubernetes 仍能读取直接授予的两个项目。两边都验证旧游标和恢复授权后的同一会话。
 
 ```bash
 python3 tests/product-policy-rollover-local.py --bin-dir target/release --out /tmp/acloud-kube-role-revocation --policies 120000 --kube-inventory-role-revocation
 python3 tests/product-policy-rollover-local.py --bin-dir target/release --out /tmp/acloud-kube-group-revocation --policies 120000 --kube-inventory-group-revocation
+python3 tests/product-policy-rollover-local.py --bin-dir target/release --out /tmp/acloud-product-group-revocation --policies 120000 --product-group-revocation
 ```
 
 
