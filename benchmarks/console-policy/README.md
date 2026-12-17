@@ -65,3 +65,13 @@ CI 使用 `python3 benchmarks/console-policy/sync-log-recovery.py target/debug/a
 Policy 安装不同的快照后写一条 `policy_snapshot_install`，记录版本、字节数和四个阶段的微秒数：响应体读取、编译线程排队、验证与编译、持久化与激活。读取耗时不包括等待上游长轮询返回响应头。鉴权请求实际等待指定快照时，请求摘要另外记录 `snapshot_wait_us`；快照已就绪的请求没有这个字段。日志不改变授权结果，不包含快照指纹，而且在队列满时可能丢弃。
 
 双副本回归：`python3 tests/policy-replica-convergence.py target/debug/acloud-iam-policy`。它使用真实 Policy 进程、两个独立的临时 SQLite 及本地合成快照，分别核对连续发布中请求的版本与指纹、滞后副本仍使用其已安装版本、追上后旧请求被拒绝、重启且上游仍不可用时恢复最新已持久化版本。连续发布可以合并中间版本；测试不要求每个副本逐个安装所有中间版本，也不把本地耗时当作生产承诺。
+
+
+DNS 和 Kubernetes 列表的版本回归：
+
+```sh
+python3 tests/product-policy-rollover-local.py --bin-dir target/release --out /tmp/acloud-product-rollover
+python3 tests/product-policy-rollover-local.py --bin-dir target/release --out /tmp/acloud-product-rollover-large --policies 120000
+```
+
+测试用普通用户的原会话，在策略提交后立即并发读取两个产品的 1 条和 16 条列表，不等待 Policy 就绪，也不重试请求。验证每次列表仅调用一次 Policy、判定使用精确版本和指纹、选中角色不会绕过显式拒绝、相邻项目隔离以及 Policy 暂时不可用后的恢复。默认只用 512 条合成策略；需要时可加 `--mysql-image mysql:8.4`。

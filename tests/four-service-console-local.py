@@ -165,7 +165,7 @@ def registry_proxy(old, new):
 
 
 @contextmanager
-def trace_policy_http(upstream, traces):
+def trace_policy_http(upstream, traces, *, version_proof=False):
     """Record completed requests before returning their real Policy response."""
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *_args):
@@ -187,8 +187,14 @@ def trace_policy_http(upstream, traces):
             if self.path == "/v1/scoped/evaluate":
                 request_body = json.loads(raw)
                 actions = [check["action"] for check in request_body.get("checks", [])]
-                verdicts = json.loads(payload).get("decisions") if status == 200 else None
-                traces.append((status, actions, verdicts))
+                evaluated = json.loads(payload) if status == 200 else {}
+                trace = (status, actions, evaluated.get("decisions"))
+                if version_proof:
+                    # Keep only numeric versions and exact-match evidence, not fingerprints.
+                    trace += (request_body.get("revision"), evaluated.get("revision"),
+                              isinstance(request_body.get("fingerprint"), str)
+                              and request_body["fingerprint"] == evaluated.get("fingerprint"))
+                traces.append(trace)
             self.send_response(status)
             for key, value in response_headers:
                 if key.lower() not in {"connection", "transfer-encoding", "content-length", "server", "date"}:
