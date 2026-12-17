@@ -23,6 +23,7 @@ SCOPE = "a/default"
 ROLE = {"account": SCOPE, "role": SCOPE + "/account-admin"}
 ENDPOINT = "/api/scoped/workspace-members-page"
 DOCUMENTS = 5_015
+MAX_DOCUMENTS = 60_000
 ATTACHED = 2_000
 READS_PER_SECOND = 36
 WRITE_INTERVAL = 2
@@ -215,13 +216,13 @@ def main():
     parser.add_argument("--writes", type=int, default=16, choices=range(2, 33), metavar="2–32")
     parser.add_argument("--reader-role", choices=("selected", "unselected"), default="selected",
                         help="role selection on list reads only; writes keep the same explicit role")
-    parser.add_argument("--policies", type=int, default=DOCUMENTS, metavar="2–50000",
+    parser.add_argument("--policies", type=int, default=DOCUMENTS, metavar=f"2–{MAX_DOCUMENTS}",
                         help="number of synthetic policy documents per profile (default: %(default)s)")
     parser.add_argument("--attachments", type=int, default=ATTACHED, metavar="1–2000",
                         help="number bound to the dense reader role (default: %(default)s)")
     args = parser.parse_args()
-    if not 2 <= args.policies <= 50_000:
-        parser.error("--policies must be between 2 and 50000")
+    if not 2 <= args.policies <= MAX_DOCUMENTS:
+        parser.error(f"--policies must be between 2 and {MAX_DOCUMENTS}")
     if not 1 <= args.attachments <= 2000 or args.attachments >= args.policies:
         parser.error("--attachments must be between 1 and 2000 and leave at least one policy unattached")
     binaries, out = args.bin_dir.resolve(), args.out.resolve()
