@@ -630,6 +630,12 @@ impl ScopedReviewCache {
     pub fn load(&self)->Result<Option<String>,String>{
         self.0.one("SELECT document FROM scoped_review_cache WHERE id=1",&[])
     }
+    pub fn load_predecessor(&self,revision:u64,max_bytes:usize)->Result<Option<String>,String>{
+        // Bound bytes before copying the document out of SQLite. A missing
+        // revision or oversized predecessor is only a cache miss.
+        self.0.one("SELECT document FROM scoped_review_cache WHERE id=1 AND version=CAST(? AS INTEGER) AND length(CAST(document AS BLOB))<=CAST(? AS INTEGER)",
+            &[&revision.to_string(),&max_bytes.to_string()])
+    }
     pub fn save_console_policy(&self, rev:u64, doc:&str)->Result<(),String>{
         self.0.tx(||self.0.change(
             "INSERT INTO scoped_review_cache(id,version,document) VALUES(1,?,?) ON CONFLICT(id) DO UPDATE SET version=excluded.version,document=excluded.document WHERE excluded.version>=scoped_review_cache.version",

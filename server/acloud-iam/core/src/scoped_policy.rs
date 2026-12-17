@@ -424,6 +424,25 @@ impl ReuseInputs {
     }
 }
 const PARTIAL_REGISTRY_LIMIT:usize=256*1024;
+// Only the sync worker may re-read the installed predecessor, and it drops
+// the decoded copy before persistence. Keep the steady reuse budget unchanged.
+const DURABLE_REUSE_MIN_BYTES:usize=16*1024*1024;
+const DURABLE_REUSE_MAX_BYTES:usize=24*1024*1024;
+
+fn durable_predecessor(
+    installed:&Installed,incoming_bytes:usize,retained:Option<&ReuseInputs>,
+    load:impl FnOnce(u64,usize)->Option<String>,
+)->Option<ReuseInputs>{
+    if !(DURABLE_REUSE_MIN_BYTES..=DURABLE_REUSE_MAX_BYTES).contains(&incoming_bytes)
+        ||retained.is_some_and(|input|input.complete){return None;}
+    let document=load(installed.revision,DURABLE_REUSE_MAX_BYTES)?;
+    if document.len()>DURABLE_REUSE_MAX_BYTES||fingerprint(document.as_bytes())!=installed.fingerprint{
+        return None;
+    }
+    let doc=serde_json::from_str::<Bundle>(&document).ok()?;
+    (doc.revision==installed.revision).then_some(ReuseInputs{doc,complete:true,compact:None})
+}
+
 fn compile(raw:&[u8],hash:String,previous:Option<(&Installed,&ReuseInputs)>)
     ->Result<(Installed,Option<Arc<ReuseInputs>>),String>{
     let mut doc=serde_json::from_slice::<Bundle>(raw).map_err(|e|e.to_string())?;
@@ -781,7 +800,12 @@ async fn sync(http:&reqwest::Client,upstream:&reqwest::Url,token:&str,edge:&Arc<
         let verify_started=std::time::Instant::now();
         let hash=fingerprint(&raw);
         if prior.as_ref().is_some_and(|v|v.fingerprint==hash){return Ok(None);}
-        let (next,parsed)=compile(&raw,hash,prior.as_deref().zip(previous.as_deref())).map_err(|_|SyncError::InvalidSnapshot)?;
+        let (next,parsed)={
+            let retained=previous.as_deref();
+            let durable=prior.as_deref().and_then(|installed|durable_predecessor(installed,raw.len(),retained,
+                |revision,limit|edge.cache.lock().ok()?.load_predecessor(revision,limit).ok().flatten()));
+            compile(&raw,hash,prior.as_deref().zip(durable.as_ref().or(retained))).map_err(|_|SyncError::InvalidSnapshot)?
+        };
         if next.revision<rev{return Err(SyncError::RevisionRegressed);}
         let version=next.revision;
         let first=prior.is_none();
@@ -933,6 +957,40 @@ mod reuse_tests{
 
         let (restored,_)=built(padded(45,DENY,8*1024*1024),None);
         assert_eq!(decide(&restored,45),(45,Decision::ExplicitDeny));
+    }
+
+    #[test]
+    fn durable_reuse_requires_exact_installed_bytes_and_bounds_predecessor_reads(){
+        let dir=std::env::temp_dir().join(format!("acloud-durable-predecessor-unit-{}",std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        {
+            let cache=crate::sqlite_store::ScopedReviewCache::open_console_policy(&dir.join("policy.sqlite")).unwrap();
+            let old=bundle(44,ALLOW,PATTERN);
+            let raw=String::from_utf8(old.encode().unwrap()).unwrap();
+            let (installed,retained)=built(old,None);
+            cache.save_console_policy(44,&raw).unwrap();
+            assert_eq!(cache.load_predecessor(44,raw.len()).unwrap().as_deref(),Some(raw.as_str()));
+            assert_eq!(cache.load_predecessor(44,raw.len()-1).unwrap(),None);
+            assert_eq!(cache.load_predecessor(43,raw.len()).unwrap(),None);
+            for size in [DURABLE_REUSE_MIN_BYTES-1,DURABLE_REUSE_MAX_BYTES+1]{
+                assert!(durable_predecessor(&installed,size,None,|_,_|panic!("unexpected read")).is_none());
+            }
+            assert!(durable_predecessor(&installed,DURABLE_REUSE_MIN_BYTES,Some(&retained),
+                |_,_|panic!("already retained")).is_none());
+            let load=|revision,limit|cache.load_predecessor(revision,limit).unwrap();
+            let input=durable_predecessor(&installed,DURABLE_REUSE_MIN_BYTES,None,load).unwrap();
+            assert!(input.complete);
+            let (next,_)=built(bundle(45,DENY,PATTERN),Some((&installed,&input)));
+            assert_eq!(decide(&next,45),(45,Decision::ExplicitDeny));
+            let tampered=raw.replace("Allow","Deny");
+            assert_ne!(tampered,raw);
+            cache.save_console_policy(44,&tampered).unwrap();
+            assert!(durable_predecessor(&installed,DURABLE_REUSE_MIN_BYTES,None,load).is_none());
+            let other_revision=Installed{revision:43,fingerprint:installed.fingerprint.clone(),
+                snapshot:installed.snapshot.clone()};
+            assert!(durable_predecessor(&other_revision,DURABLE_REUSE_MIN_BYTES,None,|_,_|Some(raw)).is_none());
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
