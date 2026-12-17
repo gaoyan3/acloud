@@ -165,6 +165,49 @@ def registry_proxy(old, new):
 
 
 @contextmanager
+def trace_policy_http(upstream, traces):
+    """Record completed requests before returning their real Policy response."""
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            pass
+
+        def do_POST(self):
+            raw = self.rfile.read(int(self.headers["Content-Length"]))
+            headers = {k: v for k, v in self.headers.items() if k.lower() not in {"host", "connection"}}
+            conn = http.client.HTTPConnection("127.0.0.1", upstream, timeout=8)
+            try:
+                conn.request("POST", self.path, raw, headers)
+                response = conn.getresponse()
+                status, payload = response.status, response.read()
+                response_headers = response.getheaders()
+            except OSError:
+                status, payload, response_headers = 502, b"", []
+            finally:
+                conn.close()
+            if self.path == "/v1/scoped/evaluate":
+                request_body = json.loads(raw)
+                actions = [check["action"] for check in request_body.get("checks", [])]
+                verdicts = json.loads(payload).get("decisions") if status == 200 else None
+                traces.append((status, actions, verdicts))
+            self.send_response(status)
+            for key, value in response_headers:
+                if key.lower() not in {"connection", "transfer-encoding", "content-length", "server", "date"}:
+                    self.send_header(key, value)
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as proxy:
+        thread = threading.Thread(target=proxy.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield f"http://127.0.0.1:{proxy.server_port}"
+        finally:
+            proxy.shutdown()
+            thread.join()
+
+
+@contextmanager
 def serve(binaries, dbs, credentials, output, *, fixture_password, policy_proxy=None, previous_binaries=None, overlap=None):
     names = ("iam", "account", "dns", "kubernetes", "policy")
     if overlap is not None:
@@ -461,7 +504,7 @@ def account_people_picker_batches(ports, password, policy_log):
     return result
 
 
-def workflows(ports, unavailable, nodes, password, *, policy_log, role_policy_details=True):
+def workflows(ports, unavailable, nodes, password, *, policy_log, audit_policy_traces, role_policy_details=True):
     iam, account, dns, kube = (ports[key] for key in ("iam", "account", "dns", "kubernetes"))
 
     def login(username, pw):
@@ -788,30 +831,14 @@ def workflows(ports, unavailable, nodes, password, *, policy_log, role_policy_de
 
     def audited_list(label, read, actions):
         """Measure a completed local list request, not the number of rows it returned."""
-        offset=policy_log.stat().st_size
+        offset=len(audit_policy_traces)
         value=read()
-        time.sleep(.05)
-        deadline=time.monotonic()+5
-        while time.monotonic()<deadline:
-            with policy_log.open() as stream:
-                stream.seek(offset)
-                events=[json.loads(line) for line in stream
-                        if line.startswith("{") and line.rstrip().endswith("}")]
-            calls=[row for row in events if row.get("event")=="http_request"
-                   and row.get("method")=="POST" and row.get("route")=="/v1/scoped/evaluate"]
-            decisions=[row for row in events if row.get("event")=="policy_decision"
-                       and row.get("username")=="admin"]
-            if calls and len(decisions)>=len(actions):
-                observed=sorted(row["action"] for row in decisions)
-                batches={row.get("policy_request_id") for row in decisions}
-                fixture.need(len(calls)==1 and calls[0].get("status")==200
-                             and batches=={calls[0].get("policy_request_id")} and None not in batches
-                             and observed==sorted(actions) and all(r.get("decision")=="allow" for r in decisions),
-                             f"audit list {label}: expected one Policy RPC and {actions}, got {len(calls)} and {observed}")
-                audit_request_budgets[label]={"rows":len(value["items"]),"policy_rpcs":1,"actions":observed}
-                return value
-            time.sleep(.05)
-        raise AssertionError(f"audit list did not log a complete Policy decision: {actions}")
+        calls=audit_policy_traces[offset:]
+        fixture.need(len(calls)==1 and calls[0][0]==200 and sorted(calls[0][1])==sorted(actions)
+                     and calls[0][2]==["allow"]*len(actions),
+                     f"audit list {label}: expected one allowed Policy RPC with {actions}, got {calls}")
+        audit_request_budgets[label]={"rows":len(value["items"]),"policy_rpcs":len(calls),"actions":sorted(calls[0][1])}
+        return value
 
 
     def by_actor(value, *, operation="grant", at=scope, who=admin, active_role=None, statuses=frozenset({200})):
@@ -2225,12 +2252,14 @@ def main():
         if args.without_role_policy_audit:
             nodes["iam"].root("DROP TABLE `acloud-iam`.scoped_role_policy_audit;")
         overlap = {} if args.mixed_iam_replicas else None
+        audit_policy_traces = []
+        policy_proxy = None if args.previous_bin_dir else lambda port: trace_policy_http(port, audit_policy_traces)
         with serve(args.bin_dir, nodes, credentials, args.out, fixture_password=password,
-                   previous_binaries=args.previous_bin_dir,overlap=overlap) as (ports, unavailable):
+                   policy_proxy=policy_proxy, previous_binaries=args.previous_bin_dir,overlap=overlap) as (ports, unavailable):
             if args.previous_bin_dir:
                 summary.update(role_policy_registry_upgrade(ports, unavailable, nodes, password, overlap=overlap))
             else:
-                summary.update(workflows(ports, unavailable, nodes, password, policy_log=args.out / "policy.log",
+                summary.update(workflows(ports, unavailable, nodes, password, policy_log=args.out / "policy.log", audit_policy_traces=audit_policy_traces,
                                          role_policy_details=not args.without_role_policy_audit))
                 if not args.without_role_policy_audit:
                     summary["account_people_picker_batches"] = account_people_picker_batches(ports, password, args.out / "policy.log")
