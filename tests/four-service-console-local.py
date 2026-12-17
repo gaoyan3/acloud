@@ -1325,20 +1325,23 @@ def workflows(ports, unavailable, nodes, password, *, policy_log, audit_policy_t
                         "WHERE id='system/dns-reader';")
     audit_before=db.root(sql+"SELECT COUNT(*) FROM scoped_audit;")
     operation={"kind":"project","account":scope,"code":"validator-atomic","name":"Validator atomic"}
-    edit_stored_document(malformed)
-    try:
-        page=change(operation,{400})
-        fixture.need("回滚" in page[0]["error"],"wrong failure from unrelated changed document")
-        fixture.need(db.root(sql+"SELECT revision FROM scoped_revision WHERE id=1;")==before,
-                     "validation failure changed stored revision")
-        fixture.need(db.root(sql+"SELECT COUNT(*) FROM scoped_audit;")==audit_before,
-                     "validation failure leaked its audit change")
-        fixture.need(not db.root(sql+"SELECT id FROM scoped_scope WHERE slug='validator-atomic';"),
-                     "validation failure leaked project")
-        fixture.need(request(ports["policy"],"/ready")[1]["revision"]==int(before[0][0]),
-                     "validation failure advanced policy revision")
-    finally:
-        edit_stored_document(prior_policy)
+    # Malformed JSON exits while traversing rows; a valid JSON document with
+    # an invalid Effect fails after traversal. Both must roll back fully.
+    for document in ("{", malformed):
+        edit_stored_document(document)
+        try:
+            page=change(operation,{400})
+            fixture.need("回滚" in page[0]["error"],"wrong failure from unrelated changed document")
+            fixture.need(db.root(sql+"SELECT revision FROM scoped_revision WHERE id=1;")==before,
+                         "validation failure changed stored revision")
+            fixture.need(db.root(sql+"SELECT COUNT(*) FROM scoped_audit;")==audit_before,
+                         "validation failure leaked its audit change")
+            fixture.need(not db.root(sql+"SELECT id FROM scoped_scope WHERE slug='validator-atomic';"),
+                         "validation failure leaked project")
+            fixture.need(request(ports["policy"],"/ready")[1]["revision"]==int(before[0][0]),
+                         "validation failure advanced policy revision")
+        finally:
+            edit_stored_document(prior_policy)
     change(operation)
     # Capability flags use the same Policy decisions as the actual mutation.
     capability_scope = "a/policy-capability-fixture"

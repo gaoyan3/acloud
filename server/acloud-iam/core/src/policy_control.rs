@@ -38,6 +38,7 @@ extern "C" {
     fn mysql_errno(db:*mut Mysql)->c_uint;
     fn mysql_error(db:*mut Mysql)->*const c_char;
     fn mysql_real_query(db:*mut Mysql,query:*const c_char,len:c_ulong)->c_int;
+    fn mysql_use_result(db:*mut Mysql)->*mut MysqlRes;
     fn mysql_store_result(db:*mut Mysql)->*mut MysqlRes;
     fn mysql_num_fields(rs:*mut MysqlRes)->c_uint;
     fn mysql_fetch_row(rs:*mut MysqlRes)->*mut *mut c_char;
@@ -98,6 +99,14 @@ impl Db{
     pub fn rows(&self,sql:&str)->Result<Rows<'_>,String>{
         self.exec(sql)?;
         let p=unsafe{mysql_store_result(self.0.as_ptr())};
+        Ok(Rows{db:self,p:NonNull::new(p).ok_or_else(||self.err())?})
+    }
+    // Only for a large read that owns this connection until the Rows guard
+    // is dropped. mysql_free_result also drains an unfinished result before
+    // the caller can issue another statement or roll back.
+    fn streaming_rows(&self,sql:&str)->Result<Rows<'_>,String>{
+        self.exec(sql)?;
+        let p=unsafe{mysql_use_result(self.0.as_ptr())};
         Ok(Rows{db:self,p:NonNull::new(p).ok_or_else(||self.err())?})
     }
     pub fn one(&self,sql:&str)->Result<Option<Vec<Vec<u8>>>,String>{self.rows(sql)?.next()}

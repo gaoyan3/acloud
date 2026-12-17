@@ -583,7 +583,9 @@ fn load(db:&Db, head:&Value, remote:&Remote, previous:Option<&Graph>)->Result<Gr
     let mut not_resource_allows=BTreeSet::new();
     let mut workspace_metadata_policies=BTreeMap::new();
     {
-        let mut rows=db.rows("SELECT id,owner,name,reusable,doc FROM scoped_policy")?;
+        // Finish (or drop) this result before doing more work on the same
+        // transaction. The loop only decodes rows and builds local indexes.
+        let mut rows=db.streaming_rows("SELECT id,owner,name,reusable,doc FROM scoped_policy")?;
         while let Some([id,owner,name,reusable,doc])=rows.next_utf8::<5>()?{
             let body=serde_json::from_str::<Value>(&doc).map_err(|e|e.to_string())?;
             let statements=&body["Statement"];
