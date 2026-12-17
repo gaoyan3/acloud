@@ -25,7 +25,7 @@ ENDPOINT = "/api/scoped/workspace-members-page"
 DOCUMENTS = 5_015
 MAX_DOCUMENTS = 60_000
 ATTACHED = 2_000
-READS_PER_SECOND = 36
+DEFAULT_READ_RATE = 36
 WRITE_INTERVAL = 2
 WARM_EPOCHS = 4
 
@@ -123,7 +123,7 @@ def session(port, cookie):
     return connection, send
 
 
-def sample_run(port, password, changes, profile, reader_role, documents, attached, mode, policy_log):
+def sample_run(port, password, changes, profile, reader_role, documents, attached, mode, policy_log, read_rate):
     target = target_policy(documents, attached)
     login = console.request(port, "/api/login", method="POST", payload={"username": "admin", "password": password})
     if login[0] != 200 or "set-cookie" not in login[2]:
@@ -142,9 +142,9 @@ def sample_run(port, password, changes, profile, reader_role, documents, attache
 
     if mode == "list-access":
         return list_access_run(port, cookie, options, expected, initial, target,
-                               changes, profile, reader_role, documents, attached, policy_log)
+                               changes, profile, reader_role, documents, attached, policy_log, read_rate)
 
-    per_epoch = READS_PER_SECOND * WRITE_INTERVAL
+    per_epoch = read_rate * WRITE_INTERVAL
     epochs = changes + 2 * WARM_EPOCHS
     start = time.monotonic() + 1.5
 
@@ -154,10 +154,10 @@ def sample_run(port, password, changes, profile, reader_role, documents, attache
             if send(ENDPOINT, options)[0] != 200:
                 raise RuntimeError("could not warm the synthetic reader")
             rows = []
-            for slot in range(lane, epochs * per_epoch, READS_PER_SECOND):
+            for slot in range(lane, epochs * per_epoch, read_rate):
                 epoch = slot // per_epoch
                 phase = "before" if epoch < WARM_EPOCHS else "after" if epoch >= WARM_EPOCHS + changes else "updates"
-                due = start + slot / READS_PER_SECOND
+                due = start + slot / read_rate
                 until(due)
                 dispatch = time.monotonic()
                 status, body = send(ENDPOINT, options)
@@ -193,8 +193,8 @@ def sample_run(port, password, changes, profile, reader_role, documents, attache
         finally:
             connection.close()
 
-    with ThreadPoolExecutor(max_workers=READS_PER_SECOND + 1) as pool:
-        readers = [pool.submit(reader, lane) for lane in range(READS_PER_SECOND)]
+    with ThreadPoolExecutor(max_workers=read_rate + 1) as pool:
+        readers = [pool.submit(reader, lane) for lane in range(read_rate)]
         writes = pool.submit(writer)
         rows = [sample for job in readers for sample in job.result()]
         updates = writes.result()
@@ -207,7 +207,7 @@ def sample_run(port, password, changes, profile, reader_role, documents, attache
             and len(updates) == changes and len(observed) == changes
             and all(s == 201 and rev == initial + i + 1 for i, (_, _, s, rev) in enumerate(updates)))
     return {
-        "profile": profile, "reader_role": reader_role, "passed": good, "reads_per_second_offered": READS_PER_SECOND,
+        "profile": profile, "reader_role": reader_role, "passed": good, "reads_per_second_offered": read_rate,
         "policies_added": documents, "synthetic_role_attachments": attached if profile == "dense" else 0,
         "updates_planned": changes, "updates_committed": sum(s == 201 for _, _, s, _ in updates),
         "updates_observed_in_authorized_list": len(observed), "unobserved_revisions": sorted(expected_revisions - observed),
@@ -242,8 +242,8 @@ def observed_list_outcomes(path, expected_requests):
 
 
 def list_access_run(port, cookie, options, expected, initial, target,
-                    changes, profile, reader_role, documents, attached, policy_log):
-    per_epoch = READS_PER_SECOND * WRITE_INTERVAL
+                    changes, profile, reader_role, documents, attached, policy_log, read_rate):
+    per_epoch = read_rate * WRITE_INTERVAL
     epochs = changes + 2 * WARM_EPOCHS
     start = time.monotonic() + 1.5
 
@@ -259,10 +259,10 @@ def list_access_run(port, cookie, options, expected, initial, target,
             if send(ENDPOINT, options)[0] != 200:
                 raise RuntimeError("could not warm the synthetic reader")
             rows=[]
-            for slot in range(lane, epochs*per_epoch, READS_PER_SECOND):
+            for slot in range(lane, epochs*per_epoch, read_rate):
                 epoch=slot//per_epoch
                 phase="before" if epoch<WARM_EPOCHS else "after" if epoch>=WARM_EPOCHS+changes else "updates"
-                due=start+slot/READS_PER_SECOND
+                due=start+slot/read_rate
                 until(due)
                 sent=time.monotonic()
                 status, body=send(ENDPOINT, options)
@@ -300,8 +300,8 @@ def list_access_run(port, cookie, options, expected, initial, target,
             connection.close()
             witness_connection.close()
 
-    with ThreadPoolExecutor(max_workers=READS_PER_SECOND+1) as pool:
-        readers=[pool.submit(reader, lane) for lane in range(READS_PER_SECOND)]
+    with ThreadPoolExecutor(max_workers=read_rate+1) as pool:
+        readers=[pool.submit(reader, lane) for lane in range(read_rate)]
         writes=pool.submit(writer)
         raw_rows=[sample for job in readers for sample in job.result()]
         updates=writes.result()
@@ -322,7 +322,7 @@ def list_access_run(port, cookie, options, expected, initial, target,
     # One baseline, one warm read per lane, all concurrent samples, and
     # one post-ack witness per update. Selected-role checks may emit multiple
     # decision rows for the same Policy HTTP request.
-    expected_requests = 1 + READS_PER_SECOND + epochs * per_epoch + changes
+    expected_requests = 1 + read_rate + epochs * per_epoch + changes
     policy_outcomes, policy_requests = observed_list_outcomes(policy_log, expected_requests)
     good = (len(rows) == epochs * per_epoch and all(r.correct for r in rows)
             and observed == expected_revisions and stable > len(rows) // 2
@@ -330,7 +330,7 @@ def list_access_run(port, cookie, options, expected, initial, target,
             and policy_outcomes == {rev: {"explicit_deny" if (rev-initial) % 2 else "allow"}
                                     for rev in range(initial, final + 1)})
     return {
-        "profile": profile, "reader_role": reader_role, "passed": good, "reads_per_second_offered": READS_PER_SECOND,
+        "profile": profile, "reader_role": reader_role, "passed": good, "reads_per_second_offered": read_rate,
         "policies_added": documents, "synthetic_role_attachments": (attached if profile == "dense" else 0)+1,
         "updates_planned": changes, "updates_committed": sum(s == 201 for _, _, s, _ in updates),
         "updates_observed_in_same_session": len(observed), "stable_window_requests": stable,
@@ -341,6 +341,18 @@ def list_access_run(port, cookie, options, expected, initial, target,
         "window": {kind: measurement([x for x in rows if x.phase == kind])
                    for kind in ("before", "updates", "after")},
     }
+
+
+def iam_rss_kib(pid):
+    fields = {}
+    for line in Path(f"/proc/{pid}/status").read_text().splitlines():
+        key, _, value = line.partition(":")
+        if key in ("VmRSS", "VmHWM"):
+            amount, unit = value.split()
+            if unit != "kB":
+                raise RuntimeError(f"unexpected /proc {key} unit: {unit}")
+            fields[key] = int(amount)
+    return fields["VmRSS"], fields["VmHWM"]
 
 
 def main():
@@ -358,7 +370,18 @@ def main():
                         help="number bound to the dense reader role (default: %(default)s)")
     parser.add_argument("--edit-mode", choices=("unbound", "list-access"), default="unbound",
                         help="edit an unrelated policy, or toggle the list permission and verify both decisions")
+    parser.add_argument("--reads-per-second", type=int, choices=range(1, 129), metavar="1–128",
+                        default=DEFAULT_READ_RATE, help="offered list requests/sec (default: %(default)s)")
+    parser.add_argument("--iam-malloc-arenas", choices=("default", "1", "2", "4", "8"),
+                        help="Linux/glibc only: compare the IAM allocator default with a process-local cap")
     args = parser.parse_args()
+    if args.iam_malloc_arenas is not None:
+        libc = platform.libc_ver()
+        if platform.system() != "Linux" or libc[0] != "glibc":
+            parser.error("--iam-malloc-arenas requires Linux with glibc")
+        if any(t.partition("=")[0] == "glibc.malloc.arena_max"
+               for t in os.environ.get("GLIBC_TUNABLES", "").split(":")):
+            parser.error("remove glibc.malloc.arena_max from GLIBC_TUNABLES for this comparison")
     if not 2 <= args.policies <= MAX_DOCUMENTS:
         parser.error(f"--policies must be between 2 and {MAX_DOCUMENTS}")
     if not 1 <= args.attachments <= 2000 or args.attachments >= args.policies:
@@ -382,9 +405,25 @@ def main():
         with database as nodes:
             creds = fixture.bootstrap(nodes, admin_hash=fixture.fixture_argon2id(password))
             seed(nodes["iam"], profile, args.policies, args.attachments, args.edit_mode)
-            with console.serve(binaries, nodes, creds, path, fixture_password=password) as (ports, _):
+            memory = {}
+            def iam_started(pid):
+                memory.update(pid=pid, ready_rss_kib=iam_rss_kib(pid)[0])
+
+            with console.serve(
+                binaries, nodes, creds, path, fixture_password=password,
+                iam_malloc_arenas=args.iam_malloc_arenas,
+                iam_started=iam_started if args.iam_malloc_arenas is not None else None,
+            ) as (ports, _):
                 result = sample_run(ports["iam"], password, args.writes, profile, args.reader_role,
-                                    args.policies, args.attachments, args.edit_mode, path / "policy.log")
+                                    args.policies, args.attachments, args.edit_mode, path / "policy.log",
+                                    args.reads_per_second)
+                if memory:
+                    end, peak = iam_rss_kib(memory["pid"])
+                    result["iam_allocator"] = {
+                        "libc": " ".join(libc), "arenas": args.iam_malloc_arenas,
+                        "ready_rss_kib": memory["ready_rss_kib"], "end_rss_kib": end,
+                        "peak_rss_kib": peak,
+                    }
         results.append(result)
         print(json.dumps(result, sort_keys=True), flush=True)
         if not result["passed"]:

@@ -208,7 +208,8 @@ def trace_policy_http(upstream, traces):
 
 
 @contextmanager
-def serve(binaries, dbs, credentials, output, *, fixture_password, policy_proxy=None, previous_binaries=None, overlap=None):
+def serve(binaries, dbs, credentials, output, *, fixture_password, policy_proxy=None, previous_binaries=None, overlap=None,
+          iam_malloc_arenas=None, iam_started=None):
     names = ("iam", "account", "dns", "kubernetes", "policy")
     if overlap is not None:
         fixture.need(previous_binaries is not None, "mixed replica fixture needs the previous binaries")
@@ -251,6 +252,10 @@ def serve(binaries, dbs, credentials, output, *, fixture_password, policy_proxy=
                            POLICY_MYSQL_DB=fixture.SCHEMAS[service], POLICY_MYSQL_USER=user,
                            POLICY_MYSQL_PASSWORD=password)
             environment[service] = env
+        if iam_malloc_arenas is not None:
+            environment["iam"].pop("MALLOC_ARENA_MAX", None)
+            if iam_malloc_arenas != "default":
+                environment["iam"]["MALLOC_ARENA_MAX"] = iam_malloc_arenas
         evaluation_origin = (stack.enter_context(policy_proxy(port["policy"])) if policy_proxy
                              else origin["policy"])
         environment["iam"].update(tokens, ACLOUD_SCOPED_POLICY_URL=evaluation_origin,
@@ -338,6 +343,8 @@ def serve(binaries, dbs, credentials, output, *, fixture_password, policy_proxy=
                 start(service)
             for service in ("account", "dns", "kubernetes", "policy", "iam"):
                 wait(service)
+            if iam_started is not None:
+                iam_started(processes["iam"].pid)
             yield port, unavailable
         except Exception:
             private = [*tokens.values(), *(pair[1] for pair in credentials.values()), fixture_password]

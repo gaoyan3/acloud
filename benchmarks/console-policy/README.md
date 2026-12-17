@@ -23,6 +23,12 @@ python3 benchmarks/console-policy/run.py --bin-dir target/release --mysql-image 
 - `summary.json` 按更新前、更新中、更新后分别记录从计划发起、实际发送和客户端调度延迟的 P50/P95/P99，以及正确响应和已观察版本数。它不把这些端到端数字当成 Policy 内部 CPU 耗时。
 - 比较两个代码版本时，对各版本重复运行并交换先后顺序，查看调度延迟；同一版本的波动如果和收益相当，不要据此发布。不要提交本地结果或服务日志。
 
+## IAM 进程内存对照
+
+Linux/glibc 上，同一套测试二进制可以分别加 `--iam-malloc-arenas default` 和 `--iam-malloc-arenas 2` 对照。前者只对测试 IAM API 进程取消继承的 `MALLOC_ARENA_MAX`，后者只在该进程设为 2；都不改 Policy、MySQL 或镜像的默认配置。请用新输出目录交换运行顺序，记录两次结果，避免把机器波动误认为调参收益。
+
+建议两组都加 `--policies 60000 --attachments 2000 --writes 16 --reads-per-second 96 --reader-role unselected --edit-mode list-access`，同时看更新窗口和写入的尾延迟、版本校验及 Policy 请求数。结果中的 `iam_allocator` 记录运行环境的 glibc 信息、IAM 启动就绪和测完时的 RSS、该进程 RSS 峰值（KiB）。测完时的 RSS 不代表长时间空闲后的数值；不同 glibc 或机器上的结果不能直接外推。未指定 allocator 选项时，不采集内存数据。
+
 ## 鉴权请求日志开销
 
 ```sh
