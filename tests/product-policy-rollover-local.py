@@ -365,7 +365,7 @@ def check_kube_whole_account(c,db,credentials,kube,scope,cluster,role,reader,adm
                       "selected_role_preserves_deny":True,"zero_checks_still_calls_policy":True},sort_keys=True))
 
 
-def check_dense_inventory(c,db,credentials,kube,scope,cluster,role,reader,identity,user,traced,change,unavailable,policies,benchmark=None):
+def check_dense_inventory(c,db,credentials,kube,scope,cluster,role,reader,identity,user,traced,change,unavailable,policies,benchmark=None,role_revocation=False):
     account=scope.rsplit("/",1)[0]
     change({"kind":"add_member","scope":account,"username":user})
     change({"kind":"grant","scope":account,"role":role,"subject_kind":"user","subject":identity})
@@ -523,6 +523,52 @@ def check_dense_inventory(c,db,credentials,kube,scope,cluster,role,reader,identi
             filtered(family,{"q":"fixture-never-matches"},True,[],0,status=503)
     for family in ("nodes","pods"):
         assert filtered(family,{"q":"fixture-never-matches"},True,[],0) is None
+    if role_revocation:
+        # Keep the selected role legitimately usable in two particular projects.
+        # Remove only the account-wide binding, without logging in again.
+        retained="inventory-dense-169"
+        change({"kind":"grant","scope":f"{account}/{retained}","role":role,
+                "subject_kind":"user","subject":identity})
+        revision=edit(listing)
+        measured_calls=0
+        def grant_page(selected,limit,after,required):
+            nonlocal measured_calls
+            params={"scope":account,"limit":limit}
+            if selected: params["role"]=role
+            if after: params["after"]=after
+            start=len(traced)
+            result,_=c.expect(c.request(kube,"/api/kubernetes/nodes?"+urlencode(params),cookie=reader),
+                              {200},"role binding and old cursor")
+            calls=traced[start:]
+            assert len(calls)==1
+            measured_calls+=len(calls)
+            status,actions,_,wanted,seen,exact=calls[0]
+            assert status==200 and "kubernetes:ListNodes" in actions and len(actions)<=512
+            assert exact and wanted==seen==required==result["revision"]
+            keys=[(row["cluster"],row["id"]) for row in result["items"]]
+            assert keys==sorted(set(keys))
+            return keys,result["next_cursor"]
+        cursors={}
+        for selected in (False,True):
+            keys,old_cursor=grant_page(selected,16,None,revision)
+            assert keys==expected[:16] and old_cursor=="/".join(keys[-1])
+            cursors[selected]=(old_cursor,keys[-1])
+        binding={"scope":account,"role":role,"subject_kind":"user","subject":identity}
+        revoked=change(dict(binding,kind="revoke"),wait=False)["revision"]
+        survivor_keys=[key for key in expected if key[0] in {retained,cluster}]
+        for selected in (False,True):
+            old_cursor,last=cursors[selected]
+            allowed=[key for key in survivor_keys if key>last]
+            assert (retained,"dense-node") in allowed and len(allowed)<len(expected)
+            assert grant_page(selected,100,after=old_cursor,required=revoked)==(allowed,None)
+            assert grant_page(selected,100,None,revoked)==(survivor_keys,None)
+        restored=change(dict(binding,kind="grant"),wait=False)["revision"]
+        for selected in (False,True):
+            old_cursor,last=cursors[selected]
+            assert grant_page(selected,16,after=old_cursor,required=restored)[0]==[key for key in expected if key>last][:16]
+        assert measured_calls==8
+        print(json.dumps({"same_session_binding_revocation":True,"previous_cursors_rechecked":True,
+            "policy_rpcs":measured_calls,"policies":policies,"projects_before":171,"projects_after_revoke":2},sort_keys=True))
     print(json.dumps({"policies":policies,"populated_extra_projects":170,"witnessed_pages":pages,
         "max_programs_per_request":9,"project_condition_rows":len(expected),"exact_budget_fail_closed":True,
         "outage_recovery":True,"search_namespace_filters_exact":True},sort_keys=True))
@@ -584,13 +630,13 @@ def run(args):
             role=change({"kind":"role","scope":scope,"name":n,"policies":[p]})["id"]
             change({"kind":"grant","scope":scope,"role":role,"subject_kind":"user","subject":identity})
             reader=login(user,pw)
-            if args.kube_dense_inventory or args.kube_inventory_selector_benchmark:
+            if args.kube_dense_inventory or args.kube_inventory_selector_benchmark or args.kube_inventory_role_revocation:
                 cluster=sorted(expected["kube"])[0]
                 kube_role=sides["kube"][3]
                 check_kube_inventory(c,db,creds,ports,scope,peer,cluster,kube_role,
                                      reader,traced,change,p,n,args.policies,unavailable)
                 check_dense_inventory(c,db,creds,kube,scope,cluster,kube_role,reader,identity,user,traced,change,unavailable,args.policies,
-                                      benchmark=args.kube_inventory_selector_benchmark)
+                                      benchmark=args.kube_inventory_selector_benchmark,role_revocation=args.kube_inventory_role_revocation)
                 return
             if args.kube_inventory:
                 cluster=sorted(expected["kube"])[0]
@@ -735,6 +781,8 @@ def main():
     parser.add_argument("--policies", type=int, default=512, choices=(512, 120000))
     scenario=parser.add_mutually_exclusive_group()
     scenario.add_argument("--kube-dense-inventory", action="store_true", help="verify compact Policy domains in a dense Kubernetes account")
+    scenario.add_argument("--kube-inventory-role-revocation", action="store_true",
+                          help="verify old cursors after revoking and restoring a broad Kubernetes role")
     scenario.add_argument("--kube-inventory-selector-benchmark", choices=("ordinary","complex"),
                           help="time dense authorized lists with simple or multi-ARN Policy selectors")
     scenario.add_argument("--kube-inventory", action="store_true", help="verify Kubernetes node and Pod list authorization")

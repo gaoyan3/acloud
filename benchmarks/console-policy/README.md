@@ -86,6 +86,13 @@ Kubernetes 节点和 Pod 场景加 `--kube-inventory`。用临时数据库中的
 
 使用 `--kube-dense-inventory` 复测大量项目都有库存的账号。IAM 仅合并其他鉴权字段完全相同的输入，Policy 核对精确策略版本并证明与项目无关后才复用判定；依赖项目的规则仍逐项目计算。170 个有库存项目用例包括角色切换、跨页、按项目拒绝、旧游标、精确计算超预算以及停机恢复。超过原有精确计算预算仍返回 503、不返回数据。滚动升级先更新 IAM Policy，再更新 IAM API；内层升级不涉及数据库迁移。
 
+使用 `--kube-inventory-role-revocation` 验证全账号角色绑定撤销后旧分页游标仍按当前权限过滤。保持同一会话，保留两个项目的独立授权；撤销后只有这两个项目仍可读取，恢复绑定后旧游标可继续翻页。选中角色和使用全部角色两种模式均验证：8 次列表请求各调用一次 Policy，并核对实际策略版本和指纹。
+
+```bash
+python3 tests/product-policy-rollover-local.py --bin-dir target/release --out /tmp/acloud-kube-role-revocation --policies 120000 --kube-inventory-role-revocation
+```
+
+
 账号视图按名称搜索或筛选 Pod 命名空间时，只有库存归属范围较多，才用相同的数据库筛选条件预先收窄候选范围。单项目或少量归属不重复扫描名称；最终查询仍应用 Policy 返回的授权范围及游标。170 个有库存项目的测试覆盖命中、拒绝、无结果、旧游标和停机恢复，每次请求仍只调用一次 Policy。
 
 对照测试资源选择器的解析开销，可用同一份测试脚本分别对两套 release 二进制运行：
