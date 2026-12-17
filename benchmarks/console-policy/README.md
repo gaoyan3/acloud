@@ -74,4 +74,6 @@ python3 tests/product-policy-rollover-local.py --bin-dir target/release --out /t
 python3 tests/product-policy-rollover-local.py --bin-dir target/release --out /tmp/acloud-product-rollover-large --policies 120000
 ```
 
-测试用普通用户的原会话，在策略提交后立即并发读取两个产品的 1 条和 16 条列表，不等待 Policy 就绪，也不重试请求。验证每次列表仅调用一次 Policy、判定使用精确版本和指纹、选中角色不会绕过显式拒绝、相邻项目隔离以及 Policy 暂时不可用后的恢复。默认只用 512 条合成策略；需要时可加 `--mysql-image mysql:8.4`。
+测试用普通用户的原会话，在策略提交后立即并发读取两个产品的 1 条和 16 条列表，不等待 Policy 就绪，也不重试请求。验证每次列表仅调用一次 Policy、判定使用精确版本和指纹、选中角色不会绕过显式拒绝、相邻项目隔离以及 Policy 暂时不可用后的恢复。另用只拒绝部分资源的策略验证：每页仅调用一次 Policy，有权行不漏不重，旧版游标会按新策略继续分页。默认只用 512 条合成策略；需要时可加 `--mysql-image mysql:8.4`。
+
+要单独检查 Policy 重启后紧接着更新的场景，可在上述命令加 `--partial-after-restore`。该模式将停机复测放在部分资源更新前；首个列表如果超时会报告失败，不重试或接受旧版本。

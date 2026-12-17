@@ -71,10 +71,11 @@ def run(args):
             role=change({"kind":"role","scope":scope,"name":n,"policies":[p]})["id"]
             change({"kind":"grant","scope":scope,"role":role,"subject_kind":"user","subject":identity})
             reader=login(user,pw)
-            def read(tag,select,limit,target=scope):
+            def read(tag,select,limit,target=scope,after=None):
                 port,route,action,active,_=sides[tag]
                 params={"scope":target,"limit":limit}
                 if select: params["role"]=active
+                if after is not None: params["after"]=after
                 return tag,select,limit,c.request(port,route+"?"+urlencode(params),cookie=reader)
             jobs=[(tag,role,limit) for tag in sides for role in (False,True) for limit in (1,16)]
             policy_requests=0
@@ -111,15 +112,75 @@ def run(args):
             for tag in sides:
                 answer=read(tag,True,16,peer)[-1]
                 assert answer[0]==403 and (not isinstance(answer[1],dict) or "items" not in answer[1]),answer[:2]
-            with unavailable("policy"):
+            def stop_and_restore_policy():
+                with unavailable("policy"):
+                    for tag in sides:
+                        status,data,_=read(tag,True,16)[-1]
+                        assert status==503 and (not isinstance(data,dict) or "items" not in data),(tag,status,data)
                 for tag in sides:
                     status,data,_=read(tag,True,16)[-1]
-                    assert status==503 and (not isinstance(data,dict) or "items" not in data),(tag,status,data)
-            for tag in sides:
-                status,data,_=read(tag,True,16)[-1]
-                assert status==200 and {row["id"] for row in data["items"]}==expected[tag],(tag,status,data)
+                    assert status==200 and {row["id"] for row in data["items"]}==expected[tag],(tag,status,data)
+
+            if args.partial_after_restore:
+                stop_and_restore_policy()
+            def page(tag,limit,after=None,selected=True,revision=None):
+                start=len(traced)
+                data,_=c.expect(read(tag,selected,limit,after=after)[-1],{200},"filtered product page")
+                calls=traced[start:]
+                assert len(calls)==1,(tag,calls)
+                status,actions,_,requested,evaluated,exact=calls[0]
+                assert status==200 and sides[tag][2] in actions,(tag,calls)
+                assert type(requested) is int and requested==evaluated and exact,(tag,calls)
+                if revision is not None: assert requested==revision,(tag,revision,calls)
+                if tag=="kube": assert data["revision"]==requested
+                return data
+
+            def cursor(tag,data):
+                return data["next_after" if tag=="dns" else "next_cursor"]
+
+            source={tag:page(tag,rows)["items"] for tag in sides}
+            assert {tag:{row["id"] for row in items} for tag,items in source.items()}==expected
+            # Hide resources at the beginning, across a page boundary, and
+            # at the end. The cursor issued before the change will be denied.
+            positions=(0,4,5,15)
+            targets={tag:{items[i]["id"] for i in positions} for tag,items in source.items()}
+            refs={tag:[row["arn"] if tag=="dns" else "arn:acloud:kubernetes:::cluster/"+row["id"]
+                      for row in items if row["id"] in targets[tag]] for tag,items in source.items()}
+            old_cursors={tag:cursor(tag,page(tag,5)) for tag in sides}
+            assert all(old_cursors.values())
+            partial_pages=0
+            for suppress in (True,False,True,False):
+                partial=(json.dumps({"Version":"2012-10-17","Statement":[
+                    {"Effect":"Deny","Action":fields[2],"Resource":refs[tag]} for tag,fields in sides.items()
+                ]}) if suppress else document("Allow"))
+                result=change({"kind":"edit_policy","policy":p,"name":n,"description":"","document_json":partial},wait=False)
+                revision=result["revision"]
+                for tag in sides:
+                    wanted=[row["id"] for row in source[tag] if not suppress or row["id"] not in targets[tag]]
+                    for selected,limit in ((True,5),(False,1)):
+                        after,seen=None,[]
+                        for _ in range(rows+1):
+                            data=page(tag,limit,after,selected,revision)
+                            partial_pages+=1
+                            found=[row["id"] for row in data["items"]]
+                            assert len(found)==len(set(found)) and len(found)<=limit
+                            seen.extend(found)
+                            after=cursor(tag,data)
+                            if after is None: break
+                            assert len(found)==limit
+                        assert after is None and seen==wanted,(tag,selected,suppress,seen,wanted)
+                    data=page(tag,5,old_cursors[tag],revision=revision)
+                    partial_pages+=1
+                    want_after=[row["id"] for row in source[tag][5:]
+                                if not suppress or row["id"] not in targets[tag]][:5]
+                    assert [row["id"] for row in data["items"]]==want_after,(tag,suppress,want_after,data["items"])
+
+            if not args.partial_after_restore:
+                stop_and_restore_policy()
             print(json.dumps({"policies":args.policies,"product_lists_witnessed":64,"policy_requests_for_lists":policy_requests,
-                "same_session_updates":8,"outage_fail_closed":True,"selected_and_unselected":True,"scope_isolation":True},sort_keys=True))
+                "same_session_updates":8,"outage_fail_closed":True,"selected_and_unselected":True,"scope_isolation":True,
+                "partial_pages":partial_pages,"partial_page_policy_requests":partial_pages,"partial_updates":4,
+                "old_cursor_refilters_exact_version":True,"partial_after_restore":args.partial_after_restore},sort_keys=True))
 
 
 def main():
@@ -127,6 +188,8 @@ def main():
     parser.add_argument("--bin-dir", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True, help="new output directory for local evidence")
     parser.add_argument("--policies", type=int, default=512, choices=(512, 120000))
+    parser.add_argument("--partial-after-restore", action="store_true",
+                        help="run partial edits immediately after restarting Policy (strict cold-path diagnostic)")
     parser.add_argument("--mysql-image", help="use a disposable MySQL container instead of local binaries")
     parser.add_argument("--mysqld", default=os.environ.get("ACLOUD_REVIEW_MYSQLD") or shutil.which("mysqld"))
     parser.add_argument("--mysql", default=os.environ.get("ACLOUD_REVIEW_MYSQL") or shutil.which("mysql"))
