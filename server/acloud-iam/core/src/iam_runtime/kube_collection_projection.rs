@@ -103,7 +103,12 @@ fn hit(family: Family, pattern: &Pattern) -> Selector<'_> {
     }
 }
 
-fn compile_rule(rule: &Rule, attrs: &Attributes, family: Family) -> Result<Option<RuleSet>, ()> {
+struct ResourceProjection {
+    set: RuleSet,
+    unsupported: bool,
+}
+
+fn compile_resource(rule: &Rule, family: Family) -> Result<Option<ResourceProjection>, ()> {
     if rule.principal.is_some() { return Err(()); }
     let Some(selector)=&rule.resource else {return Err(());};
     let mut any=BTreeSet::new();
@@ -126,6 +131,10 @@ fn compile_rule(rule: &Rule, attrs: &Attributes, family: Family) -> Result<Optio
         }
     }
     if any.is_empty() && !selector.inverted && !unsupported {return Ok(None);}
+    Ok(Some(ResourceProjection {set:RuleSet{invert:selector.inverted,any},unsupported}))
+}
+
+fn project_conditions(rule:&Rule,attrs:&Attributes,projection:&ResourceProjection)->Result<bool,()> {
     // A condition that is definitively false for the entire collection can
     // suppress even a selector that we cannot express. For the other
     // conditions, never treat unknown or row-dependent values as false.
@@ -135,38 +144,52 @@ fn compile_rule(rule: &Rule, attrs: &Attributes, family: Family) -> Result<Optio
     for clause in rule.conditions.iter() {
         if clause.reads_key(ARN_ATTR) {unknown=true;continue;}
         match clause.eval_counted(attrs,&mut memo,&mut checks) {
-            Some(false)=>return Ok(None),
+            Some(false)=>return Ok(false),
             Some(true)=>{},
             None=>unknown=true,
         }
     }
-    if unsupported||unknown {return Err(());}
-    Ok(Some(RuleSet{invert:selector.inverted,any}))
+    if projection.unsupported||unknown {return Err(());}
+    Ok(true)
 }
 
 // Stores only attribute-independent selector compilation for the current
 // immutable snapshot and request. Never reuses a final authorization result.
 pub(crate) struct Compiler<'a> {
     snapshot: &'a Snapshot,
-    static_rules: [BTreeMap<usize,Result<Option<RuleSet>,()>>;3],
+    static_rules: [BTreeMap<usize,Result<Option<ResourceProjection>,()>>;3],
 }
 impl<'a> Compiler<'a> {
     pub(crate) fn new(snapshot:&'a Snapshot)->Self {
         Self{snapshot,static_rules:Default::default()}
     }
     fn compile(&mut self,rule:&Rule,attrs:&Attributes,family:Family)->Result<Option<RuleSet>,()> {
-        if !rule.conditions.is_empty(){return compile_rule(rule,attrs,family);}
+        let fresh=|| {
+            let Some(projection)=compile_resource(rule,family)? else{return Ok(None);};
+            Ok(project_conditions(rule,attrs,&projection)?.then_some(projection.set))
+        };
+        let items=rule.resource.as_ref().map_or(0,|s|s.items.len());
+        // One literal (often "*") is cheaper to project than to cache
+        // for conditional rules. Keep the existing unconditional cache.
+        if items>32 || (!rule.conditions.is_empty() && items<4) {return fresh();}
         let index=match family{Family::Cluster=>0,Family::Node=>1,Family::Pod=>2};
         let cache=&mut self.static_rules[index];
         // All rules come from the same borrowed immutable Snapshot. An address
         // is only an identity key, never dereferenced or stored beyond the request.
         let key=rule as *const Rule as usize;
-        if let Some(compiled)=cache.get(&key){return compiled.clone();}
-        let compiled=compile_rule(rule,attrs,family);
-        if cache.len()<128 && rule.resource.as_ref().is_some_and(|s|s.items.len()<=32){
-            cache.insert(key,compiled.clone());
+        if let Some(compiled)=cache.get(&key){
+            let Some(projection)=compiled.as_ref().map_err(|_|())?.as_ref() else{return Ok(None);};
+            return Ok(project_conditions(rule,attrs,projection)?.then(||projection.set.clone()));
         }
-        compiled
+        if cache.len()>=128 || rule.resource.is_none(){return fresh();}
+        let compiled=compile_resource(rule,family);
+        let result=match &compiled {
+            Ok(Some(projection))=>project_conditions(rule,attrs,projection).map(|allow|allow.then(||projection.set.clone())),
+            Ok(None)=>Ok(None),
+            Err(())=>Err(()),
+        };
+        cache.insert(key,compiled);
+        result
     }
 }
 #[cfg(test)]
@@ -361,7 +384,8 @@ mod tests {
         let prefix=kube_names::CLUSTER_PREFIX;
         let documents=[("test",json!({"Version":"2012-10-17","Statement":[
             {"Effect":"Allow","Action":[PODS,NODES],"Resource":format!("{prefix}fixture-00/*")},
-            {"Effect":"Deny","Action":PODS,"Resource":"*",
+            {"Effect":"Deny","Action":PODS,"Resource":["*",format!("{prefix}other-a/*"),
+                format!("{prefix}other-b/*"),format!("{prefix}other-c/*")],
              "Condition":{"StringEquals":{"acloud:workspaceproject":PROJECT}}}
         ]}))];
         for sharded in [false,true]{
@@ -388,7 +412,7 @@ mod tests {
             }
             assert_eq!(actual_budget.0,expected_budget.0);
             assert_eq!(compiler.static_rules[1].len(),1);
-            assert_eq!(compiler.static_rules[2].len(),1);
+            assert_eq!(compiler.static_rules[2].len(),2);
             let mut q=request(PODS,"pod",&kube_names::pod_arn("fixture-00","default","p1"),&["test"]);
             let different_plan=different.prepare_scoped_at(&mut q,1).unwrap();
             assert!(project_plan(&different_plan,&mut actual_budget,&mut compiler).is_err());
