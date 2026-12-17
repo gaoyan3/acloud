@@ -365,10 +365,16 @@ def check_kube_whole_account(c,db,credentials,kube,scope,cluster,role,reader,adm
                       "selected_role_preserves_deny":True,"zero_checks_still_calls_policy":True},sort_keys=True))
 
 
-def check_dense_inventory(c,db,credentials,kube,scope,cluster,role,reader,identity,user,traced,change,unavailable,policies,benchmark=None,role_revocation=False):
+def check_dense_inventory(c,db,credentials,kube,scope,cluster,role,reader,identity,user,traced,change,unavailable,policies,benchmark=None,role_revocation=None):
     account=scope.rsplit("/",1)[0]
     change({"kind":"add_member","scope":account,"username":user})
-    change({"kind":"grant","scope":account,"role":role,"subject_kind":"user","subject":identity})
+    group=None
+    if role_revocation=="group":
+        group=change({"kind":"group","scope":account,"code":"dense-inventory-readers","name":"Dense inventory readers"})["id"]
+        change({"kind":"grant","scope":account,"role":role,"subject_kind":"group","subject":group})
+        change({"kind":"group_member","group":group,"user":identity})
+    else:
+        change({"kind":"grant","scope":account,"role":role,"subject_kind":"user","subject":identity})
     for i in range(170):
         slug=f"inventory-dense-{i:03}"
         change({"kind":"project","account":account,"code":slug,"name":slug})
@@ -525,7 +531,7 @@ def check_dense_inventory(c,db,credentials,kube,scope,cluster,role,reader,identi
         assert filtered(family,{"q":"fixture-never-matches"},True,[],0) is None
     if role_revocation:
         # Keep the selected role legitimately usable in two particular projects.
-        # Remove only the account-wide binding, without logging in again.
+        # Remove only the broad access path, without logging in again.
         retained="inventory-dense-169"
         change({"kind":"grant","scope":f"{account}/{retained}","role":role,
                 "subject_kind":"user","subject":identity})
@@ -554,7 +560,12 @@ def check_dense_inventory(c,db,credentials,kube,scope,cluster,role,reader,identi
             assert keys==expected[:16] and old_cursor=="/".join(keys[-1])
             cursors[selected]=(old_cursor,keys[-1])
         binding={"scope":account,"role":role,"subject_kind":"user","subject":identity}
-        revoked=change(dict(binding,kind="revoke"),wait=False)["revision"]
+        if group is not None:
+            binding={"group":group,"user":identity}
+            revoke,restore="remove_group_member","group_member"
+        else:
+            revoke,restore="revoke","grant"
+        revoked=change(dict(binding,kind=revoke),wait=False)["revision"]
         survivor_keys=[key for key in expected if key[0] in {retained,cluster}]
         for selected in (False,True):
             old_cursor,last=cursors[selected]
@@ -562,12 +573,13 @@ def check_dense_inventory(c,db,credentials,kube,scope,cluster,role,reader,identi
             assert (retained,"dense-node") in allowed and len(allowed)<len(expected)
             assert grant_page(selected,100,after=old_cursor,required=revoked)==(allowed,None)
             assert grant_page(selected,100,None,revoked)==(survivor_keys,None)
-        restored=change(dict(binding,kind="grant"),wait=False)["revision"]
+        restored=change(dict(binding,kind=restore),wait=False)["revision"]
         for selected in (False,True):
             old_cursor,last=cursors[selected]
             assert grant_page(selected,16,after=old_cursor,required=restored)[0]==[key for key in expected if key>last][:16]
         assert measured_calls==8
         print(json.dumps({"same_session_binding_revocation":True,"previous_cursors_rechecked":True,
+            "revocation_source":role_revocation,
             "policy_rpcs":measured_calls,"policies":policies,"projects_before":171,"projects_after_revoke":2},sort_keys=True))
     print(json.dumps({"policies":policies,"populated_extra_projects":170,"witnessed_pages":pages,
         "max_programs_per_request":9,"project_condition_rows":len(expected),"exact_budget_fail_closed":True,
@@ -630,13 +642,15 @@ def run(args):
             role=change({"kind":"role","scope":scope,"name":n,"policies":[p]})["id"]
             change({"kind":"grant","scope":scope,"role":role,"subject_kind":"user","subject":identity})
             reader=login(user,pw)
-            if args.kube_dense_inventory or args.kube_inventory_selector_benchmark or args.kube_inventory_role_revocation:
+            if args.kube_dense_inventory or args.kube_inventory_selector_benchmark or args.kube_inventory_role_revocation or args.kube_inventory_group_revocation:
                 cluster=sorted(expected["kube"])[0]
                 kube_role=sides["kube"][3]
                 check_kube_inventory(c,db,creds,ports,scope,peer,cluster,kube_role,
                                      reader,traced,change,p,n,args.policies,unavailable)
                 check_dense_inventory(c,db,creds,kube,scope,cluster,kube_role,reader,identity,user,traced,change,unavailable,args.policies,
-                                      benchmark=args.kube_inventory_selector_benchmark,role_revocation=args.kube_inventory_role_revocation)
+                                      benchmark=args.kube_inventory_selector_benchmark,
+                                      role_revocation=("group" if args.kube_inventory_group_revocation else
+                                                       "direct" if args.kube_inventory_role_revocation else None))
                 return
             if args.kube_inventory:
                 cluster=sorted(expected["kube"])[0]
@@ -783,6 +797,8 @@ def main():
     scenario.add_argument("--kube-dense-inventory", action="store_true", help="verify compact Policy domains in a dense Kubernetes account")
     scenario.add_argument("--kube-inventory-role-revocation", action="store_true",
                           help="verify old cursors after revoking and restoring a broad Kubernetes role")
+    scenario.add_argument("--kube-inventory-group-revocation", action="store_true",
+                          help="verify old cursors after removing and restoring a Kubernetes role through group membership")
     scenario.add_argument("--kube-inventory-selector-benchmark", choices=("ordinary","complex"),
                           help="time dense authorized lists with simple or multi-ARN Policy selectors")
     scenario.add_argument("--kube-inventory", action="store_true", help="verify Kubernetes node and Pod list authorization")
