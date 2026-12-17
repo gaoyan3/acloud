@@ -414,7 +414,15 @@ fn retains_reuse_metadata(wire_bytes:usize,documents:usize)->bool{
     wire_bytes<=REUSE_WIRE_LIMIT&&documents<=REUSE_POLICY_LIMIT
 }
 // Partial inputs can prove a shard unchanged but never the whole snapshot.
-struct ReuseInputs{doc:Bundle,complete:bool}
+struct ReuseInputs{
+    doc:Bundle,complete:bool,
+    compact:Option<crate::iam_runtime::CompactScopedSource>,
+}
+impl ReuseInputs {
+    fn source(&self)->&dyn crate::iam_runtime::ScopedSource {
+        self.compact.as_ref().map_or(&self.doc.policies as _,|v|v as _)
+    }
+}
 const PARTIAL_REGISTRY_LIMIT:usize=256*1024;
 fn compile(raw:&[u8],hash:String,previous:Option<(&Installed,&ReuseInputs)>)
     ->Result<(Installed,Option<Arc<ReuseInputs>>),String>{
@@ -430,16 +438,17 @@ fn compile(raw:&[u8],hash:String,previous:Option<(&Installed,&ReuseInputs)>)
         _ if keep||sharded=>{
             let mut header=doc.registry.clone();
             header["revision"]=json!(revision);
-            let previous=previous.map(|(v,b)|(&b.doc.policies,v.snapshot.as_ref()));
+            let previous=previous.map(|(v,b)|(b.source(),v.snapshot.as_ref()));
             if sharded{Arc::new(Snapshot::load_scoped_sharded(header,&doc.policies,previous)?)}
             else{Arc::new(Snapshot::load_scoped_cached(header,&doc.policies,true,previous)?)}
         },
         _=>Arc::new(doc.compile()?),
     };
-    let inputs=if keep{Some(Arc::new(ReuseInputs{doc,complete:true}))}
+    let inputs=if keep{Some(Arc::new(ReuseInputs{doc,complete:true,compact:None}))}
         else if sharded&&serde_json::to_vec(&doc.registry).map_err(|e|e.to_string())?.len()<=PARTIAL_REGISTRY_LIMIT {
-            doc.policies=snapshot.retain_scoped_shard_inputs(doc.policies,REUSE_WIRE_LIMIT-PARTIAL_REGISTRY_LIMIT,REUSE_POLICY_LIMIT);
-            (!doc.policies.is_empty()).then(||Arc::new(ReuseInputs{doc,complete:false}))
+            let compact=snapshot.compact_scoped_shard_inputs(&doc.policies,REUSE_WIRE_LIMIT-PARTIAL_REGISTRY_LIMIT);
+            doc.policies=BTreeMap::new();
+            compact.map(|compact|Arc::new(ReuseInputs{doc,complete:false,compact:Some(compact)}))
         }else{None};
     Ok((Installed{revision,fingerprint:hash,snapshot},inputs))
 }
@@ -918,11 +927,14 @@ mod reuse_tests{
         let rows:BTreeMap<_,_>=(0..320).map(|i|(format!("demo/p-{i:03}"),body.clone())).collect();
         let (old,prior)=built(Bundle{revision:50,registry:doc.registry.clone(),policies:rows.clone()},None);
         assert!(!prior.complete);
-        assert!(!prior.doc.policies.is_empty()&&prior.doc.policies.len()<rows.len());
-        let bytes=prior.doc.policies.iter().map(|(k,v)|k.capacity()+v.capacity()+64).sum::<usize>();
+        assert!(prior.doc.policies.is_empty());
+        let retained:BTreeMap<_,_>=rows.iter().filter(|(id,body)|prior.source().body(id)==Some(body.as_str()))
+            .map(|(id,body)|(id.clone(),body.clone())).collect();
+        assert!(!retained.is_empty()&&retained.len()<rows.len());
+        let bytes=retained.iter().map(|(k,v)|k.len()+v.len()+8).sum::<usize>();
         assert!(bytes<=REUSE_WIRE_LIMIT-PARTIAL_REGISTRY_LIMIT);
-        let kept=prior.doc.policies.keys().next().unwrap().clone();
-        let omitted=rows.keys().find(|id|!prior.doc.policies.contains_key(*id)).unwrap().clone();
+        let kept=retained.keys().next().unwrap().clone();
+        let omitted=rows.keys().find(|id|!retained.contains_key(*id)).unwrap().clone();
         assert_eq!(named(&old,&kept),Ok(Decision::Allow));
         assert_eq!(named(&old,&omitted),Ok(Decision::Allow));
         let mut changed=rows.clone();
@@ -937,7 +949,7 @@ mod reuse_tests{
 
         // These bytes exactly match the partial predecessor cache, but the
         // published graph removed every uncached policy.
-        let (subset,subset_inputs)=built(Bundle{revision:52,registry:doc.registry,policies:prior.doc.policies.clone()},
+        let (subset,subset_inputs)=built(Bundle{revision:52,registry:doc.registry,policies:retained},
             Some((&old,&prior)));
         assert!(subset_inputs.complete);
         assert!(!Arc::ptr_eq(&subset.snapshot,&old.snapshot));

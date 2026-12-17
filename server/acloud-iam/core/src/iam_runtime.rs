@@ -2679,7 +2679,30 @@ fn line(r: &mut impl BufRead, b: &mut Vec<u8>) -> Result<bool, String> {
         .map(|n| n != 0)
         .map_err(|e| e.to_string())
 }
-type ScopedPrevious<'a> = (&'a BTreeMap<String, String>, &'a Snapshot);
+pub(crate) trait ScopedSource {
+    fn body(&self, name:&str)->Option<&str>;
+}
+impl ScopedSource for BTreeMap<String,String> {
+    fn body(&self,name:&str)->Option<&str>{self.get(name).map(String::as_str)}
+}
+
+#[cfg(feature="scoped-policy")]
+pub(crate) struct CompactScopedSource {
+    bytes:Box<str>,
+    rows:Box<[(u32,u32)]>,
+}
+#[cfg(feature="scoped-policy")]
+impl ScopedSource for CompactScopedSource {
+    fn body(&self,name:&str)->Option<&str>{
+        let i=self.rows.binary_search_by(|&(start,body)|
+            self.bytes[start as usize..body as usize].cmp(name)).ok()?;
+        let (_,body)=self.rows[i];
+        let end=self.rows.get(i+1).map_or(self.bytes.len(),|(start,_)|*start as usize);
+        Some(&self.bytes[body as usize..end])
+    }
+}
+
+type ScopedPrevious<'a> = (&'a dyn ScopedSource, &'a Snapshot);
 enum BindingInput<'a,R>{
     JsonLines(R),
     #[cfg_attr(not(feature="scoped-policy"),allow(dead_code))]
@@ -2710,7 +2733,7 @@ impl<R:BufRead> BindingInput<'_,R>{
                 let Some((scope,doc))=rows.next() else{return Ok(None);};
                 if !identifier(scope){return Err(format!("line {l}: invalid policy scope"));}
                 let compiled = previous.and_then(|(old, snapshot)| {
-                    if old.get(scope)? != doc { return None; }
+                    if old.body(scope)? != doc { return None; }
                     let span = snapshot.scoped_spans.as_ref()?.get(scope)?.clone();
                     snapshot.rules.get(span)
                 });
@@ -2778,7 +2801,7 @@ impl Snapshot {
             let prior = old.map(|(old, s)| (old, &s.owners[slot]));
             if let Some((docs, owner)) = prior {
                 if owner.scoped_spans.as_ref().is_some_and(|spans| spans.len() == rows.len())
-                    && rows.iter().all(|(id, body)| docs.get(*id) == Some(*body))
+                    && rows.iter().all(|(id, body)| docs.body(id) == Some(body.as_str()))
                 {
                     shards.owners.push(owner.clone());
                     continue;
@@ -2800,33 +2823,44 @@ impl Snapshot {
         Ok(base)
     }
 
-    // Keep whole shards only: the existing hot compiler can then verify
-    // exact membership and bytes. Unretained inputs are compiled normally.
+    // Pack whole retained shards using one exact UTF-8 arena and fixed-size indexes.
     #[cfg(feature="scoped-policy")]
-    pub(crate) fn retain_scoped_shard_inputs(
-        &self,mut docs:BTreeMap<String,String>,byte_limit:usize,row_limit:usize,
-    )->BTreeMap<String,String>{
-        let Some(shards)=&self.scoped_shards else{return BTreeMap::new();};
+    pub(crate) fn compact_scoped_shard_inputs(
+        &self,docs:&BTreeMap<String,String>,byte_limit:usize,
+    )->Option<CompactScopedSource>{
+        let shards=self.scoped_shards.as_ref()?;
+        let row_bytes=std::mem::size_of::<(u32,u32)>();
         let mut costs=[(0usize,0usize);SCOPED_SHARD_COUNT];
-        for (id,doc) in &docs{
+        for (id,doc) in docs{
             let cost=&mut costs[shards.slot(id)];
-            cost.0=cost.0.saturating_add(id.capacity().saturating_add(doc.capacity()).saturating_add(64));
+            cost.0=cost.0.saturating_add(id.len()).saturating_add(doc.len());
             cost.1=cost.1.saturating_add(1);
         }
         let mut order:[usize;SCOPED_SHARD_COUNT]=std::array::from_fn(|i|i);
-        order.sort_unstable_by_key(|&i|(costs[i].0,i));
-        let (mut bytes,mut rows)=(byte_limit,row_limit);
+        order.sort_unstable_by_key(|&i|(costs[i],i));
+        let (mut bytes,mut rows)=(0usize,0usize);
         let mut retain=[false;SCOPED_SHARD_COUNT];
         for i in order{
-            let (b,n)=costs[i];
-            if b<=bytes&&n<=rows{
-                bytes-=b;
-                rows-=n;
+            let next_bytes=bytes.saturating_add(costs[i].0);
+            let next_rows=rows.saturating_add(costs[i].1);
+            if next_bytes.saturating_add(next_rows.saturating_mul(row_bytes))<=byte_limit
+                && next_bytes<=u32::MAX as usize {
+                (bytes,rows)=(next_bytes,next_rows);
                 retain[i]=true;
             }
         }
-        docs.retain(|id,_|retain[shards.slot(id)]);
-        docs
+        if rows==0{return None;}
+        let (mut arena,mut entries)=(String::with_capacity(bytes),Vec::with_capacity(rows));
+        for (id,body) in docs{
+            if retain[shards.slot(id)]{
+                let start=arena.len() as u32;
+                arena.push_str(id);
+                let doc=arena.len() as u32;
+                arena.push_str(body);
+                entries.push((start,doc));
+            }
+        }
+        Some(CompactScopedSource {bytes:arena.into_boxed_str(),rows:entries.into_boxed_slice()})
     }
 
     #[cfg(feature="scoped-policy")]
@@ -4136,6 +4170,29 @@ mod tests {
             previous=hot;
             old_docs=docs;
         }
+    }
+
+    #[cfg(feature="scoped-policy")]
+    #[test]
+    fn compact_scoped_inputs_index_exact_bytes_at_utf8_boundaries() {
+        let snapshot=Snapshot::load_scoped_sharded(header(),&BTreeMap::new(),None).unwrap();
+        let docs=BTreeMap::from([
+            ("demo/a".to_owned(),"{\"text\":\"权限🐾\"}".to_owned()),
+            ("demo/a1".to_owned(),"".to_owned()),
+            ("demo/z".to_owned(),"尾".to_owned()),
+        ]);
+        let size=docs.iter().map(|(id,body)|id.len()+body.len()+8).sum::<usize>();
+        let cached=snapshot.compact_scoped_shard_inputs(&docs,size).unwrap();
+        assert_eq!(cached.bytes.len()+std::mem::size_of_val(cached.rows.as_ref()),size);
+        for (id,body) in &docs{assert_eq!(cached.body(id),Some(body.as_str()));}
+        for missing in ["demo","demo/a0","demo/a11","demo/zz","demo/尾"]{
+            assert_eq!(cached.body(missing),None);
+        }
+        let partial=snapshot.compact_scoped_shard_inputs(&docs,size-1);
+        if let Some(reuse)=partial {
+            assert!(reuse.bytes.len()+std::mem::size_of_val(reuse.rows.as_ref())<size);
+        }
+        assert!(snapshot.compact_scoped_shard_inputs(&docs,0).is_none());
     }
 
     #[cfg(feature="scoped-policy")]
