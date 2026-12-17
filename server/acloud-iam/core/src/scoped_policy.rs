@@ -16,18 +16,38 @@ pub(crate) struct Bundle {
     pub policies:BTreeMap<String,String>,
 }
 impl Bundle {
-    pub fn encode(&self)->Result<Vec<u8>,String>{serde_json::to_vec(self).map_err(|e|e.to_string())}
-    #[cfg(feature="control")]
-    pub(crate) fn validate<'p>(&self,prior_document:impl Fn(&str)->Option<&'p str>)->Result<(),String>{
-        let mut header=self.registry.clone();
-        header["revision"]=json!(self.revision);
-        Snapshot::validate_scoped(header,&self.policies,prior_document)
-    }
+    #[cfg(test)]
+    fn encode(&self)->Result<Vec<u8>,String>{serde_json::to_vec(self).map_err(|e|e.to_string())}
     pub fn compile(&self)->Result<Snapshot,String>{
         let mut header=self.registry.clone();
         header["revision"]=json!(self.revision);
         Snapshot::load_scoped(header,&self.policies)
     }
+}
+
+#[cfg(feature="control")]
+pub(crate) fn encode_validated_bundle<'p,T>(
+    revision:u64, registry:&Value,
+    policies:&BTreeMap<String,(T,String)>,
+    prior_document:impl Fn(&str)->Option<&'p str>,
+)->Result<Vec<u8>,String>{
+    use serde::ser::Serializer;
+    struct Documents<'a,T>(&'a BTreeMap<String,(T,String)>);
+    impl<T> Serialize for Documents<'_,T>{
+        fn serialize<S:Serializer>(&self, serializer:S)->Result<S::Ok,S::Error>{
+            serializer.collect_map(self.0.iter().map(|(id,(_,doc))|(id,doc)))
+        }
+    }
+    #[derive(Serialize)]
+    struct Outgoing<'a,I>{
+        revision:u64,
+        registry:&'a Value,
+        policies:I,
+    }
+    let mut header=registry.clone();
+    header["revision"]=json!(revision);
+    Snapshot::validate_scoped(header,policies.iter().map(|(id,(_,doc))|(id,doc)),prior_document)?;
+    serde_json::to_vec(&Outgoing{revision,registry,policies:Documents(policies)}).map_err(|e|e.to_string())
 }
 
 pub(crate) fn fingerprint(raw:&[u8])->String{format!("{:x}",Sha256::digest(raw))}
@@ -805,6 +825,27 @@ mod reuse_tests{
     const ALLOW:&str=r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:GetObject","Resource":"*"}]}"#;
     const DENY:&str=r#"{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Action":"s3:GetObject","Resource":"*"}]}"#;
     const PATTERN:&str="arn:aws:s3:::bucket/*";
+    #[cfg(feature="control")]
+    #[test]
+    fn borrowed_bundle_preserves_order_bytes_and_fingerprint(){
+        let mut old=bundle(42,ALLOW,PATTERN);
+        old.policies.insert("demo/z".into(),DENY.to_owned());
+        old.policies.insert("demo/a".into(),format!(" \n{}\t", ALLOW.replace("\"*\"", "\"arn:aws:s3:::bucket/\\u8d44\\u6e90/*\"")));
+        let rows:BTreeMap<_,_>=old.policies.iter().rev().map(|(id,doc)|(id.clone(),((),doc.clone()))).collect();
+        let expected=old.encode().unwrap();
+        for observed in [
+            encode_validated_bundle(old.revision,&old.registry,&rows,|_|None).unwrap(),
+            encode_validated_bundle(old.revision,&old.registry,&rows,|id|old.policies.get(id).map(String::as_str)).unwrap(),
+        ] {
+            assert_eq!(observed,expected);
+            assert_eq!(fingerprint(&observed),fingerprint(&expected));
+            assert_eq!(serde_json::from_slice::<Bundle>(&observed).unwrap().policies,old.policies);
+        }
+        let mut changed=rows;
+        changed.get_mut("demo/z").unwrap().1=DENY.replace("Deny","Invalid");
+        assert!(encode_validated_bundle(old.revision,&old.registry,&changed,|id|old.policies.get(id).map(String::as_str)).is_err());
+    }
+
     fn built(b:Bundle,previous:Option<(&Installed,&Bundle)>)->(Installed,Arc<Bundle>){
         let raw=b.encode().unwrap();
         let (next,doc)=compile(&raw,fingerprint(&raw),previous).unwrap();

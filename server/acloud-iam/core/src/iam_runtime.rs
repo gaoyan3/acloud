@@ -2891,14 +2891,14 @@ impl Snapshot {
     }
 
     #[cfg(feature="control")]
-    pub(crate) fn validate_scoped<'p>(header:serde_json::Value,policies:&BTreeMap<String,String>,
+    pub(crate) fn validate_scoped<'a,'p>(header:serde_json::Value,policies:impl Iterator<Item=(&'a String,&'a String)>+'a,
                                   prior_document:impl Fn(&str)->Option<&'p str>)->Result<(),String>{
         let h:Header=serde_json::from_value(header).map_err(|e|e.to_string())?;
         Self::checked_header(h)?;
         // A scoped map contributes one Identity document per unique scope.
         // Use the same scope and statement validation as the full loader.
         let mut source:BindingInput<'_,std::io::Empty>=BindingInput::Scoped{
-            rows:Box::new(policies.iter()),keep_spans:false,previous:None,
+            rows:Box::new(policies),keep_spans:false,previous:None,
         };
         let mut buffer=Vec::new();
         let mut conditions=ConditionPool::new();
@@ -3959,12 +3959,12 @@ mod tests {
             BTreeMap::from([("bad scope".to_owned(),body.clone())]),
             BTreeMap::new(),
         ] {
-            let cold=Snapshot::validate_scoped(header(),&current,|_|None);
-            assert_eq!(Snapshot::validate_scoped(header(),&current,old),cold);
+            let cold=Snapshot::validate_scoped(header(),current.iter(),|_|None);
+            assert_eq!(Snapshot::validate_scoped(header(),current.iter(),old),cold);
         }
         let mut invalid_header=header();
         invalid_header["revision"]=json!(0);
-        assert!(Snapshot::validate_scoped(invalid_header,&prior,old).is_err());
+        assert!(Snapshot::validate_scoped(invalid_header,prior.iter(),old).is_err());
     }
 
     #[cfg(feature="control")]
@@ -3987,7 +3987,7 @@ mod tests {
         for (policies,valid) in corpus {
             let full=Snapshot::load_scoped(header(),&policies).map(|_|());
             assert_eq!(full.is_ok(),valid);
-            assert_eq!(Snapshot::validate_scoped(header(),&policies,|_|None),full);
+            assert_eq!(Snapshot::validate_scoped(header(),policies.iter(),|_|None),full);
         }
         let policies=BTreeMap::from([("alice".to_owned(),valid)]);
         for h in [json!({}),json!({"revision":0,"actions":{}}), {
@@ -3997,7 +3997,7 @@ mod tests {
         }] {
             let full=Snapshot::load_scoped(h.clone(),&policies).map(|_|());
             assert!(full.is_err());
-            assert_eq!(Snapshot::validate_scoped(h,&policies,|_|None),full);
+            assert_eq!(Snapshot::validate_scoped(h,policies.iter(),|_|None),full);
         }
     }
 

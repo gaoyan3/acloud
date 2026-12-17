@@ -30,7 +30,7 @@ mod workspace_context;
 mod workspace_choices;
 use super::{bin, number, utf8, Config, Db, kube_names, resource_name::{Kind as IamKind, Name as IamName}};
 use crate::iam_runtime::{Decision, Request as EvalRequest, Snapshot as PolicySnapshot};
-use crate::scoped_policy::{Bundle,DecisionLogContext,Remote,RemoteError};
+use crate::scoped_policy::{encode_validated_bundle,DecisionLogContext,Remote,RemoteError};
 use arc_swap::ArcSwap;
 use axum::{
     body::to_bytes, extract::{Request, State}, http::{header, HeaderMap, Method, StatusCode},
@@ -658,13 +658,9 @@ fn load(db:&Db, head:&Value, remote:&Remote, previous:Option<&Graph>)->Result<Gr
     })?;
     let project_wildcards=project_wildcard::load(db,&scopes,&roles,&groups,&users)?;
     let wildcard_order=project_wildcard::index(&project_wildcards);
-    let documents:BTreeMap<_,_>=policies.iter().map(|(id,(_,doc))|(id.clone(),doc.clone())).collect();
-    let wire=Bundle{revision,registry:head.clone(),policies:documents};
-    // The publisher passes only the last successfully committed graph
-    // from this process. Each scope and header still passes validation;
-    // exact same-scope bytes can reuse the prior statement validation.
-    wire.validate(|id| previous.and_then(|p|p.policies.get(id)).map(|(_,old)|old.as_str()))?;
-    let bundle=wire.encode()?;
+    // Validate and encode the current ordered rows without copying every document.
+    let bundle=encode_validated_bundle(revision,head,&policies,
+        |id| previous.and_then(|p|p.policies.get(id)).map(|(_,old)|old.as_str()))?;
     let hash=crate::scoped_policy::fingerprint(&bundle);
     let actions=head["actions"].as_object().ok_or("missing action registry")?.keys().map(|key|key.to_ascii_lowercase()).collect();
     let evaluator=Evaluator::Remote{client:remote.clone(),hash,bundle:bundle.into(),actions};
