@@ -24,10 +24,12 @@ def check_dns_records(c,sides,scope,peer,admin,reader,traced,change,p,n,policies
         c.expect(c.request(dns_port,endpoint+"?"+urlencode({"scope":scope}),method="POST",cookie=admin,intent=intent,
             payload={"name":f"probe-{i:02}","type":"A","value":"192.0.2.10","ttl":300}),{201},"synthetic record")
     calls=0
-    def records(*,limit=16,after=None,selected=True,revision=None,status=200,target=scope):
+    def records(*,limit=16,after=None,selected=True,revision=None,status=200,target=scope,term=None,kind=None):
         nonlocal calls
         query={"scope":target,"limit":limit}
         if after is not None: query["after"]=after
+        if term is not None: query["q"]=term
+        if kind is not None: query["type"]=kind
         if selected: query["role"]=selected_role
         start=len(traced)
         data,_=c.expect(c.request(dns_port,endpoint+"?"+urlencode(query),cookie=reader),{status},"record access")
@@ -62,6 +64,18 @@ def check_dns_records(c,sides,scope,peer,admin,reader,traced,change,p,n,policies
             after=data["next_after"]
             if after is None: break
         assert after is None and seen==[id for id in ids if id not in selected_ids]
+    # Search and record type are applied before pagination, together with
+    # typed policy exclusions. A hit on a denied record is still empty.
+    allowed=[row for row in baseline["items"] if row["id"] not in selected_ids]
+    denied_name=baseline["items"][4]["name"]
+    for selected in (False,True):
+        data=records(limit=5,selected=selected,revision=v,term="probe-",kind="A")
+        assert [row["id"] for row in data["items"]]==[row["id"] for row in allowed[:5]]
+        assert data["next_after"]==allowed[4]["id"]
+        for term,kind,wanted in ((denied_name,"A",[]),(allowed[0]["name"],"A",[allowed[0]["id"]]),
+                                 ("probe-","TXT",[])):
+            data=records(limit=1,selected=selected,revision=v,term=term,kind=kind)
+            assert [row["id"] for row in data["items"]]==wanted and data["next_after"] is None
     # An outage must not widen the last acknowledged partial Deny.
     with unavailable("policy"):
         for selected in (False,True):
@@ -82,7 +96,7 @@ def check_dns_records(c,sides,scope,peer,admin,reader,traced,change,p,n,policies
         assert data["zone_name"]==zone["name"] and [x["id"] for x in data["items"]]==ids
     records(status=403,target=peer)
     print(json.dumps({"policies":policies,"record_page_and_denial_requests":calls,"policy_rpcs":calls,
-        "record_exclusion_cursor":True,"outage_preserves_partial_deny":True,"parent_deny_blocks_children":True,"zone_metadata_separate":True},sort_keys=True))
+        "record_exclusion_cursor":True,"search_preserves_partial_deny":True,"outage_preserves_partial_deny":True,"parent_deny_blocks_children":True,"zone_metadata_separate":True},sort_keys=True))
 
 
 def run(args):
