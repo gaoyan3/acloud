@@ -4,7 +4,7 @@ use super::{bin, conflict, cookie, forbidden, lifecycle, unavailable, App, Error
 use axum::http::{header, HeaderMap, StatusCode};
 use serde_json::json;
 use crate::{iam_runtime::kube_collection_projection::{Collection, Predicate, RuleSet, Term, MAX_CHECKS, MAX_RESPONSE_TERMS},kube_names};
-use serde::Deserialize;
+use serde::{Deserialize,Serialize};
 use std::collections::{BTreeMap,BTreeSet};
 
 #[derive(Clone,Copy)]
@@ -135,10 +135,19 @@ impl Plan {
     }
 }
 
-pub(super) async fn authorize(app:&App,headers:&HeaderMap,w:&Workspace,family:Family,cluster:Option<&Target>)->R<(u64,Vec<String>)>{
+#[derive(Serialize)]
+pub(super) struct InventoryOwner { pub scope:String, pub scope_owner:String }
+
+pub(super) enum Hint<'a> { Cluster(&'a Target), Inventory(&'a [InventoryOwner]) }
+
+pub(super) async fn authorize(app:&App,headers:&HeaderMap,w:&Workspace,family:Family,hint:Option<Hint<'_>>)->R<(u64,Vec<String>)>{
     let endpoint=app.iam.join("collection").map_err(|_|unavailable())?;
     let mut query=json!({"scope":w.scope,"role":w.role,"kind":family.wire()});
-    if let Some(target)=cluster { query["cluster_hint"]=json!(target); }
+    match hint {
+        Some(Hint::Cluster(target))=>query["cluster_hint"]=json!(target),
+        Some(Hint::Inventory(owners))=>query["inventory_owners"]=json!(owners),
+        None=>{},
+    }
     let response=app.http.post(endpoint).bearer_auth(&app.iam_token).header(header::COOKIE,cookie(headers)?.clone())
         .json(&query)
         .send().await.map_err(|_|unavailable())?;

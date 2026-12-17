@@ -275,6 +275,94 @@ def check_kube_inventory_account(c,db,credentials,kube,scope,cluster,role,reader
                       "missing_cluster_empty":True,"account_filter_outage_fail_closed":True,"stale_owner_hidden":True},sort_keys=True))
 
 
+def check_kube_whole_account(c,db,credentials,kube,scope,cluster,role,reader,admin,identity,traced,change,unavailable):
+    account=scope.rsplit("/",1)[0]
+    # The earlier exact-cluster scenario has already created 40 empty
+    # projects. Add 130, exceeding the old whole-account projection budget.
+    for i in range(40,170):
+        slug=f"inventory-other-{i:02}"
+        change({"kind":"project","account":account,"code":slug,"name":slug})
+    sql=db["kubernetes"]
+    def fixture_sql(statement):
+        result=sql.connect(*credentials["kubernetes"],"USE `acloud-kubernetes`; "+statement)
+        assert result.returncode==0,"fixture inventory SQL failed"
+    requests={}
+    def page(family,selected,limit,*,after=None,status=200,revision=None):
+        params={"scope":account,"limit":limit}
+        if selected: params["role"]=role
+        if after is not None: params["after"]=after
+        start=len(traced)
+        data,_=c.expect(c.request(kube,"/api/kubernetes/"+family+"?"+urlencode(params),cookie=reader),
+                        {status},"whole account inventory")
+        if status!=200:
+            assert "items" not in data
+            return None,None
+        calls=traced[start:]
+        assert len(calls)==1 and calls[0][-1] and calls[0][3]==calls[0][4]==data["revision"]
+        if revision is not None: assert data["revision"]==revision
+        keys=[(r["cluster"],r["id"]) for r in data["items"]]
+        return (keys,data["next_cursor"]),len(calls[0][1])
+
+    for family,prefix in (("nodes","fixture-node-"),("pods","fixture-pod-")):
+        for selected in (False,True):
+            counts=set()
+            for size in (1,16):
+                (seen,_),count=page(family,selected,size)
+                assert seen==[(cluster,f"{prefix}{i:02}") for i in range(size)]
+                counts.add(count)
+            assert counts=={(3 if family=="nodes" else 1)*(2 if selected else 1)}
+            requests[f"{family}-role{int(selected)}"]=counts.pop()
+
+    other_scope=account+"/inventory-other-169"
+    d,_=c.expect(c.request(kube,"/api/kubernetes/clusters?"+urlencode({"scope":other_scope}),
+                 method="POST",cookie=admin,intent="cluster-mutation",payload={"name":"Rollover late project"}),
+                 {201},"second cluster")
+    other=d["id"]
+    assert other.isascii() and other.replace("-","").isalnum()
+    fixture_sql("INSERT INTO kubernetes_node_inventory (cluster_id,node_id,name,status) "
+                f"VALUES ('{other}','fixture-extra-node','fixture-extra-node','ready'); "
+                "INSERT INTO kubernetes_pod_inventory (cluster_id,namespace,pod_id,name,status,node) "
+                f"VALUES ('{other}','example-b','fixture-extra-pod','fixture-extra-pod','Running','fixture-extra-node');")
+
+    def collect(family,selected,expected,revision=None):
+        found=[]; after=None
+        for _ in range(len(expected)+1):
+            (items,after),count=page(family,selected,5,after=after,revision=revision)
+            assert 0<count<=(6 if family=="nodes" else 2)*(2 if selected else 1)
+            found.extend(items)
+            if after is None: break
+        assert after is None and found==expected,(family,found,expected)
+    for family,pre,tail in (("nodes","fixture-node-","fixture-extra-node"),("pods","fixture-pod-","fixture-extra-pod")):
+        for selected in (False,True):
+            collect(family,selected,sorted([(cluster,f"{pre}{i:02}") for i in range(24)]+[(other,tail)]))
+
+    doc=json.dumps({"Version":"2012-10-17","Statement":[
+        {"Effect":"Deny","Action":["kubernetes:ListNodes","kubernetes:ListPods"],"Resource":"*"}]})
+    policy=change({"kind":"policy","scope":other_scope,"name":"Inventory exclusion","document_json":doc})["id"]
+    denial=change({"kind":"role","scope":other_scope,"name":"Inventory exclusion","policies":[policy]})["id"]
+    rev=change({"kind":"grant","scope":other_scope,"role":denial,"subject_kind":"user","subject":identity},wait=False)["revision"]
+    for family,prefix in (("nodes","fixture-node-"),("pods","fixture-pod-")):
+        for selected in (False,True):
+            collect(family,selected,[(cluster,f"{prefix}{i:02}") for i in range(24)],rev)
+
+    # Empty inventory still goes through Policy with a zero-check plan.
+    assert cluster.isascii() and cluster.replace("-","").isalnum()
+    for table in ("kubernetes_node_inventory","kubernetes_pod_inventory"):
+        # The application user cannot delete inventory rows. Only the
+        # isolated fixture owner removes its synthetic test records here.
+        sql.root(f"USE `acloud-kubernetes`; DELETE FROM {table} WHERE cluster_id IN ('{cluster}','{other}');")
+    for family in ("nodes","pods"):
+        for selected in (False,True):
+            assert page(family,selected,16,revision=rev)==(([],None),0)
+    with unavailable("policy"):
+        for family in ("nodes","pods"):
+            page(family,True,16,status=503)
+    for family in ("nodes","pods"):
+        assert page(family,True,16,revision=rev)==(([],None),0)
+    print(json.dumps({"whole_account_extra_projects":170,"checks":requests,"multi_owner_pages":True,
+                      "selected_role_preserves_deny":True,"zero_checks_still_calls_policy":True},sort_keys=True))
+
+
 def run(args):
     password = secrets.token_urlsafe(24)
     c, f = console, fixture
@@ -337,6 +425,7 @@ def run(args):
                 check_kube_inventory(c,db,creds,ports,scope,peer,cluster,kube_role,
                                      reader,traced,change,p,n,args.policies,unavailable)
                 check_kube_inventory_account(c,db,creds,kube,scope,cluster,kube_role,reader,identity,user,traced,change,unavailable)
+                check_kube_whole_account(c,db,creds,kube,scope,cluster,kube_role,reader,admin,identity,traced,change,unavailable)
                 return
             if args.dns_records:
                 check_dns_records(c,sides,scope,peer,admin,reader,traced,change,p,n,args.policies,unavailable)

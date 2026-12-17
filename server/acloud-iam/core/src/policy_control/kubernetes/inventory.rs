@@ -109,6 +109,32 @@ fn rows(db:&Db,f:&Filters,kind:Kind,after:Option<&[String]>,batch:usize,policy:&
     }
     Ok(rows)
 }
+// One product-local query, with indexed existence by cluster. This is a
+// candidate set only; no row or permission is returned from this read.
+fn inventory_owners(db:&Db,account:&str,kind:Kind)->R<Option<Vec<collection::InventoryOwner>>>{
+    use crate::iam_runtime::kube_collection_projection::MAX_CHECKS;
+    let table=if kind==Kind::Node{"kubernetes_node_inventory"}else{"kubernetes_pod_inventory"};
+    let limit=MAX_CHECKS+1;
+    let account=bin(account);
+    let prefix_len=CLUSTER_PREFIX.len();
+    let mut rows=db.rows(&format!("SELECT DISTINCT d.scope,d.scope_owner FROM kubernetes_cluster_directory d
+        WHERE d.deleted=0 AND (d.scope={account} OR d.account={account})
+        AND EXISTS (SELECT 1 FROM {table} i WHERE i.cluster_id=SUBSTRING(CAST(d.arn AS BINARY),{}))
+        LIMIT {limit}",prefix_len+1))?;
+    let mut owners=Vec::new();
+    while let Some(row)=rows.next()?{
+        if owners.len()==MAX_CHECKS { return Ok(None); } // never truncate a candidate set
+        let [scope,owner]:[Vec<u8>;2]=row.try_into().map_err(|_|unavailable())?;
+        let (scope,owner)=(utf8(&scope)?,utf8(&owner)?);
+        if lifecycle::valid_scope_owner(scope,owner){
+            owners.push(collection::InventoryOwner{scope:scope.into(),scope_owner:owner.into()});
+        }else{
+            return Ok(None); // retain baseline when local directory evidence is malformed
+        }
+    }
+    Ok(Some(owners))
+}
+
 async fn list(app:Arc<App>,uri:Uri,headers:HeaderMap,kind:Kind)->R<Response>{
     let filters=filters(&uri,kind,true)?;
     let family=if kind==Kind::Node{collection::Family::Node}else{collection::Family::Pod};
@@ -123,7 +149,16 @@ async fn list(app:Arc<App>,uri:Uri,headers:HeaderMap,kind:Kind)->R<Response>{
         }
         _=>None,
     };
-    let (revision,policy)=collection::authorize(&app,&headers,&filters.workspace,family,cluster_hint.as_ref()).await?;
+    let owners=if filters.cluster.is_none()
+        &&lifecycle::account_path(&filters.workspace.scope)==Some(filters.workspace.scope.as_str()){
+        let config=app.config.clone();
+        let account=filters.workspace.scope.clone();
+        tokio::task::spawn_blocking(move||inventory_owners(&Db::open(&config)?,&account,kind))
+            .await.ok().and_then(Result::ok).flatten()
+    }else{None};
+    let hint=cluster_hint.as_ref().map(collection::Hint::Cluster)
+        .or_else(||owners.as_deref().map(collection::Hint::Inventory));
+    let (revision,policy)=collection::authorize(&app,&headers,&filters.workspace,family,hint).await?;
     let limit=filters.page.limit;
     let config=app.config.clone();
     let mut visible=tokio::task::spawn_blocking(move||{

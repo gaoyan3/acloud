@@ -410,11 +410,16 @@ impl DirectoryKind {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct InventoryOwner { scope:String, scope_owner:String }
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct CollectionQuery {
     scope:String,
     role:Option<String>,
     kind:DirectoryKind,
     cluster_hint:Option<AttestedResource>,
+    inventory_owners:Option<Vec<InventoryOwner>>,
 }
 
 fn collection_unavailable()->Fault {
@@ -462,12 +467,24 @@ pub(super) fn collection(graph:&Graph,actor:&str,q:CollectionQuery)->R<Value> {
         .filter(|hint| scope.kind=="account" && !matches!(q.kind,DirectoryKind::Cluster) && cluster_arn(&hint.arn))
         .and_then(|hint| graph.scopes.get(&hint.scope)
             .filter(|actual| matches_scope(actual,&workspace,&hint.scope_owner)));
+    let scoped_owners=q.inventory_owners.as_ref().filter(|owners|
+        q.cluster_hint.is_none() && scope.kind=="account" && !matches!(q.kind,DirectoryKind::Cluster)
+        && owners.len()<=crate::iam_runtime::kube_collection_projection::MAX_CHECKS).map(|owners|{
+        // Distinct directory owners are only candidates. Recheck each
+        // generation and membership before building any SQL permission.
+        owners.iter().filter_map(|hint| graph.scopes.get(&hint.scope)
+            .filter(|actual| matches_scope(actual,&workspace,&hint.scope_owner))
+            .map(|actual| (&actual.id,actual)))
+            .collect::<std::collections::BTreeMap<_,_>>()
+    });
     let project_prefix=format!("{}/",scope.id);
     let projects=graph.scopes.range(project_prefix.clone()..)
-        .take_while(|(id,_)|exact_owner.is_none()&&scope.kind=="account"&&id.starts_with(&project_prefix))
+        .take_while(|(id,_)|exact_owner.is_none()&&scoped_owners.is_none()&&scope.kind=="account"&&id.starts_with(&project_prefix))
         .map(|(_,candidate)|candidate)
         .filter(|candidate|candidate.kind=="project"&&candidate.parent==scope.id);
-    for owner in std::iter::once(exact_owner.unwrap_or(scope)).chain(projects) {
+    let owners=scoped_owners.as_ref().into_iter().flat_map(|map|map.values().copied());
+    let fallback=std::iter::once(exact_owner.unwrap_or(scope)).filter(|_|scoped_owners.is_none());
+    for owner in fallback.chain(projects).chain(owners) {
         if !graph.access(actor,&owner.id)||workspace.selected.as_ref().is_some_and(|role|
             graph.selected_at(actor,role,&owner.id).is_err()){
             continue;
