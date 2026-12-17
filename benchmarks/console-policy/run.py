@@ -51,7 +51,11 @@ def identity_doc(i):
                                            "Effect": "Deny" if i % 2 == 0 else "Allow"}))
 
 
-def seed(node, profile, documents, attached):
+def target_policy(documents, attached):
+    return f"{SCOPE}/bench-{max(attached, min(documents - 1, 5000))}"
+
+
+def seed(node, profile, documents, attached, mode):
     # SQL uses only fixed fixture templates and bounded integer counters.
     for start in range(0, documents, 250):
         rows = []
@@ -59,6 +63,10 @@ def seed(node, profile, documents, attached):
             doc = identity_doc(i) if i < attached else unrelated(i)
             rows.append(f"('{SCOPE}/bench-{i}','{SCOPE}','Synthetic {i}',FALSE,'{doc}')")
         node.root("INSERT INTO `acloud-iam`.scoped_policy (id,owner,name,reusable,doc) VALUES " + ",".join(rows))
+    if mode == "list-access":
+        policy = target_policy(documents, attached)
+        node.root(f"INSERT INTO `acloud-iam`.scoped_role_policy(role_id,policy_id) VALUES "
+                  f"('{ROLE['role']}','{policy}')")
     if profile == "dense":
         for start in range(0, attached, 250):
             rows = [f"('{ROLE['role']}','{SCOPE}/bench-{i}')" for i in range(start, min(attached, start + 250))]
@@ -115,9 +123,8 @@ def session(port, cookie):
     return connection, send
 
 
-def sample_run(port, password, changes, profile, reader_role, documents, attached):
-    # Keep the original target in the default workload; always edit an unattached document.
-    target = f"{SCOPE}/bench-{max(attached, min(documents - 1, 5000))}"
+def sample_run(port, password, changes, profile, reader_role, documents, attached, mode, policy_log):
+    target = target_policy(documents, attached)
     login = console.request(port, "/api/login", method="POST", payload={"username": "admin", "password": password})
     if login[0] != 200 or "set-cookie" not in login[2]:
         raise RuntimeError(f"synthetic admin login failed (HTTP {login[0]})")
@@ -132,6 +139,10 @@ def sample_run(port, password, changes, profile, reader_role, documents, attache
         item.get("username") == "admin" and item.get("id", "").startswith("u_") for item in expected
     ):
         raise RuntimeError("initial list did not include the seeded ordinary administrator")
+
+    if mode == "list-access":
+        return list_access_run(port, cookie, options, expected, initial, target,
+                               changes, profile, reader_role, documents, attached, policy_log)
 
     per_epoch = READS_PER_SECOND * WRITE_INTERVAL
     epochs = changes + 2 * WARM_EPOCHS
@@ -207,6 +218,131 @@ def sample_run(port, password, changes, profile, reader_role, documents, attache
     }
 
 
+def observed_list_outcomes(path, expected_requests):
+    # Wait for async telemetry only after all latency samples have completed.
+    deadline = time.monotonic() + 3
+    while True:
+        outcomes, requests = {}, set()
+        with path.open() as log:
+            for line in log:
+                try:
+                    entry = json.loads(line)
+                except ValueError:
+                    continue
+                if entry.get("event") != "policy_decision" or entry.get("action") != "iam:ListUsers":
+                    continue
+                revision, request_id = entry.get("revision"), entry.get("policy_request_id")
+                if type(revision) is int and type(request_id) is int:
+                    requests.add(request_id)
+                    decision = entry.get("decision") if entry.get("requested_revision") == revision else "wrong_revision"
+                    outcomes.setdefault(revision, set()).add(decision or "missing")
+        if len(requests) >= expected_requests or time.monotonic() >= deadline:
+            return outcomes, len(requests)
+        time.sleep(0.05)
+
+
+def list_access_run(port, cookie, options, expected, initial, target,
+                    changes, profile, reader_role, documents, attached, policy_log):
+    per_epoch = READS_PER_SECOND * WRITE_INTERVAL
+    epochs = changes + 2 * WARM_EPOCHS
+    start = time.monotonic() + 1.5
+
+    timeline=[]
+    def verdict(status, body, rev):
+        if (rev-initial)%2:
+            return status==403 and "items" not in body
+        return status==200 and body.get("revision")==rev and body.get("items")==expected
+
+    def reader(lane):
+        connection, send=session(port, cookie)
+        try:
+            if send(ENDPOINT, options)[0] != 200:
+                raise RuntimeError("could not warm the synthetic reader")
+            rows=[]
+            for slot in range(lane, epochs*per_epoch, READS_PER_SECOND):
+                epoch=slot//per_epoch
+                phase="before" if epoch<WARM_EPOCHS else "after" if epoch>=WARM_EPOCHS+changes else "updates"
+                due=start+slot/READS_PER_SECOND
+                until(due)
+                sent=time.monotonic()
+                status, body=send(ENDPOINT, options)
+                rows.append((phase, due, sent, time.monotonic(), status, body))
+            return rows
+        finally:
+            connection.close()
+
+    def writer():
+        connection, send=session(port, cookie)
+        witness_connection, witness=session(port, cookie)
+        try:
+            rows=[]
+            for i in range(changes):
+                due=start+(WARM_EPOCHS+i)*WRITE_INTERVAL
+                until(due)
+                effect="Deny" if i%2==0 else "Allow"
+                document=policy_doc(
+                    {"Effect":effect, "Action":"iam:ListUsers", "Resource":"*"})
+                sent=time.monotonic()
+                status, body=send("/api/scoped/changes",{"expected_revision":initial+i, "active_role":ROLE,
+                    "change":{"kind":"edit_policy", "policy":target, "name":"Synthetic live edit",
+                              "description":"Synthetic list authorization", "document_json":document}})
+                ack=time.monotonic()
+                result=body.get("revision")
+                if status!=201 or result!=initial+i+1:
+                    raise RuntimeError(f"revision {initial+i+1} write failed (HTTP {status})")
+                timeline.append((sent, ack, result))
+                observed_body_status, observed_body=witness(ENDPOINT, options)
+                if not verdict(observed_body_status, observed_body, result):
+                    raise RuntimeError(f"same-session witness revision {result}: HTTP {observed_body_status}, expected {effect}")
+                rows.append((sent-due, ack-sent, status, result))
+            return rows
+        finally:
+            connection.close()
+            witness_connection.close()
+
+    with ThreadPoolExecutor(max_workers=READS_PER_SECOND+1) as pool:
+        readers=[pool.submit(reader, lane) for lane in range(READS_PER_SECOND)]
+        writes=pool.submit(writer)
+        raw_rows=[sample for job in readers for sample in job.result()]
+        updates=writes.result()
+    final=initial+changes
+    rows=[]
+    stable=0
+    for phase, due, sent, ended, status, body in raw_rows:
+        low=max([initial]+[rev for _, ack, rev in timeline if ack<=sent])
+        high=max([initial]+[rev for writing, _, rev in timeline if writing<=ended])
+        stable+=low==high
+        # An overlapping read may be evaluated on either legitimately active
+        # revision, but may never use a revision before an acknowledged write.
+        correct=any(verdict(status, body, rev) for rev in range(low, high+1))
+        rev=body.get("revision")
+        rows.append(Sample(phase, sent-due, ended-sent, status, correct, rev if type(rev)is int else None))
+    observed={rev for *_, rev in updates}
+    expected_revisions=set(range(initial+1, final+1))
+    # One baseline, one warm read per lane, all concurrent samples, and
+    # one post-ack witness per update. Selected-role checks may emit multiple
+    # decision rows for the same Policy HTTP request.
+    expected_requests = 1 + READS_PER_SECOND + epochs * per_epoch + changes
+    policy_outcomes, policy_requests = observed_list_outcomes(policy_log, expected_requests)
+    good = (len(rows) == epochs * per_epoch and all(r.correct for r in rows)
+            and observed == expected_revisions and stable > len(rows) // 2
+            and policy_requests == expected_requests
+            and policy_outcomes == {rev: {"explicit_deny" if (rev-initial) % 2 else "allow"}
+                                    for rev in range(initial, final + 1)})
+    return {
+        "profile": profile, "reader_role": reader_role, "passed": good, "reads_per_second_offered": READS_PER_SECOND,
+        "policies_added": documents, "synthetic_role_attachments": (attached if profile == "dense" else 0)+1,
+        "updates_planned": changes, "updates_committed": sum(s == 201 for _, _, s, _ in updates),
+        "updates_observed_in_same_session": len(observed), "stable_window_requests": stable,
+        "list_policy_requests": policy_requests,
+        "policy_outcomes_by_revision": {rev: sorted(outcomes) for rev, outcomes in sorted(policy_outcomes.items())}, "unobserved_revisions": sorted(expected_revisions - observed),
+        "write_dispatch_ms": percentiles(r[0] for r in updates), "write_latency_ms": percentiles(r[1] for r in updates),
+        "request_count": len(rows), "correct_responses": sum(r.correct for r in rows),
+        "window": {kind: measurement([x for x in rows if x.phase == kind])
+                   for kind in ("before", "updates", "after")},
+    }
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bin-dir", type=Path, required=True)
@@ -220,6 +356,8 @@ def main():
                         help="number of synthetic policy documents per profile (default: %(default)s)")
     parser.add_argument("--attachments", type=int, default=ATTACHED, metavar="1–2000",
                         help="number bound to the dense reader role (default: %(default)s)")
+    parser.add_argument("--edit-mode", choices=("unbound", "list-access"), default="unbound",
+                        help="edit an unrelated policy, or toggle the list permission and verify both decisions")
     args = parser.parse_args()
     if not 2 <= args.policies <= MAX_DOCUMENTS:
         parser.error(f"--policies must be between 2 and {MAX_DOCUMENTS}")
@@ -243,14 +381,15 @@ def main():
         password = secrets.token_urlsafe(24)
         with database as nodes:
             creds = fixture.bootstrap(nodes, admin_hash=fixture.fixture_argon2id(password))
-            seed(nodes["iam"], profile, args.policies, args.attachments)
+            seed(nodes["iam"], profile, args.policies, args.attachments, args.edit_mode)
             with console.serve(binaries, nodes, creds, path, fixture_password=password) as (ports, _):
-                result = sample_run(ports["iam"], password, args.writes, profile, args.reader_role, args.policies, args.attachments)
+                result = sample_run(ports["iam"], password, args.writes, profile, args.reader_role,
+                                    args.policies, args.attachments, args.edit_mode, path / "policy.log")
         results.append(result)
         print(json.dumps(result, sort_keys=True), flush=True)
         if not result["passed"]:
             break
-    (out / "summary.json").write_text(json.dumps({"scenario": "iam-console-policy-v1",
+    (out / "summary.json").write_text(json.dumps({"scenario": "iam-console-policy-v1" if args.edit_mode == "unbound" else "iam-console-list-access-v1",
         "architecture": platform.machine(), "write_interval_seconds": WRITE_INTERVAL,
         "order": args.order, "results": results}, indent=2, sort_keys=True) + "\n")
     if len(results) != 2 or not all(r["passed"] for r in results):
