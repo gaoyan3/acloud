@@ -60,23 +60,36 @@ fn seek(columns:&[&str],positions:&[String])->String{
     }).collect::<Vec<_>>().join(" OR ");
     format!(" AND ({parts})")
 }
-fn rows(db:&Db,f:&Filters,kind:Kind,after:Option<&[String]>,batch:usize,policy:&[String])->R<Vec<(Vec<String>,Value)>>{
+fn inventory_table(kind:Kind)->&'static str{
+    if kind==Kind::Node{"kubernetes_node_inventory"}else{"kubernetes_pod_inventory"}
+}
+
+fn inventory_filter(f:&Filters,kind:Kind)->String{
+    let fields:&[&str]=match kind{
+        Kind::Node=>&["i.node_id","i.name"],
+        Kind::Pod=>&["i.pod_id","i.name","i.node"],
+    };
+    let mut filter=String::new();
+    if let Some(id)=&f.cluster{filter.push_str(&format!(" AND i.cluster_id={}",bin(id)));}
+    if let Some(ns)=&f.namespace{filter.push_str(&format!(" AND i.namespace={}",bin(ns)));}
+    filter.push_str(&paging::search_sql(f.page.search.as_deref(),fields));
+    filter
+}
+
+fn rows(db:&Db,f:&Filters,kind:Kind,mut filter:String,after:Option<&[String]>,batch:usize,policy:&[String])->R<Vec<(Vec<String>,Value)>>{
     let (list,cordon,uncordon)=match (kind,policy){
         (Kind::Node,[read,cordon,uncordon])=>(read.as_str(),cordon.as_str(),uncordon.as_str()),
         (Kind::Pod,[read])=>(read.as_str(),"0","0"),
         _=>return Err(unavailable()),
     };
-    let (table,cols,keys,fields):( &str,&str,&[&str],&[&str])=match kind{
-        Kind::Node=>("kubernetes_node_inventory","i.node_id,i.name,i.status,i.unschedulable,i.version",
-            &["i.cluster_id","i.node_id"],&["i.node_id","i.name"]),
-        Kind::Pod=>("kubernetes_pod_inventory","i.pod_id,i.name,i.status,i.namespace,i.node",
-            &["i.cluster_id","i.namespace","i.pod_id"],&["i.pod_id","i.name","i.node"]),
+    let table=inventory_table(kind);
+    let (cols,keys):(&str,&[&str])=match kind{
+        Kind::Node=>("i.node_id,i.name,i.status,i.unschedulable,i.version",&["i.cluster_id","i.node_id"]),
+        Kind::Pod=>("i.pod_id,i.name,i.status,i.namespace,i.node",&["i.cluster_id","i.namespace","i.pod_id"]),
     };
-    let mut filter=String::new();
-    if let Some(id)=&f.cluster{filter.push_str(&format!(" AND i.cluster_id={}",bin(id)));}
-    if let Some(ns)=&f.namespace{filter.push_str(&format!(" AND i.namespace={}",bin(ns)));}
+    // The cursor restricts the final authorized read, not the ownership
+    // domain, so authorization grouping is stable across continuation pages.
     if let Some(after)=after{filter.push_str(&seek(keys,after));}
-    filter.push_str(&paging::search_sql(f.page.search.as_deref(),fields));
     let scope=bin(&f.workspace.scope);
     let order=keys.join(",");
     let query=format!("SELECT i.cluster_id,d.name,d.scope,{cols},({cordon}),({uncordon})
@@ -111,15 +124,15 @@ fn rows(db:&Db,f:&Filters,kind:Kind,after:Option<&[String]>,batch:usize,policy:&
 }
 // One product-local query, with indexed existence by cluster. This is a
 // candidate set only; no row or permission is returned from this read.
-fn inventory_owners(db:&Db,account:&str,kind:Kind)->R<Option<Vec<collection::InventoryOwner>>>{
+fn inventory_owners(db:&Db,account:&str,kind:Kind,filter:&str)->R<Option<Vec<collection::InventoryOwner>>>{
     use crate::iam_runtime::kube_collection_projection::MAX_CHECKS;
-    let table=if kind==Kind::Node{"kubernetes_node_inventory"}else{"kubernetes_pod_inventory"};
+    let table=inventory_table(kind);
     let limit=MAX_CHECKS+1;
     let account=bin(account);
     let prefix_len=CLUSTER_PREFIX.len();
     let mut rows=db.rows(&format!("SELECT DISTINCT d.scope,d.scope_owner FROM kubernetes_cluster_directory d
         WHERE d.deleted=0 AND (d.scope={account} OR d.account={account})
-        AND EXISTS (SELECT 1 FROM {table} i WHERE i.cluster_id=SUBSTRING(CAST(d.arn AS BINARY),{}))
+        AND EXISTS (SELECT 1 FROM {table} i WHERE i.cluster_id=SUBSTRING(CAST(d.arn AS BINARY),{}){filter})
         LIMIT {limit}",prefix_len+1))?;
     let mut owners=Vec::new();
     while let Some(row)=rows.next()?{
@@ -133,6 +146,24 @@ fn inventory_owners(db:&Db,account:&str,kind:Kind)->R<Option<Vec<collection::Inv
         }
     }
     Ok(Some(owners))
+}
+
+fn candidate_owners(db:&Db,account:&str,kind:Kind,selected:bool,filter:&str)
+    ->R<Option<Vec<collection::InventoryOwner>>>{
+    use crate::iam_runtime::kube_collection_projection::MAX_CHECKS;
+    // A name search can scan thousands of rows within even a single
+    // cluster. Do that additional scan only when Policy would otherwise
+    // evaluate a substantial owner set. This threshold only chooses a
+    // query plan; it does not allow or deny access.
+    let broad=inventory_owners(db,account,kind,"")?;
+    let actions=if kind==Kind::Node { 3 }else{ 1 };
+    let max_checks_per_owner=actions*if selected { 2 }else{ 1 };
+    let small=broad.as_ref().is_some_and(|owners|owners.len()*max_checks_per_owner<=MAX_CHECKS/4);
+    if filter.is_empty()||small{return Ok(broad);}
+    match inventory_owners(db,account,kind,filter){
+        Ok(Some(narrow))=>Ok(Some(narrow)),
+        _=>Ok(broad),
+    }
 }
 
 async fn list(app:Arc<App>,uri:Uri,headers:HeaderMap,kind:Kind)->R<Response>{
@@ -149,11 +180,14 @@ async fn list(app:Arc<App>,uri:Uri,headers:HeaderMap,kind:Kind)->R<Response>{
         }
         _=>None,
     };
+    let filter=inventory_filter(&filters,kind);
     let owners=if filters.cluster.is_none()
         &&lifecycle::account_path(&filters.workspace.scope)==Some(filters.workspace.scope.as_str()){
         let config=app.config.clone();
         let account=filters.workspace.scope.clone();
-        tokio::task::spawn_blocking(move||inventory_owners(&Db::open(&config)?,&account,kind))
+        let filter=filter.clone();
+        let selected=filters.workspace.role.is_some();
+        tokio::task::spawn_blocking(move||candidate_owners(&Db::open(&config)?,&account,kind,selected,&filter))
             .await.ok().and_then(Result::ok).flatten()
     }else{None};
     let hint=cluster_hint.as_ref().map(collection::Hint::Cluster)
@@ -164,7 +198,7 @@ async fn list(app:Arc<App>,uri:Uri,headers:HeaderMap,kind:Kind)->R<Response>{
     let mut visible=tokio::task::spawn_blocking(move||{
         let after=filters.page.after.as_deref().and_then(|key|cursor_parts(key,kind))
             .map(|parts|parts.into_iter().map(str::to_owned).collect::<Vec<_>>());
-        rows(&Db::open(&config)?,&filters,kind,after.as_deref(),limit+1,&policy)
+        rows(&Db::open(&config)?,&filters,kind,filter,after.as_deref(),limit+1,&policy)
     }).await.map_err(|_|unavailable())??;
     let next_cursor=if visible.len()>limit{
         visible.pop();

@@ -384,7 +384,9 @@ def check_dense_inventory(c,db,credentials,kube,scope,cluster,role,reader,identi
             "INSERT INTO kubernetes_cluster_directory(arn,account,scope,scope_owner,name,description,version,updated_by)"
             f" VALUES ('arn:acloud:kubernetes:::cluster/{key}','{account}','{tenant}','{owner}','{key}','',0,'fixture');",
             "INSERT INTO kubernetes_node_inventory(cluster_id,node_id,name,status)"
-            f" VALUES ('{key}','dense-node','dense-node','ready');",
+            f" VALUES ('{key}','dense-node','{key}','ready');",
+            "INSERT INTO kubernetes_pod_inventory(cluster_id,namespace,pod_id,name,status,node)"
+            f" VALUES ('{key}','{key}','dense-pod','{key}','Running','dense-node');",
         ))
     result=db["kubernetes"].connect(*credentials["kubernetes"],"USE `acloud-kubernetes`;"+" ".join(statements))
     assert result.returncode==0,"dense inventory fixture creation failed"
@@ -430,7 +432,7 @@ def check_dense_inventory(c,db,credentials,kube,scope,cluster,role,reader,identi
             {"Effect":"Deny","Action":actions,"Resource":"*",
              "Condition":{"StringEquals":{"acloud:workspaceproject":owners[f"{account}/{protected}"]}}}]})
     name="Dense exact project condition"
-    listing=["kubernetes:ListNodes"]
+    listing=["kubernetes:ListNodes","kubernetes:ListPods"]
     policy=change({"kind":"policy","scope":account,"name":name,"document_json":document(listing)})["id"]
     deny=change({"kind":"role","scope":account,"name":name,"policies":[policy]})["id"]
     revision=change({"kind":"grant","scope":account,"role":deny,"subject_kind":"user","subject":identity},wait=False)["revision"]
@@ -460,9 +462,46 @@ def check_dense_inventory(c,db,credentials,kube,scope,cluster,role,reader,identi
             page(selected,status=503,edge_status=502)
     for selected in (False,True):
         assert page(selected,revision=revision)[0]==expected[:16]
+    def filtered(family,params,selected,expected,checks,*,status=200):
+        search={"scope":account,"limit":1,**params}
+        if selected: search["role"]=role
+        start=len(traced)
+        data,_=c.expect(c.request(kube,"/api/kubernetes/"+family+"?"+urlencode(search),cookie=reader),
+                        {status},"filtered dense inventory")
+        calls=traced[start:]
+        assert len(calls)==1,(family,params,calls)
+        code,actions,_,requested,evaluated,exact=calls[0]
+        if status!=200:
+            assert code==502 and "items" not in data
+            return None
+        assert code==200 and exact and requested==evaluated==revision==data["revision"]
+        assert len(actions)==checks,(family,params,actions,checks)
+        assert [row["cluster"] for row in data["items"]]==expected
+        return data["next_cursor"]
+
+    # A filtered request must fit even when the equivalent unfiltered
+    # node request has too many genuinely project-dependent evaluations.
+    revision=edit([*listing,"kubernetes:CordonNode","kubernetes:UncordonNode"])
+    pre="inventory-dense-"
+    for selected in (False,True):
+        node_count,pod_count=(6,2) if selected else (3,1)
+        assert filtered("nodes",{"q":"INVENTORY-DENSE-016"},selected,[pre+"016"],node_count) is None
+        assert filtered("nodes",{"q":"INVENTORY-DENSE-015"},selected,[],node_count) is None
+        assert filtered("nodes",{"q":"INVENTORY-DENSE-%"},selected,[],0) is None
+        assert filtered("pods",{"namespace":pre+"016","q":"INVENTORY-DENSE-016"},selected,[pre+"016"],pod_count) is None
+        assert filtered("pods",{"namespace":pre+"015"},selected,[],pod_count) is None
+        assert filtered("pods",{"namespace":pre+"016","q":"INVENTORY-DENSE-015"},selected,[],0) is None
+        # Search matches ten populated owners: the denied owner is
+        # skipped without losing the next row, even with an old cursor.
+        assert filtered("nodes",{"q":"inventory-dense-01","after":cursor},selected,[pre+"016"],10*node_count)
+    with unavailable("policy"):
+        for family in ("nodes","pods"):
+            filtered(family,{"q":"fixture-never-matches"},True,[],0,status=503)
+    for family in ("nodes","pods"):
+        assert filtered(family,{"q":"fixture-never-matches"},True,[],0) is None
     print(json.dumps({"policies":policies,"populated_extra_projects":170,"witnessed_pages":pages,
         "max_programs_per_request":9,"project_condition_rows":len(expected),"exact_budget_fail_closed":True,
-        "outage_recovery":True},sort_keys=True))
+        "outage_recovery":True,"search_namespace_filters_exact":True},sort_keys=True))
 
 
 def run(args):
