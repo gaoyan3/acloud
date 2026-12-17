@@ -457,12 +457,18 @@ impl Graph {
         else{Err(Fault(StatusCode::FORBIDDEN,"该角色未授权、已撤销，或不属于当前账号"))}
     }
     fn selected_at(&self,user:&str,active:&ActiveRole,scope:&str)->R<()> {
+        self.selected_at_with_bindings(user,active,scope,|permits|
+            self.account_roles(user,&active.account).get(active.role.as_str()).is_some_and(permits))
+    }
+    fn selected_at_with_bindings(
+        &self,user:&str,active:&ActiveRole,scope:&str,
+        bound_role:impl FnOnce(&dyn Fn(&BTreeSet<&str>)->bool)->bool,
+    )->R<()> {
         if self.scopes.get(scope).is_some_and(|p|p.kind=="project"&&p.parent==active.account
             &&self.access(user,scope)&&project_wildcard::roles(self,user,p).any(|id|id==active.role)){
             return Ok(());
         }
-        let roles=self.account_roles(user,&active.account);
-        if self.account_of(scope)==Some(active.account.as_str())&&roles.get(active.role.as_str()).is_some_and(|bindings|
+        if self.account_of(scope)==Some(active.account.as_str())&&bound_role(&|bindings|
             self.scopes[scope].kind=="account"||self.ancestry(scope).iter().any(|s|bindings.contains(s))){
             Ok(())
         }else{Err(Fault(StatusCode::FORBIDDEN,"角色在此账号或项目不可用"))}

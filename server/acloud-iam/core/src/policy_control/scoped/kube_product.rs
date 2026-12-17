@@ -373,6 +373,7 @@ mod tests {
         let account = "a/team";
         let project = "a/team/dev";
         let foreign = "a/neighbour";
+        let peer = "a/team/peer";
         let valid = "arn:acloud:kubernetes:::cluster/guarded";
         let other = "arn:acloud:kubernetes:::cluster/other";
         let stale = "arn:acloud:kubernetes:::cluster/stale";
@@ -394,6 +395,7 @@ mod tests {
                 "system":scope("system","","system",None),
                 (account):scope(account,"system","account",Some("123456789012")),
                 (project):scope(project,account,"project",Some("1234567890123456")),
+                (peer):scope(peer,account,"project",Some("1234567890123459")),
                 (foreign):scope(foreign,"system","account",Some("123456789013")),
             },
             "users":{"fixture-user":false},
@@ -402,7 +404,9 @@ mod tests {
                 "p-allow":[entry("p-allow",account),document("Allow",CLUSTER_ACTIONS,"arn:acloud:kubernetes:::cluster/*")],
                 "p-deny":[entry("p-deny",project),document("Deny",&["kubernetes:DeleteCluster"],valid)],
             },
-            "roles":{"r-allow":entry("r-allow",account),"r-deny":entry("r-deny",project)},
+            "roles":{"r-allow":entry("r-allow",account),"r-deny":entry("r-deny",project),
+                "r-wildcard":{"id":"r-wildcard","owner":account,"name":"Wildcard","reusable":true}},
+            "all_projects":[{"kind":"user","subject":"fixture-user","role":"r-wildcard","scope":account}],
             "role_policies":{"r-allow":["p-allow"],"r-deny":["p-deny"]},
             "resources":{},"groups":{},"user_groups":{},
             "grants":[
@@ -410,7 +414,7 @@ mod tests {
                 {"kind":"user","subject":"fixture-user","role":"r-deny","scope":project}
             ],
         })).unwrap();
-        let graph = wire.compile().unwrap();
+        let mut graph = wire.compile().unwrap();
         let targets = [
             json!({"arn":valid,"scope":project,"scope_owner":"1234567890123456"}),
             json!({"arn":other,"scope":project,"scope_owner":"1234567890123456"}),
@@ -442,6 +446,28 @@ mod tests {
             assert_eq!(excluded["update"],false);
             assert_eq!(excluded["delete"],false);
         }
+        let verify=|graph:&Graph,role:&str,expected:[bool;4]|{
+            let actor="fixture-user";
+            let active=ActiveRole{account:account.into(),role:role.into()};
+            let cached=std::cell::OnceCell::new();
+            let loads=std::cell::Cell::new(0);
+            for (owner,wanted) in [account,project,peer,foreign].into_iter().zip(expected){
+                let old=graph.selected_at(actor,&active,owner).is_ok();
+                let once=graph.selected_at_with_bindings(actor,&active,owner,|permits|
+                    cached.get_or_init(||{
+                        loads.set(loads.get()+1);
+                        graph.account_roles(actor,account)
+                    }).get(role).is_some_and(permits)).is_ok();
+                assert_eq!((old,once),(wanted,wanted),"{role} at {owner}");
+            }
+            assert_eq!(loads.get(),1);
+        };
+        verify(&graph,"r-allow",[true,true,true,false]);
+        verify(&graph,"r-deny",[true,true,false,false]);
+        verify(&graph,"r-wildcard",[false,true,true,false]);
+        graph.disabled_accounts.entry("fixture-user".into()).or_default().insert(account.into());
+        verify(&graph,"r-allow",[false,false,false,false]);
+        verify(&graph,"r-wildcard",[false,false,false,false]);
     }
 
     #[test]
@@ -605,9 +631,16 @@ pub(super) fn collection(graph:&Graph,actor:&str,q:CollectionQuery)->R<Value> {
         .filter(|candidate|candidate.kind=="project"&&candidate.parent==scope.id);
     let owners=scoped_owners.as_ref().into_iter().flat_map(|map|map.values().copied());
     let fallback=std::iter::once(exact_owner.unwrap_or(scope)).filter(|_|scoped_owners.is_none());
+    // All owners in this request use the same actor, selected role and
+    // immutable graph. Reuse only the account's binding set; each project
+    // still checks its own ancestry, wildcard applicability and Policy input.
+    let selected_bindings=std::cell::OnceCell::new();
     for owner in fallback.chain(projects).chain(owners) {
         if !graph.access(actor,&owner.id)||workspace.selected.as_ref().is_some_and(|role|
-            graph.selected_at(actor,role,&owner.id).is_err()){
+            graph.selected_at_with_bindings(actor,role,&owner.id,|permits|
+                selected_bindings.get_or_init(||graph.account_roles(actor,&role.account))
+                    .get(role.role.as_str()).is_some_and(permits)
+            ).is_err()){
             continue;
         }
         let scope_owner=owner.public_id.as_deref().ok_or_else(collection_unavailable)?;
