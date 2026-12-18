@@ -14,7 +14,11 @@ parser.add_argument("--out",type=Path,required=True)
 parser.add_argument("--mode",choices=("first","last","none","unknown-second","paged","system"),required=True)
 parser.add_argument("--benchmark-pairs",type=int,default=0,
                     help="Repeat verified first/terminal page pairs in paged mode (1–128).")
+parser.add_argument("--verify-revocation",action="store_true",
+                    help="Revoke and restore one account grant between pages in paged mode.")
 args=parser.parse_args()
+if args.verify_revocation and args.mode!="paged":
+    parser.error("--verify-revocation requires --mode paged")
 if not 0<=args.benchmark_pairs<=128 or (args.benchmark_pairs and args.mode!="paged"):
     parser.error("--benchmark-pairs must be 0–128 and nonzero only with --mode paged")
 helpers=runpy.run_path(str(Path(__file__).with_name("workspace-role-version-local.py").resolve()))
@@ -151,3 +155,55 @@ with console.fixture.servers(mysqld=os.environ["ACLOUD_REVIEW_MYSQLD"],mysql=os.
                 with unavailable("policy"):call(directory,{"limit":15},503)
                 recovered,_=call(directory,{"limit":15},200)
                 assert recovered==page,(recovered,page)
+            if args.verify_revocation:
+                _,admin_headers=console.expect(console.request(ports["iam"],"/api/login",method="POST",
+                    payload={"username":"admin","password":password}),{200},"editor login")
+                editor=admin_headers["set-cookie"].split(";",1)[0]
+                removed=wanted[17]
+                grant=dict(scope=removed,role=removed+"/query",subject_kind="user",subject=actor)
+
+                def write(kind,revision):
+                    result,_=console.expect(console.request(ports["iam"],"/api/scoped/changes",method="POST",
+                        cookie=editor,payload={"expected_revision":revision,"change":dict(grant,kind=kind)}),
+                        {201},kind)
+                    new_revision=result["revision"]
+                    assert new_revision>revision
+                    console.wait_policy_revision(ports["policy"],new_revision)
+                    return new_revision
+
+                def at_revision(payload,expected,revision):
+                    mark=len(relay.trace)
+                    result,batches=call(directory,payload,expected)
+                    assert 1<=len(batches)<=3,batches
+                    assert all(t[0]==revision and t[2]==200 for t in relay.trace[mark:]),batches
+                    return result
+
+                revoked=write("revoke",first)
+                stale=at_revision(continuation,409,revoked)
+                assert set(stale)=={"error"},stale
+                new_first=at_revision({"limit":15},200,revoked)
+                assert rows(new_first)==wanted[:15] and new_first["revision"]==revoked,new_first
+                fresh={"limit":15,"after":new_first["next_after"],"revision":revoked}
+                new_tail=at_revision(fresh,200,revoked)
+                assert rows(new_tail)==[x for x in wanted[15:] if x!=removed],new_tail
+                assert new_tail["revision"]==revoked and new_tail["next_after"] is None,new_tail
+                hidden=at_revision({"limit":15,"query":removed.removeprefix("a/")},200,revoked)
+                assert rows(hidden)==[],hidden
+
+                with unavailable("policy"):
+                    failed,_=call(directory,fresh,503)
+                    assert set(failed)=={"error"},failed
+                resumed=at_revision(fresh,200,revoked)
+                assert resumed==new_tail,(resumed,new_tail)
+
+                restored=write("grant",revoked)
+                stale=at_revision(fresh,409,restored)
+                assert set(stale)=={"error"},stale
+                back=at_revision({"limit":15},200,restored)
+                assert rows(back)==wanted[:15] and back["revision"]==restored,back
+                back_tail=at_revision({"limit":15,"after":back["next_after"],"revision":restored},200,restored)
+                assert rows(back_tail)==wanted[15:] and back_tail["next_after"] is None,back_tail
+                assert back_tail["revision"]==restored,back_tail
+                print(json.dumps(dict(revocation_same_session=True,stale_cursors_rejected=True,outage_no_rows=True,
+                    tail_before=len(wanted[15:]),tail_after=len(new_tail["accounts"]),
+                    tail_restored=len(back_tail["accounts"]))),flush=True)

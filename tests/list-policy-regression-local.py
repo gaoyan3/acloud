@@ -57,7 +57,7 @@ BROWSER_CASES = {
 
 
 SCALE_CASES = {
-    "scale-account-directory-paged": ("account-directory-windows-local.py", "--mode", "paged"),
+    "scale-account-directory-paged": ("account-directory-windows-local.py", "--mode", "paged", "--verify-revocation"),
     "scale-account-directory-unknown": ("account-directory-windows-local.py", "--mode", "unknown-second"),
     "scale-account-inspection-dense": ("account-inspected-relations-windows-local.py", "--mode", "dense"),
     "scale-account-picker-sparse": ("workspace-account-picker-window-local.py", "--mode", "late-witness"),
