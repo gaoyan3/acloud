@@ -641,6 +641,36 @@ mod proof {
                     let rule=&page.owner.rules[id];
                     if rule.action.matches(&target.tuple.action,&target.attrs)!=Some(true){continue;}
                     if rule.principal.is_some(){return Err(());}
+                    // Canonical exact ARNs encode one finite account ID each.
+                    // Charge the complete unique boundary set before narrowing
+                    // to this domain. Other selector forms use the general proof.
+                    if let (Target::Account(_,family),Some(domain),Some(selector))=(mode,domain,rule.resource.as_ref()){
+                        if rule.conditions.is_empty()&&!selector.inverted&&selector.items.len()<=MAX_BOUNDARIES
+                            &&rule.action.items.iter().all(|item|matches!(item,Pattern::Exact(_)))
+                        {
+                            let (prefix,_,stem)=family.fields();
+                            let exact=selector.items.iter().map(|pattern|{
+                                let Pattern::Exact(value)=pattern else{return None;};
+                                let (authority,object)=value.strip_prefix(prefix)?.split_once(':')?;
+                                if object.strip_prefix(stem)?!=authority{return None;}
+                                AccountId::parse(authority)
+                            }).collect::<Option<Vec<_>>>();
+                            if let Some(mut ids)=exact{
+                                if ids.is_empty(){continue;}
+                                ids.sort_unstable();
+                                ids.dedup();
+                                let cost=(ids.len()+2)*(1+selector.items.len());
+                                budget.consume(cost)?;
+                                work+=cost;
+                                if work>MAX_WORK{return Err(());}
+                                let slot=if rule.effect==Effect::Deny{&mut coverage.deny}else{&mut coverage.allow};
+                                let matches=AccountSet{outside:false,outside_legacy:false,
+                                    flips:domain.iter().copied().filter(|id|ids.binary_search(id).is_ok()).collect()};
+                                merge(slot,matches);
+                                continue;
+                            }
+                        }
+                    }
                     let set=match mode{Target::Account(_,family)=>prove_resource(rule,family)?,Target::FixedUser=>fixed_user_resource(rule,target)?};
                     if set==AccountSet::empty(){continue;}
                     let mut boundaries=set.flips.clone();
@@ -764,7 +794,9 @@ mod proof {
         fn exact_unconditional_account_rules_match_engine_on_local_and_open_domains(){
             const LEGACY:&str="1000000000000001";
             let doc=json!({"Version":"2012-10-17","Statement":[
-                {"Effect":"Allow","Action":[META,CONSOLE],"Resource":[arn(A),arn(B),arn(C),arn(LEGACY)]},
+                {"Effect":"Allow","Action":[META,CONSOLE],"Resource":[arn(A),arn(B),arn(C),arn(A),arn(LEGACY)]},
+                {"Effect":"Allow","Action":META,"Resource":arn(D)},
+                {"Effect":"Deny","Action":META,"Resource":[arn(B),format!("arn:acloud:iam::{A}:account/{D}")]},
                 {"Effect":"Deny","Action":META,"Resource":arn(B)},
                 {"Effect":"Deny","Action":CONSOLE,"Resource":arn(LEGACY)},
                 {"Effect":"Deny","Action":META,"Resource":arn(C),
@@ -812,6 +844,7 @@ mod proof {
             header["actions"][ACTION]=json!({"resource_types":{"dns-scope":"arn:acloud:dns::*:scope/*"},"required_types":["dns-scope"]});
             let doc=json!({"Version":"2012-10-17","Statement":[
                 {"Effect":"Allow","Action":ACTION,"Resource":"arn:acloud:dns::*:scope/*"},
+                {"Effect":"Allow","Action":ACTION,"Resource":[AccountFamily::Dns.arn(A),AccountFamily::Dns.arn(LEGACY),AccountFamily::Dns.arn(A)]},
                 {"Effect":"Deny","Action":ACTION,"Resource":"arn:acloud:dns::*:scope/project/*"},
                 {"Effect":"Deny","Action":ACTION,"Resource":"*","Condition":{"ArnEquals":{
                     "acloud:resourcearn":AccountFamily::Dns.arn(B)}}},
@@ -835,6 +868,13 @@ mod proof {
                 let mut q=request(account,AccountFamily::Dns.arn(account));
                 assert_eq!(snap.prepare_scoped_at(&mut q,1).unwrap().evaluate().decision==Decision::Allow,want);
                 assert_eq!(proof.admits(account),Ok(want));
+                let domain=[AccountId::parse(account).unwrap()];
+                let mut limited_budget=Budget::default();
+                let mut open_budget=Budget::default();
+                let limited=plan_account_domain(&runtime,&mut limited_budget,Some(&domain)).unwrap();
+                assert_eq!(limited.admits(account),Ok(want));
+                assert_eq!(limited,plan_account(&runtime,&mut open_budget).unwrap().restrict(&domain));
+                assert_eq!(limited_budget.0,open_budget.0);
             }
             for id in [format!("arn:acloud:dns::{A}:scope/account/{B}"),format!("arn:acloud:dns::{A}:scope/project/{LEGACY}")]{
                 let mut q=request(A,id);
