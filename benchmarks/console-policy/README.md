@@ -131,3 +131,14 @@ ACLOUD_REVIEW_MYSQLD="$(command -v mysqld)" ACLOUD_REVIEW_MYSQL="$(command -v my
 ```
 
 这条命令以 1、4、8、4、1 并发交替读取首屏与尾页。每次校验完整页面，按 Policy 请求 ID 联结服务日志，对照每轮批次数、批次大小和生效版本。结果写入 `account-directory-direct-benchmark.json`，分别报告端到端和 Policy HTTP 处理的 P50/P95；两者不能相互替代。撤权和故障测试仍用上面的独立 `--verify-revocation` 命令，不与直连计时混跑。测试数据与机器资源不代表生产容量。
+
+要分开观察普通首页和重尾页，让独立客户端持续翻尾页，同时每 35 ms 发起一次首页读（上一读未完成时顺延）：
+
+```sh
+ACLOUD_REVIEW_MYSQLD="$(command -v mysqld)" ACLOUD_REVIEW_MYSQL="$(command -v mysql)" \
+  python3 tests/account-directory-windows-local.py --mode paged --accounts 2048 \
+  --mix-group-grants --benchmark-mixed-load \
+  --bin-dir target/release --out "$(mktemp -d)"
+```
+
+尾页并发按 0、2、6、6、2、0 运行，每轮校验 120 个首页以及所有尾页的完整响应、真实 Policy 请求次数和策略版本。结果写入 `account-directory-mixed-load.json`，同时记录首页请求实际速率、相对计划时刻的延迟和端到端耗时，便于区分发压侧跟不上与接口本身变慢。

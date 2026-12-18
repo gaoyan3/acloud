@@ -2,7 +2,7 @@
 import argparse
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
-from threading import Barrier
+from threading import Barrier, Event
 import json
 import os
 import runpy
@@ -19,6 +19,8 @@ parser.add_argument("--benchmark-pairs",type=int,default=0,
                     help="Repeat verified first/terminal page pairs in paged mode (1–128).")
 parser.add_argument("--benchmark-direct",action="store_true",
                     help="Measure 1/4/8 concurrent clients over direct Policy HTTP; paged mode only.")
+parser.add_argument("--benchmark-mixed-load",action="store_true",
+                    help="Pace first-page reads while 0/2/6 clients repeatedly read the terminal page.")
 parser.add_argument("--verify-revocation",action="store_true",
                     help="Revoke and restore one account grant between pages in paged mode.")
 parser.add_argument("--accounts",type=int,choices=(270,512,1024,2048),default=270,
@@ -32,8 +34,11 @@ if args.verify_revocation and args.mode!="paged":
     parser.error("--verify-revocation requires --mode paged")
 if not 0<=args.benchmark_pairs<=128 or (args.benchmark_pairs and args.mode!="paged"):
     parser.error("--benchmark-pairs must be 0–128 and nonzero only with --mode paged")
-if args.benchmark_direct and (args.mode!="paged" or not args.benchmark_pairs or args.verify_revocation):
+if args.benchmark_direct and (args.mode!="paged" or not args.benchmark_pairs or args.verify_revocation or args.benchmark_mixed_load):
     parser.error("--benchmark-direct requires paged mode, --benchmark-pairs, and a separate revocation run")
+
+if args.benchmark_mixed_load and (args.mode!="paged" or args.benchmark_pairs or args.verify_revocation):
+    parser.error("--benchmark-mixed-load requires paged mode and a separate revocation run")
 
 def direct_projections(path,offset,actor,expected,revision):
     # Join the Policy projection and HTTP access logs by request ID.
@@ -63,16 +68,20 @@ def latency(samples):
     return dict(p50_ms=round(statistics.median(ordered),3),
                 p95_ms=round(ordered[math.ceil(len(ordered)*.95)-1],3))
 
-def direct_benchmark(path,send,cases,actor,revision,n,pairs):
+def terminal_widths(n):
     # This fixture has 21 visible accounts, limit 15, and 15 candidates
-    # consumed before the second page. Two 48-program batches, one 18-program
+    # consumed before the second page. One 48-program batch, one 18-program
     # admission proof, then continuation windows of up to 255 account scopes.
     remaining=n-15-23
     full,last=divmod(remaining,255)
-    expected=Counter({48:2,18:1})
+    expected=Counter({48:1,18:1})
     expected[512]+=full
     if last:
         expected[2*(last+1)]+=1
+    return expected
+
+def direct_benchmark(path,send,cases,actor,revision,n,pairs):
+    expected=terminal_widths(n)+Counter({48:1})
     rows=[]
     for workers in (1,4,8,4,1):
         start=path.stat().st_size
@@ -99,6 +108,59 @@ def direct_benchmark(path,send,cases,actor,revision,n,pairs):
                  policy_handler_latency={width:latency(times) for width,times in sorted(durations.items())})
         rows.append(row)
         print(json.dumps(row),flush=True)
+    return rows
+
+def mixed_load_benchmark(path,send,cases,actor,revision,n):
+    (_,first,first_reference),(_,terminal,terminal_reference)=cases
+    terminal_counts=terminal_widths(n)
+    rows=[]
+    for workers in (0,2,6,6,2,0):
+        offset=path.stat().st_size
+        done=Event()
+        barrier=Barrier(workers+1)
+
+        def read(payload,reference):
+            begin=time.perf_counter()
+            status,response,_=send(payload)
+            assert status==200 and response==reference,status
+            return (time.perf_counter()-begin)*1000
+
+        def terminal_client():
+            samples=[]
+            barrier.wait(timeout=15)
+            while not done.is_set():
+                samples.append(read(terminal,terminal_reference))
+            return samples
+
+        with ThreadPoolExecutor(max_workers=max(1,workers)) as executor:
+            futures=[executor.submit(terminal_client) for _ in range(workers)]
+            barrier.wait(timeout=15)
+            start=time.perf_counter()
+            first_deadline=start+0.15
+            first_samples=[]
+            scheduling_delay=[]
+            try:
+                for i in range(120):
+                    deadline=first_deadline+i*0.035
+                    time.sleep(max(0,deadline-time.perf_counter()))
+                    scheduling_delay.append(max(0,time.perf_counter()-deadline)*1000)
+                    first_samples.append(read(first,first_reference))
+                foreground_seconds=time.perf_counter()-first_deadline
+            finally:
+                done.set()
+            terminal_samples=[sample for f in futures for sample in f.result()]
+        assert bool(terminal_samples)==bool(workers)
+        counts=Counter({w:c*len(terminal_samples) for w,c in terminal_counts.items() if terminal_samples})
+        counts[48]+=len(first_samples)
+        durations=direct_projections(path,offset,actor,counts,revision)
+        row=dict(terminal_clients=workers,first_pages=len(first_samples),terminal_pages=len(terminal_samples),
+                 first_pages_per_second=round(len(first_samples)/foreground_seconds,2),
+                 first_latency=latency(first_samples),first_scheduling_delay=latency(scheduling_delay),
+                 terminal_latency=latency(terminal_samples) if terminal_samples else None,
+                 policy_requests=sum(counts.values()),policy_batch_widths=dict(sorted(counts.items())),
+                 policy_handler_latency={w:latency(d) for w,d in sorted(durations.items())})
+        print(json.dumps(row),flush=True)
+        rows.append(row)
     return rows
 
 helpers=runpy.run_path(str(Path(__file__).with_name("workspace-role-version-local.py").resolve()))
@@ -165,7 +227,7 @@ with console.fixture.servers(mysqld=os.environ["ACLOUD_REVIEW_MYSQLD"],mysql=os.
            {group_sql}
            INSERT INTO scoped_grant VALUES ('{kind}','{subject}','{role}','{scope}');""")
     for i in range(0,len(sql),16): iam.root("USE `acloud-iam`;\n"+"\n".join(sql[i:i+16]))
-    with console.serve(args.bin_dir.resolve(),db,creds,args.out.resolve(),fixture_password=password,policy_proxy=None if args.benchmark_direct else relay.listen) as (ports,unavailable):
+    with console.serve(args.bin_dir.resolve(),db,creds,args.out.resolve(),fixture_password=password,policy_proxy=None if args.benchmark_direct or args.benchmark_mixed_load else relay.listen) as (ports,unavailable):
         _,headers=console.expect(console.request(ports["iam"],"/api/login",method="POST",
             payload={"username":actor,"password":password}),{200},"fixture login")
         cookie=headers["set-cookie"].split(";",1)[0]
@@ -210,14 +272,21 @@ with console.fixture.servers(mysqld=os.environ["ACLOUD_REVIEW_MYSQLD"],mysql=os.
                 continuation={"limit":15,"after":page["next_after"],"revision":first}
                 end,end_widths=call(directory,continuation,200)
                 assert rows(end)==wanted[15:] and end["next_after"] is None,end
-                if args.benchmark_direct:
-                    phases=direct_benchmark(args.out/"policy.log",lambda payload:console.request(
-                        ports["account"],directory,method="POST",cookie=cookie,payload=payload,intent="account-admin"),
-                        (("first",{"limit":15},page),("terminal",continuation,end)),
-                        actor,first,n,args.benchmark_pairs)
-                    (args.out/"account-directory-direct-benchmark.json").write_text(
-                        json.dumps(dict(accounts=n,visible=len(wanted),pairs_per_client=args.benchmark_pairs,
-                                        phases=phases),indent=2)+"\n")
+                if args.benchmark_direct or args.benchmark_mixed_load:
+                    def send(payload):
+                        return console.request(ports["account"],directory,method="POST",cookie=cookie,
+                                               payload=payload,intent="account-admin")
+                    cases=(("first",{"limit":15},page),("terminal",continuation,end))
+                    params=(args.out/"policy.log",send,cases,actor,first,n)
+                    summary=dict(accounts=n,visible=len(wanted))
+                    if args.benchmark_mixed_load:
+                        summary["phases"]=mixed_load_benchmark(*params)
+                        filename="account-directory-mixed-load.json"
+                    else:
+                        summary.update(pairs_per_client=args.benchmark_pairs,
+                                       phases=direct_benchmark(*params,args.benchmark_pairs))
+                        filename="account-directory-direct-benchmark.json"
+                    (args.out/filename).write_text(json.dumps(summary,indent=2)+"\n")
                 elif args.benchmark_pairs:
                     measurements={"first":[],"terminal":[]}
                     cases=(("first",{"limit":15},page,widths),
