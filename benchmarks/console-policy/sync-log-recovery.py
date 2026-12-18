@@ -134,10 +134,12 @@ def run(binary):
                         return False
                     assert [(x["revision"], x["bundle_bytes"]) for x in installs] == [
                         (rev, len(old)), (rev + 1, len(new))]
-                    phases = {"body_read_us", "worker_queue_us", "verify_compile_us", "persist_activate_us"}
+                    compile_phases = {"hash_us", "predecessor_us", "incoming_decode_us", "snapshot_build_us"}
+                    phases = {"body_read_us", "worker_queue_us", "verify_compile_us", "persist_activate_us", *compile_phases}
                     for item in installs:
                         assert set(item) == {"revision", "bundle_bytes", *phases}
                         assert all(type(item[key]) is int and item[key] >= 0 for key in phases)
+                        assert sum(item[key] for key in compile_phases) <= item["verify_compile_us"]
                     assert len(lagged) == 1 and lagged[0]["status"] == 503
                     assert lagged[0]["requested_revision"] == rev + 1
                     assert 0 < lagged[0]["snapshot_wait_us"] <= lagged[0]["duration_us"]
