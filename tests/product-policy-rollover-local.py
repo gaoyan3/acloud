@@ -802,6 +802,121 @@ def check_dense_inventory(c,db,credentials,kube,scope,cluster,role,reader,identi
         "outage_recovery":True,"search_namespace_filters_exact":True},sort_keys=True))
 
 
+
+def check_iam_related_lists(c,iam,scope,peer,admin,reader,identity,traced,change,unavailable,policies,baseline):
+    def doc(statements):
+        return json.dumps({"Version":"2012-10-17","Statement":statements})
+    def rule(action,effect="Allow",resource="*"):
+        return {"Effect":effect,"Action":action,"Resource":resource}
+    def policy(name,statements):
+        return change({"kind":"policy","scope":scope,"name":name,"document_json":doc(statements)})["id"]
+    def role(name,policies,grant=False):
+        rid=change({"kind":"role","scope":scope,"name":name,"policies":policies})["id"]
+        if grant:
+            change({"kind":"grant","scope":scope,"role":rid,"subject_kind":"user","subject":identity})
+        return rid
+
+    group=change({"kind":"group","scope":scope,"id":"related-legacy-group","name":"Related list group"})["id"]
+    old_group,_=c.expect(c.request(iam,"/api/scoped/group-members-page",method="POST",cookie=admin,
+                                  payload={"scope":scope,"group":group,"limit":1}),{200},"original group ARN")
+    old_arn=old_group["group"]["arn"]
+    change({"kind":"edit_group","group":group,"name":"Related list group","code":"related-list-group"})
+    for i in range(3):
+        username=f"related-member-{i}"
+        uid=change({"kind":"user","username":username,"name":username,"password":secrets.token_urlsafe(24)},
+                   account_api=True)["id"]
+        change({"kind":"add_member","scope":scope,"username":username})
+        change({"kind":"group_member","group":group,"user":uid})
+    child_policies=[policy(f"Related fixture policy {i}",[rule("dns:ListZones")]) for i in range(3)]
+    parent=role("Related policy parent",child_policies)
+    actions={"members":("iam:ListUsers","iam:GetGroup"),"policies":("iam:ListPolicies","iam:GetRole")}
+    selected=role("Selected related reader",[policy("Selected related read",[rule([a for pair in actions.values() for a in pair])])],True)
+    limited=role("Selected parent only",[policy("Parent reads only",[rule(["iam:GetRole","iam:GetGroup"])])],True)
+    name="Independent related rule"
+    guard=policy(name,[rule("dns:ListZones")])
+    role(name,[guard],True)
+
+    def request(tag,selection,limit,after=None,target=scope):
+        active={"account":"a/default","role":selection} if selection else None
+        if tag=="members":
+            route="/api/scoped/group-members-page"
+            payload={"scope":target,"group":group,"limit":limit,"active_role":active}
+            if after is not None: payload["after"]=after
+        else:
+            route="/api/scoped/catalog-page"
+            payload={"workspace":{"scope":target,"active_role":active},"kind":"policy","linked_role":parent,"limit":limit}
+            if after is not None: payload["cursor"]=after
+        return c.request(iam,route,method="POST",cookie=reader,payload=payload)
+
+    observed={}
+    def read(tag,selection,limit,status=200,after=None,revision=None,expected_calls=None):
+        start=len(traced)
+        body,_=c.expect(request(tag,selection,limit,after),{status},"related directory")
+        traces=traced[start:]
+        if expected_calls is None: expected_calls=2 if baseline and selection else 1
+        assert len(traces)==expected_calls,(tag,selection,status,traces)
+        if status==503:
+            assert set(body)=={"error"} and traces[0][0]==502
+            assert traces[0][4] is None and not traces[0][5]
+            return body
+        for edge_status,acts,_,requested,evaluated,exact in traces:
+            assert edge_status==200 and set(acts)==set(actions[tag]),traces
+            assert requested==evaluated and exact,traces
+            if revision is not None: assert requested==revision,traces
+            if status==200: assert body["revision"]==evaluated
+        if status==403:
+            assert not ({"items","next_after","next_cursor"} & body.keys())
+        elif selection==selected:
+            observed[tag]=expected_calls
+        return body
+
+    cursors={}
+    expected={}
+    for tag in actions:
+        for sel in (None,selected):
+            full=read(tag,sel,3)
+            first=read(tag,sel,1)
+            ids=[r["id"] for r in full["items"]]
+            if tag=="policies": assert set(ids)==set(child_policies)
+            else: assert full["group"]["arn"]!=old_arn
+            assert len(ids)==3 and [r["id"] for r in first["items"]]==ids[:1]
+            cursors[tag,sel]=first["next_after" if tag=="members" else "next_cursor"]
+            assert cursors[tag,sel]
+            expected[tag]=ids
+        read(tag,limited,3,403)
+        assert request(tag,selected,3,target=peer)[0]==403
+    if baseline:
+        print(json.dumps({"iam_related_lists":observed,"policies":policies,
+                          "rows_one_vs_three":True,"selected_role_narrows":True},sort_keys=True))
+        return
+
+    def edit(statements):
+        return change({"kind":"edit_policy","policy":guard,"name":name,"description":"",
+                       "document_json":doc(statements)},wait=False)["revision"]
+
+    for checked in (0,1):
+        rev=edit([rule([pair[checked] for pair in actions.values()],"Deny")])
+        for (tag,sel),cursor in cursors.items():
+            read(tag,sel,3,403,after=cursor,revision=rev,expected_calls=1)
+        rev=edit([rule("dns:ListZones")])
+        for (tag,sel),cursor in cursors.items():
+            data=read(tag,sel,3,after=cursor,revision=rev)
+            assert [r["id"] for r in data["items"]]==expected[tag][1:]
+    alias_denied=edit([rule("iam:GetGroup","Deny",old_arn)])
+    for sel in (None,selected):
+        read("members",sel,3,403,after=cursors["members",sel],revision=alias_denied)
+    rev=edit([rule("dns:ListZones")])
+    with unavailable("policy"):
+        for tag in actions:
+            read(tag,selected,3,503,after=cursors[tag,selected],expected_calls=1)
+    for tag in actions:
+        data=read(tag,selected,3,after=cursors[tag,selected],revision=rev)
+        assert [r["id"] for r in data["items"]]==expected[tag][1:]
+    print(json.dumps({"iam_related_lists":observed,"policies":policies,"rows_one_vs_three":True,
+                      "parent_and_list_deny":True,"legacy_arn_deny":True,"selected_role_narrows":True,"old_cursors":True,
+                      "outage_fail_closed":True},sort_keys=True))
+
+
 def run(args):
     password = secrets.token_urlsafe(24)
     c, f = console, fixture
@@ -858,6 +973,9 @@ def run(args):
             role=change({"kind":"role","scope":scope,"name":n,"policies":[p]})["id"]
             change({"kind":"grant","scope":scope,"role":role,"subject_kind":"user","subject":identity})
             reader=login(user,pw)
+            if args.iam_related_lists or args.iam_related_baseline:
+                check_iam_related_lists(c,iam,scope,peer,admin,reader,identity,traced,change,unavailable,args.policies,args.iam_related_baseline)
+                return
             if args.kube_dense_inventory or args.kube_inventory_selector_benchmark or args.kube_inventory_role_revocation or args.kube_inventory_group_revocation or args.product_group_revocation:
                 cluster=sorted(expected["kube"])[0]
                 kube_role=sides["kube"][3]
@@ -1053,6 +1171,8 @@ def main():
     parser.add_argument("--out", type=Path, required=True, help="new output directory for local evidence")
     parser.add_argument("--policies", type=int, default=512, choices=(512, 120000))
     scenario=parser.add_mutually_exclusive_group()
+    scenario.add_argument("--iam-related-lists", action="store_true", help="verify parent and list rights in one Policy request")
+    scenario.add_argument("--iam-related-baseline", action="store_true", help="measure the previous two-request selected role behavior")
     scenario.add_argument("--kube-dense-inventory", action="store_true", help="verify compact Policy domains in a dense Kubernetes account")
     scenario.add_argument("--kube-inventory-role-revocation", action="store_true",
                           help="verify old cursors after revoking and restoring a broad Kubernetes role")

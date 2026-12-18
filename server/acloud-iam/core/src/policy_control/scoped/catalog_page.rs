@@ -251,7 +251,7 @@ fn linked_policies(g:&Graph,actor:&str,q:&Query,search:&str,context:&str,key:Opt
         read_batch::Check::entry(g,view,IamKind::Role,role),
         read_batch::Check::workspace(g,scope,Kind::Policy.list()),
     ];
-    let decisions=read_batch::visibility(g,actor,active,&checks.iter().collect::<Vec<_>>())?;
+    let decisions=read_batch::parent_collection_visibility(g,actor,active,&checks.iter().collect::<Vec<_>>())?;
     if decisions.len()!=checks.len(){return Err(Fault(StatusCode::SERVICE_UNAVAILABLE,"Policy 判定不完整"));}
     if !default_roles::check_outcome(&decisions)?{return Err(forbidden());}
     let scan=Scan{g,kind:Kind::Policy,term:search,excluded:None};

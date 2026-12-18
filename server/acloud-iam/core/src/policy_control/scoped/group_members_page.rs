@@ -45,7 +45,7 @@ pub(super) fn page(g:&Graph,actor:&str,q:Query)->R<Value>{
         read_batch::Check::workspace(g,target,"iam:ListUsers"),
         read_batch::Check::entry(g,&target.id,IamKind::Group,group),
     ];
-    let decisions=read_batch::visibility(g,actor,active,&checks.iter().collect::<Vec<_>>())?;
+    let decisions=read_batch::parent_collection_visibility(g,actor,active,&checks.iter().collect::<Vec<_>>())?;
     if decisions.len()!=checks.len(){return Err(Fault(StatusCode::SERVICE_UNAVAILABLE,"Policy 判定不完整"));}
     if !default_roles::check_outcome(&decisions)?{return Err(forbidden());}
 

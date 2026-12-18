@@ -132,14 +132,7 @@ fn pass(
     let basis = if selected { 's' } else { 'a' };
     let mut result = vec![Decision::ImplicitDeny; checks.len()];
     for ((index, _), decision) in positions.iter().zip(run(g, actor, active, basis, initial)?) {
-        let current = &mut result[*index];
-        if *current == Decision::ExplicitDeny { continue; }
-        match decision {
-            Decision::ExplicitDeny => *current = decision,
-            Decision::Indeterminate | Decision::Stale | Decision::Cancelled => *current = Decision::Indeterminate,
-            Decision::Allow if *current == Decision::ImplicitDeny => *current = decision,
-            _ => (),
-        }
+        merge_alias_decision(&mut result[*index], decision);
     }
 
     // A NotResource Allow cannot be laundered via a second ARN spelling.
@@ -165,6 +158,68 @@ fn pass(
         if decision == Decision::Allow { result[index] = Decision::Allow; }
     }
     Ok(result)
+}
+
+fn merge_alias_decision(current:&mut Decision,decision:Decision){
+    if *current==Decision::ExplicitDeny{return;}
+    match decision{
+        Decision::ExplicitDeny=>*current=decision,
+        Decision::Indeterminate|Decision::Stale|Decision::Cancelled=>*current=Decision::Indeterminate,
+        Decision::Allow if *current==Decision::ImplicitDeny=>*current=decision,
+        _=>(),
+    }
+}
+
+/// A fixed parent + collection check, independent of list size. Share the
+/// pinned request across role bases without conflating the two permissions.
+pub(super) fn parent_collection_visibility(g:&Graph,actor:&str,active:Option<&ActiveRole>,checks:&[&Check<'_>])->R<Vec<Decision>>{
+    let Some(active)=active else{return visibility(g,actor,None,checks);};
+    let mut scopes=BTreeMap::<&str,(Vec<&str>,Option<Vec<&str>>)>::new();
+    let mut bases=String::new();
+    let mut inputs=Vec::new();
+    let mut positions=Vec::new();
+    let mut narrowed=vec![false;checks.len()];
+    for (i,check) in checks.iter().enumerate(){
+        if check.arns[0].is_none()||!g.registry_action(check.action){continue;}
+        let target=Resource{id:String::new(),owner:check.view.into(),name:String::new(),resource_type:check.resource_type.into()};
+        let (all,selected)=scopes.entry(check.view).or_insert_with(||{
+            let all=g.resolve(actor,&target,None);
+            let selected=g.resolve(actor,&target,Some(active));
+            let selected=(selected!=all).then_some(selected);
+            (all,selected)
+        });
+        // Alias + NotResource needs an additional positive proof after the
+        // alias verdicts. Preserve the existing bounded proof in that case.
+        if check.arns[1].is_some()&&all.iter().any(|id|g.not_resource_allows.contains(*id)){
+            return visibility(g,actor,Some(active),checks);
+        }
+        narrowed[i]=selected.is_some();
+        for (basis,role_scopes) in [('a',Some(all.as_slice())),('s',selected.as_deref())]{
+            let Some(role_scopes)=role_scopes.filter(|s|!s.is_empty()) else{continue;};
+            for arn in check.arns.iter().flatten(){
+                let mut resource=target.clone();
+                resource.id=arn.clone();
+                inputs.push(check.input(g,actor,&resource,role_scopes));
+                bases.push(basis);
+                positions.push((i,basis));
+            }
+        }
+    }
+    let mut all=vec![Decision::ImplicitDeny;checks.len()];
+    if inputs.is_empty(){return Ok(all);}
+    let mut size=JsonSize::default();
+    serde_json::to_writer(&mut size,&inputs).map_err(|_|bad("鉴权输入无效"))?;
+    if size.0>MAX_CHECK_BYTES||inputs.len()>256{return visibility(g,actor,Some(active),checks);}
+    let results=g.evaluate_logged(inputs,g.decision_log(actor,Some(active),&bases))?;
+    if results.len()!=positions.len(){return Err(Fault(StatusCode::SERVICE_UNAVAILABLE,"Policy 判定不完整"));}
+    let mut selected=all.clone();
+    for ((i,basis),decision) in positions.into_iter().zip(results){
+        merge_alias_decision(if basis=='a'{&mut all[i]}else{&mut selected[i]},decision);
+    }
+    for (i,decision) in all.iter_mut().enumerate(){
+        if narrowed[i]&&*decision==Decision::Allow{*decision=selected[i];}
+    }
+    Ok(all)
 }
 
 pub(super) fn visibility(g: &Graph, actor: &str, active: Option<&ActiveRole>, checks: &[&Check<'_>]) -> R<Vec<Decision>> {
