@@ -269,19 +269,57 @@ impl<'a> Authority<'a>{
 
     // All three exact, same-scope gates must succeed. Unlike role
     // preview, any indeterminate gate makes this listing unavailable.
+    // A fully compiled, same-snapshot proof can serve more than one window
+    // only when the account has a small number of attachment classes.
+    pub(super) fn shared_grant_scopes(g:&'a Graph,actor:&'a str,active:Option<&'a ActiveRole>,
+        account:&'a str,batch:&[&'a str])->R<Option<[Self;3]>>{
+        if !ProjectAttachments::load(g,actor,account,None).reusable_for_picker()
+            ||active.is_some_and(|role|!ProjectAttachments::load(g,actor,account,Some(role)).reusable_for_picker()){
+            return Ok(None);
+        }
+        let mut proofs=[
+            Self::for_collection(g,actor,active,"iam:ListScopeRoleGrants"),
+            Self::for_collection(g,actor,active,"iam:ListRoleGrants"),
+            Self::new(g,actor,active),
+        ];
+        let mut requests=Vec::new();
+        let mut bases=String::new();
+        let mut widths=[0;3];
+        for (proof,width) in proofs.iter_mut().zip(&mut widths){
+            let (prepared,labels)=proof.prepare(batch.iter().map(|&id|&g.scopes[id]))?;
+            *width=prepared.len();
+            requests.extend(prepared);
+            bases.push_str(&labels);
+        }
+        let plans=proofs[0].evaluate(&requests,&bases)?;
+        // A whole-account proof may not fit even if exact windows do. Only
+        // retry the original bounded path on an unavailable projection, not
+        // a transport/stale-revision error.
+        if plans.iter().any(Option::is_none){return Ok(None);}
+        let mut plans=plans.into_iter();
+        for (proof,width) in proofs.iter_mut().zip(widths){
+            proof.programs.extend(plans.by_ref().take(width));
+        }
+        Ok(Some(proofs))
+    }
+
+    pub(super) fn grant_scope_rows(proofs:&[Self;3],batch:&[&'a str])->R<Vec<bool>>{
+        batch.iter().map(|&id|{
+            let scope=&proofs[0].g.scopes[id];
+            let can_see_scope=proofs[0].visible(scope)?;
+            let can_see_grants=proofs[1].visible(scope)?;
+            let can_see_metadata=proofs[2].visible(scope)?;
+            Ok(can_see_scope&&can_see_grants&&can_see_metadata)
+        }).collect()
+    }
+
     pub(super) fn grant_scopes(g:&'a Graph,actor:&'a str,active:Option<&'a ActiveRole>,
         batch:&[&'a str])->R<Vec<bool>>{
         let mut scope_grants=Self::for_collection(g,actor,active,"iam:ListScopeRoleGrants");
         let mut role_grants=Self::for_collection(g,actor,active,"iam:ListRoleGrants");
         let mut metadata=Self::new(g,actor,active);
         Self::compile_window(&mut [&mut scope_grants,&mut role_grants,&mut metadata],batch)?;
-        batch.iter().map(|&id|{
-            let scope=&g.scopes[id];
-            let can_see_scope=scope_grants.visible(scope)?;
-            let can_see_grants=role_grants.visible(scope)?;
-            let can_see_metadata=metadata.visible(scope)?;
-            Ok(can_see_scope&&can_see_grants&&can_see_metadata)
-        }).collect()
+        Self::grant_scope_rows(&[scope_grants,role_grants,metadata],batch)
     }
 
     pub(super) fn inspection_window(g:&'a Graph,viewer:&'a str,active:Option<&'a ActiveRole>,

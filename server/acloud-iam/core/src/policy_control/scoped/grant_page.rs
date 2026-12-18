@@ -168,6 +168,8 @@ pub(super) fn page(g:&Graph,actor:&str,q:Query)->R<Value>{
     });
     let mut ordered=eligible.peekable();
     let mut pending=Vec::new().into_iter();
+    let mut windows=0usize;
+    let mut shared=None;
     let targets=std::iter::from_fn(|| loop{
         if let Some(pair)=pending.next(){return Some(Ok(pair));}
         // The current scope retains the self-service path: ListRoleGrants
@@ -182,7 +184,20 @@ pub(super) fn page(g:&Graph,actor:&str,q:Query)->R<Value>{
         if batch.is_empty(){return None;}
         // Child workspaces require both actions; neither project membership
         // nor a single successful gate grants visibility into their bindings.
-        let verdicts=match workspace_project_authority::Authority::grant_scopes(g,actor,active,&batch){
+        if windows==1&&exact.is_some()&&ordered.peek().is_some(){
+            // The first window stays cheap. If a later window is required,
+            // compile at most one shared proof, scoped to this request.
+            match workspace_project_authority::Authority::shared_grant_scopes(g,actor,active,scope,&batch){
+                Ok(proofs)=>shared=proofs,
+                Err(error)=>return Some(Err(error)),
+            }
+        }
+        windows+=1;
+        let verdicts=match if let Some(proofs)=shared.as_ref(){
+            workspace_project_authority::Authority::grant_scope_rows(proofs,&batch)
+        }else{
+            workspace_project_authority::Authority::grant_scopes(g,actor,active,&batch)
+        }{
             Ok(verdicts)=>verdicts,
             Err(e)=>return Some(Err(e)),
         };

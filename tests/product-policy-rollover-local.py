@@ -945,8 +945,27 @@ def check_iam_related_lists(c,iam,scope,peer,admin,reader,identity,traced,change
 
 
 
-def check_cross_project_grants(c,iam,scope,peer,reader,user,identity,traced,change,unavailable,policies):
+def seed_sparse_grants(node,count):
+    # Only isolated fixture rows. All candidate projects have a real binding.
+    prefix="a/default/release-grants-"
+    group="a/default/scale-grant-group"
+    role="a/default/scale-grant-role"
+    node.root(f"INSERT INTO `acloud-iam`.scoped_group VALUES ('{group}','a/default','Scale grant group')")
+    node.root(f"INSERT INTO `acloud-iam`.scoped_role VALUES ('{role}','a/default','Scale grant role',TRUE)")
+    projects=[(f"{prefix}{i:03}",f"7800000000{i:06d}",f"release-grants-{i:03}") for i in range(count)]
+    node.root("INSERT INTO `acloud-iam`.scoped_scope VALUES "+",".join(
+        f"('{path}','a/default','project','{slug}','Sparse grant project {i}')" for i,(path,_,slug) in enumerate(projects)))
+    node.root("INSERT INTO `acloud-iam`.scoped_workspace_number VALUES "+",".join(
+        f"('{number}','{path}')" for path,number,_ in projects))
+    node.root("INSERT INTO `acloud-iam`.scoped_grant VALUES "+",".join(
+        f"('group','{group}','{role}','{path}')" for path,_,_ in projects))
+
+
+def check_cross_project_grants(c,iam,scope,peer,reader,user,identity,traced,change,unavailable,policies,sparse=0):
     account="a/default"
+    reuse=os.environ.get("ACLOUD_TEST_SPARSE_GRANT_REUSE","1")=="1"
+    varied=os.environ.get("ACLOUD_TEST_SPARSE_GRANT_VARIANTS")=="1"
+    first_calls=(3 if reuse and not varied else 1+(sparse+22)//21) if sparse else 2
     change({"kind":"add_member","scope":account,"username":user})
     def document(action,effect="Allow"):
         return json.dumps({"Version":"2012-10-17","Statement":[{"Effect":effect,"Action":action,"Resource":"*"}]})
@@ -960,7 +979,24 @@ def check_cross_project_grants(c,iam,scope,peer,reader,user,identity,traced,chan
     allow=make_policy(account,"Cross project grant reader",listed+["iam:GetGroup","iam:GetAccount","iam:GetProject"])
     selected=make_role(account,"Cross project grant reader",[allow])
     grant(account,selected,"user",identity)
-    group=change({"kind":"group","scope":account,"code":"cross-project-grants","name":"Cross project grants"})["id"]
+    if sparse:
+        group="a/default/scale-grant-group"
+        name="Sparse project visibility"
+        doc=json.dumps({"Version":"2012-10-17","Statement":[{
+            "Effect":"Deny","Action":"iam:ListRoleGrants","Resource":"*",
+            "Condition":{"StringEquals":{"acloud:workspaceproject":[f"7800000000{i:06d}" for i in range(sparse)]}}}]})
+        exclusion=change({"kind":"policy","scope":account,"name":name,"document_json":doc})["id"]
+        grant(account,make_role(account,name,[exclusion]),"user",identity)
+        if varied:
+            # More than four distinct local policy sets must retain the
+            # original bounded path. The rules leave grant visibility alone.
+            for i,action in enumerate(("iam:GetUser","iam:GetRole","iam:GetPolicy","dns:ListZones","iam:ListGroups")):
+                where=f"{account}/release-grants-{i:03}"
+                label=f"Local attachment variant {i}"
+                local=make_role(where,label,[make_policy(where,label,action)])
+                grant(where,local,"user",identity)
+    else:
+        group=change({"kind":"group","scope":account,"code":"cross-project-grants","name":"Cross project grants"})["id"]
     roles=[make_role(account,f"Cross project listed role {i}",[]) for i in range(3)]
     for where in (scope,peer):
         for role in roles:
@@ -969,7 +1005,7 @@ def check_cross_project_grants(c,iam,scope,peer,reader,user,identity,traced,chan
     guard=make_policy(peer,guard_name,"dns:ListZones")
     grant(peer,make_role(peer,guard_name,[guard]),"user",identity)
 
-    def read(active,limit,after=None,revision=None,outage=False):
+    def read(active,limit,after=None,revision=None,outage=False,budget=None):
         payload={"scope":account,"all_projects":True,"group":group,"limit":limit}
         if active: payload["active_role"]={"account":account,"role":selected}
         if after is not None: payload["cursor"]=after
@@ -980,9 +1016,10 @@ def check_cross_project_grants(c,iam,scope,peer,reader,user,identity,traced,chan
         if outage:
             assert set(data)=={"error"} and len(calls)==1 and calls[0][0]==502 and calls[0][4] is None,calls
             return None
-        assert len(calls)==2,calls
+        expected_calls=budget if budget is not None else (first_calls if after is None else 2)
+        assert len(calls)==expected_calls,(active,limit,sparse,len(calls),expected_calls)
         assert set(calls[0][1])==set(listed+["iam:GetAccount","iam:GetGroup"]),calls
-        assert set(calls[1][1])==set(listed+["iam:GetProject"]),calls
+        assert all(set(acts)==set(listed+["iam:GetProject"]) for _,acts,*_ in calls[1:]),calls
         for code,_,_,requested,evaluated,exact in calls:
             assert code==200 and requested==evaluated==data["revision"] and exact,calls
             if revision is not None: assert revision==evaluated,calls
@@ -999,6 +1036,34 @@ def check_cross_project_grants(c,iam,scope,peer,reader,user,identity,traced,chan
     def update(action,effect):
         return change({"kind":"edit_policy","policy":guard,"name":guard_name,"description":"",
                        "document_json":document(action,effect)},wait=False)["revision"]
+    if sparse:
+        # Check the dense first window against the same binary before timing
+        # sparse pages. It must not compile a proof that this page never uses.
+        revision=change({"kind":"edit_policy","policy":exclusion,"name":"Sparse project visibility","description":"",
+                         "document_json":document("dns:ListZones")},wait=False)["revision"]
+        for active in (False,True):
+            first,cursor=read(active,1,revision=revision,budget=2)
+            assert first==[(f"{account}/release-grants-000",f"{account}/scale-grant-role")] and cursor
+        change({"kind":"edit_policy","policy":exclusion,"name":"Sparse project visibility","description":"",
+                "document_json":doc})
+        elapsed={}
+        for active in (False,True):
+            _,tail_cursor=read(active,5)
+            assert tail_cursor
+            for label,after,wanted in (("first",None,expected[:1]),("last",tail_cursor,expected[-1:])):
+                samples=[]
+                for _ in range(40):
+                    start=perf_counter_ns()
+                    rows,_=read(active,1,after=after)
+                    samples.append((perf_counter_ns()-start)/1e6)
+                    assert rows==wanted
+                samples.sort()
+                elapsed[f"{'selected' if active else 'all'}_{label}"]={
+                    "p50_ms":round(median(samples),3),"p95_ms":round(samples[37],3),
+                    "policy_rpcs":2 if after else first_calls}
+        print(json.dumps({"sparse_projects":sparse+2,"visible_projects":2,"policies":policies,
+                          "samples_per_cell":40,"http_and_trace_ms":elapsed,"local_variants":varied,
+                          "dense_first_policy_rpcs":2},sort_keys=True))
     for action in (*listed,"iam:GetProject"):
         revision=update(action,"Deny")
         allowed=[key for key in expected if key[0]!=peer]
@@ -1012,7 +1077,8 @@ def check_cross_project_grants(c,iam,scope,peer,reader,user,identity,traced,chan
             read(active,6,after=cursor,outage=True)
     for active,cursor in cursors.items():
         assert read(active,6,after=cursor,revision=revision)==(expected[1:],None)
-    print(json.dumps({"cross_project_grant_rpcs_per_page":2,"rows_one_vs_six":True,
+    print(json.dumps({"cross_project_grant_first_rpcs":first_calls,
+                      "cross_project_grant_tail_rpcs":2,"rows_one_vs_six":True,
                       "independent_project_denies":3,"old_cursors":True,"outage_fail_closed":True,
                       "policies":policies},sort_keys=True))
 
@@ -1027,6 +1093,7 @@ def run(args):
     with database as db:
         creds=f.bootstrap(db,admin_hash=f.fixture_argon2id(password))
         BENCH["seed"](db["iam"], "sparse", args.policies, 128, "unbound")
+        if args.iam_cross_project_sparse: seed_sparse_grants(db["iam"],args.iam_cross_project_sparse)
         traced=[]
         with c.serve(args.bin_dir,db,creds,args.out,fixture_password=password,
                      policy_proxy=lambda upstream:c.trace_policy_http(upstream,traced,version_proof=True)) as (ports,unavailable):
@@ -1073,8 +1140,9 @@ def run(args):
             role=change({"kind":"role","scope":scope,"name":n,"policies":[p]})["id"]
             change({"kind":"grant","scope":scope,"role":role,"subject_kind":"user","subject":identity})
             reader=login(user,pw)
-            if args.iam_cross_project_grants:
-                check_cross_project_grants(c,iam,scope,peer,reader,user,identity,traced,change,unavailable,args.policies)
+            if args.iam_cross_project_grants or args.iam_cross_project_sparse:
+                check_cross_project_grants(c,iam,scope,peer,reader,user,identity,traced,change,unavailable,args.policies,
+                                           args.iam_cross_project_sparse or 0)
                 return
             if args.iam_related_lists or args.iam_related_baseline or args.iam_grant_page or args.iam_grant_baseline:
                 check_iam_related_lists(c,iam,scope,peer,admin,reader,identity,traced,change,unavailable,args.policies,
@@ -1275,6 +1343,7 @@ def main():
     parser.add_argument("--out", type=Path, required=True, help="new output directory for local evidence")
     parser.add_argument("--policies", type=int, default=512, choices=(512, 120000))
     scenario=parser.add_mutually_exclusive_group()
+    scenario.add_argument("--iam-cross-project-sparse", type=int, choices=(64,128), help="benchmark sparse grant visibility across project windows")
     scenario.add_argument("--iam-cross-project-grants", action="store_true", help="count account admission and child grant Policy requests")
     scenario.add_argument("--iam-grant-page", action="store_true", help="also exercise exact subject role grant pages")
     scenario.add_argument("--iam-grant-baseline", action="store_true", help="measure previous 3-request selected-role grant pages")
