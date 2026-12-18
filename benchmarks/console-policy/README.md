@@ -98,6 +98,8 @@ Kubernetes 节点和 Pod 场景加 `--kube-inventory`。用临时数据库中的
 
 用 `ACLOUD_TEST_SPARSE_GRANT_MIXED_RATE=96 python3 tests/product-policy-rollover-local.py --bin-dir target/release --out /tmp/acloud-sparse-mixed --policies 512 --iam-cross-project-sparse 128` 复测并发首屏和末页，交替测试已选角色和全部角色。可改用 192 做更高负载对照。延迟从预定发送时刻算到响应完成（包含排队）；同时输出实际完成速率和真实 Policy HTTP 请求数。此结果包含本地测试代理开销，不代表生产吞吐。
 
+用 `ACLOUD_TEST_SPARSE_GRANT_UPDATE_ROUNDS=8 python3 tests/product-policy-rollover-local.py --bin-dir target/release --out /tmp/acloud-sparse-updates --policies 120000 --iam-cross-project-sparse 128` 验证连续策略变更。每次写入返回后立即发起 16 个并发列表任务（8 个并发执行），不预等 Policy 或重试。首屏和旧游标页都必须立即反映撤权或恢复，核对每次 Policy 请求的版本、指纹和调用数；读写延迟分开报告。此用例是连续的写后读批次，不是任意速率下的生产压测。
+
 使用 `--iam-cross-project-pending-revoke` 确定性暂停一次跨项目翻页的第三次 Policy 请求，在真实 Policy 安装撤权版本后再放行旧请求。已选角色和未选角色两种模式下，旧请求都返回 503 且不返回部分数据；随后同一会话用原游标读取最新版本，撤权项目消失，恢复授权后重新出现。
 
 不指定场景时，在同一会话内交替发布 8 次允许和拒绝，覆盖 IAM 用户组、DNS 域名和 Kubernetes 集群的 96 次列表请求。IAM 用户组同时测试首屏和旧游标，全部角色与选中角色都不能绕过显式拒绝。选中角色的两项权限判定合并在一次 Policy 请求中，不按用户组逐行鉴权。

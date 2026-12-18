@@ -1086,6 +1086,62 @@ def check_cross_project_grants(c,iam,scope,peer,reader,user,identity,traced,chan
             print(json.dumps({"pending_shared_proof_denied":2,"stale_policy_http":503,
                               "same_session_old_cursor_rechecks":4,"policies":policies},sort_keys=True))
             return
+        update_rounds=int(os.environ.get("ACLOUD_TEST_SPARSE_GRANT_UPDATE_ROUNDS","0"))
+        if update_rounds:
+            assert 2<=update_rounds<=32 and update_rounds%2==0
+            jobs=[]
+            for active in (False,True):
+                prefix,tail=read(active,2)
+                assert prefix==expected[:2]
+                assert tail
+                jobs.extend(((active,None),(active,tail)))
+            allowed=[key for key in expected if key[0]!=peer]
+            assert expected[2][0]==peer and allowed[0]!=expected[2]
+            def timed(job,expected_rows,revision):
+                active,after=job
+                start=perf_counter_ns()
+                status,data,_=request(active,1,after)
+                elapsed=(perf_counter_ns()-start)/1e6
+                assert status==200,(active,after is not None,revision,status,data)
+                assert data["revision"]==revision,(data["revision"],revision)
+                assert [(row["scope"],row["role"]) for row in data["items"]]==expected_rows
+                return elapsed
+            elapsed={}
+            total_calls=0
+            write_ms=[]
+            with ThreadPoolExecutor(max_workers=8) as pool:
+                for index in range(update_rounds):
+                    denied=index%2==0
+                    start=perf_counter_ns()
+                    revision=update("iam:ListRoleGrants","Deny") if denied else update("dns:ListZones","Allow")
+                    write_ms.append((perf_counter_ns()-start)/1e6)
+                    # Read immediately after the acknowledged write, without
+                    # waiting for Policy to catch up or retrying a page.
+                    mark=len(traced)
+                    futures=[]
+                    for active,after in jobs*4:
+                        visible=allowed if denied else expected
+                        wanted=visible[:1] if after is None else [key for key in visible if key>expected[1]][:1]
+                        label=f"{'deny' if denied else 'allow'}_{'selected' if active else 'all'}_{'last' if after else 'first'}"
+                        futures.append((label,pool.submit(timed,(active,after),wanted,revision)))
+                    for label,future in futures:
+                        elapsed.setdefault(label,[]).append(future.result())
+                    calls=traced[mark:]
+                    assert len(calls)==8*(first_calls+2),(len(calls),first_calls)
+                    assert all(code==200 and requested==evaluated==revision and exact
+                               for code,_,_,requested,evaluated,exact in calls),calls
+                    assert sum("iam:GetAccount" in actions for _,actions,*_ in calls)==16
+                    assert all(set(actions) in (set(listed+["iam:GetAccount","iam:GetGroup"]),
+                                               set(listed+["iam:GetProject"])) for _,actions,*_ in calls)
+                    total_calls+=len(calls)
+            def metrics(values):
+                values=sorted(values)
+                return {"p50_ms":round(median(values),3),
+                        "p95_ms":round(values[(len(values)*95+99)//100-1],3)}
+            print(json.dumps({"sparse_project_policy_updates":update_rounds,"pages":update_rounds*16,
+                "policy_rpcs":total_calls,"policies":policies,"projects":sparse+2,
+                "update_ms":metrics(write_ms),"page_ms":{key:metrics(values) for key,values in elapsed.items()}},
+                sort_keys=True))
         mixed_rate=int(os.environ.get("ACLOUD_TEST_SPARSE_GRANT_MIXED_RATE","0"))
         if mixed_rate:
             assert 1<=mixed_rate<=384
@@ -1195,7 +1251,8 @@ def run(args):
         proxy_hook=pause_shared_proof if args.iam_cross_project_pending_revoke else None
         with c.serve(args.bin_dir,db,creds,args.out,fixture_password=password,
                      policy_proxy=lambda upstream:c.trace_policy_http(upstream,traced,version_proof=True,before_forward=proxy_hook,
-                         listen_backlog=128 if os.environ.get("ACLOUD_TEST_SPARSE_GRANT_MIXED_RATE") else None)) as (ports,unavailable):
+                         listen_backlog=128 if any(os.environ.get(key) for key in ("ACLOUD_TEST_SPARSE_GRANT_MIXED_RATE",
+                             "ACLOUD_TEST_SPARSE_GRANT_UPDATE_ROUNDS")) else None)) as (ports,unavailable):
             iam,account,dns,kube,pdp=[ports[x] for x in ("iam","account","dns","kubernetes","policy")]
             def login(username,pw):
                 d,h=c.expect(c.request(iam,"/api/login",method="POST",payload={"username":username,"password":pw}),{200},"fixture login")
