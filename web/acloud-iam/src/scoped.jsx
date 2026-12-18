@@ -629,7 +629,7 @@ export function ScopedConsole({session,logout}) {
       <RoleSubjectGrantDialog {...roleSubjectGrant} account={account} scope={scope} scopes={scopes} activeRole={activeRole}
         submit={submit} close={verify=>{setRoleSubjectGrant(null);if(verify)setRefresh(n=>n+1);}}/>}
     {entryReady&&quickRole?.context===deletionContext()&&(quickRole.kind==='revoke'?
-      <RoleSubjectRevokeAction {...quickRole} activeRole={activeRole} submit={submit}
+      <RoleSubjectRevokeAction {...quickRole} submit={submit}
         close={verify=>{setQuickRole(null);if(verify)setRefresh(n=>n+1);}}/>:quickRole.kind==='detach'?
       <RolePolicyDetachAction {...quickRole} activeRole={activeRole} submit={submit}
         close={verify=>{setQuickRole(null);if(verify)setRefresh(n=>n+1);}}/>:

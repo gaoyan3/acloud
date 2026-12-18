@@ -482,7 +482,8 @@ const mockRole={id:'preview-fixture-role',owner:account.id,owner_kind:'account',
       await page.unroute('**/api/scoped/changes');
       console.log('Direct row detach: cancel writes nothing, refresh after unknown response without repeating write, policy preserved.');
 
-      let afterRevoke=unlinkRevision;
+      let afterRevoke=unlinkRevision, revokePreviews=0;
+      page.on('request',r=>{if(new URL(r.url()).pathname==='/api/scoped/grant-revoke-capability')revokePreviews++;});
       for(const [kind,tab,name,id,scope,left] of [
         ['user','关联用户','admin',adminId,account.id,0],
         ['group','关联用户组',fixtureGroup,groupId,account.id,1],
@@ -490,11 +491,7 @@ const mockRole={id:'preview-fixture-role',owner:account.id,owner_kind:'account',
       ]){
         await details.getByRole('tab',{name:tab,exact:true}).click();
         const button=details.getByRole('button',{name:'撤销授权 '+name,exact:true});
-        const preview=page.waitForResponse(r=>new URL(r.url()).pathname==='/api/scoped/grant-revoke-capability');
         await button.click();
-        const check=await preview;
-        assert.deepEqual(check.request().postDataJSON(),{scope,role,all_projects:false,active_role:null});
-        assert.equal((await check.json()).allowed,true);
         const revoke=page.getByRole('dialog',{name:'撤销角色授权',exact:true});
         await revoke.getByText(name,{exact:true}).waitFor();
         await revoke.getByText(roleName,{exact:true}).waitFor();
@@ -513,6 +510,7 @@ const mockRole={id:'preview-fixture-role',owner:account.id,owner_kind:'account',
         await region.getByText('第 1 页 · 本页 '+left+' 条',{exact:true}).waitFor();
         assert.equal(page.url(),url);
       }
+      assert.equal(revokePreviews,0);
       console.log('Direct exact user and group revocation: proper scope and subject, same tab stays open.');
 
       const deleteName='Role lost deletion response fixture';
