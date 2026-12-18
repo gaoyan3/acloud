@@ -1,4 +1,4 @@
-import React,{useEffect,useRef,useState} from 'react';
+import React,{useEffect,useState} from 'react';
 import {Alert,Button,Empty,Input,Table,Tabs,Tag} from '@arco-design/web-react';
 import {EscapeModal as Modal} from '@acloud/console-shell';
 import '@arco-design/web-react/es/Tabs/style/css.js';
@@ -92,25 +92,10 @@ function PersonTab({id,tab,onUser}){
   const rows=(accounts?page.data?.accounts:page.data?.items)??[],label=tabs[tab];
   const [revocation,setRevocation]=useState(null);
   const [revoking,setRevoking]=useState(false);
-  const pending=useRef(null);
-  const [checking,setChecking]=useState(false);
-  useEffect(()=>()=>pending.current?.abort(),[]);
-  async function previewRevoke(row){
-    if(pending.current||!page.data||revocation||revoking)return;
-    const controller=new AbortController();
-    pending.current=controller;
-    setChecking(true);setWriteError('');
-    try{
-      const result=await api('/account/user-role-revoke-preview',{method:'POST',signal:controller.signal,
-        headers:{'Content-Type':'application/json','X-ACloud-Intent':'account-admin'},
-        body:JSON.stringify({user:id,role:row.id,expected_revision:page.data.revision})});
-      if(!controller.signal.aborted)setRevocation({role:row,revision:result.revision});
-    }catch(e){
-      if(!controller.signal.aborted){setWriteError(errorText(e));if(e.status===409)page.refresh();}
-    }finally{
-      pending.current=null;
-      if(!controller.signal.aborted)setChecking(false);
-    }
+  function confirmRevoke(row){
+    if(!page.data||revocation||revoking)return;
+    setWriteError('');
+    setRevocation({role:row,revision:page.data.revision});
   }
   async function revoke(){
     if(revoking||!revocation)return;
@@ -118,12 +103,12 @@ function PersonTab({id,tab,onUser}){
     try{
       await changeSystemRole('revoke',revocation.revision,id,revocation.role.id);
       setRevocation(null);page.refresh();
-    }catch(e){setRevocation(null);setWriteError(errorText(e));}
+    }catch(e){setRevocation(null);setWriteError(errorText(e));if(e.status===409)page.refresh();}
     finally{setRevoking(false);}
   }
   const fields=columns(tab);
   if(tab==='roles')fields.push({title:'操作',width:85,render:(_,row)=>row.scope_kind==='system'&&row.source==='user'&&!row.all_projects?
-    <Button type="text" size="mini" status="danger" disabled={checking||revoking} onClick={()=>previewRevoke(row)}>撤销</Button>:'—'});
+    <Button type="text" size="mini" status="danger" disabled={revoking} onClick={()=>confirmRevoke(row)}>撤销</Button>:'—'});
   return <section className="account-user-directory" aria-label={label+'列表'}>
     <div className="account-user-toolbar">
       <Input aria-label={accounts?'搜索可访问账号':'搜索'+label} placeholder={accounts?'搜索账号名称或 ID':'搜索'+label+'名称或范围'}
