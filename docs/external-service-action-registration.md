@@ -94,6 +94,12 @@ python3 tools/prepare-external-action-release.py \
 
 ### 发布前检查现有策略是否匹配新 Action
 
+平台可在生成审核记录时追加 `--policy-snapshot bundle.json --policy-fingerprint "$CURRENT_POLICY_FINGERPRINT"
+--policy-binary /path/to/acloud-iam-policy`。三个参数须同时指定。指纹来自可信的当前 Policy 版本，不能由服务提案提供。
+工具先检查快照原始字节，再用原生 Policy 二进制计算诊断，把作用中的全部候选路由 Action、快照版本与影响结果纳入审核摘要。
+后续生成测试目录须使用同一组参数；策略快照变化时必须重新生成审核记录。该能力不访问线上服务，也不会自行验证导出渠道是否可信。
+
+
 在隔离环境运行 `acloud-iam-policy iam-action-impact < impact-input.json`。
 输入中的 `actions` 取自审核记录中的 `newActions`，`policies` 是同一授权快照导出的策略 ID 与策略 JSON 字符串映射。
 例如：

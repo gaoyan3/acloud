@@ -18,7 +18,8 @@ KIT = runpy.run_path(str(ROOT / "tests/policy-replica-convergence.py"))
 EVALUATE = KIT["BENCH"]["EVALUATE"]
 
 
-def candidate(registry, directory):
+def candidate(snapshot, directory, binary):
+    registry = snapshot["registry"]
     examples = ROOT / "docs/examples/gateway-registration/offline-review"
     base = directory / "base.json"
     base.write_text(json.dumps(registry), encoding="utf-8")
@@ -35,6 +36,41 @@ def candidate(registry, directory):
     generated = json.loads(subprocess.check_output(tool + ["--candidate-registry-for-review", digest]))
     assert not generated["applied"] and generated["reviewDigest"] == digest
     assert generated["kind"] == "disposable-policy-registry"
+    # Bind the installed Policy view and native diagnostic to the same review.
+    stored = directory / "review-snapshot.json"
+    snapshot = dict(snapshot, policies={"review-only": json.dumps({
+        "Version": "2012-10-17", "Statement": [
+            {"Effect": "Allow", "Action": "billing:*", "Resource": "*"}]})})
+    raw = json.dumps(snapshot).encode()
+    stored.write_bytes(raw)
+    digest = hashlib.sha256(raw).hexdigest()
+    assessment = ["--policy-snapshot", str(stored), "--policy-fingerprint", digest,
+                  "--policy-binary", str(binary)]
+    pinned = json.loads(subprocess.check_output(tool + assessment))
+    impact = pinned["review"]["policyImpact"]
+    assert impact["snapshotFingerprint"] == digest
+    assert impact["reviewedActions"] == ["billing:ListInvoices"]
+    assert impact["diagnostic"] == {"diagnostic_only": True, "selector_matches": [{
+        "policy": "review-only", "action": "billing:ListInvoices", "statement_index": 0,
+        "statement_effect": "Allow", "selector": "wildcard"}]}
+    pinned_args = tool + assessment + ["--candidate-registry-for-review", pinned["reviewDigest"]]
+    assert json.loads(subprocess.check_output(pinned_args))["registry"] == generated["registry"]
+    omitted = subprocess.run(tool + ["--candidate-registry-for-review", pinned["reviewDigest"]],
+                             capture_output=True)
+    assert omitted.returncode == 2 and not omitted.stdout and b"review digest changed" in omitted.stderr
+    incompatible_base = directory / "incompatible-base.json"
+    incompatible_base.write_text(json.dumps({"actions":{"catalog:Unrelated": {}}}), encoding="utf-8")
+    wrong_base = (tool + assessment).copy()
+    wrong_base[wrong_base.index("--base-registry") + 1] = str(incompatible_base)
+    rejected = subprocess.run(wrong_base, capture_output=True)
+    assert rejected.returncode == 2 and not rejected.stdout and b"platform base registry" in rejected.stderr
+    stored.write_bytes(raw + b" ")
+    rejected = subprocess.run(pinned_args, capture_output=True)
+    assert rejected.returncode == 2 and not rejected.stdout and b"fingerprint changed" in rejected.stderr
+    mutated = pinned_args.copy()
+    mutated[mutated.index("--policy-fingerprint") + 1] = hashlib.sha256(raw + b" ").hexdigest()
+    rejected = subprocess.run(mutated, capture_output=True)
+    assert rejected.returncode == 2 and not rejected.stdout and b"review digest changed" in rejected.stderr
     return generated["registry"], report["review"]["newActions"]
 
 
@@ -49,7 +85,7 @@ def run(binary):
 
     with tempfile.TemporaryDirectory(prefix="acloud-external-candidate-") as tmp, ExitStack() as stack:
         directory = Path(tmp)
-        registry, (action,) = candidate(base["registry"], directory)
+        registry, (action,) = candidate(base, directory, binary)
         assert all(registry["actions"][name] == spec for name, spec in base["registry"]["actions"].items())
 
         def snapshot(revision, enabled, statements=None):

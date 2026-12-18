@@ -9,6 +9,7 @@ import importlib.util
 import json
 from pathlib import Path
 import re
+import subprocess
 
 MODULE = importlib.util.spec_from_file_location(
     "external_action_catalog", Path(__file__).with_name("check-external-action-catalog.py"))
@@ -19,6 +20,8 @@ SEGMENT = re.compile(r"[a-z][a-z0-9-]{0,47}", re.ASCII)
 HOST_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", re.ASCII)
 SLOT = "{projectId}"
 MAX_GENERATION = 2**53 - 1
+MAX_SNAPSHOT_BYTES = 32 * 1024 * 1024
+HEX = re.compile(r"[0-9a-f]{64}", re.ASCII)
 
 
 def canonical(value):
@@ -53,7 +56,7 @@ def host_name(value):
     return value
 
 
-def review(allocation, published, base, proposal):
+def review(allocation, published, base, proposal, *, policy_assessment=None):
     catalog.exact(allocation, ("catalog", "host", "upstream", "pathPrefix"), "platform allocation")
     catalog.exact(published, ("generation", "catalog", "occupiedRoutes"), "published release")
     catalog.exact(proposal, ("generation", "catalog", "routes"), "candidate release")
@@ -109,12 +112,51 @@ def review(allocation, published, base, proposal):
             "baseRegistry": sha(base), "candidateRelease": sha(proposal),
         },
     }
+    if policy_assessment is not None:
+        plan["policyImpact"] = policy_impact(plan, base, *policy_assessment)
     return {"review": plan, "reviewDigest": sha(plan), "applied": False}
 
 
-def candidate_registry(allocation, published, base, proposal, expected_digest):
+def policy_impact(plan, base, raw, expected_fingerprint, inspect):
+    """Bind an offline, potential-impact diagnostic to a platform-pinned snapshot."""
+    if type(raw) is not bytes or not 0 < len(raw) <= MAX_SNAPSHOT_BYTES:
+        raise ValueError("invalid Policy snapshot length")
+    fingerprint = hashlib.sha256(raw).hexdigest()
+    if (not isinstance(expected_fingerprint, str) or not HEX.fullmatch(expected_fingerprint)
+            or not hmac.compare_digest(expected_fingerprint, fingerprint)):
+        raise ValueError("Policy snapshot fingerprint changed; refresh platform review")
+    snapshot = json.loads(raw.decode("utf-8"), object_pairs_hook=catalog.unique_keys)
+    catalog.exact(snapshot, ("revision", "registry", "policies"), "Policy snapshot")
+    revision = generation(snapshot["revision"])
+    installed = snapshot["registry"]
+    if not isinstance(installed, dict) or not isinstance(installed.get("actions"), dict):
+        raise ValueError("invalid Policy snapshot registry")
+    if any(installed["actions"].get(action) != spec for action, spec in base["actions"].items()):
+        raise ValueError("Policy snapshot does not match the platform base registry")
+    policies = snapshot["policies"]
+    if not isinstance(policies, dict) or any(not isinstance(v, str) for v in policies.values()):
+        raise ValueError("invalid Policy snapshot documents")
+    actions = sorted({route["action"] for route in plan["preRewriteRoutes"]})
+    diagnostic = inspect({"actions": actions, "policies": policies})
+    catalog.exact(diagnostic, ("diagnostic_only", "selector_matches"), "Policy impact report")
+    if diagnostic["diagnostic_only"] is not True or not isinstance(diagnostic["selector_matches"], list):
+        raise ValueError("invalid Policy impact report")
+    return {"snapshotRevision": revision, "snapshotFingerprint": fingerprint,
+            "reviewedActions": actions, "diagnostic": diagnostic}
+
+
+def run_impact(binary, request):
+    # The executable is selected by the platform CLI operator, never by a manifest.
+    result = subprocess.run([str(Path(binary).resolve(strict=True)), "iam-action-impact"],
+                            input=canonical(request), capture_output=True, timeout=60)
+    if result.returncode != 0:
+        raise ValueError("Policy impact evaluation did not complete")
+    return json.loads(result.stdout, object_pairs_hook=catalog.unique_keys)
+
+
+def candidate_registry(allocation, published, base, proposal, expected_digest, *, policy_assessment=None):
     """Assemble a disposable registry, not a publication or approval operation."""
-    latest = review(allocation, published, base, proposal)
+    latest = review(allocation, published, base, proposal, policy_assessment=policy_assessment)
     # The caller obtains the expected digest from the trusted platform workflow;
     # a digest supplied by a service does not prove review took place.
     if (not isinstance(expected_digest, str)
@@ -141,15 +183,27 @@ def main():
         parser.add_argument("--" + label, required=True)
     parser.add_argument("--candidate-registry-for-review",
                         help="assemble a disposable Policy registry after matching the trusted review digest")
+    parser.add_argument("--policy-snapshot", help="isolated export of the complete current Policy bundle")
+    parser.add_argument("--policy-fingerprint", help="trusted SHA-256 of the exact Policy snapshot bytes")
+    parser.add_argument("--policy-binary", help="platform-selected native Policy CLI")
     args = parser.parse_args()
+    assessment = None
+    supplied = (args.policy_snapshot, args.policy_fingerprint, args.policy_binary)
+    if any(x is not None for x in supplied) and not all(supplied):
+        parser.error("policy snapshot, fingerprint and binary must be supplied together")
     try:
         inputs = tuple(catalog.read(path) for path in
                        (args.allocation, args.published, args.base_registry, args.candidate))
+        if args.policy_snapshot:
+            with Path(args.policy_snapshot).open("rb") as data:
+                raw = data.read(MAX_SNAPSHOT_BYTES + 1)
+            assessment = raw, args.policy_fingerprint, lambda req: run_impact(args.policy_binary, req)
         if args.candidate_registry_for_review is None:
-            report = review(*inputs)
+            report = review(*inputs, policy_assessment=assessment)
         else:
-            report = candidate_registry(*inputs, args.candidate_registry_for_review)
-    except (OSError, ValueError, RecursionError) as err:
+            report = candidate_registry(*inputs, args.candidate_registry_for_review,
+                                        policy_assessment=assessment)
+    except (OSError, ValueError, RecursionError, subprocess.TimeoutExpired) as err:
         parser.exit(2, f"proposal rejected: {err}\n")
     print(json.dumps(report, sort_keys=True))
 
