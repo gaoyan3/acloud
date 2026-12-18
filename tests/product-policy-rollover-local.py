@@ -749,6 +749,50 @@ def check_dense_inventory(c,db,credentials,kube,scope,cluster,role,reader,identi
             assert status==200 and "dns:ListZones" in acts and wanted==evaluated==restored and is_exact
             assert groups_at(restored,4,iam_cursor)==(all_groups[2:],None)
             assert groups_at(restored,4)==(all_groups,None)
+
+            # All three entrypoints must fail closed on the same outage.
+            # Reuse the previously issued cursors and original reader cookie.
+            kube_cursor,kube_last=cursors[False]
+            def kube_next(cursor):
+                params={"scope":account,"limit":100}
+                if cursor is not None: params["after"]=cursor
+                return c.request(kube,"/api/kubernetes/nodes?"+urlencode(params),cookie=reader)
+
+            outage=[
+                ("iam:ListGroups",lambda cursor:iam_read(4,cursor),iam_cursor),
+                ("dns:ListZones",lambda cursor:dns_read(12,cursor),dns_cursor),
+                ("kubernetes:ListNodes",kube_next,kube_cursor),
+            ]
+            with unavailable("policy"):
+                for action,read,cursor in outage:
+                    for value in (None,cursor):
+                        start=len(traced)
+                        failed,_=c.expect(read(value),{503},"cross-product Policy outage")
+                        assert set(failed)=={"error"},failed
+                        calls=traced[start:]
+                        assert len(calls)==1,calls
+                        edge_status,actions,_,requested,evaluated,exact=calls[0]
+                        assert edge_status==502 and action in actions and requested==restored
+                        assert evaluated is None and not exact
+
+            assert groups_at(restored,4,iam_cursor)==(all_groups[2:],None)
+            for action,read,cursor in outage[1:]:
+                start=len(traced)
+                data,_=c.expect(read(cursor),{200},"same-session recovery after shared Policy outage")
+                calls=traced[start:]
+                assert len(calls)==1,calls
+                status,actions,_,requested,evaluated,exact=calls[0]
+                assert status==200 and action in actions and requested==evaluated==restored and exact
+                if action=="dns:ListZones":
+                    # DNS does not expose revision in its page JSON. The real
+                    # Policy request/response already proves exact revision.
+                    assert [r["id"] for r in data["items"]]==[r["id"] for r in dns_baseline[5:]]
+                else:
+                    assert data["revision"]==restored
+                    assert [(r["cluster"],r["id"]) for r in data["items"]]==[
+                        key for key in expected if key>kube_last][:100]
+            print(json.dumps({"cross_product_outage_requests":6,"one_policy_attempt_each":True,
+                              "same_session_recovery":3,"policies":policies},sort_keys=True))
         assert measured_calls==8
         print(json.dumps({"same_session_binding_revocation":True,"previous_cursors_rechecked":True,
             "revocation_source":role_revocation,
