@@ -14,6 +14,14 @@ impl Kind {
         Self::Pod=>&["kubernetes:ListPods"],
     }}
 }
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ClusterOperation { Update, Delete }
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum NodeOperation { Cordon, Uncordon }
+
 pub(crate) fn cluster_id(id:&str)->bool{
     !id.is_empty()&&id.len()<=128&&id.bytes().all(|b|b.is_ascii_lowercase()||b.is_ascii_digit()||b==b'-'||b==b'_')
 }

@@ -993,6 +993,24 @@ with tempfile.TemporaryDirectory(prefix="acloud-products-") as d,contextlib.Exit
                 cur.execute("SELECT u.name,d.description,d.email,d.phone FROM scoped_user u JOIN scoped_user_login l ON l.user_id=u.id JOIN scoped_person_details d ON d.user_id=u.id WHERE l.username='portal-member'")
                 assert cur.fetchall()==(("控制台测试用户","用于验证独立资料编辑","member@example.test","1234567890"),)
             print("MySQL: account owner, personal profile update, saved membership, and account-only access removal verified")
+        if inventory_check or kube_check:
+            verbs = ("CordonNode", "UncordonNode") if inventory_check else ("UpdateCluster", "DeleteCluster")
+            actions = {"kubernetes:" + verb for verb in verbs}
+            def mutation_checks():
+                seen = {}
+                for line in (tmp/"scoped-policy.log").read_bytes().splitlines():
+                    try:
+                        row = json.loads(line)
+                    except ValueError:
+                        continue
+                    if row.get("event") == "policy_decision" and row.get("action") in actions:
+                        seen.setdefault(row["policy_request_id"], set()).add(row["action"])
+                if set().union(*seen.values()) != actions:
+                    raise OSError("waiting for both actual Kubernetes mutation decisions")
+                return seen
+            requests = wait(mutation_checks)
+            assert all(len(checks) == 1 for checks in requests.values()), requests
+            print(f"Kubernetes: {len(requests)} real mutation requests evaluated only the submitted write action")
         if inventory_check:
             with pymysql.connect(host="127.0.0.1",port=mysql_port,user="root",database=test_db,ssl_disabled=True) as db,db.cursor() as cur:
                 cur.execute("SELECT node_id,unschedulable,version FROM `acloud-kubernetes`.kubernetes_node_inventory WHERE cluster_id='inventory-obsi' ORDER BY node_id")

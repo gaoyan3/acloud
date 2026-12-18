@@ -48,6 +48,7 @@ struct AttestedResource {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ClusterAuthorize {
+    operation: kube_names::ClusterOperation,
     scope: String,
     role: Option<String>,
     resources: Vec<AttestedResource>,
@@ -56,6 +57,7 @@ pub(super) struct ClusterAuthorize {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct InventoryAuthorize {
+    operation: kube_names::NodeOperation,
     scope: String,
     role: Option<String>,
     kind: kube_names::Kind,
@@ -165,7 +167,7 @@ fn flags(
     attestations: &[AttestedResource],
     arn_is_valid: impl Fn(&str) -> bool,
     resource_type: &str,
-    actions: &[&str],
+    actions: [Option<&str>; 3],
 ) -> R<Vec<[bool; 3]>> {
     // Lists are authorized using the collection projection before any rows
     // are read. This endpoint is for exactly one mutation target, or for
@@ -176,7 +178,7 @@ fn flags(
         [_] => return Err(super::bad("无效的 Kubernetes 资源名")),
         _ => return Err(super::bad("Kubernetes 精确授权只接受一个资源")),
     };
-    if actions.iter().any(|action| !graph.registry_action(action)) {
+    if actions.iter().flatten().any(|action| !graph.registry_action(action)) {
         return Err(Fault(
             StatusCode::SERVICE_UNAVAILABLE,
             "Kubernetes 授权动作尚未配置",
@@ -193,25 +195,36 @@ fn flags(
         name: String::new(),
         resource_type: resource_type.to_owned(),
     };
-    let requests: Vec<_> = actions.iter().map(|action| (*action, &resource)).collect();
+    let requests: Vec<_> = actions.iter().flatten().map(|action| (*action, &resource)).collect();
     let decisions = evaluate_scoped_many(graph, actor, &requests, workspace.selected.as_ref())?;
-    if decisions.len() != actions.len() || decisions.contains(&Decision::Indeterminate) {
+    if decisions.len() != requests.len() || decisions.contains(&Decision::Indeterminate) {
         return Err(Fault(
             StatusCode::SERVICE_UNAVAILABLE,
             "无法确认 Kubernetes 资源访问权限",
         ));
     }
     let mut permission = [false; 3];
-    for (flag, decision) in permission.iter_mut().zip(decisions) {
+    for (flag, decision) in permission.iter_mut().zip(actions).filter_map(|(flag, action)| action.map(|_| flag)).zip(decisions) {
         *flag = decision == Decision::Allow;
     }
     Ok(vec![permission])
 }
 
+// The list witness still protects workspace visibility. Do not evaluate the
+// other write in the same family when the product submits a specific mutation.
+fn operation_actions(actions: &[&'static str], requested: usize) -> [Option<&'static str>; 3] {
+    std::array::from_fn(|i| if i == 0 || i == requested { actions.get(i).copied() } else { None })
+}
+
 pub(super) fn authorize(graph: &Graph, actor: &str, q: ClusterAuthorize) -> R<Value> {
+    use kube_names::ClusterOperation::{Delete, Update};
+    let actions = operation_actions(CLUSTER_ACTIONS, match q.operation {
+        Update => 1,
+        Delete => 2,
+    });
     let workspace = workspace(graph, actor, &q.scope, q.role)?;
     let permissions = flags(
-        graph, actor, &workspace, &q.resources, cluster_arn, "cluster", CLUSTER_ACTIONS,
+        graph, actor, &workspace, &q.resources, cluster_arn, "cluster", actions,
     )?;
     require_visible_workspace(graph, actor, &workspace, &permissions)?;
     let items: Vec<_> = q.resources.into_iter().zip(permissions).map(|(record, bits)| {
@@ -224,10 +237,18 @@ pub(super) fn authorize(graph: &Graph, actor: &str, q: ClusterAuthorize) -> R<Va
 }
 
 pub(super) fn inventory(graph: &Graph, actor: &str, q: InventoryAuthorize) -> R<Value> {
+    use kube_names::NodeOperation::{Cordon, Uncordon};
+    if q.kind != kube_names::Kind::Node {
+        return Err(super::bad("只有节点支持调度变更"));
+    }
+    let actions = operation_actions(q.kind.actions(), match q.operation {
+        Cordon => 1,
+        Uncordon => 2,
+    });
     let workspace = workspace(graph, actor, &q.scope, q.role)?;
     let permissions = flags(
         graph, actor, &workspace, &q.resources, |arn| kube_names::cluster_of(arn, q.kind).is_some(),
-        q.kind.segment(), q.kind.actions(),
+        q.kind.segment(), actions,
     )?;
     require_visible_workspace(graph, actor, &workspace, &permissions)?;
     let items: Vec<_> = q.resources.into_iter().zip(permissions).map(|(record, bits)| {
@@ -423,12 +444,16 @@ mod tests {
             json!({"arn":cross,"scope":foreign,"scope_owner":"123456789013"}),
         ];
         let request = |resources: &[Value]| json!({
-            "scope":account, "role":"r-allow", "resources":resources,
+            "scope":account, "role":"r-allow", "operation":"delete", "resources":resources,
         });
+        let mut missing = request(&[]);
+        missing.as_object_mut().unwrap().remove("operation");
+        assert!(serde_json::from_value::<ClusterAuthorize>(missing).is_err());
         let q = serde_json::from_value(request(&targets[..2])).unwrap();
         assert_eq!(authorize(&graph,"fixture-user",q).unwrap_err().0,StatusCode::BAD_REQUEST);
         let mut node_request=request(&targets[..2]);
         node_request["kind"]=json!("node");
+        node_request["operation"]=json!("cordon");
         let node=serde_json::from_value(node_request).unwrap();
         assert_eq!(inventory(&graph,"fixture-user",node).unwrap_err().0,StatusCode::BAD_REQUEST);
         let results: Vec<_> = targets.iter().map(|target| {
@@ -438,6 +463,30 @@ mod tests {
             assert_eq!(result["items"].as_array().unwrap().len(),1);
             result["items"][0].clone()
         }).collect();
+        for (target, operation, expected) in [
+            (&targets[1], "update", (true, false)),
+            (&targets[1], "delete", (false, true)),
+            (&targets[0], "delete", (false, false)),
+            (&targets[2], "update", (false, false)),
+            (&targets[3], "update", (false, false)),
+        ] {
+            let mut input = request(std::slice::from_ref(target));
+            input["operation"] = json!(operation);
+            let result = authorize(&graph, "fixture-user", serde_json::from_value(input).unwrap()).unwrap();
+            assert_eq!(result["revision"], 5);
+            assert_eq!(result["items"][0]["update"], expected.0);
+            assert_eq!(result["items"][0]["delete"], expected.1);
+        }
+        let node = kube_names::Kind::Node.actions();
+        assert_eq!(operation_actions(node, 1), [Some(node[0]), Some(node[1]), None]);
+        assert_eq!(operation_actions(node, 2), [Some(node[0]), None, Some(node[2])]);
+        let mut pod = request(&[]);
+        pod["kind"] = json!("pod");
+        pod["operation"] = json!("cordon");
+        assert_eq!(
+            inventory(&graph, "fixture-user", serde_json::from_value(pod).unwrap()).unwrap_err().0,
+            StatusCode::BAD_REQUEST,
+        );
         // The selected broad allow cannot suppress an applicable exact deny.
         assert_eq!(results[0]["list"],true);
         assert_eq!(results[0]["delete"],false);

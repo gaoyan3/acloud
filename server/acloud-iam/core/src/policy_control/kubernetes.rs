@@ -5,7 +5,7 @@ mod collection;
 mod lifecycle;
 mod paging;
 use paging::{Page,parsed_workspace};
-use super::{bin,number,utf8,Config,Db};
+use super::{bin,number,utf8,Config,Db,kube_names::ClusterOperation};
 use axum::{
     body::to_bytes, extract::{Path,Request,State},
     http::{header,HeaderMap,Method,StatusCode,Uri},
@@ -103,9 +103,9 @@ fn read_rows(db:&Db,workspace:&str,after:Option<&str>,search:Option<&str>,batch:
     }
     Ok(out)
 }
-async fn authorize(app:&App,headers:&HeaderMap,w:&Workspace,target:Option<&Target>)->R<Authorization>{
+async fn authorize(app:&App,headers:&HeaderMap,w:&Workspace,operation:ClusterOperation,target:Option<&Target>)->R<Authorization>{
     let resp=app.http.post(app.iam.clone()).bearer_auth(&app.iam_token).header(header::COOKIE,cookie(headers)?.clone())
-        .json(&json!({"scope":w.scope,"role":w.role,"resources":target.as_slice()})).send().await.map_err(|_|unavailable())?;
+        .json(&json!({"scope":w.scope,"role":w.role,"operation":operation,"resources":target.as_slice()})).send().await.map_err(|_|unavailable())?;
     match resp.status(){
         StatusCode::OK=>resp.json().await.map_err(|_|unavailable()),
         StatusCode::UNAUTHORIZED=>Err(Error(StatusCode::UNAUTHORIZED,"请先登录")),
@@ -203,6 +203,7 @@ async fn mutate(State(app):State<Arc<App>>,Path(id):Path<String>,req:Request)->R
         return Err(bad("需要 application/json"));
     }
     let deleting=req.method()==Method::DELETE;
+    let operation=if deleting{ClusterOperation::Delete}else{ClusterOperation::Update};
     let headers=req.headers().clone();
     let body=to_bytes(req.into_body(),16*1024).await.map_err(|_|bad("请求体无效"))?;
     let input:Mutation=serde_json::from_slice(&body).map_err(|_|bad("请求字段无效"))?;
@@ -214,10 +215,10 @@ async fn mutate(State(app):State<Arc<App>>,Path(id):Path<String>,req:Request)->R
     cookie(&headers)?;
     let arn=format!("{ARN_PREFIX}{id}");
     let Some(target)=find_target(&app,&arn).await? else{
-        authorize(&app,&headers,&w,None).await?;
+        authorize(&app,&headers,&w,operation,None).await?;
         return Err(forbidden());
     };
-    let grant=authorize(&app,&headers,&w,Some(&target)).await?;
+    let grant=authorize(&app,&headers,&w,operation,Some(&target)).await?;
     if !grant.items.iter().any(|p|p.arn==arn&&target.matches(&p.scope,&p.scope_owner)
         &&if deleting{p.delete}else{p.update}){return Err(forbidden());}
     let config=app.config.clone();
