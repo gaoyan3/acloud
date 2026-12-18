@@ -10,7 +10,7 @@ import runpy
 import secrets
 import shutil
 from statistics import median
-from time import perf_counter_ns
+from time import perf_counter_ns, sleep
 from urllib.parse import urlencode
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -1086,6 +1086,52 @@ def check_cross_project_grants(c,iam,scope,peer,reader,user,identity,traced,chan
             print(json.dumps({"pending_shared_proof_denied":2,"stale_policy_http":503,
                               "same_session_old_cursor_rechecks":4,"policies":policies},sort_keys=True))
             return
+        mixed_rate=int(os.environ.get("ACLOUD_TEST_SPARSE_GRANT_MIXED_RATE","0"))
+        if mixed_rate:
+            assert 1<=mixed_rate<=384
+            # Fixed offered rate, mixed first and last pages under both role
+            # modes. Measure from scheduled arrival, including queue time.
+            jobs=[]
+            for active in (False,True):
+                _,tail=read(active,5)
+                assert tail
+                jobs.extend(((active,None,expected[:1]),(active,tail,expected[-1:])))
+            def timed(job,planned):
+                active,after,wanted=job
+                data,_=c.expect(request(active,1,after),{200},"paced sparse grant page")
+                end=perf_counter_ns()
+                assert data["revision"]==restored
+                assert [(r["scope"],r["role"]) for r in data["items"]]==wanted
+                return (active,after is not None),(end-planned)/1e6,end
+            pages=4*mixed_rate
+            start=len(traced)
+            timeline=perf_counter_ns()+50_000_000
+            with ThreadPoolExecutor(max_workers=12) as pool:
+                futures=[]
+                for index in range(pages):
+                    planned=timeline+index*1_000_000_000//mixed_rate
+                    left=(planned-perf_counter_ns())/1e9
+                    if left>0:sleep(left)
+                    futures.append(pool.submit(timed,jobs[index%len(jobs)],planned))
+                results=[future.result() for future in futures]
+            calls=traced[start:]
+            assert len(calls)==pages//2*(first_calls+2),(len(calls),pages,first_calls)
+            assert all(code==200 and requested==evaluated==restored and exact
+                       for code,_,_,requested,evaluated,exact in calls)
+            assert sum("iam:GetAccount" in actions for _,actions,*_ in calls)==pages
+            assert all(set(actions) in (set(listed+["iam:GetAccount","iam:GetGroup"]),set(listed+["iam:GetProject"]))
+                       for _,actions,*_ in calls)
+            latency={}
+            for active in (False,True):
+                for last in (False,True):
+                    samples=sorted(duration for cell,duration,_ in results if cell==(active,last))
+                    assert len(samples)==mixed_rate
+                    label=f"{'selected' if active else 'all'}_{'last' if last else 'first'}"
+                    latency[label]={"p50_ms":round(median(samples),3),"p95_ms":round(samples[(len(samples)*95+99)//100-1],3)}
+            print(json.dumps({"sparse_project_mixed_rate":mixed_rate,"pages":pages,"policy_rpcs":len(calls),
+                 "policies":policies,"projects":sparse+2,"max_concurrent_clients":12,
+                 "completion_rate":round(pages*1e9/(max(end for _,_,end in results)-timeline),2),
+                 "scheduled_to_complete_ms":latency},sort_keys=True))
         elapsed={}
         for active in (False,True):
             _,tail_cursor=read(active,5)
@@ -1148,7 +1194,8 @@ def run(args):
             assert race["release"].wait(timeout=8),"did not release captured Policy request"
         proxy_hook=pause_shared_proof if args.iam_cross_project_pending_revoke else None
         with c.serve(args.bin_dir,db,creds,args.out,fixture_password=password,
-                     policy_proxy=lambda upstream:c.trace_policy_http(upstream,traced,version_proof=True,before_forward=proxy_hook)) as (ports,unavailable):
+                     policy_proxy=lambda upstream:c.trace_policy_http(upstream,traced,version_proof=True,before_forward=proxy_hook,
+                         listen_backlog=128 if os.environ.get("ACLOUD_TEST_SPARSE_GRANT_MIXED_RATE") else None)) as (ports,unavailable):
             iam,account,dns,kube,pdp=[ports[x] for x in ("iam","account","dns","kubernetes","policy")]
             def login(username,pw):
                 d,h=c.expect(c.request(iam,"/api/login",method="POST",payload={"username":username,"password":pw}),{200},"fixture login")

@@ -165,7 +165,7 @@ def registry_proxy(old, new):
 
 
 @contextmanager
-def trace_policy_http(upstream, traces, *, version_proof=False, before_forward=None):
+def trace_policy_http(upstream, traces, *, version_proof=False, before_forward=None, listen_backlog=None):
     """Record completed requests before returning their real Policy response."""
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *_args):
@@ -205,7 +205,10 @@ def trace_policy_http(upstream, traces, *, version_proof=False, before_forward=N
             self.end_headers()
             self.wfile.write(payload)
 
-    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as proxy:
+    class Relay(ThreadingHTTPServer):
+        request_queue_size = listen_backlog or ThreadingHTTPServer.request_queue_size
+
+    with Relay(("127.0.0.1", 0), Handler) as proxy:
         thread = threading.Thread(target=proxy.serve_forever, daemon=True)
         thread.start()
         try:
