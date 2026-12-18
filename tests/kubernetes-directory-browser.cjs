@@ -129,12 +129,12 @@ function policy(effect,actions,resource){return JSON.stringify({
     await viewer.goto(new URL('/?'+new URLSearchParams({scope:obsi}),kube).href);
     await operator.getByTestId('directory-label').waitFor();
     await viewer.getByRole('button',{name:/^观测集群/}).waitFor();
-    const byId=(a,b)=>a[0]<b[0]?-1:a[0]>b[0]?1:0;
     const op=await request(operator,href(account));
     assert.equal(op.status,200);
-    assert.deepEqual(op.data.items.map(i=>[i.id,i.can_update,i.can_delete]),[[alpha,true,false],[beta,false,true]].sort(byId));
+    assert(op.data.items.every(i=>!("can_update" in i)&&!("can_delete" in i)));
+    assert.deepEqual(op.data.items.map(i=>i.id),[alpha,beta].sort());
     const ro=await request(viewer,href(obsi));
-    assert.deepEqual(ro.data.items.map(i=>[i.id,i.can_update,i.can_delete]),[[alpha,false,false]]);
+    assert.deepEqual(ro.data.items.map(i=>i.id),[alpha]);
     assert.equal((await request(viewer,href(sandbox))).status,403);
     assert.equal((await request(operator,href(other))).status,403);
     assert.equal((await request(operator,href(account,gamma),'DELETE',{version:0})).status,403);
@@ -146,7 +146,7 @@ function policy(effect,actions,resource){return JSON.stringify({
     assert.equal((await request(operator,href(obsi,'',projectWriter))).status,200);
     assert.equal((await request(operator,href(sandbox,'',projectWriter))).status,403);
     const limited=await request(operator,href(account,'',accountReader));
-    assert.deepEqual(limited.data.items.map(i=>[i.id,i.can_update,i.can_delete]),[[alpha,false,false],[beta,false,false]].sort(byId));
+    assert.deepEqual(limited.data.items.map(i=>i.id),[alpha,beta].sort());
     assert.equal((await request(operator,href(account,alpha,accountReader),'PATCH',{version:0,name:'只读角色不能改'})).status,403);
 
     await operator.getByRole('button',{name:'修改 观测集群',exact:true}).click();

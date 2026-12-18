@@ -77,11 +77,7 @@ fn inventory_filter(f:&Filters,kind:Kind)->String{
 }
 
 fn rows(db:&Db,f:&Filters,kind:Kind,mut filter:String,after:Option<&[String]>,batch:usize,policy:&[String])->R<Vec<(Vec<String>,Value)>>{
-    let (list,cordon,uncordon)=match (kind,policy){
-        (Kind::Node,[read,cordon,uncordon])=>(read.as_str(),cordon.as_str(),uncordon.as_str()),
-        (Kind::Pod,[read])=>(read.as_str(),"0","0"),
-        _=>return Err(unavailable()),
-    };
+    let [list]=policy else{return Err(unavailable());};
     let table=inventory_table(kind);
     let (cols,keys):(&str,&[&str])=match kind{
         Kind::Node=>("i.node_id,i.name,i.status,i.unschedulable,i.version",&["i.cluster_id","i.node_id"]),
@@ -92,14 +88,14 @@ fn rows(db:&Db,f:&Filters,kind:Kind,mut filter:String,after:Option<&[String]>,ba
     if let Some(after)=after{filter.push_str(&seek(keys,after));}
     let scope=bin(&f.workspace.scope);
     let order=keys.join(",");
-    let query=format!("SELECT i.cluster_id,d.name,d.scope,{cols},({cordon}),({uncordon})
+    let query=format!("SELECT i.cluster_id,d.name,d.scope,{cols}
         FROM {table} i JOIN kubernetes_cluster_directory d ON d.arn=CONCAT({prefix},i.cluster_id)
         WHERE d.deleted=0 AND (d.scope={scope} OR d.account={scope}) AND ({list}){filter}
         ORDER BY {order} LIMIT {batch}",prefix=bin(CLUSTER_PREFIX));
     let mut source=db.rows(&query)?;
     let mut rows=Vec::new();
     while let Some(row)=source.next()?{
-        let [cluster,cluster_name,scope,id,name,status,field1,field2,cordon,uncordon]:[Vec<u8>;10]=row.try_into().map_err(|_|unavailable())?;
+        let [cluster,cluster_name,scope,id,name,status,field1,field2]:[Vec<u8>;8]=row.try_into().map_err(|_|unavailable())?;
         let (cluster,id)=(utf8(&cluster)?,utf8(&id)?);
         let namespace=if kind==Kind::Pod{Some(utf8(&field1)?)}else{None};
         let position=namespace.map_or_else(||vec![cluster.to_owned(),id.to_owned()],
@@ -115,8 +111,6 @@ fn rows(db:&Db,f:&Filters,kind:Kind,mut filter:String,after:Option<&[String]>,ba
         }else{
             item["unschedulable"]=json!(number(&field1)?!=0);
             item["version"]=json!(number(&field2)?);
-            item["can_cordon"]=json!(number(&cordon)?!=0);
-            item["can_uncordon"]=json!(number(&uncordon)?!=0);
         }
         rows.push((position,item));
     }
@@ -156,8 +150,7 @@ fn candidate_owners(db:&Db,account:&str,kind:Kind,selected:bool,filter:&str)
     // evaluate a substantial owner set. This threshold only chooses a
     // query plan; it does not allow or deny access.
     let broad=inventory_owners(db,account,kind,"")?;
-    let actions=if kind==Kind::Node { 3 }else{ 1 };
-    let max_checks_per_owner=actions*if selected { 2 }else{ 1 };
+    let max_checks_per_owner=if selected { 2 }else{ 1 };
     let small=broad.as_ref().is_some_and(|owners|owners.len()*max_checks_per_owner<=MAX_CHECKS/4);
     if filter.is_empty()||small{return Ok(broad);}
     match inventory_owners(db,account,kind,filter){

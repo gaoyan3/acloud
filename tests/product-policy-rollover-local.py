@@ -190,16 +190,14 @@ def check_kube_inventory(c,db,credentials,ports,scope,peer,cluster,role,reader,t
         calls=traced[start:]
         assert len(calls)==1,(family,calls)
         code,actions,_,requested,evaluated,exact=calls[0]
-        expected={"kubernetes:ListPods"} if family=="pods" else {
-            "kubernetes:ListNodes","kubernetes:CordonNode","kubernetes:UncordonNode"}
+        expected={"kubernetes:ListPods" if family=="pods" else "kubernetes:ListNodes"}
         cap=2 if selected else 1
         assert set(actions)==expected and all(1<=actions.count(a)<=cap for a in expected),actions
         assert code==200 and exact and type(requested) is int and requested==evaluated==data["revision"]
         if revision is not None: assert requested==revision,(requested,revision)
         assert all(row["cluster"]==cluster and row["scope"]==scope for row in data["items"])
         if family=="nodes":
-            assert all(row["can_cordon"]==(row["id"] in cordon_ids) and not row["can_uncordon"]
-                       for row in data["items"])
+            assert all("can_cordon" not in row and "can_uncordon" not in row for row in data["items"])
         checks[family].add(len(actions))
         pages+=1
         return data
@@ -263,7 +261,7 @@ def check_kube_inventory(c,db,credentials,ports,scope,peer,cluster,role,reader,t
     print(json.dumps({"policies":policies,"inventory_pages":pages,"policy_rpcs":pages,
         "policy_checks_per_request":{k:sorted(v) for k,v in checks.items()},
         "old_cursors_refilter":True,"namespace_deny":True,"scope_isolated":True,
-        "role_narrows_scheduling":True,"outage_fail_closed":True},sort_keys=True))
+        "list_has_no_scheduling_permissions":True,"outage_fail_closed":True},sort_keys=True))
 
 
 def check_kube_inventory_account(c,db,credentials,kube,scope,cluster,role,reader,identity,user,traced,change,unavailable):
@@ -289,7 +287,7 @@ def check_kube_inventory_account(c,db,credentials,kube,scope,cluster,role,reader
         if target==cluster and expect_target:
             assert all(row["cluster"]==cluster and row["scope"]==scope for row in data["items"])
             count=len(calls[0][1])
-            assert count==(3 if family=="nodes" else 1)*(2 if selected else 1),calls
+            assert count==(2 if selected else 1),calls
             sizes[f"{family}-role{int(selected)}-{limit}"]=count
         return [row["id"] for row in data["items"]]
 
@@ -365,7 +363,7 @@ def check_kube_whole_account(c,db,credentials,kube,scope,cluster,role,reader,adm
                 (seen,_),count=page(family,selected,size)
                 assert seen==[(cluster,f"{prefix}{i:02}") for i in range(size)]
                 counts.add(count)
-            assert counts=={(3 if family=="nodes" else 1)*(2 if selected else 1)}
+            assert counts=={(2 if selected else 1)}
             requests[f"{family}-role{int(selected)}"]=counts.pop()
 
     other_scope=account+"/inventory-other-169"
@@ -383,7 +381,7 @@ def check_kube_whole_account(c,db,credentials,kube,scope,cluster,role,reader,adm
         found=[]; after=None
         for _ in range(len(expected)+1):
             (items,after),count=page(family,selected,5,after=after,revision=revision)
-            assert 0<count<=(6 if family=="nodes" else 2)*(2 if selected else 1)
+            assert 0<count<=2*(2 if selected else 1)
             found.extend(items)
             if after is None: break
         assert after is None and found==expected,(family,found,expected)
@@ -470,11 +468,8 @@ def check_dense_inventory(c,db,credentials,kube,scope,cluster,role,reader,identi
             return None,None
         assert exact and requested==evaluated==data["revision"]
         if revision is not None: assert data["revision"]==revision
-        # The shared project fixture grants cordon for exactly two nodes
-        # through a separate role. Selecting the reader must remove it.
-        cordon_ids={"fixture-node-00","fixture-node-23"}
-        assert all(row["can_cordon"]==(not selected and row["cluster"]==cluster and row["id"] in cordon_ids)
-                   and not row["can_uncordon"] for row in data["items"])
+        assert set(actions)=={"kubernetes:ListNodes"},actions
+        assert all("can_cordon" not in row and "can_uncordon" not in row for row in data["items"])
         pages+=1
         return [(r["cluster"],r["id"]) for r in data["items"]],data["next_cursor"]
 
@@ -531,12 +526,11 @@ def check_dense_inventory(c,db,credentials,kube,scope,cluster,role,reader,identi
     def edit(actions):
         return change({"kind":"edit_policy","policy":policy,"name":name,"description":"",
                        "document_json":document(actions)},wait=False)["revision"]
-    # When all three node actions truly depend on the project, 171
-    # owners exceed the original exact-execution budget. Refuse, never
-    # re-use the representative result for all owners.
-    edit([*listing,"kubernetes:CordonNode","kubernetes:UncordonNode"])
+    # Project-dependent writes must not add work or deny an otherwise
+    # authorized inventory list. Actual mutations are checked separately.
+    unrelated=edit([*listing,"kubernetes:CordonNode","kubernetes:UncordonNode"])
     for selected in (False,True):
-        page(selected,status=503,edge_status=503)
+        assert page(selected,revision=unrelated)[0]==expected[:16]
     revision=edit(listing)
     for selected in (False,True):
         assert page(selected,revision=revision)[0]==expected[:16]
@@ -567,7 +561,7 @@ def check_dense_inventory(c,db,credentials,kube,scope,cluster,role,reader,identi
     revision=edit([*listing,"kubernetes:CordonNode","kubernetes:UncordonNode"])
     pre="inventory-dense-"
     for selected in (False,True):
-        node_count,pod_count=(6,2) if selected else (3,1)
+        node_count=pod_count=2 if selected else 1
         assert filtered("nodes",{"q":"INVENTORY-DENSE-016"},selected,[pre+"016"],node_count) is None
         assert filtered("nodes",{"q":"INVENTORY-DENSE-015"},selected,[],node_count) is None
         assert filtered("nodes",{"q":"INVENTORY-DENSE-%"},selected,[],0) is None
@@ -798,7 +792,7 @@ def check_dense_inventory(c,db,credentials,kube,scope,cluster,role,reader,identi
             "revocation_source":role_revocation,
             "policy_rpcs":measured_calls,"policies":policies,"projects_before":171,"projects_after_revoke":2},sort_keys=True))
     print(json.dumps({"policies":policies,"populated_extra_projects":170,"witnessed_pages":pages,
-        "max_programs_per_request":9,"project_condition_rows":len(expected),"exact_budget_fail_closed":True,
+        "max_programs_per_request":9,"project_condition_rows":len(expected),"write_actions_do_not_expand_list":True,
         "outage_recovery":True,"search_namespace_filters_exact":True},sort_keys=True))
 
 
@@ -1376,8 +1370,6 @@ def run(args):
                 # One project collection; selected roles can add a second
                 # basis, never one check per item in the SQL page.
                 expected_actions={action}
-                if action=="kubernetes:ListClusters":
-                    expected_actions.update(("kubernetes:UpdateCluster","kubernetes:DeleteCluster"))
                 cap=1 if selected is False else 2
                 assert set(actions)==expected_actions and all(1<=actions.count(a)<=cap for a in expected_actions),actions
                 checks_by_action[action].add(len(actions))

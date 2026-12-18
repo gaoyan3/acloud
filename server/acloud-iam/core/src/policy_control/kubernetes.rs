@@ -80,26 +80,26 @@ fn cookie(headers:&HeaderMap)->R<&axum::http::HeaderValue>{
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Mutation{version:u64,name:Option<String>,description:Option<String>}
-struct Row {target:Target,name:String,description:String,version:u64,update:bool,delete:bool}
+struct Row {target:Target,name:String,description:String,version:u64}
 
 fn cluster_id_valid(id:&str)->bool{
     !id.is_empty()&&id.len()<=128&&id.bytes().all(|b|b.is_ascii_lowercase()||b.is_ascii_digit()||b==b'-'||b==b'_')
 }
 fn read_rows(db:&Db,workspace:&str,after:Option<&str>,search:Option<&str>,batch:usize,policy:&[String])->R<Vec<Row>>{
-    let [list,update,delete]=policy else{return Err(unavailable());};
+    let [list]=policy else{return Err(unavailable());};
     let scope=bin(workspace);
     let after=after.map_or_else(String::new,|arn|format!(" AND d.arn>{}",bin(arn)));
     let search=paging::search_sql(search,&["d.arn","d.name","d.description"]);
-    let query=format!("SELECT d.arn,d.scope,d.scope_owner,d.name,d.description,d.version,({update}),({delete})
+    let query=format!("SELECT d.arn,d.scope,d.scope_owner,d.name,d.description,d.version
         FROM kubernetes_cluster_directory d
         WHERE d.deleted=0 AND (d.scope={scope} OR d.account={scope}) AND ({list}){after}{search}
         ORDER BY d.arn LIMIT {batch}");
     let mut rows=db.rows(&query)?;
     let mut out=Vec::new();
     while let Some(r)=rows.next()?{
-        let [arn,scope,scope_owner,name,description,version,update,delete]:[Vec<u8>;8]=r.try_into().map_err(|_|unavailable())?;
+        let [arn,scope,scope_owner,name,description,version]:[Vec<u8>;6]=r.try_into().map_err(|_|unavailable())?;
         let target=Target{arn:utf8(&arn)?.to_owned(),scope:utf8(&scope)?.to_owned(),scope_owner:utf8(&scope_owner)?.to_owned()};
-        out.push(Row{target,name:utf8(&name)?.to_owned(),description:utf8(&description)?.to_owned(),version:number(&version)?,update:number(&update)?!=0,delete:number(&delete)?!=0});
+        out.push(Row{target,name:utf8(&name)?.to_owned(),description:utf8(&description)?.to_owned(),version:number(&version)?});
     }
     Ok(out)
 }
@@ -131,8 +131,7 @@ async fn list(State(app):State<Arc<App>>,uri:Uri,headers:HeaderMap)->R<Response>
     for r in rows {
         let id=r.target.arn.strip_prefix(ARN_PREFIX).filter(|id|cluster_id_valid(id)).ok_or_else(unavailable)?;
         items.push(json!({"id":id,"name":r.name,"scope":r.target.scope,"description":r.description,
-            "provider":null,"region":null,"status":"unknown","version":null,"nodes":null,"directory_version":r.version,
-            "can_update":r.update,"can_delete":r.delete}));
+            "provider":null,"region":null,"status":"unknown","version":null,"nodes":null,"directory_version":r.version}));
     }
     let next_cursor=if more{items.last().and_then(|r|r["id"].as_str())}else{None};
     Ok(reply(StatusCode::OK,json!({"items":items,"next_cursor":next_cursor,"source":"directory","revision":revision})))

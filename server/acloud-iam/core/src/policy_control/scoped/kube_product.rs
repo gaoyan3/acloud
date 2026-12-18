@@ -329,7 +329,8 @@ mod tests {
         })).unwrap();
         let graph=wire.compile().unwrap();
         let actor="fixture-user";
-        let (arn,resource_type,actions)=DirectoryKind::Node.descriptor();
+        let (arn,resource_type,_)=DirectoryKind::Node.descriptor();
+        let actions=kube_names::Kind::Node.actions();
         // Include a non-project input and distinguish same-action checks by
         // basis, attachment membership and the server-resolved tenant.
         let checks=[("a/prod",b'a',0,&["p1","p2"][..]),
@@ -480,7 +481,7 @@ mod tests {
 }
 
 // The product presents no inventory IDs here. Scope selection is structural;
-// the Policy service compiles what the authenticated user can see or operate on.
+// the Policy service compiles only what the authenticated user can list.
 #[derive(Clone,Copy,Deserialize)]
 #[serde(rename_all="snake_case")]
 enum DirectoryKind { Cluster, Node, Pod }
@@ -488,8 +489,8 @@ enum DirectoryKind { Cluster, Node, Pod }
 impl DirectoryKind {
     fn descriptor(self)->(String,&'static str,&'static[&'static str]){
         match self {
-            Self::Cluster=>(format!("{}fixture",kube_names::CLUSTER_PREFIX),"cluster",CLUSTER_ACTIONS),
-            Self::Node=>(kube_names::node_arn("fixture","fixture"),"node",kube_names::Kind::Node.actions()),
+            Self::Cluster=>(format!("{}fixture",kube_names::CLUSTER_PREFIX),"cluster",&["kubernetes:ListClusters"]),
+            Self::Node=>(kube_names::node_arn("fixture","fixture"),"node",&["kubernetes:ListNodes"]),
             Self::Pod=>(kube_names::pod_arn("fixture","fixture","fixture"),"pod",kube_names::Kind::Pod.actions()),
         }
     }
@@ -530,7 +531,12 @@ fn compact_collection_requests(
     let input=|request:&CollectionCheck<'_>|super::attachment_input(graph,actor,request.action,
         &Resource{id:arn.into(),owner:request.owner.id.clone(),name:String::new(),resource_type:resource_type.into()},
         &request.policy_ids);
-    if requests.len()<=MAX_CHECKS {
+    // Cluster and node listings previously reached the compact path after
+    // roughly MAX_CHECKS/3 owners with one role basis. Keep that crossover
+    // after removing the two write projections, so a list-only request
+    // does not send the same project program hundreds of times.
+    let direct_checks=if matches!(resource_type,"cluster"|"node"){MAX_CHECKS/3}else{MAX_CHECKS};
+    if requests.len()<=direct_checks {
         let bases=requests.iter().map(|r|char::from(r.basis)).collect();
         return Ok((requests.iter().map(input).collect(),bases,Default::default(),vec![]));
     }
@@ -678,11 +684,9 @@ pub(super) fn collection(graph:&Graph,actor:&str,q:CollectionQuery)->R<Value> {
     let mut owners=Vec::new();
     for (scope,scope_owner,indices) in ranges {
         let mut action_plans=Vec::new();
-        for (i,range) in indices.into_iter().enumerate() {
+        for range in indices {
             let groups=plans.get(range).ok_or_else(collection_unavailable)?;
-            if i==0&&groups.iter().any(Option::is_none){return Err(collection_unavailable());}
-            // Unsupported write hints must not be displayed as allowed.
-            // The exact operation still independently checks Policy.
+            if groups.iter().any(Option::is_none){return Err(collection_unavailable());}
             action_plans.push(groups.iter().map(Option::as_ref).collect::<Option<Vec<_>>>());
         }
         owners.push(json!({"scope":scope,"scope_owner":scope_owner,"actions":action_plans}));

@@ -117,3 +117,5 @@ curl -b "$COOKIE" -X DELETE \
 Rust `kubernetes-console` 以单独进程运行，通过 IAM 会话检查资源的实际归属和 Allow/Deny。页面的按钮不是安全边界，提交时后端重新鉴权。修改、移除使用 MySQL 事务确认授权版本和目录版本，防止在权限撤销后用旧的判定提交，也防止旧页面覆盖新记录。部署示例仍使用现有的开发数据库配置，不应将开发数据库权限模式直接用于生产。
 
 本地验收脚本：`ACLOUD_TEST_PRODUCT_DOMAINS=1 ACLOUD_TEST_KUBERNETES_DIRECTORY=1 python3 tests/default-console-local.py target/debug/acloud-iam-api /tmp/acloud-kubernetes-directory-shots`。依赖已构建的 Web、MySQL 8.x、PyMySQL 和 Playwright Chromium，脚本会创建临时库。
+
+集群和节点列表只向 IAM 请求列表权限，不返回逐行编辑、删除或调度权限标记。相应写操作在实际提交时独立检查 Policy；列表通过不代表有权写入。

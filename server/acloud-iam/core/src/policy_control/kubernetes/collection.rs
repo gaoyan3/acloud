@@ -15,9 +15,6 @@ impl Family {
         match self{Self::Cluster=>"cluster",Self::Node=>"node",Self::Pod=>"pod"}
     }
 
-    fn action_count(self)->usize {
-        match self {Self::Cluster|Self::Node=>3,Self::Pod=>1}
-    }
     fn columns(self)->[Option<(&'static str,fn(&str)->bool)>;3] {
         let cluster=Some((match self {
             Self::Cluster=>"SUBSTRING(CAST(d.arn AS BINARY),33)",
@@ -91,7 +88,7 @@ fn policy(family:Family,p:&Collection)->R<String>{
 impl Plan {
     fn predicates(&self,scope:&str,family:Family)->R<Vec<String>>{
         if self.revision==0||self.actor.is_empty()||self.owners.len()>MAX_CHECKS{return Err(unavailable());}
-        let count=family.action_count();
+        let count=1;
         let mut out:Vec<BTreeMap<String,Vec<(&str,&str)>>>=vec![BTreeMap::new();count];
         let mut seen=BTreeSet::new();
         let workspace_depth=scope.split('/').count();
@@ -172,7 +169,7 @@ mod tests{
         let deny=json!({"invert":false,"any":[{"cluster":null,"namespace":null,"item":{"kind":"exact","value":"private-node"}}]});
         let owners=(0..120).map(|i|json!({
             "scope":format!("a/lab/project-{i:03}"),"scope_owner":format!("{}",1000000000000000u64+i),
-            "actions":[[{"allow":[allow],"deny":if i==0{vec![deny.clone()]}else{vec![]}}],null,null]
+            "actions":[[{"allow":[allow],"deny":if i==0{vec![deny.clone()]}else{vec![]}}]]
         })).collect::<Vec<_>>();
         let plan:Plan=serde_json::from_value(json!({"actor":"fixture","revision":1,"owners":owners})).unwrap();
         let sql=plan.predicates("a/lab",Family::Node).unwrap();
@@ -180,7 +177,7 @@ mod tests{
         assert_eq!(sql[0].matches(&bin("private-node")).count(),1);
         assert!(sql[0].contains(&format!("d.scope={} AND d.scope_owner={}",bin("a/lab/project-000"),bin("1000000000000000"))));
         assert!(sql[0].contains(&format!("({},{})",bin("a/lab/project-119"),bin("1000000000000119"))));
-        assert_eq!(sql[1..],["0","0"]);
+        assert_eq!(sql.len(),1);
     }
 
     #[test]
@@ -189,14 +186,13 @@ mod tests{
         let denied=json!({"invert":false,"any":[{"cluster":null,"namespace":null,"item":{"kind":"prefix","value":"hidden-"}}]});
         let plan:Plan=serde_json::from_value(json!({"actor":"fixture","revision":1,"owners":[{
             "scope":"a/lab/demo","scope_owner":"1000000000000000",
-            "actions":[[{"allow":[granted],"deny":[denied]}],null,null]
+            "actions":[[{"allow":[granted],"deny":[denied]}]]
         }]})).unwrap();
         let sql=plan.predicates("a/lab",Family::Node).unwrap();
         assert!(sql[0].contains(&format!("d.scope_owner={}",bin("1000000000000000"))));
         assert!(sql[0].contains(&format!("CAST(i.node_id AS BINARY)>={} AND CAST(i.node_id AS BINARY)<{}",bin("hidden-"),bin("hidden."))));
-        assert_eq!(sql[1..],["0","0"]);
+        assert_eq!(sql.len(),1);
         assert!(plan.predicates("a/other",Family::Node).is_err());
-        assert!(plan.predicates("a/lab",Family::Pod).is_err());
         assert!(plan.predicates("a/lab",Family::Cluster).is_err());
     }
 }

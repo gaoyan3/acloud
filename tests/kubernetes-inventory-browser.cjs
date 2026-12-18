@@ -96,8 +96,9 @@ const body=(...Statement)=>JSON.stringify({Version:'2012-10-17',Statement});
     await ops.getByRole('button',{name:'禁止调度 worker-1',exact:true}).waitFor();
     const nodes=await req(ops,route(account,'nodes'));
     assert(!nodes.data.items.some(r=>r.cluster===gamma));
-    assert.deepEqual(nodes.data.items.filter(r=>r.cluster===alpha||r.cluster===beta).map(r=>[r.id,r.can_cordon]),
-      [['lab-1',false],['protected-1',false],['worker-1',true]]);
+    assert.deepEqual(nodes.data.items.filter(r=>r.cluster===alpha||r.cluster===beta).map(r=>r.id),
+      ['lab-1','protected-1','worker-1']);
+    assert(nodes.data.items.every(r=>!('can_cordon' in r)&&!('can_uncordon' in r)));
     const typed=await req(ops,route(account,'nodes',{cluster:alpha}));
     assert.deepEqual(typed.data.items.map(r=>r.id),['protected-1','worker-1']);
     assert.equal((await req(ops,route(other,'nodes'))).status,403);
