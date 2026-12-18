@@ -1393,10 +1393,6 @@ def workflows(ports, unavailable, nodes, password, *, policy_log, audit_policy_t
     def capability_member():
         return next(r for r in member_page(operator,capability_scope,{200})["items"]
                     if r["username"]=="capability-subject")
-    def member_actions(scope, user, active=None):
-        result,_=expect(request(iam,"/api/scoped/workspace-member-actions",method="POST",cookie=operator,
-            payload={"scope":scope,"user":user,"active_role":active}),{200},"member action capabilities")
-        return result
     relation_role=change({"kind":"role","scope":capability_scope,"name":"Exact relation target"})[0]["id"]
     other_relation_role=change({"kind":"role","scope":capability_scope,"name":"Unlisted relation target"})[0]["id"]
     relation_group=change({"kind":"group","scope":capability_scope,"name":"Relation group","code":"relation-probe"})[0]["id"]
@@ -1515,9 +1511,6 @@ def workflows(ports, unavailable, nodes, password, *, policy_log, audit_policy_t
     relation_rows(relation_role,"users",403)
     change(dict(action_grant,kind="revoke",role=relation_role,subject="capability-subject"))
     change(dict(action_grant,kind="revoke",role=relation_role,subject_kind="group",subject=relation_group))
-    row = member_actions(capability_scope,capability_member()['id'])
-    fixture.need(row["can_set_account_access"] and not row["can_remove_account_member"],
-                 "member menu authorization must not infer remove from toggle")
     toggle = {"kind":"set_account_access","account":capability_scope,"user":"capability-subject","disabled":True}
     change(toggle, actor=operator)
     fixture.need(capability_member()["disabled"], "toggle was granted but did not take effect")
@@ -1556,7 +1549,8 @@ def workflows(ports, unavailable, nodes, password, *, policy_log, audit_policy_t
             "document_json":json.dumps({"Version":"2012-10-17","Statement":[
                 {"Effect":"Allow","Action":read_actions+["iam:RevokeRole"],"Resource":"*"}]})})
     fixture.need(revoke_hint(capability_grant()),"updated exact revoke Allow did not reach the same session")
-    fixture.need(not member_actions(capability_scope,capability_member()['id'])["can_set_account_access"],"old account toggle Allow is still visible")
+    change(toggle,{403},actor=operator)
+    fixture.need(not capability_member()["disabled"],"denied account toggle changed the member")
     change(dict(action_grant,kind="revoke"),actor=operator)
     member_page(operator,capability_scope,{403})
     # Membership removal must not silently revoke a custom role that this
@@ -1574,12 +1568,6 @@ def workflows(ports, unavailable, nodes, password, *, policy_log, audit_policy_t
     removal_binding = dict(action_grant,role=removal_role)
     change(removal_binding)
     removal_selection = {"account":capability_scope,"role":removal_role}
-    def removal_hint():
-        page,_=expect(request(iam,"/api/scoped/workspace-members-page",method="POST",cookie=operator,
-            payload={"scope":allowed_project,"limit":30,"active_role":removal_selection}),{200},"member removal hint")
-        [member]=[row for row in page["items"] if row["username"]=="capability-subject"]
-        return member_actions(allowed_project,member["id"],removal_selection)["can_remove_project_member"]
-    fixture.need(removal_hint() is False,"member removal action ignored the revoke denial")
     before_remove=nodes["iam"].root("SELECT revision FROM `acloud-iam`.scoped_revision;")
     change(removal,{403},actor=operator,active_role=removal_selection)
     fixture.need(nodes["iam"].root("SELECT revision FROM `acloud-iam`.scoped_revision;")==before_remove,
@@ -1589,8 +1577,14 @@ def workflows(ports, unavailable, nodes, password, *, policy_log, audit_policy_t
     change({"kind":"edit_policy","policy":removal_policy,"name":"Membership lifecycle operator",
             "description":"fixture","document_json":json.dumps(
                 {"Version":"2012-10-17","Statement":[removal_allow]})})
-    fixture.need(removal_hint() is True,"same session did not receive the revised revoke permission")
     change(removal,actor=operator,active_role=removal_selection)
+    rows,_=expect(request(iam,"/api/scoped/workspace-members-page",method="POST",cookie=operator,
+            payload={"scope":allowed_project,"query":"capability-subject","limit":15,"active_role":removal_selection}),
+            {200},"member list after removal")
+    [remaining]=rows["items"]
+    fixture.need(remaining["username"]=="capability-subject" and remaining["inherited_from_account"]
+                 and not remaining["direct_membership"],
+                 "same-session removal did not preserve only inherited membership")
     change(dict(attached,kind="revoke"),{404})
     change(dict(removal_binding,kind="revoke"))
     # Exact SetMember is sufficient; no additional system authorization.

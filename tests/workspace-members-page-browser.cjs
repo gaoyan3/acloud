@@ -34,6 +34,7 @@ const route='/api/scoped/workspace-members-page';
       await page.getByTestId('home-iam').waitFor();
     }
     await login(owner,'gaoyan',process.env.ACLOUD_CONSOLE_BROWSER_PASSWORD);
+    if(process.env.ACLOUD_TEST_LIST_SCOPE_BASELINE!=='1')await request(owner,actionsRoute,{},404);
     await accountPage.goto(accountHost.href);
     const ownerSession=await request(owner,'/api/session');
     let revision=ownerSession.revision;
@@ -105,12 +106,11 @@ const route='/api/scoped/workspace-members-page';
       assert.deepEqual((await request(reader,route,{scope:account,limit:15,query:denyAccountUser.username})).items.map(u=>u.id),[denyAccountUser.id]);
       assert.deepEqual(Object.keys(filtered[0]).sort(),['arn','direct_membership','disabled','id','inherited_from_account',
         'is_account_owner','name','project_only','username'].sort());
-      const actionQuery={scope:account,user:denyAccountUser.id};
-      assert.deepEqual(await request(reader,actionsRoute,actionQuery),{
-        can_set_account_access:false,can_remove_account_member:false,can_remove_project_member:false,
-      });
-      await request(guest,actionsRoute,{...actionQuery,scope:other},403);
-      await request(owner,actionsRoute,{...actionQuery,scope:other},404);
+      const {revision}=await request(reader,route,{scope:account,limit:15});
+      const submit=(page,change)=>request(page,'/api/scoped/changes',{expected_revision:revision,change},403);
+      await submit(reader,{kind:'set_account_access',account,user:denyAccountUser.id,disabled:true});
+      await submit(reader,{kind:'remove_account_access',account,user:denyAccountUser.id});
+      await submit(guest,{kind:'remove_account_access',account:other,user:denyAccountUser.id});
       const detailBase={scope:account,collection:'roles',limit:15};
       const detail='/api/scoped/user-permissions-page';
       const detailPolicy=await change({kind:'policy',scope:account,name:'详情验证权限',document_json:JSON.stringify({
@@ -154,9 +154,9 @@ const route='/api/scoped/workspace-members-page';
       const list=(await request(reader,route,{scope:account,limit:50,active_role:selected})).items;
       assert.deepEqual(ids(list),ids(baseline));
       assert.ok(list.every(row=>!Object.hasOwn(row,'can_set_account_access')));
-      const selectedActions=await request(reader,actionsRoute,{scope:account,user:denyAccountUser.id,active_role:selected});
-      assert.equal(selectedActions.can_set_account_access,false);
-      assert.equal(selectedActions.can_remove_account_member,false);
+      const {revision}=await request(reader,route,{scope:account,limit:15,active_role:selected});
+      await request(reader,'/api/scoped/changes',{expected_revision:revision,active_role:selected,
+        change:{kind:'set_account_access',account,user:denyAccountUser.id,disabled:true}},403);
       await request(reader,'/api/scoped/user-permissions-page',{
         scope:account,user:denyAccountUser.id,collection:'roles',limit:15,active_role:selected
       },403);
@@ -187,7 +187,6 @@ const route='/api/scoped/workspace-members-page';
     });
     assert.ok(roleSubjects.items.some(row=>row.id===identities[1].id),
       'ListRoleSubjects is separate from the workspace ListUsers permission');
-    await request(reader,actionsRoute,{scope:account,user:denyAccountUser.id,active_role},403);
     await reader.goto(iam.origin+'/users?'+new URLSearchParams({scope:account,role:limited}));
     await reader.getByText('当前角色没有查看此范围用户列表的权限。',{exact:true}).waitFor();
     assert.equal(await reader.locator('.iam-members-name a').count(),0);

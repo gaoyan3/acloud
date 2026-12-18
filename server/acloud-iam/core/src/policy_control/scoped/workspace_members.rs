@@ -65,56 +65,6 @@ fn authorize(g:&Graph,actor:&str,scope:&Scope,active:Option<&ActiveRole>)->R<()>
     default_roles::require(g,actor,&scope.id,"iam:ListUsers",Some(workspace_target(g,scope).ok_or_else(forbidden)?.id),active)
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct ActionQuery{
-    scope:String,
-    user:String,
-    active_role:Option<ActiveRole>,
-}
-
-pub(super) fn action_capabilities(g:&Graph,actor:&str,q:ActionQuery)->R<Value>{
-    let scope=g.scopes.get(&q.scope).ok_or_else(forbidden)?;
-    let is_account=scope.kind=="account";
-    if !is_account&&scope.kind!="project"{return Err(bad("请选择账号或项目"));}
-    let active=q.active_role.as_ref();
-    if let Some(role)=active{g.selected_at(actor,role,&scope.id)?;}
-    if !g.access(actor,&scope.id){return Err(forbidden());}
-    authorize(g,actor,scope,active)?;
-    let (direct,inherited)=g.scoped_membership(&q.user,&scope.id);
-    if !g.users.contains_key(&q.user)||!(direct||inherited||is_account&&(
-        g.has_account_membership(&q.user,&scope.id)||g.account_disabled(&q.user,&scope.id))){
-        return Err(not_found());
-    }
-    let mut toggle=false;
-    let mut remove_account=false;
-    let mut remove_project=false;
-    if is_account{
-        let target=g.user_arn(&q.user).or_else(||g.scope_arn(scope));
-        let mut checks=vec![read_batch::Check::target(&scope.id,"iam:SetAccountMemberAccess",target.clone())];
-        if g.account_owners.get(&scope.id)!=Some(&q.user){
-            checks.push(read_batch::Check::target(&scope.id,"iam:RemoveAccountMember",target));
-        }
-        let decisions=action_decisions(g,actor,active,&checks)?;
-        toggle=default_roles::check_outcome(&decisions[..1])?;
-        remove_account=default_roles::check_outcome(&decisions[1..])?;
-    }else if direct{
-        match default_roles::member_removal_checks(g,actor,&q.user,&scope.id,active){
-            Ok(checks)=>remove_project=default_roles::check_outcome(&action_decisions(g,actor,active,&checks)?)?,
-            Err(Fault(StatusCode::FORBIDDEN|StatusCode::NOT_FOUND,_))=>{},
-            Err(error)=>return Err(error),
-        }
-    }
-    Ok(json!({"can_set_account_access":toggle,"can_remove_account_member":remove_account,
-        "can_remove_project_member":remove_project}))
-}
-
-fn action_decisions(g:&Graph,actor:&str,active:Option<&ActiveRole>,checks:&[read_batch::Check<'_>])->R<Vec<Decision>>{
-    let decisions=read_batch::visibility(g,actor,active,&checks.iter().collect::<Vec<_>>())?;
-    if decisions.len()!=checks.len(){return Err(Fault(StatusCode::SERVICE_UNAVAILABLE,"Policy 判定不完整"));}
-    Ok(decisions)
-}
-
 // Ordinary member lists and mutation selectors share seek order, not
 // authorization or candidate eligibility.
 fn indexed_ids<'a>(g:&'a Graph,scope:&Scope,from:&'a str,include_account_extra:bool)->impl Iterator<Item=&'a String>+use<'a>{

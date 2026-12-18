@@ -191,9 +191,7 @@ const one='a/engineering',two='a/delivery';
     assert.equal(inherited.is_account_owner,true);
     assert.equal(inherited.inherited_from_account,true);
     assert.equal(inherited.direct_membership,false);
-    const inheritedActions=await api(owner,'/scoped/workspace-member-actions',{scope:project,user:inherited.id});
-    assert.equal(inheritedActions.status,200);
-    assert.equal(inheritedActions.data.can_remove_project_member,false);
+    await writeAs(owner,{kind:'remove_member',scope:project,user:inherited.id},404);
     assert.deepEqual(ownerProject.items.map(row=>row.id),[inherited.id]);
     assert.equal((await api(owner,'/scoped/identity/read',{scope:project,arn:inherited.arn})).status,200);
     assert.equal((await memberPage(owner,two+'/default')).status,403);
@@ -205,7 +203,7 @@ const one='a/engineering',two='a/delivery';
     const inheritedRow=owner.getByRole('row').filter({hasText:'portal-owner'});
     await inheritedRow.getByRole('link',{name:'管理角色 portal-owner',exact:true}).waitFor();
     assert.equal(await owner.getByRole('columnheader',{name:'成员资格',exact:true}).count(),0);
-    assert.equal(await inheritedRow.getByText('移除项目成员',{exact:true}).count(),0);
+    assert.equal(await inheritedRow.getByRole('button',{name:'更多操作 portal-owner',exact:true}).count(),0);
 
     // Establish the direct project membership before adding its ancestor.
     await write({kind:'add_member',scope:project,username:'portal-member'});
@@ -302,18 +300,21 @@ const one='a/engineering',two='a/delivery';
     const offset=policyLog&&fs.statSync(policyLog).size;
     assert.deepEqual(await requested('portal-member'),[[two,'account'],[one,'account']]);
     if(policyLog){
-      await new Promise(resolve=>setTimeout(resolve,40));
-      const decisions=fs.readFileSync(policyLog).subarray(offset).toString().split('\n')
-        .filter(line=>line.startsWith('{')).map(JSON.parse)
-        .filter(row=>row.event==='policy_decision'&&row.username==='gaoyan');
-      const relation=decisions.filter(row=>row.action==='iam:ViewMemberPermissions');
-      assert.equal(relation.length,2);
-      const ids=new Set(relation.map(row=>row.policy_request_id));
-      assert.equal(ids.size,1);
-      assert.deepEqual(decisions.filter(row=>ids.has(row.policy_request_id)).map(row=>row.action).sort(),[
-        'iam:GetAccount','iam:GetAccount','iam:GetUser','iam:GetUser','iam:ViewMemberPermissions','iam:ViewMemberPermissions'
-      ]);
-      console.log('Personal account relationships: two independent account proofs in one Policy request.');
+      const rows=() => fs.readFileSync(policyLog).subarray(offset).toString().split('\n')
+        .slice(0,-1).filter(line=>line.startsWith('{')).map(JSON.parse)
+        .filter(row=>row.username==='gaoyan');
+      let projected=[];
+      for(let i=0;i<100;i++){
+        projected=rows().filter(row=>row.event==='account_collection_projection'&&row.evaluation_programs===3&&row.status===200);
+        if(projected.length)break;
+        await new Promise(resolve=>setTimeout(resolve,20));
+      }
+      // The account/user/relation programs now cover the scope collection
+      // instead of producing one GetAccount/GetUser/ViewMemberPermissions row per account.
+      const ids=new Set(projected.map(row=>row.policy_request_id));
+      assert.ok(ids.size>=1&&ids.size<=2,JSON.stringify(projected));
+      assert.equal(rows().filter(row=>row.action==='iam:ViewMemberPermissions').length,0);
+      console.log('Personal account relationships: collection projection, no per-account relation decisions.');
     }
     assert.deepEqual(await requested('portal-project-admin'),[[one,'projects']]);
     assert.equal((await api(admin,'/account/user-accounts-page',{user:'unknown-user',page:{limit:15}})).status,403);
@@ -330,9 +331,11 @@ const one='a/engineering',two='a/delivery';
     const both=joined.items.find(u=>u.username==='portal-member');
     assert.equal(both.direct_membership,true);
     assert.equal(both.inherited_from_account,true);
-    const bothActions=await api(owner,'/scoped/workspace-member-actions',{scope:project,user:both.id});
-    assert.equal(bothActions.status,200);
-    assert.equal(bothActions.data.can_remove_project_member,true);
+    await owner.goto(host('iam')+'/users?'+new URLSearchParams({scope:project}));
+    const projectMemberRow=owner.getByRole('row').filter({hasText:'portal-member'});
+    await projectMemberRow.getByRole('button',{name:'更多操作 portal-member',exact:true}).click();
+    await owner.getByRole('menuitem',{name:'移除项目成员',exact:true}).waitFor();
+    await owner.keyboard.press('Escape');
 
     const projectOnly='portal-project-admin';
     assert.equal((await membersOf(owner,one)).items.find(u=>u.username===projectOnly).project_only,true);
@@ -663,13 +666,18 @@ const one='a/engineering',two='a/delivery';
     const projectOffset=policyLog&&fs.statSync(policyLog).size;
     assert.deepEqual(await readTarget(),[[one,'projects']]);
     if(policyLog){
-      await new Promise(resolve=>setTimeout(resolve,40));
-      const decisions=fs.readFileSync(policyLog).subarray(projectOffset).toString().split('\n')
-        .filter(line=>line.startsWith('{')).map(JSON.parse)
-        .filter(row=>row.event==='policy_decision'&&row.action==='iam:GetProject');
-      assert.equal(decisions.length,1);
-      assert.equal(decisions[0].decision,'allow');
-      console.log('Project-only status: one target GetProject proof for eight project memberships.');
+      const rows=() => fs.readFileSync(policyLog).subarray(projectOffset).toString().split('\n')
+        .slice(0,-1).filter(line=>line.startsWith('{')).map(JSON.parse);
+      let projected=[];
+      for(let i=0;i<100;i++){
+        projected=rows().filter(row=>row.event==='workspace_project_projection'&&row.username==='gaoyan');
+        if(projected.length)break;
+        await new Promise(resolve=>setTimeout(resolve,20));
+      }
+      assert.equal(projected.length,1);
+      assert.equal(projected[0].status,200);
+      assert.equal(rows().filter(row=>row.action==='iam:GetProject').length,0);
+      console.log('Project-only status: one collection proof and no per-project GetProject decisions for eight memberships.');
     }
     const subjectBinding={scope:laterProject,role:'system/builtin-project-admin',subject_kind:'user',subject:projectOnly};
     await write({kind:'grant',...subjectBinding});
