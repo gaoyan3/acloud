@@ -1040,17 +1040,21 @@ with tempfile.TemporaryDirectory(prefix="acloud-products-") as d,contextlib.Exit
                 assert cur.fetchall()==(('add_member','a/research/observability:'+user_id),)
                 cur.execute("SELECT COUNT(*) FROM scoped_invitation WHERE user_id=%s",(user_id,))
                 assert cur.fetchone()==(0,)
-                cur.execute("SELECT role_id FROM scoped_role_description WHERE description='项目管理员可编辑本项目角色'")
-                assert cur.fetchone()[0].startswith('a/research/observability/r_')
+                policy_id='a/research/observability/MonitorDocumentRead'
+                cur.execute("SELECT d.role_id FROM scoped_role_description d JOIN scoped_role_policy p ON d.role_id=p.role_id "
+                            "WHERE p.policy_id=%s AND d.description=%s",(policy_id,'项目管理员可编辑本项目角色'))
+                [(role_id,)]=cur.fetchall()
+                assert role_id.startswith('a/research/observability/r_')
                 cur.execute("SELECT group_id FROM scoped_group_description WHERE description='更新后的组说明'")
                 assert cur.fetchone()==('a/research/observability/monitor-readers',)
                 cur.execute("SELECT code FROM scoped_group_code WHERE group_id='a/research/observability/monitor-readers'")
                 assert cur.fetchone()==('monitor-readers',)
-                cur.execute("SELECT p.id,p.name,d.description FROM scoped_policy p JOIN scoped_policy_description d ON p.id=d.policy_id")
-                pid, label, desc = cur.fetchone()
-                assert pid.startswith('a/research/observability/p_') and label=='监控文档限制' and desc=='项目管理员可编辑本项目策略'
-                cur.execute("SELECT operation,COUNT(*) FROM scoped_audit WHERE operation IN ('edit_policy','edit_role') GROUP BY operation")
-                assert set(cur.fetchall())=={('edit_policy',2),('edit_role',2)}
+                cur.execute("SELECT p.owner,p.name,d.description FROM scoped_policy p JOIN scoped_policy_description d "
+                            "ON p.id=d.policy_id WHERE p.id=%s",(policy_id,))
+                assert cur.fetchall()==(('a/research/observability','监控文档限制','项目管理员可编辑本项目策略'),)
+                cur.execute("SELECT operation,target,COUNT(*) FROM scoped_audit "
+                            "WHERE operation IN ('edit_policy','edit_role') GROUP BY operation,target")
+                assert set(cur.fetchall())=={('edit_policy',policy_id,2),('edit_role',role_id,2)}
             print("MySQL: identity and membership audit, updated workspace metadata and Policy/Role edit audit persisted")
         if ownership_check:
             with pymysql.connect(host="127.0.0.1",port=mysql_port,user="root",database=test_db,ssl_disabled=True) as db,db.cursor() as cur:

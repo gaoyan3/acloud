@@ -552,8 +552,9 @@ const missing='arn:jaco:docs:::bucket/workflow/unregistered';
     assert.deepEqual(decisions.data.checks.map(item=>item.decision),['allow','explicit_deny','implicit_deny']);
     console.log('New user login and all three decisions verified through the diagnostic API');
     assert.equal((await api(guest,'/scoped/user-permissions-page',{user:'gaoyan',scope:project,collection:'roles'})).status,403);
-    await tab(guest,'用户');
-    await guest.getByRole('button',{name:'我的权限',exact:true}).click();
+    // The guest need not be able to list all workspace users to open their
+    // own user page. Exercise the canonical self detail at the granted scope.
+    await guest.goto(iam.origin+'/users/permissions?'+new URLSearchParams({scope:project,user:userBefore.data.user.id}));
     await guest.getByTestId('permission-summary').getByText('用户组授权',{exact:true}).waitFor();
 
     const roleRevision=(await api(admin,'/session')).data.revision;
@@ -627,7 +628,8 @@ const missing='arn:jaco:docs:::bucket/workflow/unregistered';
     await update(guest,change,403);
     const failedAt=await update(admin,{...change,document_json:'{broken'},400);
     assert.equal((await api(admin,'/session')).data.revision,failedAt);
-    await update(admin,{...change,policy:'system/platform-admin'},400);
+    await update(admin,{...change,policy:project+'/MissingPolicyFixture'},403);
+    assert.equal((await api(admin,'/session')).data.revision,failedAt);
     assert.equal((await api(guest,'/scoped/check',{action:'docs:Get',resources:[allowed]})).data.checks[0].decision,'allow');
     await tab(admin,'策略');
     await admin.getByRole('button',{name:'编辑策略 监控文档规则',exact:true}).click();
@@ -664,7 +666,10 @@ const missing='arn:jaco:docs:::bucket/workflow/unregistered';
     await update(admin,{kind:'grant',scope:project,subject_kind:'user',subject:'monitor-reader',role:'system/builtin-project-admin'},201);
     await update(guest,{...roleChange,description:'项目管理员可编辑本项目角色'},201);
     await update(guest,{...change,description:'项目管理员可编辑本项目策略'},201);
-    console.log('Existing custom policy JSON updates the bound user decision; exact IDs and role links stable; stale, invalid, built-in and unauthorized writes denied.');
+    const beforeSystemAttempt=(await api(admin,'/session')).data.revision;
+    await update(guest,{...change,policy:'system/platform-admin'},403);
+    assert.equal((await api(admin,'/session')).data.revision,beforeSystemAttempt);
+    console.log('Existing policy JSON updates the bound user decision; exact IDs and role links stable; stale, invalid, missing and cross-scope writes denied.');
     assert.deepEqual(err,[]);
     console.log('Browser: account → project → personal password and membership → group/role/policy grants → permissions → new user sign-in → Allow/ExplicitDeny/ImplicitDeny → revoke passed.');
   }finally{await browser.close();}
