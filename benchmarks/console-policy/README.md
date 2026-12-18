@@ -105,3 +105,16 @@ python3 tests/product-policy-rollover-local.py --bin-dir target/release --out /t
 ```
 
 两种模式都创建 170 个额外项目。复杂模式增加 4 条各有 20 个资源 ARN、依赖项目条件的规则，不改变测试预期的可见记录。每个角色状态预热 4 次，再测量 36 次端到端请求，输出 P50/P95、版本和每页 Policy 调用数。每个样本必须返回完全一致的授权结果并命中精确策略版本。Policy 服务本身的耗时在输出目录的 `policy.log` 中按版本查看，与端到端延迟分开。新旧二进制交替运行并使用不同输出目录；不在 CI 中设本机耗时的通过阈值，也不把测量结果当作生产承诺。
+
+## 账号目录首屏与尾页
+
+同一登录会话读取 270 个账号中有权查看的 21 个，每页 15 条。先验证两页内容，再计时，比较每次返回的完整页面（含版本与游标）和实际 Policy 请求数。尾页可能需要多批账号范围证明，不按返回行逐条请求。
+
+```sh
+cargo build --release --locked -p acloud-iam-api -p acloud-iam-policy -p acloud-dns-server
+ACLOUD_REVIEW_MYSQLD="$(command -v mysqld)" ACLOUD_REVIEW_MYSQL="$(command -v mysql)" \
+  python3 tests/account-directory-windows-local.py --mode paged --benchmark-pairs 32 \
+  --bin-dir target/release --out "$(mktemp -d)"
+```
+
+使用本机 MySQL 8.4 可执行文件，不连接已有数据库。输出目录下的 `account-directory-benchmark.json` 记录 HTTP 端到端中位耗时、P95 和每页 Policy 批次大小。比较两个版本时在同一台机器上分别使用两个 Release 目录和独立输出目录，交换先后顺序重测。不把延迟作为 CI 通过条件。

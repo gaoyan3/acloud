@@ -4,12 +4,19 @@ import json
 import os
 import runpy
 import secrets
+import math
+import statistics
+import time
 from pathlib import Path
 parser=argparse.ArgumentParser()
 parser.add_argument("--bin-dir",type=Path,required=True)
 parser.add_argument("--out",type=Path,required=True)
 parser.add_argument("--mode",choices=("first","last","none","unknown-second","paged","system"),required=True)
+parser.add_argument("--benchmark-pairs",type=int,default=0,
+                    help="Repeat verified first/terminal page pairs in paged mode (1–128).")
 args=parser.parse_args()
+if not 0<=args.benchmark_pairs<=128 or (args.benchmark_pairs and args.mode!="paged"):
+    parser.error("--benchmark-pairs must be 0–128 and nonzero only with --mode paged")
 helpers=runpy.run_path(str(Path(__file__).with_name("workspace-role-version-local.py").resolve()))
 console,Relay=helpers["console"],helpers["Relay"]
 actor="fixture-large-account-directory-reader"
@@ -73,15 +80,21 @@ with console.fixture.servers(mysqld=os.environ["ACLOUD_REVIEW_MYSQLD"],mysql=os.
             payload={"username":actor,"password":password}),{200},"fixture login")
         cookie=headers["set-cookie"].split(";",1)[0]
 
-        def call(path,payload,expected):
+        def call(path,payload,expected,*,samples=None):
             mark=len(relay.trace)
+            started=time.perf_counter()
             status,response,_=console.request(ports["account"],path,method="POST" if payload else "GET",
                 cookie=cookie,payload=payload,intent="account-admin" if payload else None)
+            elapsed_ms=(time.perf_counter()-started)*1000
             trace=relay.trace[mark:]
             widths=[len(t[1]) for t in trace]
-            print(json.dumps(dict(mode=args.mode,path=path,query=(payload or {}).get("query"),status=status,
-                account_ids=[row["id"] for row in response.get("accounts",[])],authenticated=response.get("authenticated"),
-                widths=widths,policy_status=[t[2] for t in trace])),flush=True)
+            if samples is None:
+                print(json.dumps(dict(mode=args.mode,path=path,query=(payload or {}).get("query"),status=status,
+                    account_ids=[row["id"] for row in response.get("accounts",[])],authenticated=response.get("authenticated"),
+                    widths=widths,policy_status=[t[2] for t in trace])),flush=True)
+            else:
+                assert all(t[2]==200 for t in trace),widths
+                samples.append(elapsed_ms)
             assert status==expected,(status,response,widths)
             return response,widths
 
@@ -104,8 +117,25 @@ with console.fixture.servers(mysqld=os.environ["ACLOUD_REVIEW_MYSQLD"],mysql=os.
                 assert len(widths)==1,widths
             first=page["revision"]
             if len(wanted)>15:
-                end,_=call(directory,{"limit":15,"after":page["next_after"],"revision":first},200)
+                continuation={"limit":15,"after":page["next_after"],"revision":first}
+                end,end_widths=call(directory,continuation,200)
                 assert rows(end)==wanted[15:] and end["next_after"] is None,end
+                if args.benchmark_pairs:
+                    measurements={"first":[],"terminal":[]}
+                    cases=(("first",{"limit":15},page,widths),
+                           ("terminal",continuation,end,end_widths))
+                    for _ in range(args.benchmark_pairs):
+                        for label,payload,reference,expected_widths in cases:
+                            repeated,seen=call(directory,payload,200,samples=measurements[label])
+                            assert repeated==reference and seen==expected_widths,(label,seen,expected_widths)
+                    summary=dict(accounts=n,visible=len(wanted),page_size=15,pairs=args.benchmark_pairs)
+                    for label,_,_,observed_widths in cases:
+                        ordered=sorted(measurements[label])
+                        summary[label]=dict(median_ms=round(statistics.median(ordered),3),
+                            p95_ms=round(ordered[math.ceil(len(ordered)*.95)-1],3),
+                            policy_rpcs_per_page=len(observed_widths),policy_batch_widths=observed_widths)
+                    (args.out/"account-directory-benchmark.json").write_text(json.dumps(summary,indent=2)+"\n")
+                    print(json.dumps(summary),flush=True)
             exact,widths=call(directory,{"limit":15,"query":wanted[-1].removeprefix("a/")},200)
             assert rows(exact)==wanted[-1:] and exact["next_after"] is None,exact
             if args.mode=="system":
