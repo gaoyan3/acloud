@@ -25,11 +25,17 @@ pub(super) struct Check<'a> {
     resource_type: &'static str,
     arns: [Option<String>; 2],
     binding: Option<RoleBindingContext<'a>>,
+    all_roles_only: bool,
 }
 
 impl<'a> Check<'a> {
     pub(super) fn one(view: &'a str, kind: IamKind, arn: Option<String>) -> Self {
-        Self { view, binding: None, action: kind.action(), resource_type: kind.segment(), arns: [arn, None] }
+        Self { view, binding: None, all_roles_only: false, action: kind.action(), resource_type: kind.segment(), arns: [arn, None] }
+    }
+
+    pub(super) fn all_roles_only(mut self)->Self{
+        self.all_roles_only=true;
+        self
     }
 
     pub(super) fn with_binding(mut self, facts: RoleBindingContext<'a>) -> Self {
@@ -50,11 +56,11 @@ impl<'a> Check<'a> {
 
     pub(super) fn workspace(g: &Graph, view: &'a Scope, action: &'static str) -> Self {
         let arn = g.scope_arn(view).or_else(|| (view.id == "system").then(|| "arn:acloud:iam:::workspace/system".into()));
-        Self { view: &view.id, binding: None, action, resource_type: "iam-target", arns: [arn, None] }
+        Self { view: &view.id, binding: None, all_roles_only: false, action, resource_type: "iam-target", arns: [arn, None] }
     }
 
     pub(super) fn target(view: &'a str, action: &'static str, arn: Option<String>) -> Self {
-        Self { view, binding: None, action, resource_type: "iam-target", arns: [arn, None] }
+        Self { view, binding: None, all_roles_only: false, action, resource_type: "iam-target", arns: [arn, None] }
     }
 
     pub(super) fn entry(g: &Graph, view: &'a str, kind: IamKind, e: &Entry) -> Self {
@@ -62,7 +68,7 @@ impl<'a> Check<'a> {
         let legacy = if kind == IamKind::Group && g.group_codes.contains_key(&e.id) {
             g.entry_arn_leaf(kind, e, None).filter(|v| Some(v) != primary.as_ref())
         } else { None };
-        Self { view, binding: None, action: kind.action(), resource_type: kind.segment(), arns: [primary, legacy] }
+        Self { view, binding: None, all_roles_only: false, action: kind.action(), resource_type: kind.segment(), arns: [primary, legacy] }
     }
 }
 
@@ -193,8 +199,9 @@ pub(super) fn parent_collection_visibility(g:&Graph,actor:&str,active:Option<&Ac
         if check.arns[1].is_some()&&all.iter().any(|id|g.not_resource_allows.contains(*id)){
             return visibility(g,actor,Some(active),checks);
         }
+        let selected=if check.all_roles_only{None}else{selected.as_deref()};
         narrowed[i]=selected.is_some();
-        for (basis,role_scopes) in [('a',Some(all.as_slice())),('s',selected.as_deref())]{
+        for (basis,role_scopes) in [('a',Some(all.as_slice())),('s',selected)]{
             let Some(role_scopes)=role_scopes.filter(|s|!s.is_empty()) else{continue;};
             for arn in check.arns.iter().flatten(){
                 let mut resource=target.clone();
@@ -226,7 +233,7 @@ pub(super) fn visibility(g: &Graph, actor: &str, active: Option<&ActiveRole>, ch
     let mut all = pass(g, actor, active, false, checks)?;
     if active.is_some() {
         let allowed: Vec<_> = all.iter().zip(checks).enumerate()
-            .filter_map(|(i, (d, check))| (*d == Decision::Allow).then_some((i, *check))).collect();
+            .filter_map(|(i, (d, check))| (*d == Decision::Allow && !check.all_roles_only).then_some((i, *check))).collect();
         let selected: Vec<_> = allowed.iter().map(|(_, check)| *check).collect();
         for ((index, _), decision) in allowed.into_iter().zip(pass(g, actor, active, true, &selected)?) {
             all[index] = decision;

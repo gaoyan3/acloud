@@ -803,7 +803,7 @@ def check_dense_inventory(c,db,credentials,kube,scope,cluster,role,reader,identi
 
 
 
-def check_iam_related_lists(c,iam,scope,peer,admin,reader,identity,traced,change,unavailable,policies,baseline):
+def check_iam_related_lists(c,iam,scope,peer,admin,reader,identity,traced,change,unavailable,policies,baseline,args_grants=False):
     def doc(statements):
         return json.dumps({"Version":"2012-10-17","Statement":statements})
     def rule(action,effect="Allow",resource="*"):
@@ -830,11 +830,19 @@ def check_iam_related_lists(c,iam,scope,peer,admin,reader,identity,traced,change
     child_policies=[policy(f"Related fixture policy {i}",[rule("dns:ListZones")]) for i in range(3)]
     parent=role("Related policy parent",child_policies)
     actions={"members":("iam:ListUsers","iam:GetGroup"),"policies":("iam:ListPolicies","iam:GetRole")}
-    selected=role("Selected related reader",[policy("Selected related read",[rule([a for pair in actions.values() for a in pair])])],True)
+    if args_grants:
+        actions["grants"]=("iam:ListRoleGrants","iam:GetGroup")
+    related_reads=[a for pair in actions.values() for a in pair]
+    if args_grants: related_reads+=["iam:ListScopeRoleGrants"]
+    selected=role("Selected related reader",[policy("Selected related read",[rule(list(dict.fromkeys(related_reads)))])],True)
     limited=role("Selected parent only",[policy("Parent reads only",[rule(["iam:GetRole","iam:GetGroup"])])],True)
     name="Independent related rule"
-    guard=policy(name,[rule("dns:ListZones")])
+    permit=rule(["dns:ListZones","iam:GetProject"])
+    guard=policy(name,[permit])
     role(name,[guard],True)
+    if args_grants:
+        for granted in (selected,limited,parent):
+            change({"kind":"grant","scope":scope,"role":granted,"subject_kind":"group","subject":group})
 
     def request(tag,selection,limit,after=None,target=scope):
         active={"account":"a/default","role":selection} if selection else None
@@ -842,6 +850,10 @@ def check_iam_related_lists(c,iam,scope,peer,admin,reader,identity,traced,change
             route="/api/scoped/group-members-page"
             payload={"scope":target,"group":group,"limit":limit,"active_role":active}
             if after is not None: payload["after"]=after
+        elif tag=="grants":
+            route="/api/scoped/grants-page"
+            payload={"scope":target,"group":group,"limit":limit,"active_role":active}
+            if after is not None: payload["cursor"]=after
         else:
             route="/api/scoped/catalog-page"
             payload={"workspace":{"scope":target,"active_role":active},"kind":"policy","linked_role":parent,"limit":limit}
@@ -853,15 +865,19 @@ def check_iam_related_lists(c,iam,scope,peer,admin,reader,identity,traced,change
         start=len(traced)
         body,_=c.expect(request(tag,selection,limit,after),{status},"related directory")
         traces=traced[start:]
-        if expected_calls is None: expected_calls=2 if baseline and selection else 1
+        if expected_calls is None: expected_calls=(3 if tag=="grants" else 2) if baseline and selection else 1
         assert len(traces)==expected_calls,(tag,selection,status,traces)
         if status==503:
             assert set(body)=={"error"} and traces[0][0]==502
             assert traces[0][4] is None and not traces[0][5]
             return body
+        wanted=set(actions[tag])
+        if tag=="grants": wanted.update(("iam:GetProject","iam:ListScopeRoleGrants"))
+        assert {action for _,acts,*_ in traces for action in acts}==wanted,traces
+        if tag=="grants":
+            assert sum(acts.count("iam:GetProject") for _,acts,*_ in traces)==1,traces
         for edge_status,acts,_,requested,evaluated,exact in traces:
-            assert edge_status==200 and set(acts)==set(actions[tag]),traces
-            assert requested==evaluated and exact,traces
+            assert edge_status==200 and requested==evaluated and exact,traces
             if revision is not None: assert requested==revision,traces
             if status==200: assert body["revision"]==evaluated
         if status==403:
@@ -870,16 +886,20 @@ def check_iam_related_lists(c,iam,scope,peer,admin,reader,identity,traced,change
             observed[tag]=expected_calls
         return body
 
+    def keys(tag,items):
+        return [r["role" if tag=="grants" else "id"] for r in items]
+
     cursors={}
     expected={}
     for tag in actions:
         for sel in (None,selected):
             full=read(tag,sel,3)
             first=read(tag,sel,1)
-            ids=[r["id"] for r in full["items"]]
+            ids=keys(tag,full["items"])
             if tag=="policies": assert set(ids)==set(child_policies)
-            else: assert full["group"]["arn"]!=old_arn
-            assert len(ids)==3 and [r["id"] for r in first["items"]]==ids[:1]
+            elif tag=="members": assert full["group"]["arn"]!=old_arn
+            else: assert set(ids)=={selected,limited,parent}
+            assert len(ids)==3 and keys(tag,first["items"])==ids[:1]
             cursors[tag,sel]=first["next_after" if tag=="members" else "next_cursor"]
             assert cursors[tag,sel]
             expected[tag]=ids
@@ -892,26 +912,33 @@ def check_iam_related_lists(c,iam,scope,peer,admin,reader,identity,traced,change
 
     def edit(statements):
         return change({"kind":"edit_policy","policy":guard,"name":name,"description":"",
-                       "document_json":doc(statements)},wait=False)["revision"]
+                       "document_json":doc([permit,*statements])},wait=False)["revision"]
 
     for checked in (0,1):
         rev=edit([rule([pair[checked] for pair in actions.values()],"Deny")])
         for (tag,sel),cursor in cursors.items():
             read(tag,sel,3,403,after=cursor,revision=rev,expected_calls=1)
-        rev=edit([rule("dns:ListZones")])
+        rev=edit([])
         for (tag,sel),cursor in cursors.items():
             data=read(tag,sel,3,after=cursor,revision=rev)
-            assert [r["id"] for r in data["items"]]==expected[tag][1:]
+            assert keys(tag,data["items"])==expected[tag][1:]
     alias_denied=edit([rule("iam:GetGroup","Deny",old_arn)])
     for sel in (None,selected):
         read("members",sel,3,403,after=cursors["members",sel],revision=alias_denied)
-    rev=edit([rule("dns:ListZones")])
+        if args_grants:
+            read("grants",sel,3,403,after=cursors["grants",sel],revision=alias_denied)
+    if args_grants:
+        for miss in ("iam:GetProject","iam:ListScopeRoleGrants"):
+            missing_rev=edit([rule(miss,"Deny")])
+            for sel in (None,selected):
+                read("grants",sel,3,403,after=cursors["grants",sel],revision=missing_rev)
+    rev=edit([])
     with unavailable("policy"):
         for tag in actions:
             read(tag,selected,3,503,after=cursors[tag,selected],expected_calls=1)
     for tag in actions:
         data=read(tag,selected,3,after=cursors[tag,selected],revision=rev)
-        assert [r["id"] for r in data["items"]]==expected[tag][1:]
+        assert keys(tag,data["items"])==expected[tag][1:]
     print(json.dumps({"iam_related_lists":observed,"policies":policies,"rows_one_vs_three":True,
                       "parent_and_list_deny":True,"legacy_arn_deny":True,"selected_role_narrows":True,"old_cursors":True,
                       "outage_fail_closed":True},sort_keys=True))
@@ -973,8 +1000,9 @@ def run(args):
             role=change({"kind":"role","scope":scope,"name":n,"policies":[p]})["id"]
             change({"kind":"grant","scope":scope,"role":role,"subject_kind":"user","subject":identity})
             reader=login(user,pw)
-            if args.iam_related_lists or args.iam_related_baseline:
-                check_iam_related_lists(c,iam,scope,peer,admin,reader,identity,traced,change,unavailable,args.policies,args.iam_related_baseline)
+            if args.iam_related_lists or args.iam_related_baseline or args.iam_grant_page or args.iam_grant_baseline:
+                check_iam_related_lists(c,iam,scope,peer,admin,reader,identity,traced,change,unavailable,args.policies,
+                                        args.iam_related_baseline or args.iam_grant_baseline,args.iam_grant_page or args.iam_grant_baseline)
                 return
             if args.kube_dense_inventory or args.kube_inventory_selector_benchmark or args.kube_inventory_role_revocation or args.kube_inventory_group_revocation or args.product_group_revocation:
                 cluster=sorted(expected["kube"])[0]
@@ -1171,6 +1199,8 @@ def main():
     parser.add_argument("--out", type=Path, required=True, help="new output directory for local evidence")
     parser.add_argument("--policies", type=int, default=512, choices=(512, 120000))
     scenario=parser.add_mutually_exclusive_group()
+    scenario.add_argument("--iam-grant-page", action="store_true", help="also exercise exact subject role grant pages")
+    scenario.add_argument("--iam-grant-baseline", action="store_true", help="measure previous 3-request selected-role grant pages")
     scenario.add_argument("--iam-related-lists", action="store_true", help="verify parent and list rights in one Policy request")
     scenario.add_argument("--iam-related-baseline", action="store_true", help="measure the previous two-request selected role behavior")
     scenario.add_argument("--kube-dense-inventory", action="store_true", help="verify compact Policy domains in a dense Kubernetes account")

@@ -56,39 +56,33 @@ fn scope_kind(scope:&Scope)->Option<IamKind>{
 fn local_collection<'a>(g:&'a Graph,actor:&str,obj:&'a Scope,active:Option<&ActiveRole>,
     named:Option<(read_batch::Check<'a>,bool)>)->R<(bool,bool,bool)>{
     if !g.access(actor,&obj.id){return Ok((false,false,false));}
-    let kind=scope_kind(obj);
-    if active.is_some(){
-        if let Some(kind)=kind{
-            if !g.iam_read_checked(actor,&obj.id,None,kind,g.scope_arn(obj).as_deref())?{
-                return Ok((false,false,false));
-            }
-        }
-    }
+    let metadata=scope_kind(obj);
     let mut checks=vec![
         read_batch::Check::workspace(g,obj,"iam:ListRoleGrants"),
         read_batch::Check::workspace(g,obj,"iam:ListScopeRoleGrants"),
     ];
     let meta_index=checks.len();
-    let metadata_batched=active.is_none()&&kind.is_some();
-    if metadata_batched{
-        checks.push(read_batch::Check::one(&obj.id,kind.unwrap(),g.scope_arn(obj)));
+    if let Some(kind)=metadata{
+        checks.push(read_batch::Check::one(&obj.id,kind,g.scope_arn(obj)).all_roles_only());
     }
     let subject_index=checks.len();
     let requires_others=named.map(|(check,requires_others)|{
         checks.push(check);
         requires_others
     });
-    let decisions=read_batch::visibility(g,actor,active,&checks.iter().collect::<Vec<_>>())?;
+    let decisions=read_batch::parent_collection_visibility(g,actor,active,&checks.iter().collect::<Vec<_>>())?;
     if decisions.len()!=checks.len(){return Err(Fault(StatusCode::SERVICE_UNAVAILABLE,"Policy 判定不完整"));}
-    let metadata=!metadata_batched||default_roles::check_outcome(&decisions[meta_index..meta_index+1])?;
-    let list=metadata&&default_roles::check_outcome(&decisions[..1])?;
+    if metadata.is_some()&&!default_roles::check_outcome(&decisions[meta_index..meta_index+1])?{
+        return Ok((false,false,false));
+    }
+    let list=default_roles::check_outcome(&decisions[..1])?;
     let others=list&&default_roles::check_outcome(&decisions[1..2])?;
     if let Some(requires_others)=requires_others{
         if !list||requires_others&&!others||!default_roles::check_outcome(&decisions[subject_index..subject_index+1])?{
             return Err(forbidden());
         }
     }
-    Ok((metadata,list,others))
+    Ok((true,list,others))
 }
 
 pub(super) fn page(g:&Graph,actor:&str,q:Query)->R<Value>{
