@@ -631,7 +631,7 @@ export function ScopedConsole({session,logout}) {
     {entryReady&&quickRole?.context===deletionContext()&&(quickRole.kind==='revoke'?
       <RoleSubjectRevokeAction {...quickRole} submit={submit}
         close={verify=>{setQuickRole(null);if(verify)setRefresh(n=>n+1);}}/>:quickRole.kind==='detach'?
-      <RolePolicyDetachAction {...quickRole} activeRole={activeRole} submit={submit}
+      <RolePolicyDetachAction {...quickRole} submit={submit}
         close={verify=>{setQuickRole(null);if(verify)setRefresh(n=>n+1);}}/>:
       <RoleQuickAction {...quickRole} activeRole={activeRole}
       submit={quickRole.kind==='delete'?submitDelete:submit} close={verify=>{

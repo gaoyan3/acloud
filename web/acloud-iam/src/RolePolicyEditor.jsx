@@ -77,33 +77,18 @@ export function RoleQuickAction({kind,role,revision,activeRole,submit,close,dele
   </Modal>;
 }
 
-// Role detail can detach one exact link directly, using the same server
-// preview, revision checks and uncertain-write recovery as the full editor.
-export function RolePolicyDetachAction({role,policy,revision,activeRole,submit,close}){
-  const [review,setReview]=useState(null);
+// A linked policy row already contains the exact item shown in confirmation.
+export function RolePolicyDetachAction({role,policy,revision,submit,close}){
   const [error,setError]=useState('');
   const [busy,setBusy]=useState(false);
   const [recheck,setRecheck]=useState(false);
   const [uncertain,setUncertain]=useState(false);
   const change={kind:'role_policy_delta',role:role.id,attach:[],detach:[policy.id]};
-  const activeAccount=activeRole?.account,activeRoleId=activeRole?.role;
-  useEffect(()=>{
-    const ctrl=new AbortController();
-    previewChange({kind:'role_policy_delta',role:role.id,attach:[],detach:[policy.id]},revision,
-      activeRoleId?{account:activeAccount,role:activeRoleId}:null,ctrl.signal)
-      .then(data=>{if(!ctrl.signal.aborted)setReview(data);})
-      .catch(e=>{
-        if(ctrl.signal.aborted)return;
-        setRecheck(e.status===409);
-        setError(e.status===409?'策略关联或权限版本已更新，请关闭后重新确认。':errorText(e));
-      });
-    return()=>ctrl.abort();
-  },[role.id,policy.id,revision,activeAccount,activeRoleId]);
   async function detach(){
-    if(!review||busy||recheck)return;
+    if(revision==null||busy||recheck)return;
     setBusy(true);setError('');
     try{
-      await submit(change,review.revision);
+      await submit(change,revision);
       close();
     }catch(e){
       setUncertain(Boolean(e.uncertain));
@@ -113,12 +98,11 @@ export function RolePolicyDetachAction({role,policy,revision,activeRole,submit,c
   }
   return <Modal title="解除策略关联" visible focusLock maskClosable={false}
     style={{maxWidth:'calc(100vw - 32px)'}} onCancel={()=>{if(!busy)close(recheck);}}
-    onOk={detach} confirmLoading={busy} okButtonProps={{status:'danger',disabled:!review||recheck}}
+    onOk={detach} confirmLoading={busy} okButtonProps={{status:'danger',disabled:revision==null||recheck}}
     okText="确认解除关联" cancelText={recheck?'关闭并核对关联':'取消'}>
     <p>角色：<strong>{role.name}</strong></p>
-    <PolicyPreviewList label="将解除关联" items={review?.detach??[policy]}/>
+    <PolicyPreviewList label="将解除关联" items={[policy]}/>
     <p>仅解除此角色与该策略的关联，不删除策略本身，也不会影响其他角色的关联。</p>
-    {!review&&!error&&<p role="status">正在核对关联…</p>}
     {error&&<Alert type={uncertain?'warning':'error'} content={error}/>}
   </Modal>;
 }

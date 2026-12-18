@@ -449,12 +449,16 @@ const mockRole={id:'preview-fixture-role',owner:account.id,owner_kind:'account',
       const detachBox=page.getByRole('dialog',{name:'解除策略关联',exact:true});
       const confirmUnlink=detachBox.getByRole('button',{name:'确认解除关联',exact:true});
       const beforeUnlink=writes.length;
+      let detachPreviews=0;
+      const countDetachPreview=r=>{if(new URL(r.url()).pathname==='/api/scoped/role-policy-preview')detachPreviews++;};
+      page.on('request',countDetachPreview);
       await detachRow.click();
       await detachBox.getByRole('list',{name:'将解除关联'}).getByText(secondName,{exact:true}).waitFor();
       await page.waitForFunction(el=>!el.disabled,await confirmUnlink.elementHandle());
       await page.keyboard.press('Escape');
       await detachBox.waitFor({state:'hidden'});
       assert.equal(writes.length,beforeUnlink);
+      assert.equal(detachPreviews,0);
       if(process.env.ROLE_DETACH_SCREENSHOT){
         await page.waitForFunction(()=>document.querySelectorAll('.arco-message').length===0);
         await page.screenshot({path:process.env.ROLE_DETACH_SCREENSHOT,animations:'disabled'});
@@ -480,7 +484,9 @@ const mockRole={id:'preview-fixture-role',owner:account.id,owner_kind:'account',
       assert.equal(page.url(),url);
       assert.equal((await post('/scoped/catalog-item',{workspace:{scope:account.id},kind:'policy',id:secondId})).status(),200);
       await page.unroute('**/api/scoped/changes');
-      console.log('Direct row detach: cancel writes nothing, refresh after unknown response without repeating write, policy preserved.');
+      assert.equal(detachPreviews,0);
+      page.off('request',countDetachPreview);
+      console.log('Direct row detach: no policy preview, cancel writes nothing, refresh after unknown response without repeating write, policy preserved.');
 
       let afterRevoke=unlinkRevision, revokePreviews=0;
       page.on('request',r=>{if(new URL(r.url()).pathname==='/api/scoped/grant-revoke-capability')revokePreviews++;});
