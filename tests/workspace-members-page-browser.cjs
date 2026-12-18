@@ -233,6 +233,31 @@ const route='/api/scoped/workspace-members-page';
       }
     }
     await change({kind:'revoke',scope:account,subject_kind:'user',subject:identities[1].id,role:collectionRole});
+    // Reading the collection does not grant any of its mutations.
+    await reader.goto(iam.origin+'/users?'+new URLSearchParams({scope:account}));
+    const readOnlyMore=reader.getByRole('button',{name:'更多操作 '+denyAccountUser.username,exact:true});
+    let readPrechecks=0,readWrites=0;
+    reader.on('request',r=>{
+      const pathname=new URL(r.url()).pathname;
+      if(pathname===actionsRoute)readPrechecks++;
+      if(pathname==='/api/scoped/changes')readWrites++;
+    });
+    await readOnlyMore.click();
+    await reader.getByText('移除账号权限',{exact:true}).click();
+    const remove=reader.getByRole('dialog');
+    await remove.getByRole('button',{name:'取消',exact:true}).click();
+    assert.equal(readWrites,0);
+    assert.equal(readPrechecks,0);
+    await readOnlyMore.click();
+    await reader.getByText('移除账号权限',{exact:true}).click();
+    const refused=reader.waitForResponse(r=>new URL(r.url()).pathname==='/api/scoped/changes');
+    await remove.getByRole('button',{name:'确认',exact:true}).click();
+    assert.equal((await refused).status(),403);
+    await remove.getByRole('alert').waitFor();
+    assert.equal(readWrites,1);
+    assert.equal(readPrechecks,0);
+    await remove.getByRole('button',{name:'取消',exact:true}).click();
+    assert.ok((await request(owner,route,{scope:account,limit:15,query:denyAccountUser.username})).items.some(row=>row.id===denyAccountUser.id));
     console.log('List Policy checks: GetUser alone cannot list; explicit list deny survives role selection; HTTP, browser, group membership and role relation guards; same-account specific Policy denies and cross-account scope denial for groups, roles, policies, projects and grants.');
 
     let catalogs=0;
@@ -265,7 +290,7 @@ const route='/api/scoped/workspace-members-page';
     assert.equal(openedActions,0);
     await more.focus();await owner.keyboard.press('Enter');
     await owner.getByText('禁用账号访问',{exact:true}).waitFor();
-    assert.equal(openedActions,1,'opening one row requests only that row’s actions');
+    assert.equal(openedActions,0,'opening the menu must not precheck actions');
     assert.equal(await owner.getByRole('menuitem',{name:/查看权限|查看资源名/}).count(),0);
     await owner.screenshot({path:path.join(process.env.ACLOUD_CONSOLE_OUT,'iam-users-menu.png'),animations:'disabled'});
     await owner.keyboard.press('Escape');
@@ -311,6 +336,7 @@ const route='/api/scoped/workspace-members-page';
     await owner.getByText('移除账号权限',{exact:true}).click();
     await owner.getByRole('dialog').getByRole('button',{name:'确认',exact:true}).click();
     await owner.getByRole('row').filter({hasText:deep.username}).waitFor({state:'hidden'});
+    assert.equal(openedActions,0);
     const afterRemove=await request(owner,route,{...q,cursor:first.next_cursor});
     assert.ok(!afterRemove.items.some(u=>u.id===deep.id));
     const aligned=[];

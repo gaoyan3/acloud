@@ -146,11 +146,11 @@ export function workspaceEntryHref(url = new URL(location.href)) {
   return null;
 }
 
-// The server returns a separate Policy decision for each mutation.
-export function memberActionCapabilities(scopeKind,member){
+// Affordances depend only on the row's relationship, not viewer permissions.
+export function memberActionOptions(scopeKind,member){
   return {
-    canToggle:scopeKind==='account'&&member.can_set_account_access===true,
-    canRemoveAccount:scopeKind==='account'&&member.can_remove_account_member===true,
-    canRemoveProject:scopeKind==='project'&&member.can_remove_project_member===true,
+    showToggle:scopeKind==='account',
+    showRemoveAccount:scopeKind==='account'&&member.is_account_owner!==true,
+    showRemoveProject:scopeKind==='project'&&member.direct_membership===true,
   };
 }

@@ -1,11 +1,11 @@
-import React,{useEffect,useRef,useState} from 'react';
+import React,{useEffect,useState} from 'react';
 import {Alert,Avatar,Button,Empty,Menu,Table,Tag} from '@arco-design/web-react';
 import {EscapeModal as Modal,EscapeDropdown as Dropdown} from '@acloud/console-shell';
 import {IconMore} from '@arco-design/web-react/icon';
 import './WorkspaceMemberTable.css';
 import {IAM_LIST_PAGE_SIZE,IamListPager,IamListSearch,IamListText,IamTableTextAction,iamResourceColumn,useIamColumnSettings} from './IamList.jsx';
 import {api,errorText} from './api.mjs';
-import {userPermissionHref,memberActionCapabilities} from './workspace.mjs';
+import {userPermissionHref,memberActionOptions} from './workspace.mjs';
 
 export function WorkspaceMemberTable({scope,scopeKind,role,activeRole,refresh,onView,onMutate,toolbarActions}){
   const [text,setText]=useState('');
@@ -18,7 +18,6 @@ export function WorkspaceMemberTable({scope,scopeKind,role,activeRole,refresh,on
   const [retry,setRetry]=useState(0);
   const [dialog,setDialog]=useState(null);
   const [menu,setMenu]=useState(null);
-  const menuRequest=useRef(null);
   const [compact,setCompact]=useState(()=>matchMedia('(max-width: 600px)').matches);
   useEffect(()=>{
     const media=matchMedia('(max-width: 600px)');
@@ -41,21 +40,8 @@ export function WorkspaceMemberTable({scope,scopeKind,role,activeRole,refresh,on
       .catch(e=>{if(!abort.signal.aborted)setFailure({key,message:e.status===403?'当前角色没有查看此范围用户列表的权限。':errorText(e)});});
     return()=>abort.abort();
   },[key]);
-  useEffect(()=>()=>menuRequest.current?.abort(),[key]);
-  function menuVisibility(u,visible){
-    if(!visible){
-      if(menuRequest.current?.user===u.id){menuRequest.current.abort();menuRequest.current=null;}
-      setMenu(prev=>prev?.user===u.id?null:prev);
-      return;
-    }
-    menuRequest.current?.abort();
-    const abort=new AbortController();
-    menuRequest.current={user:u.id,abort:()=>abort.abort()};
-    setMenu({key,user:u.id,pending:true});
-    api('/scoped/workspace-member-actions',{method:'POST',signal:abort.signal,body:JSON.stringify({
-      scope,user:u.id,...(role?{active_role:{account:roleAccount,role}}:{})
-    })}).then(data=>{if(!abort.signal.aborted)setMenu({key,user:u.id,data});})
-      .catch(e=>{if(!abort.signal.aborted)setMenu({key,user:u.id,error:errorText(e)});});
+  function menuVisibility(user,visible){
+    setMenu(previous=>visible?{key,user}:previous?.user===user?null:previous);
   }
   async function confirm(){
     if(busy||!dialog?.change)return;
@@ -102,20 +88,16 @@ export function WorkspaceMemberTable({scope,scopeKind,role,activeRole,refresh,on
       <Tag size="small" bordered={false} color={u.disabled?'red':'green'}>{u.disabled?'已禁用':'正常'}</Tag>},
     {title:'操作',dataIndex:'actions',width:compact?60:116,align:'left',render:(_,u)=>{
       const current=menu?.key===key&&menu.user===u.id?menu:null;
-      const {canToggle,canRemoveAccount,canRemoveProject}=memberActionCapabilities(scopeKind,current?.data??{});
-      const canMutate=canToggle||canRemoveAccount||canRemoveProject;
+      const {showToggle,showRemoveAccount,showRemoveProject}=memberActionOptions(scopeKind,u);
       return <div className="iam-members-actions">
         {!compact&&<IamTableTextAction aria-label={'管理角色 '+u.username} href={userPermissionHref(scope,u.id,role)} onClick={event=>onView(u,event)}>管理角色</IamTableTextAction>}
-        {(compact||scopeKind==='account'||u.direct_membership)&&<span className="iam-members-more">
-          <Dropdown trigger="click" position="br" popupVisible={Boolean(current)} onVisibleChange={visible=>menuVisibility(u,visible)}
+        {(compact||showToggle||showRemoveAccount||showRemoveProject)&&<span className="iam-members-more">
+          <Dropdown trigger="click" position="br" popupVisible={Boolean(current)} onVisibleChange={visible=>menuVisibility(u.id,visible)}
             droplist={<Menu onClickMenuItem={key=>moreActions(u,key)}>
               {compact&&<Menu.Item key="manage">管理角色</Menu.Item>}
-              {current?.pending&&<Menu.Item key="loading" disabled>正在检查操作权限…</Menu.Item>}
-              {current?.error&&<Menu.Item key="error" disabled>{current.error}</Menu.Item>}
-              {!compact&&current?.data&&!canMutate&&<Menu.Item key="empty" disabled>没有可用操作</Menu.Item>}
-              {canToggle&&<Menu.Item key="toggle">{u.disabled?'恢复访问':'禁用账号访问'}</Menu.Item>}
-              {canRemoveAccount&&<Menu.Item key="account-remove" className="iam-members-danger">移除账号权限</Menu.Item>}
-              {canRemoveProject&&<Menu.Item key="project-remove" className="iam-members-danger">移除项目成员</Menu.Item>}
+              {showToggle&&<Menu.Item key="toggle">{u.disabled?'恢复访问':'禁用账号访问'}</Menu.Item>}
+              {showRemoveAccount&&<Menu.Item key="account-remove" className="iam-members-danger">移除账号权限</Menu.Item>}
+              {showRemoveProject&&<Menu.Item key="project-remove" className="iam-members-danger">移除项目成员</Menu.Item>}
             </Menu>}>
             <Button type="text" size="mini" icon={<IconMore/>} aria-label={'更多操作 '+u.username} disabled={busy}/>
           </Dropdown>
