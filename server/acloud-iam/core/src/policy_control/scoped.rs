@@ -305,9 +305,11 @@ impl Graph {
         self.workspace_member(user,scope)&&!self.account_disabled(user,scope)
     }
     fn access(&self, user:&str, scope:&str)->bool {
+        self.access_with_principal(user,scope,||self.system_principal(user))
+    }
+    fn access_with_principal(&self,user:&str,scope:&str,system_principal:impl FnOnce()->bool)->bool{
         if !self.users.contains_key(user)||!self.scopes.contains_key(scope)||self.account_disabled(user,scope){return false;}
-        self.system_principal(user)
-            || self.workspace_member(user,scope)
+        system_principal()||self.workspace_member(user,scope)
     }
     // Relation reads are authorized against the viewer separately. Suspending
     // an account revokes its use, but does not delete the subject's membership
@@ -2602,6 +2604,23 @@ mod console_request_tests {
             ("system/shared","system"),("system/shared","a/inside"),("system/shared","a/inside/proj"),
             ("inside-only","a/inside"),
         ]);
+        // A raw system binding is not a principal until it has a policy.
+        // Neither branch may skip suspension or accept an unknown scope/user.
+        for has_policy in [false,true] {
+            if has_policy {
+                g.role_policies.insert("system/shared".into(),BTreeSet::from(["system/fixture".into()]));
+            }
+            let principal=g.system_principal("reader");
+            assert_eq!(principal,has_policy);
+            assert_eq!(g.access("reader","a/other"),has_policy);
+            assert!(g.access("reader","a/inside/proj"));
+            for scope in ["system","a/inside","a/inside/proj","a/other","a/suspended","unknown"] {
+                assert_eq!(g.access("reader",scope),g.access_with_principal("reader",scope,||principal));
+            }
+            for (user,scope) in [("reader","a/suspended"),("reader","unknown"),("unknown","a/inside")] {
+                assert!(!g.access_with_principal(user,scope,||panic!("ineligible scope must stop before principal")));
+            }
+        }
         for scopes in [vec![],vec!["system"],vec!["a/inside","a/inside/proj"],vec!["a/other","a/suspended"]] {
             let expected=g.bindings("reader").filter(|(_,id)|scopes.contains(id)).collect::<Vec<_>>();
             assert_eq!(g.bindings_in("reader",|id|scopes.contains(&id)).collect::<Vec<_>>(),expected);

@@ -169,10 +169,12 @@ pub(super) fn accounts(g:&Graph,actor:&str,q:Page)->R<Value>{
 // first page the same ordered, complete paired scan can witness admission.
 fn bounded_accounts(g:&Graph,actor:&str,q:Page,query:R<String>)->R<Value>{
     use account_collection::Authority;
+    // This is a graph fact for one actor, not a Policy verdict.
+    let system_principal=g.system_principal(actor);
     let mut candidates=account_candidates(g,actor,q.after()).filter(|id|{
         let Ok(search)=&query else{return false;};
         let s=&g.scopes[*id];
-        g.access(actor,id)&&matches_query(search,&[&s.name,&s.slug,s.public_id.as_deref().unwrap_or(""),&s.description])
+        g.access_with_principal(actor,id,||system_principal)&&matches_query(search,&[&s.name,&s.slug,s.public_id.as_deref().unwrap_or(""),&s.description])
     });
     let width=q.limit.min(50)+1+q.limit.min(50)/2;
     let mut window=candidates.by_ref().take(width).collect::<Vec<_>>();

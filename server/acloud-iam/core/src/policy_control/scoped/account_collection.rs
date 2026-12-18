@@ -60,9 +60,10 @@ impl<'a> ContinuationBindings<'a>{
         let root=g.scopes.get("system").ok_or_else(unavailable)?;
         let resource=target(root,"arn:acloud:iam:::workspace/system".into(),"iam-target");
         let global=g.resolve(actor,&resource,None);
+        let system_principal=g.system_principal(actor);
         let mut local=BTreeMap::<&str,BTreeSet<&str>>::new();
         for (role,scope) in g.bindings(actor){
-            if !g.account_catalog_ids.contains(scope)||!g.access(actor,scope){continue;}
+            if !g.account_catalog_ids.contains(scope)||!g.access_with_principal(actor,scope,||system_principal){continue;}
             if let Some(role)=g.roles.get(role){
                 local.entry(scope).or_default().extend(g.linked_policy_ids(role));
             }
