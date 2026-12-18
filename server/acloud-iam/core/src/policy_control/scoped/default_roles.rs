@@ -141,6 +141,29 @@ fn require_binding(g:&Graph,actor:&str,checks:&[read_batch::Check<'_>],active:Op
     Ok(())
 }
 
+// The target is already resolved from the pinned graph: evaluating the
+// exact read and write in one request does not disclose it to the caller.
+fn authorize_metadata_change(g:&Graph,actor:&str,entry:&Entry,kind:IamKind,action:&'static str,
+    active:Option<&ActiveRole>)->R<()>{
+    let scope=&entry.owner;
+    if !g.access(actor,scope){return Err(forbidden());}
+    if let Some(active)=active{g.selected_at(actor,active,scope)?;}
+    let arn=g.entry_arn(kind,entry).ok_or_else(forbidden)?;
+    let checks=[
+        read_batch::Check::target(scope,action,Some(arn)),
+        read_batch::Check::entry(g,scope,kind,entry),
+    ];
+    let decisions=read_batch::parent_collection_visibility(g,actor,active,&[&checks[0],&checks[1]])?;
+    let [mutation,read]=decisions.as_slice() else{
+        return Err(Fault(StatusCode::SERVICE_UNAVAILABLE,"Policy 判定不完整"));
+    };
+    // Preserve write-first refusal when remaining read authorization is unknown.
+    for verdict in [mutation,read]{
+        if !check_outcome(std::slice::from_ref(verdict))?{return Err(forbidden());}
+    }
+    Ok(())
+}
+
 fn authorize_policy_links(g:&Graph,actor:&str,scope:&str,before:&BTreeSet<String>,requested:&[String],active:Option<&ActiveRole>)->R<()>{
     let next:BTreeSet<_>=requested.iter().cloned().collect();
     let mut operations=Vec::new();
@@ -205,31 +228,19 @@ pub(super) fn authorize_change(g:&Graph,actor:&str,change:&Change,active:Option<
         }
         Change::EditPolicy{policy:id,..}=>{
             let (target,_)=g.policies.get(id).ok_or_else(forbidden)?;
-            let arn=g.entry_arn(IamKind::Policy,target).ok_or_else(forbidden)?;
-            check(&target.owner,"iam:UpdatePolicy",Some(arn))?;
-            if !g.iam_entry_refs_read_checked(actor,&target.owner,active,IamKind::Policy,target)?{return Err(forbidden());}
-            Ok(())
+            authorize_metadata_change(g,actor,target,IamKind::Policy,"iam:UpdatePolicy",active)
         }
         Change::DeletePolicy{policy:id}=>{
             let (target,_)=g.policies.get(id).ok_or_else(forbidden)?;
-            let arn=g.entry_arn(IamKind::Policy,target).ok_or_else(forbidden)?;
-            check(&target.owner,"iam:DeletePolicy",Some(arn))?;
-            if !g.iam_entry_refs_read_checked(actor,&target.owner,active,IamKind::Policy,target)?{return Err(forbidden());}
-            Ok(())
+            authorize_metadata_change(g,actor,target,IamKind::Policy,"iam:DeletePolicy",active)
         }
         Change::EditRole{role:id,..}=>{
             let target=g.roles.get(id).ok_or_else(forbidden)?;
-            let arn=g.entry_arn(IamKind::Role,target).ok_or_else(forbidden)?;
-            check(&target.owner,"iam:UpdateRole",Some(arn))?;
-            if !g.iam_entry_refs_read_checked(actor,&target.owner,active,IamKind::Role,target)?{return Err(forbidden());}
-            Ok(())
+            authorize_metadata_change(g,actor,target,IamKind::Role,"iam:UpdateRole",active)
         }
         Change::DeleteRole{role:id}=>{
             let target=g.roles.get(id).ok_or_else(forbidden)?;
-            let arn=g.entry_arn(IamKind::Role,target).ok_or_else(forbidden)?;
-            check(&target.owner,"iam:DeleteRole",Some(arn))?;
-            if !g.iam_entry_refs_read_checked(actor,&target.owner,active,IamKind::Role,target)?{return Err(forbidden());}
-            Ok(())
+            authorize_metadata_change(g,actor,target,IamKind::Role,"iam:DeleteRole",active)
         }
         Change::RolePolicies{role:id,policies}=>{
             let target=role(id)?;
