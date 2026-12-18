@@ -2255,13 +2255,6 @@ async fn core(s:&Arc<App>,req:Request)->R<Response>{
             .map_err(|_|Fault(StatusCode::SERVICE_UNAVAILABLE,"授权记录暂不可用"))??;
         return Ok(Json(data).into_response());
     }
-    if method==Method::POST&&path=="/api/scoped/grant-revoke-capability"{
-        let q=body(req).await?;
-        let g=s.live.load_full();
-        let value=blocking_with_policy_entry(move||grant_page::revoke_capability(&g,&actor,q)).await
-            .map_err(|_|Fault(StatusCode::SERVICE_UNAVAILABLE,"撤销授权权限检查暂不可用"))??;
-        return Ok(Json(value).into_response());
-    }
     if method==Method::POST&&path=="/api/scoped/grants-page"{
         let q=body(req).await?;
         let g=s.live.load_full();
@@ -2436,7 +2429,6 @@ fn scoped_log_route(path: &str) -> Route {
         "/api/scoped/entitlements-page",
         "/api/scoped/user-permissions-page",
         "/api/scoped/workspace-members-page",
-        "/api/scoped/grant-revoke-capability",
         "/api/scoped/grants-page",
         "/api/scoped/grant-audit-page",
         "/api/scoped/role-policy-audit-page",

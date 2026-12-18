@@ -130,11 +130,13 @@ const builtin=type=>'system/builtin-'+type;
     assert.equal(grants.status,200);
     const administrator=grants.data.items.find(x=>x.role===builtin('account-admin'));
     assert.ok(administrator&&!Object.hasOwn(administrator,'can_revoke'));
-    const revokeHint=await api(owner,'/scoped/grant-revoke-capability',{
-      scope:administrator.scope,role:administrator.role,all_projects:administrator.all_projects
-    });
-    assert.equal(revokeHint.status,200);
-    assert.equal(revokeHint.data.allowed,true);
+    const temporary={scope,role:administrator.role,subject_kind:'user',subject:'account-reader'};
+    await write(root,{kind:'grant',...temporary});
+    await write(owner,{kind:'revoke',...temporary});
+    const remaining=await api(owner,'/scoped/grants-page',{scope,limit:30});
+    assert.equal(remaining.status,200);
+    const keys=page=>page.data.items.map(x=>[x.scope,x.kind,x.subject,x.role,x.all_projects]);
+    assert.deepEqual(keys(remaining),keys(grants));
     await owner.goto(host('iam')+'/?scope='+encodeURIComponent(scope));
     await owner.getByRole('heading',{name:'用户',exact:true}).waitFor();
     const nav=owner.getByRole('navigation',{name:'管理工作区'});

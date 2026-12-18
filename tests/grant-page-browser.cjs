@@ -431,6 +431,7 @@ const route='/api/scoped/grants-page';
     await change({kind:'revoke',...denyMetadata});
     assert.deepEqual((await request(route,{...q,query:probeName})).items.map(x=>x.role),[probeRole]);
     const revokeEndpoint='/api/scoped/grant-revoke-capability';
+    await request(revokeEndpoint,{},404);
     const denyRevoke=await addDeny('iam:RevokeRole','仅拒绝单角色撤销',roleDetail.item.arn);
     const bindingRow=page.getByRole('row').filter({hasText:probeName});
     const button=bindingRow.getByRole('button',{name:'撤销 gaoyan 的 '+probeName,exact:true});

@@ -17,30 +17,6 @@ pub(super) struct Query {
     active_role: Option<ActiveRole>,
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct RevokeQuery {
-    scope: String,
-    role: String,
-    #[serde(default)]
-    all_projects: bool,
-    active_role: Option<ActiveRole>,
-}
-
-// The preview discloses no subject or binding data. It checks the same
-// role/scope action as the write; the write still rechecks its current policy.
-pub(super) fn revoke_capability(g:&Graph,actor:&str,q:RevokeQuery)->R<Value>{
-    if [&q.scope,&q.role].iter().any(|id|id.is_empty()||id.len()>256||id.chars().any(char::is_control)){
-        return Err(bad("角色或范围无效"));
-    }
-    let allowed=if g.scopes.contains_key(&q.scope)
-        &&g.roles.get(&q.role).is_some_and(|role|g.can_reference(role,&q.scope)){
-        let key=(q.scope.as_str(),q.role.as_str(),q.all_projects);
-        default_roles::revoke_permissions(g,actor,q.active_role.as_ref(),[key])?[&key]
-    }else{false};
-    Ok(json!({"allowed":allowed}))
-}
-
 type Key=(String,bool,String,String,String);
 
 fn scope_kind(scope:&Scope)->Option<IamKind>{

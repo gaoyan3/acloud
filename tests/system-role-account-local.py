@@ -107,19 +107,17 @@ def verify(bin_dir, output):
             for selected in (role,self_role):
                 mutation(dict(change,kind="revoke",role=selected,subject="admin"),cookie=peer,expect=403)
             # Compare the paginated IAM binding view against the Account
-            # relation view; neither role names nor hidden admin flags matter.
-            def iam_binding_hints(cookie):
+            # relation view. No row includes speculative write capabilities.
+            expected={self_role,role,restricted}
+            request(iam,"/api/scoped/grant-revoke-capability",{},expect=404)
+            for cookie in (admin,peer):
                 page=request(iam,"/api/scoped/grants-page",{"scope":"system","user":recipient,"limit":30},cookie)
                 assert page["next_cursor"] is None
-                return {r["role"]:request(iam,"/api/scoped/grant-revoke-capability",{
-                            "scope":r["scope"],"role":r["role"],"all_projects":r["all_projects"],
-                        },cookie)["allowed"] for r in page["items"]
-                        if r["scope"]=="system" and r["kind"]=="user" and r["subject"]==recipient}
-            for cookie,can_revoke in ((admin,True),(peer,False)):
-                expected={self_role:can_revoke,role:can_revoke,restricted:can_revoke}
-                assert iam_binding_hints(cookie)==expected
+                assert {r["role"] for r in page["items"]
+                        if r["scope"]=="system" and r["kind"]=="user" and r["subject"]==recipient}==expected
+                assert all("can_revoke" not in row for row in page["items"])
                 account_rows=grants(recipient,cookie=cookie)["items"]
-                assert {r["id"] for r in account_rows if r["scope"]=="system" and r["source"]=="user"}==set(expected)
+                assert {r["id"] for r in account_rows if r["scope"]=="system" and r["source"]=="user"}==expected
                 assert all("can_revoke" not in row for row in account_rows)
             for selected in (role,self_role,restricted):
                 mutation(dict(change,kind="revoke",role=selected),cookie=peer,expect=403)

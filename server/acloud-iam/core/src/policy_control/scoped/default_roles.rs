@@ -128,35 +128,6 @@ pub(super) fn check_outcome(decisions:&[Decision])->R<bool>{
     Ok(!decisions.is_empty()&&decisions.iter().all(|d|*d==Decision::Allow))
 }
 
-pub(super) fn revoke_permissions<'a>(g:&'a Graph,actor:&str,active:Option<&ActiveRole>,
-    bindings:impl IntoIterator<Item=(&'a str,&'a str,bool)>)->R<BTreeMap<(&'a str,&'a str,bool),bool>>{
-    let mut plans=BTreeMap::new();
-    for key in bindings{
-        if let std::collections::btree_map::Entry::Vacant(slot)=plans.entry(key){
-            let (scope,id,all)=key;
-            let role=g.roles.get(id).ok_or_else(not_found)?;
-            let checks=match binding_checks(g,actor,scope,role,true,all,active){
-                Ok(checks)=>checks,
-                Err(Fault(StatusCode::FORBIDDEN|StatusCode::NOT_FOUND,_))=>vec![],
-                Err(e)=>return Err(e),
-            };
-            slot.insert(checks);
-        }
-    }
-    let requests=plans.values().flatten().collect::<Vec<_>>();
-    let decisions=read_batch::visibility(g,actor,active,&requests)?;
-    if decisions.len()!=requests.len(){
-        return Err(Fault(StatusCode::SERVICE_UNAVAILABLE,"Policy 判定不完整"));
-    }
-    let mut start=0;
-    plans.into_iter().map(|(key,checks)|{
-        let end=start+checks.len();
-        let allowed=check_outcome(&decisions[start..end])?;
-        start=end;
-        Ok((key,allowed))
-    }).collect()
-}
-
 fn require_binding(g:&Graph,actor:&str,checks:&[read_batch::Check<'_>],active:Option<&ActiveRole>)->R<()>{
     if checks.is_empty(){return Err(forbidden());}
     for chunk in checks.chunks(128){
