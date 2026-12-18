@@ -1,4 +1,4 @@
-"""Cross-check Account directory admission, search and pagination with 270 accounts."""
+"""Cross-check Account directory admission, search and pagination at scale."""
 import argparse
 import json
 import os
@@ -16,7 +16,13 @@ parser.add_argument("--benchmark-pairs",type=int,default=0,
                     help="Repeat verified first/terminal page pairs in paged mode (1–128).")
 parser.add_argument("--verify-revocation",action="store_true",
                     help="Revoke and restore one account grant between pages in paged mode.")
+parser.add_argument("--accounts",type=int,choices=(270,512,1024,2048),default=270,
+                    help="Synthetic account-directory size (default: 270).")
+parser.add_argument("--mix-group-grants",action="store_true",
+                    help="Derive alternating account grants through user-group membership in paged mode.")
 args=parser.parse_args()
+if args.mix_group_grants and args.mode!="paged":
+    parser.error("--mix-group-grants requires --mode paged")
 if args.verify_revocation and args.mode!="paged":
     parser.error("--verify-revocation requires --mode paged")
 if not 0<=args.benchmark_pairs<=128 or (args.benchmark_pairs and args.mode!="paged"):
@@ -26,7 +32,7 @@ console,Relay=helpers["console"],helpers["Relay"]
 actor="fixture-large-account-directory-reader"
 password=secrets.token_urlsafe(24)
 relay=Relay(trace_actor=actor)
-n=270
+n=args.accounts
 args.out.mkdir(parents=True,exist_ok=True)
 with console.fixture.servers(mysqld=os.environ["ACLOUD_REVIEW_MYSQLD"],mysql=os.environ["ACLOUD_REVIEW_MYSQL"]) as db:
     creds=console.fixture.bootstrap(db,admin_hash=console.fixture.fixture_argon2id(password))
@@ -70,6 +76,11 @@ with console.fixture.servers(mysqld=os.environ["ACLOUD_REVIEW_MYSQLD"],mysql=os.
             rules.append({"Effect":"Deny","Action":"iam:GetAccount","Resource":target,
                           "Condition":{"StringEquals":{"aws:username":"${acloud:missing-test-value}"}}})
         doc=json.dumps({"Version":"2012-10-17","Statement":rules})
+        group=f"{scope}/readers"
+        via_group=args.mix_group_grants and i%2==1
+        group_sql=(f"INSERT INTO scoped_group VALUES ('{group}','{scope}','Fixture readers');"
+                   f"INSERT INTO scoped_group_member VALUES ('{group}','{actor}');" if via_group else "")
+        kind,subject=("group",group) if via_group else ("user",actor)
         sql.append(f"""INSERT INTO scoped_scope VALUES ('{scope}','system','account','{slug}','{slug}'),
              ('{p}','{scope}','project','default','Default project');
            INSERT INTO scoped_workspace_number VALUES ('{num}','{scope}'),('{num}0000','{p}');
@@ -77,7 +88,8 @@ with console.fixture.servers(mysqld=os.environ["ACLOUD_REVIEW_MYSQLD"],mysql=os.
            INSERT INTO scoped_role VALUES ('{role}','{scope}','Catalogue reader',0);
            INSERT INTO scoped_policy VALUES ('{role}','{scope}','Catalogue reader',0,'{doc}');
            INSERT INTO scoped_role_policy VALUES ('{role}','{role}');
-           INSERT INTO scoped_grant VALUES ('user','{actor}','{role}','{scope}');""")
+           {group_sql}
+           INSERT INTO scoped_grant VALUES ('{kind}','{subject}','{role}','{scope}');""")
     for i in range(0,len(sql),16): iam.root("USE `acloud-iam`;\n"+"\n".join(sql[i:i+16]))
     with console.serve(args.bin_dir.resolve(),db,creds,args.out.resolve(),fixture_password=password,policy_proxy=relay.listen) as (ports,unavailable):
         _,headers=console.expect(console.request(ports["iam"],"/api/login",method="POST",
@@ -160,7 +172,8 @@ with console.fixture.servers(mysqld=os.environ["ACLOUD_REVIEW_MYSQLD"],mysql=os.
                     payload={"username":"admin","password":password}),{200},"editor login")
                 editor=admin_headers["set-cookie"].split(";",1)[0]
                 removed=wanted[17]
-                grant=dict(scope=removed,role=removed+"/query",subject_kind="user",subject=actor)
+                kind,subject=("group",removed+"/readers") if args.mix_group_grants else ("user",actor)
+                grant=dict(scope=removed,role=removed+"/query",subject_kind=kind,subject=subject)
 
                 def write(kind,revision):
                     result,_=console.expect(console.request(ports["iam"],"/api/scoped/changes",method="POST",
@@ -174,7 +187,7 @@ with console.fixture.servers(mysqld=os.environ["ACLOUD_REVIEW_MYSQLD"],mysql=os.
                 def at_revision(payload,expected,revision):
                     mark=len(relay.trace)
                     result,batches=call(directory,payload,expected)
-                    assert 1<=len(batches)<=3,batches
+                    assert 1<=len(batches)<=len(end_widths),batches
                     assert all(t[0]==revision and t[2]==200 for t in relay.trace[mark:]),batches
                     return result
 

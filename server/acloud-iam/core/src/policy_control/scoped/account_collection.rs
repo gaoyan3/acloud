@@ -51,6 +51,26 @@ pub(super) fn prime_workspace_metadata<'a>(g:&'a Graph,actor:&'a str,labels:&mut
     Ok(())
 }
 
+pub(super) struct ContinuationBindings<'a>{
+    global:Vec<&'a str>,
+    local:BTreeMap<&'a str,BTreeSet<&'a str>>,
+}
+impl<'a> ContinuationBindings<'a>{
+    pub(super) fn load(g:&'a Graph,actor:&str)->R<Self>{
+        let root=g.scopes.get("system").ok_or_else(unavailable)?;
+        let resource=target(root,"arn:acloud:iam:::workspace/system".into(),"iam-target");
+        let global=g.resolve(actor,&resource,None);
+        let mut local=BTreeMap::<&str,BTreeSet<&str>>::new();
+        for (role,scope) in g.bindings(actor){
+            if !g.account_catalog_ids.contains(scope)||!g.access(actor,scope){continue;}
+            if let Some(role)=g.roles.get(role){
+                local.entry(scope).or_default().extend(g.linked_policy_ids(role));
+            }
+        }
+        Ok(Self{global,local})
+    }
+}
+
 pub(super) struct Authority<'a>{
     g:&'a Graph,
     actor:&'a str,
@@ -87,8 +107,8 @@ impl<'a> Authority<'a>{
         Self::load_for_requester(g,actor,actor,Purpose::Directory,Some(domain))
     }
 
-    pub(super) fn paired_rows(g:&'a Graph,actor:&'a str,domain:BTreeSet<&'a str>)->R<Self>{
-        Self::load_for_requester(g,actor,actor,Purpose::ConsoleWitness,Some(domain))
+    pub(super) fn paired_rows(g:&'a Graph,actor:&'a str,domain:BTreeSet<&'a str>,inputs:&ContinuationBindings<'a>)->R<Self>{
+        Self::load_with_bindings(g,actor,actor,Purpose::ConsoleWitness,Some(domain),Some(inputs))
     }
 
     pub(super) fn has_system_entry(&self)->bool{self.system_entry}
@@ -185,12 +205,17 @@ impl<'a> Authority<'a>{
 
     fn load_for_requester(g:&'a Graph,actor:&'a str,requester:&'a str,purpose:Purpose<'_>,
                           domain:Option<BTreeSet<&'a str>>)->R<Self>{
+        Self::load_with_bindings(g,actor,requester,purpose,domain,None)
+    }
+
+    fn load_with_bindings(g:&'a Graph,actor:&'a str,requester:&'a str,purpose:Purpose<'_>,
+                          domain:Option<BTreeSet<&'a str>>,inputs:Option<&ContinuationBindings<'a>>)->R<Self>{
         let actions=purpose.actions();
         let width=actions.len();
         let check_system=matches!(purpose,Purpose::Directory);
         let root=g.scopes.get("system").ok_or_else(unavailable)?;
         let system_target=target(root,"arn:acloud:iam:::workspace/system".into(),"iam-target");
-        let global=g.resolve(actor,&system_target,None);
+        let global=inputs.map_or_else(||g.resolve(actor,&system_target,None),|bindings|bindings.global.clone());
         let admission=if !check_system||global.is_empty()||!g.registry_action(CONSOLE){vec![]}
             else{vec![attachment_input(g,actor,CONSOLE,&system_target,&global)]};
         let mut overrides=BTreeMap::new();
@@ -251,11 +276,16 @@ impl<'a> Authority<'a>{
             // on each bound account; project wildcard grants do not apply
             // to account objects.
             let mut local=BTreeMap::<&str,BTreeSet<&str>>::new();
-            for (role,scope) in g.bindings(actor){
-                if !g.account_catalog_ids.contains(scope)||!g.access(actor,scope)
-                    ||domain.as_ref().is_some_and(|ids|!ids.contains(scope)){continue;}
-                if let Some(role)=g.roles.get(role){
-                    local.entry(scope).or_default().extend(g.linked_policy_ids(role));
+            if let (Some(bindings),Some(domain))=(inputs,&domain){
+                local.extend(domain.iter().filter_map(|scope|
+                    bindings.local.get(scope).map(|attached|(*scope,attached.clone()))));
+            }else{
+                for (role,scope) in g.bindings(actor){
+                    if !g.account_catalog_ids.contains(scope)||!g.access(actor,scope)
+                        ||domain.as_ref().is_some_and(|ids|!ids.contains(scope)){continue;}
+                    if let Some(role)=g.roles.get(role){
+                        local.entry(scope).or_default().extend(g.linked_policy_ids(role));
+                    }
                 }
             }
             for (id,mut attached) in local{

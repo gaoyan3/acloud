@@ -179,6 +179,7 @@ fn bounded_accounts(g:&Graph,actor:&str,q:Page,query:R<String>)->R<Value>{
     let domain=window.iter().map(|id|id.as_str()).collect();
     let mut proof=Authority::directory_rows(g,actor,domain)?;
     let system=proof.has_system_entry();
+    let mut bindings=None;
     let unfiltered=q.after.is_none()&&matches!(&query,Ok(search) if search.is_empty());
     if !system&&!unfiltered{Authority::require_account_witness(g,actor)?;}
     // Invalid or stale pagination is surfaced only after independent admission.
@@ -200,7 +201,10 @@ fn bounded_accounts(g:&Graph,actor:&str,q:Page,query:R<String>)->R<Value>{
         window=candidates.by_ref().take(width).collect();
         if window.is_empty(){break;}
         let domain=window.iter().map(|id|id.as_str()).collect();
-        proof=Authority::paired_rows(g,actor,domain)?;
+        // A request pins one graph. Reuse only its raw attachments, never a verdict.
+        if bindings.is_none(){bindings=Some(account_collection::ContinuationBindings::load(g,actor)?);}
+        let Some(inputs)=bindings.as_ref()else{return Err(Fault(StatusCode::SERVICE_UNAVAILABLE,"账号列表暂不可用"));};
+        proof=Authority::paired_rows(g,actor,domain,inputs)?;
     }
     if !system&&unfiltered&&rows.is_empty(){return Err(forbidden());}
     Ok(json!({"revision":g.revision,"accounts":rows,"next_after":null}))
