@@ -185,6 +185,20 @@ pub fn run_cli(args: Vec<String>) -> Result<(), String> {
             let s=iam_http::load(Path::new(file))?;
             println!("revision={} statements={}",s.revision(),s.len());Ok(())
         },
+        [cmd] if cmd=="iam-action-impact"=>{
+            use std::io::Read;
+            const MAX_BYTES: u64 = 32 * 1024 * 1024;
+            let mut bytes = Vec::new();
+            io::stdin().lock().take(MAX_BYTES + 1).read_to_end(&mut bytes)
+                .map_err(|e| e.to_string())?;
+            if bytes.len() as u64 > MAX_BYTES {
+                return Err("action review input too large".into());
+            }
+            let input: iam_runtime::ActionImpactInput = serde_json::from_slice(&bytes)
+                .map_err(|_| "invalid action review input")?;
+            println!("{}", iam_runtime::action_impact(input)?);
+            Ok(())
+        },
         [cmd, file] if cmd=="iam-check"=>{
             let s=iam_http::load(Path::new(file))?;
             let mut q:iam_runtime::Request=serde_json::from_reader(io::stdin().lock()).map_err(|e|e.to_string())?;
@@ -286,7 +300,7 @@ pub fn run_cli(args: Vec<String>) -> Result<(), String> {
                     .route("/admin/reload",post(reload)).with_state(app)).await.map_err(|e|e.to_string())
             })
         }
-        _=>Err("usage: iam-gateway iam-format <kind> <json|rfc3986|iam-api-json> <document> | iam-validate <bundle> | iam-check <bundle> <request.json | iam-explain <bundle> <request.json | iam-serve <bundle> <address> | iam-serve-sqlite <db> <address> [seed-bundle] | iam-serve-synced-sqlite <db> <address> [seed-bundle] | iam-serve-async-sqlite <db> <address> [seed-bundle] | policy-control <loopback:port> | validate <policy.jsonl> | check <policy.jsonl> <request.json | profile <policy.jsonl> <samples> <request.json | serve <policy.jsonl> <loopback:port>".into()),
+        _=>Err("usage: iam-gateway iam-format <kind> <json|rfc3986|iam-api-json> <document> | iam-validate <bundle> | iam-check <bundle> <request.json | iam-explain <bundle> <request.json | iam-action-impact <input.json | iam-serve <bundle> <address> | iam-serve-sqlite <db> <address> [seed-bundle] | iam-serve-synced-sqlite <db> <address> [seed-bundle] | iam-serve-async-sqlite <db> <address> [seed-bundle] | policy-control <loopback:port> | validate <policy.jsonl> | check <policy.jsonl> <request.json | profile <policy.jsonl> <samples> <request.json | serve <policy.jsonl> <loopback:port>".into()),
     }
 }
 

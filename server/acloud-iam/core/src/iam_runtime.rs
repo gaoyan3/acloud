@@ -28,6 +28,76 @@ use std::{
 type Id = usize;
 type Attributes = HashMap<String, Value>;
 
+/// Offline syntactic impact review. Does not evaluate resources, conditions,
+/// caller bindings or the final Allow/Deny result.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ActionImpactInput {
+    actions: Vec<String>,
+    #[serde(deserialize_with = "unique")]
+    policies: HashMap<String, String>,
+}
+
+pub(crate) fn action_impact(input: ActionImpactInput) -> Result<serde_json::Value, String> {
+    const MAX_CHECKS: usize = 8_000_000;
+    const MAX_ROWS: usize = 100_000;
+    if input.actions.is_empty() || input.actions.len() > 64 {
+        return Err("action review requires 1..=64 actions".into());
+    }
+    let mut actions = BTreeMap::new();
+    for name in &input.actions {
+        if name.len() > 97
+            || !action_name(name)
+            || actions.insert(name.to_ascii_lowercase(), name).is_some()
+        {
+            return Err("invalid or duplicate action name".into());
+        }
+    }
+    let attrs = Attributes::new();
+    let mut checks = 0usize;
+    let mut matches = Vec::new();
+    let policies = input.policies.into_iter().collect::<BTreeMap<_, _>>();
+    for (policy, raw) in policies {
+        if !key(&policy) {
+            return Err("invalid policy key in action review".into());
+        }
+        let doc = iam_syntax::parse(raw.as_bytes(), Kind::Identity, false)
+            .map_err(|_| "invalid policy document in action review")?;
+        checks = checks.saturating_add(doc.statements.len().saturating_mul(actions.len()));
+        if checks > MAX_CHECKS {
+            return Err("action review exceeds selector check limit".into());
+        }
+        let modern = doc.modern();
+        for (index, statement) in doc.statements.into_iter().enumerate() {
+            let selector = Patterns::build(statement.action, true, modern, false)?;
+            for (action, display) in &actions {
+                match selector.matches(action, &attrs) {
+                    Some(false) => continue,
+                    None => return Err("action selector could not be classified".into()),
+                    Some(true) => {}
+                }
+                if matches.len() >= MAX_ROWS {
+                    return Err("action review exceeds result limit".into());
+                }
+                let basis = if selector.inverted {
+                    "not_action"
+                } else if selector.items.iter().any(|p| {
+                    matches!(p, Pattern::Simple(_, _)) && p.matches(action, &attrs) == Some(true)
+                }) {
+                    "wildcard"
+                } else {
+                    "exact"
+                };
+                matches.push(serde_json::json!({
+                    "policy": policy, "statement_index": index, "action": display,
+                    "statement_effect": statement.effect, "selector": basis,
+                }));
+            }
+        }
+    }
+    Ok(serde_json::json!({"diagnostic_only": true, "selector_matches": matches}))
+}
+
 fn key(s: &str) -> bool {
     !s.is_empty() && s.len() <= 4096 && !s.chars().any(char::is_control)
 }

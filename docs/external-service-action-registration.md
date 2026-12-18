@@ -92,6 +92,26 @@ python3 tools/prepare-external-action-release.py \
 本地可用 `python3 tests/external-action-candidate-policy.py target/debug/acloud-iam-policy` 运行真实 Policy 回归。
 默认无授权时不会放行；已有匹配的通配符策略仍可能覆盖新 Action，因此发布前须检查通配符影响。
 
+### 发布前检查现有策略是否匹配新 Action
+
+在隔离环境运行 `acloud-iam-policy iam-action-impact < impact-input.json`。
+输入中的 `actions` 取自审核记录中的 `newActions`，`policies` 是同一授权快照导出的策略 ID 与策略 JSON 字符串映射。
+例如：
+
+```json
+{
+  "actions": ["billing:ListInvoices"],
+  "policies": {
+    "example-policy": "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\",\"Action\":\"billing:*\",\"Resource\":\"*\"}]}"
+  }
+}
+```
+
+命令复用 Policy 匹配逻辑，报告可能匹配新 Action 的 `Action`、通配符和 `NotAction` 语句，只输出策略 ID、
+语句序号、Action、语句效果和匹配方式。不读取或计算角色关系、资源、条件和用户的最终权限；
+`statement_effect: Allow` 不等于已授权。发布前需审核候选范围，并核对使用的是完整、当前的策略快照。
+命令只离线运行；若输入不合法或超出编译检查上限，应缩小发布批次或另行审核，不把失败视为没有影响。
+
 ## 发布与回滚的版本边界
 
 现有 IAM 从启动文件载入 Action 目录，Policy 边缘按 **授权数据 revision + Bundle 指纹**选择求值版本。
