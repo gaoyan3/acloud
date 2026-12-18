@@ -119,7 +119,7 @@ ACLOUD_REVIEW_MYSQLD="$(command -v mysqld)" ACLOUD_REVIEW_MYSQL="$(command -v my
 
 使用本机 MySQL 8.4 可执行文件，不连接已有数据库。输出目录下的 `account-directory-benchmark.json` 记录 HTTP 端到端中位耗时、P95 和每页 Policy 批次大小。比较两个版本时在同一台机器上分别使用两个 Release 目录和独立输出目录，交换先后顺序重测。不把延迟作为 CI 通过条件。
 
-如需验证翻页期间撤权，追加 `--verify-revocation`。它在临时库中通过 IAM 接口撤销、恢复一个尾页账号的授权，复用原登录会话。旧游标返回 409；新游标只返回当前可见账号；Policy 停止时返回 503 且不返回账号数据。这项验证也包含在列表规模回归的 `scale-account-directory-paged` 用例中。
+如需验证翻页期间撤权，追加 `--verify-revocation`。它在临时库中通过 IAM 接口撤销、恢复一个尾页账号的授权，复用原登录会话。撤权前已开始的尾页请求若在下一批次遇到新版本，返回 503 且不返回账号数据；重新提交旧游标返回 409；新游标只返回当前可见账号；Policy 停止时返回 503 且不返回账号数据。这项验证也包含在列表规模回归的 `scale-account-directory-paged` 用例中。
 
 要测量不经过测试转发层的并发翻页，在上述环境和构建命令不变的情况下运行：
 

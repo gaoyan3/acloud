@@ -342,7 +342,26 @@ with console.fixture.servers(mysqld=os.environ["ACLOUD_REVIEW_MYSQLD"],mysql=os.
                     assert all(t[0]==revision and t[2]==200 for t in relay.trace[mark:]),batches
                     return result
 
-                revoked=write("revoke",first)
+                # Pause after the first two proofs but before the next window
+                # reaches the real Policy service. Then publish revocation.
+                mark=len(relay.trace)
+                gate=relay.arm(skip=0,account_width=end_widths[2])
+                with ThreadPoolExecutor(max_workers=1) as executor:
+                    pending=executor.submit(console.request,ports["account"],directory,method="POST",
+                                            cookie=cookie,payload=continuation,intent="account-admin")
+                    try:
+                        assert gate["arrived"].wait(3),"pending tail never reached its next Policy window"
+                        admitted=relay.trace[mark:]
+                        assert [len(t[1]) for t in admitted]==end_widths[:2],admitted
+                        assert all(t[0]==first and t[2]==200 for t in admitted),admitted
+                        revoked=write("revoke",first)
+                    finally:
+                        gate["release"].set()
+                    raced_status,raced,_=pending.result(timeout=8)
+                assert raced_status==503 and set(raced)=={"error"},(raced_status,raced)
+                after=relay.trace[mark+2:]
+                assert [(r,len(a),status,hint) for r,a,status,hint in after]==[
+                    (first,end_widths[2],503,str(revoked))],after
                 stale=at_revision(continuation,409,revoked)
                 assert set(stale)=={"error"},stale
                 new_first=at_revision({"limit":15},200,revoked)
@@ -368,6 +387,6 @@ with console.fixture.servers(mysqld=os.environ["ACLOUD_REVIEW_MYSQLD"],mysql=os.
                 back_tail=at_revision({"limit":15,"after":back["next_after"],"revision":restored},200,restored)
                 assert rows(back_tail)==wanted[15:] and back_tail["next_after"] is None,back_tail
                 assert back_tail["revision"]==restored,back_tail
-                print(json.dumps(dict(revocation_same_session=True,stale_cursors_rejected=True,outage_no_rows=True,
+                print(json.dumps(dict(revocation_same_session=True,inflight_tail_no_rows=True,stale_cursors_rejected=True,outage_no_rows=True,
                     tail_before=len(wanted[15:]),tail_after=len(new_tail["accounts"]),
                     tail_restored=len(back_tail["accounts"]))),flush=True)

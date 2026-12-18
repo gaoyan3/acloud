@@ -31,8 +31,8 @@ class Relay:
         self.trace = []
         self.lock = threading.Lock()
 
-    def arm(self, *, skip):
-        gate = {"skip": skip, "arrived": threading.Event(), "release": threading.Event()}
+    def arm(self, *, skip, account_width=None):
+        gate = {"skip": skip, "account_width": account_width, "arrived": threading.Event(), "release": threading.Event()}
         with self.lock:
             self.pending.append(gate)
         return gate
@@ -53,13 +53,19 @@ class Relay:
                 actions = [q["action"] for q in doc["checks"]]
                 admission = any(action.lower() == relay.admission_action for action in actions)
                 gate = None
-                if actor and admission:
+                if actor:
                     with relay.lock:
                         if relay.pending:
-                            if relay.pending[0]["skip"]:
-                                relay.pending[0]["skip"] -= 1
-                            else:
-                                gate = relay.pending.pop(0)
+                            pending = relay.pending[0]
+                            width = pending["account_width"]
+                            matches = admission if width is None else (
+                                doc.get("account_collections") and len(doc["checks"]) == width
+                            )
+                            if matches:
+                                if pending["skip"]:
+                                    pending["skip"] -= 1
+                                else:
+                                    gate = relay.pending.pop(0)
                     if gate:
                         gate["arrived"].set()
                         assert gate["release"].wait(2), "test failed to release loopback request"
