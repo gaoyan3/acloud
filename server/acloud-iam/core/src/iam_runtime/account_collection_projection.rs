@@ -656,6 +656,23 @@ mod proof {
                     budget.consume(cost)?;
                     work+=cost;
                     if work>MAX_WORK{return Err(());}
+                    // Exact, unconditional account rules have a complete
+                    // typed resource proof. No synthetic tuple is needed;
+                    // keep the same representability and budget checks.
+                    if matches!(mode,Target::Account(..))&&rule.conditions.is_empty()
+                        &&rule.action.items.iter().all(|item|matches!(item,Pattern::Exact(_)))
+                        &&rule.resource.as_ref().is_some_and(|resource|!resource.inverted
+                            &&resource.items.iter().all(|item|matches!(item,Pattern::Exact(_))))
+                    {
+                        let slot=if rule.effect==Effect::Deny{&mut coverage.deny}else{&mut coverage.allow};
+                        let matches=match domain {
+                            Some(ids)=>AccountSet{outside:false,outside_legacy:false,
+                                flips:ids.iter().copied().filter(|id|set.contains(*id)).collect()},
+                            None=>set,
+                        };
+                        merge(slot,matches);
+                        continue;
+                    }
                     let (certain,maybe)=if let Some(ids)=domain.filter(|ids|ids.len()<boundaries.len()+2){
                         // The representability checks and charging above
                         // are identical to whole-account projection. Only
@@ -740,6 +757,50 @@ mod proof {
                 let actual=plan_account_domain(plan,&mut finite_budget,Some(&domain)).unwrap();
                 assert_eq!(actual,expected.clone().restrict(&domain));
                 assert_eq!(finite_budget.0,whole_budget.0);
+            }
+        }
+
+        #[test]
+        fn exact_unconditional_account_rules_match_engine_on_local_and_open_domains(){
+            const LEGACY:&str="1000000000000001";
+            let doc=json!({"Version":"2012-10-17","Statement":[
+                {"Effect":"Allow","Action":[META,CONSOLE],"Resource":[arn(A),arn(B),arn(C),arn(LEGACY)]},
+                {"Effect":"Deny","Action":META,"Resource":arn(B)},
+                {"Effect":"Deny","Action":CONSOLE,"Resource":arn(LEGACY)},
+                {"Effect":"Deny","Action":META,"Resource":arn(C),
+                 "Condition":{"StringEquals":{"aws:username":"${acloud:missing-test-value}"}}}
+            ]});
+            let docs=BTreeMap::from([("assigned".to_owned(),doc.to_string())]);
+            let mut h=header();
+            h["actions"][META]["resource_types"]["account"]=json!("arn:acloud:iam::*:account/*");
+            let snap=Snapshot::load_scoped_sharded(h,&docs,None).unwrap();
+            let make=|action:&str,account:&str|->Request{
+                let engine=if account==LEGACY{SYSTEM_ENGINE_ACCOUNT}else{account};
+                serde_json::from_value(json!({"action":action,"caller":{"kind":"user",
+                    "id":format!("arn:aws:iam::{engine}:user/fixture"),"account":engine,"identity_scopes":["assigned"]
+                },"checks":[{"action":action,"resource":arn(account),"resource_account":engine,
+                    "resource_type":if action==META{"account"}else{"iam-target"},
+                    "attributes":{"acloud:workspaceaccount":account,"acloud:resourcearn":arn(account)}}]})).unwrap()
+            };
+            for action in [META,CONSOLE]{
+                let mut seed=make(action,A);
+                let plan=snap.prepare_scoped_at(&mut seed,1).unwrap();
+                assert_domain_parity(&plan);
+                let whole=plan_account(&plan,&mut Budget::default()).unwrap();
+                for public in [A,B,C,D,LEGACY]{
+                    let mut exact=make(action,public);
+                    let evaluated=snap.prepare_scoped_at(&mut exact,1).unwrap().evaluate().decision;
+                    let expected=match evaluated{
+                        Decision::Indeterminate=>Err(()),
+                        other=>Ok(other==Decision::Allow),
+                    };
+                    let domain=[AccountId::parse(public).unwrap()];
+                    let limited=plan_account_domain(&plan,&mut Budget::default(),Some(&domain)).unwrap();
+                    assert_eq!(whole.admits(public),expected,"{action}/{public}");
+                    assert_eq!(limited.admits(public),expected,"{action}/{public}");
+                    let mut exhausted=Budget(MAX_REQUEST_WORK);
+                    assert!(plan_account_domain(&plan,&mut exhausted,Some(&domain)).is_err());
+                }
             }
         }
 
