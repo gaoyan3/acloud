@@ -425,6 +425,10 @@ impl Graph {
         Ok(decision==Decision::Allow)
     }
     fn bindings(&self,user:&str)->impl Iterator<Item=(&str,&str)>+'_ {
+        self.bindings_in(user, |_| true)
+    }
+
+    fn bindings_in<'a,F:Fn(&str)->bool>(&'a self,user:&str,within:F)->impl Iterator<Item=(&'a str,&'a str)>+use<'a,F> {
         let recipient=user.to_owned();
         let user=recipient.clone();
         std::iter::once(("user",user.clone())).chain(self.user_groups.get(&user).into_iter()
@@ -434,7 +438,7 @@ impl Graph {
             .filter_map({
                 let mut last_tenant_scope = None;
                 move |(role, scope)| {
-                    if !self.roles.get(role).is_some_and(|entry| self.can_reference(entry, scope)) {
+                    if !within(scope)||!self.roles.get(role).is_some_and(|entry| self.can_reference(entry, scope)) {
                         return None;
                     }
                     if scope != "system" {
@@ -515,7 +519,7 @@ impl Graph {
         // Normal system/account/project chains fit without heap allocation.
         let mut ancestor_access=[Some(true),None,None];
         let mut scopes=BTreeSet::new();
-        for (role,scope) in self.bindings(user) {
+        for (role,scope) in self.bindings_in(user,|scope|ancestors.contains(&scope)) {
             if selection.is_some_and(|s|s.role!=role){continue;}
             let Some(index)=ancestors.iter().position(|id|*id==scope) else{continue;};
             let allowed=match ancestor_access.get_mut(index){
@@ -2551,6 +2555,56 @@ mod console_request_tests {
             "http://user@iam.localhost:8123","http://iam.localhost:8123/p","http://iam.localhost:8123?x",
             "http://0.0.0.0:8123","http://192.168.1.8:8123","http://127.1:8123","http://iam..localhost:8123"]{
             assert!(local_console_host(origin).is_err(),"{origin}");
+        }
+    }
+
+    #[test]
+    fn binding_domain_keeps_order_and_requires_tenant_eligibility() {
+        let scope = |id: &str, parent: &str, kind: &str| {
+            (id.to_owned(), Scope { id:id.into(), parent:parent.into(), kind:kind.into(),
+                slug:id.into(), name:id.into(), description:String::new(), public_id:None })
+        };
+        let entry = |id: &str, owner: &str, reusable| {
+            (id.to_owned(), Entry { id:id.into(), owner:owner.into(), name:id.into(), reusable })
+        };
+        let grant = |kind: &str, subject: &str, role: &str, scope: &str| Grant {
+            kind:kind.into(), subject:subject.into(), role:role.into(), scope:scope.into(),
+        };
+        let mut g=Wire {
+            revision:1, registry:json!({"actions":{"docs:Get":{"resource_types":{"object":"*"}}}}),
+            scopes:BTreeMap::from([
+                scope("system","","system"), scope("a/inside","system","account"),
+                scope("a/inside/proj","a/inside","project"), scope("a/suspended","system","account"),
+                scope("a/source","system","account"), scope("a/other","system","account"),
+            ]),
+            users:BTreeMap::from([("reader".into(),false)]),
+            members:BTreeMap::from([("reader".into(),BTreeMap::from([
+                ("a/inside".into(),false),("a/suspended".into(),false),
+            ]))]),
+            policies:BTreeMap::new(),
+            roles:BTreeMap::from([entry("system/shared","system",true), entry("inside-only","a/inside",false)]),
+            role_policies:BTreeMap::new(), resources:BTreeMap::new(),
+            groups:BTreeMap::from([entry("good-group","a/inside",false), entry("foreign-group","a/source",false)]),
+            user_groups:BTreeMap::from([("reader".into(),BTreeSet::from(["good-group".into(),"foreign-group".into()]))]),
+            grants:vec![
+                grant("user","reader","system/shared","system"),
+                grant("user","reader","system/shared","a/inside"),
+                grant("user","reader","system/shared","a/inside/proj"),
+                grant("user","reader","system/shared","a/suspended"),
+                grant("user","reader","system/shared","a/other"),
+                grant("user","reader","inside-only","a/inside/proj"),
+                grant("group","good-group","inside-only","a/inside"),
+                grant("group","foreign-group","system/shared","a/inside"),
+            ], all_projects:vec![],
+        }.compile().unwrap();
+        g.disabled_accounts.insert("reader".into(),BTreeSet::from(["a/suspended".into()]));
+        assert_eq!(g.bindings("reader").collect::<Vec<_>>(),vec![
+            ("system/shared","system"),("system/shared","a/inside"),("system/shared","a/inside/proj"),
+            ("inside-only","a/inside"),
+        ]);
+        for scopes in [vec![],vec!["system"],vec!["a/inside","a/inside/proj"],vec!["a/other","a/suspended"]] {
+            let expected=g.bindings("reader").filter(|(_,id)|scopes.contains(id)).collect::<Vec<_>>();
+            assert_eq!(g.bindings_in("reader",|id|scopes.contains(&id)).collect::<Vec<_>>(),expected);
         }
     }
 

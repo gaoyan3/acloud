@@ -280,9 +280,11 @@ impl<'a> Authority<'a>{
                 local.extend(domain.iter().filter_map(|scope|
                     bindings.local.get(scope).map(|attached|(*scope,attached.clone()))));
             }else{
-                for (role,scope) in g.bindings(actor){
-                    if !g.account_catalog_ids.contains(scope)||!g.access(actor,scope)
-                        ||domain.as_ref().is_some_and(|ids|!ids.contains(scope)){continue;}
+                // The domain only removes irrelevant grants from consideration.
+                // All retained grants still cross the same membership and Policy checks.
+                for (role,scope) in g.bindings_in(actor,|scope|
+                    domain.as_ref().is_none_or(|ids|ids.contains(scope))&&g.account_catalog_ids.contains(scope)){
+                    if !g.access(actor,scope){continue;}
                     if let Some(role)=g.roles.get(role){
                         local.entry(scope).or_default().extend(g.linked_policy_ids(role));
                     }
