@@ -852,7 +852,7 @@ def run(args):
                     expected[tag].add(d["id"])
             def document(effect):
                 return json.dumps({"Version":"2012-10-17","Statement":[{"Effect":effect,"Action":[
-                    "dns:ListZones","kubernetes:ListClusters"],"Resource":"*"}]})
+                    "dns:ListZones","kubernetes:ListClusters","iam:ListGroups"],"Resource":"*"}]})
             n="Product revision gate"
             p=change({"kind":"policy","scope":scope,"name":n,"document_json":document("Allow")})["id"]
             role=change({"kind":"role","scope":scope,"name":n,"policies":[p]})["id"]
@@ -889,9 +889,43 @@ def run(args):
                 if select: params["role"]=active
                 if after is not None: params["after"]=after
                 return tag,select,limit,c.request(port,route+"?"+urlencode(params),cookie=reader)
-            jobs=[(tag,role,limit) for tag in sides for role in (False,True) for limit in (1,16)]
+            group_name="Independent group directory reader"
+            group_policy=change({"kind":"policy","scope":scope,"name":group_name,"document_json":json.dumps({
+                "Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"iam:ListGroups","Resource":"*"}]})})["id"]
+            group_role=change({"kind":"role","scope":scope,"name":group_name,"policies":[group_policy]})["id"]
+            change({"kind":"grant","scope":scope,"role":group_role,"subject_kind":"user","subject":identity})
+            groups=set()
+            for idx in range(4):
+                label=f"role-rollover-group-{idx}"
+                groups.add(change({"kind":"group","scope":scope,"name":label,"code":label})["id"])
+
+            def read_groups(selected,limit,after=None):
+                payload={"scope":scope,"project_only":True,"limit":limit}
+                if selected: payload["active_role"]={"account":"a/default","role":group_role}
+                if after is not None: payload["cursor"]=after
+                return c.request(iam,"/api/scoped/groups-page",method="POST",cookie=reader,payload=payload)
+
+            group_pages={}
+            for selected in (False,True):
+                full,_=c.expect(read_groups(selected,4),{200},"IAM group baseline")
+                first,_=c.expect(read_groups(selected,2),{200},"IAM group old cursor")
+                ids=[row["id"] for row in full["items"]]
+                assert len(ids)==4 and set(ids)==groups and full["next_cursor"] is None
+                assert [row["id"] for row in first["items"]]==ids[:2] and first["next_cursor"]
+                group_pages[selected]=(ids,first["next_cursor"])
+
+            def group_job(selected,limit):
+                ids,after=group_pages[selected]
+                return "iam",selected,limit,read_groups(selected,limit,after if limit==4 else None)
+
+            def list_job(job):
+                tag,selected,limit=job
+                return group_job(selected,limit) if tag=="iam" else read(tag,selected,limit)
+
+            jobs=[(tag,role,limit) for tag in (*sides,"iam") for role in (False,True)
+                  for limit in ((2,4) if tag=="iam" else (1,16))]
             policy_requests=0
-            checks_by_action={fields[2]:set() for fields in sides.values()}
+            checks_by_action={action:set() for action in ("iam:ListGroups",*(fields[2] for fields in sides.values()))}
             def count_list_checks(action,actions,selected=None):
                 # One project collection; selected roles can add a second
                 # basis, never one check per item in the SQL page.
@@ -903,14 +937,14 @@ def run(args):
                 checks_by_action[action].add(len(actions))
             with ThreadPoolExecutor(max_workers=8) as pool:
                 for effect in ("Deny","Allow")*4:
-                    # Acknowledge the mutation, then immediately hit both products
+                    # Acknowledge the mutation, then immediately hit all three products
                     # with the same cookies: don't wait for /ready or retry reads.
                     result=change({"kind":"edit_policy","policy":p,"name":n,"description":"","document_json":document(effect)},wait=False)
                     start=len(traced)
-                    batch=list(pool.map(lambda job:read(*job),jobs))
+                    batch=list(pool.map(list_job,jobs))
                     rpcs=traced[start:]
                     assert len(rpcs)==len(jobs),(effect,len(rpcs),rpcs)
-                    kinds={"dns:ListZones":0,"kubernetes:ListClusters":0}
+                    kinds={action:0 for action in checks_by_action}
                     for status,actions,_,requested,evaluated,exact_fingerprint in rpcs:
                         assert status==200 and requested==evaluated==result["revision"] and exact_fingerprint, (effect,rpcs)
                         keys=kinds.keys() & set(actions)
@@ -918,19 +952,24 @@ def run(args):
                         action,=keys
                         kinds[action]+=1
                         count_list_checks(action,actions)
-                    assert all(n==len(jobs)//2 for n in kinds.values()),kinds
+                    assert kinds==dict.fromkeys(kinds,4),kinds
                     for tag,select,limit,(status,body,_) in batch:
-                        expected_status=403 if tag=="dns" and effect=="Deny" else 200
+                        expected_status=403 if tag in ("iam","dns") and effect=="Deny" else 200
                         assert status==expected_status,(tag,select,limit,effect,status,body)
                         if effect=="Allow":
                             found=[x["id"] for x in body["items"]]
-                            assert len(found)==len(set(found))==limit and set(found)<=expected[tag]
-                            if tag=="kube": assert body["revision"]==result["revision"]
+                            if tag=="iam":
+                                ids,_=group_pages[select]
+                                assert found==(ids[:2] if limit==2 else ids[2:]),(select,limit,found)
+                                assert body["revision"]==result["revision"]
+                            else:
+                                assert len(found)==len(set(found))==limit and set(found)<=expected[tag]
+                                if tag=="kube": assert body["revision"]==result["revision"]
                         elif tag=="kube":
                             assert body["items"]==[] and body["next_cursor"] is None
                             assert body["revision"]==result["revision"]
                         else:
-                            assert not isinstance(body,dict) or "items" not in body
+                            assert not isinstance(body,dict) or not ({"items","next_after","next_cursor"} & body.keys())
                     policy_requests+=len(rpcs)
             for tag in sides:
                 answer=read(tag,True,16,peer)[-1]
@@ -1001,7 +1040,7 @@ def run(args):
 
             if not args.partial_after_restore:
                 stop_and_restore_policy()
-            print(json.dumps({"policies":args.policies,"product_lists_witnessed":64,"policy_requests_for_lists":policy_requests,
+            print(json.dumps({"policies":args.policies,"product_lists_witnessed":len(jobs)*8,"policy_requests_for_lists":policy_requests,
                 "same_session_updates":8,"outage_fail_closed":True,"selected_and_unselected":True,"scope_isolation":True,
                 "partial_pages":partial_pages,"partial_page_policy_requests":partial_pages,"partial_updates":4,
                 "old_cursor_refilters_exact_version":True,"partial_after_restore":args.partial_after_restore,

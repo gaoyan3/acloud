@@ -82,8 +82,12 @@ with console.fixture.servers(mysqld=os.environ["ACLOUD_REVIEW_MYSQLD"],mysql=os.
             record=dict(mode=mode,status=status,rows=rows,labels=[r["value"] for r in scopes or []],
                         policy_actions=[r[1] for r in trace],calls=len(trace))
             print(json.dumps(record),flush=True)
-            expected_calls=(8 if args.baseline else 6) if mode=="selected" else (4 if args.baseline else 3)
+            expected_calls=(8 if args.baseline else 5) if mode=="selected" else (4 if args.baseline else 3)
             assert len(trace)==expected_calls,record
+            if not args.baseline and mode=="selected":
+                # The all-role and selected-role ListRoles bases share one
+                # Policy request, independently of subject and label checks.
+                assert [r[1] for r in trace if "iam:ListRoles" in r[1]]==[["iam:ListRoles","iam:ListRoles"]],record
             label_actions=[actions for actions in record["policy_actions"]
                            if set(actions)&{"iam:GetProject","iam:GetAccount"}]
             assert len(label_actions)==(2 if mode=="selected" else 1)*(2 if args.baseline else 1),record

@@ -246,9 +246,34 @@ pub(super) fn collection_scope(g:&Graph,actor:&str,active:Option<&ActiveRole>,sc
     if !g.access(actor,&scope.id){return Ok(false);}
     if let Some(role)=active{g.selected_at(actor,role,&scope.id)?;}
     let check=Check::workspace(g,scope,action);
-    let decisions=visibility(g,actor,active,&[&check])?;
-    if decisions.len()!=1{return Err(Fault(StatusCode::SERVICE_UNAVAILABLE,"Policy 判定不完整"));}
-    default_roles::check_outcome(&decisions)
+    let Some(arn)=check.arns[0].as_ref().filter(|_|g.registry_action(action)) else{return Ok(false);};
+    let target=Resource{id:arn.clone(),owner:scope.id.clone(),name:String::new(),resource_type:check.resource_type.into()};
+    let all=g.resolve(actor,&target,None);
+    if all.is_empty(){return Ok(false);}
+    let selected=active.map(|role|g.resolve(actor,&target,Some(role))).filter(|scopes|scopes!=&all);
+    let mut inputs=vec![check.input(g,actor,&target,&all)];
+    if let Some(scopes)=selected.as_ref().filter(|scopes|!scopes.is_empty()){
+        inputs.push(check.input(g,actor,&target,scopes));
+        // Keep the original size-bounded path for unusually large inputs.
+        // This check counts only when two bases share a wire envelope.
+        let mut size=JsonSize::default();
+        serde_json::to_writer(&mut size,&inputs).map_err(|_|bad("鉴权输入无效"))?;
+        if size.0>MAX_CHECK_BYTES{
+            return default_roles::check_outcome(&visibility(g,actor,active,&[&check])?);
+        }
+    }
+    let expected=inputs.len();
+    let bases=if expected==2{"as"}else{"a"};
+    let decisions=g.evaluate_logged(inputs,g.decision_log(actor,active,bases))?;
+    if decisions.len()!=expected{return Err(Fault(StatusCode::SERVICE_UNAVAILABLE,"Policy 判定不完整"));}
+    // A selected role narrows an allow; it cannot rescue a failed all-role
+    // decision. An unused selected result must not change a global Deny.
+    let decision=match (decisions[0],selected.as_ref()){
+        (Decision::Allow,Some(scopes)) if scopes.is_empty()=>Decision::ImplicitDeny,
+        (Decision::Allow,Some(_))=>decisions[1],
+        (decision,_)=>decision,
+    };
+    default_roles::check_outcome(&[decision])
 }
 
 /// Authorize each structurally in-scope directory, never its individual rows.
