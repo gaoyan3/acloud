@@ -19,6 +19,23 @@ fn matches(term:&str, user:&User)->bool{
     term.is_empty()||user.username.to_lowercase().contains(term)||user.name.to_lowercase().contains(term)
 }
 
+// Both listing members and excluding existing members from a candidate
+// picker disclose the exact group's membership relationship.
+pub(super) fn authorize(g:&Graph,actor:&str,target:&Scope,group:&Entry,active:Option<&ActiveRole>)->R<()>{
+    // The parent view is navigation context, not an additional permission.
+    // ListUsers is checked in the group's owning workspace and GetGroup on
+    // the exact group whose metadata is returned. ListUsers covers member rows.
+    let checks=[
+        read_batch::Check::workspace(g,target,"iam:ListUsers"),
+        read_batch::Check::entry(g,&target.id,IamKind::Group,group),
+    ];
+    let decisions=read_batch::parent_collection_visibility(g,actor,active,&checks.iter().collect::<Vec<_>>())?;
+    if decisions.len()!=checks.len(){return Err(Fault(StatusCode::SERVICE_UNAVAILABLE,"Policy 判定不完整"));}
+    if !default_roles::check_outcome(&decisions)?{return Err(forbidden());}
+
+    Ok(())
+}
+
 pub(super) fn page(g:&Graph,actor:&str,q:Query)->R<Value>{
     if !(1..=100).contains(&q.limit)||q.query.len()>256
         ||q.after.as_ref().is_some_and(|id|id.is_empty()||id.len()>255){
@@ -38,16 +55,7 @@ pub(super) fn page(g:&Graph,actor:&str,q:Query)->R<Value>{
     if child{
         if let Some(role)=active{g.selected_at(actor,role,&target.id)?;}
     }
-    // The parent view is navigation context, not an additional permission.
-    // ListUsers is checked in the group's owning workspace and GetGroup on
-    // the exact group whose metadata is returned. ListUsers covers member rows.
-    let checks=[
-        read_batch::Check::workspace(g,target,"iam:ListUsers"),
-        read_batch::Check::entry(g,&target.id,IamKind::Group,group),
-    ];
-    let decisions=read_batch::parent_collection_visibility(g,actor,active,&checks.iter().collect::<Vec<_>>())?;
-    if decisions.len()!=checks.len(){return Err(Fault(StatusCode::SERVICE_UNAVAILABLE,"Policy 判定不完整"));}
-    if !default_roles::check_outcome(&decisions)?{return Err(forbidden());}
+    authorize(g,actor,target,group,active)?;
 
     let term=q.query.trim().to_lowercase();
     let mut items=Vec::with_capacity(q.limit);

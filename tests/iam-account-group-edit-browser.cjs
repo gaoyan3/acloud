@@ -170,17 +170,33 @@ const editRole='system/builtin-account-admin',readRole='system/builtin-account-r
     const changedDirectory=await post(page,'/scoped/groups-page',{scope:project,active_role:{account,role:editRole},limit:30});
     assert.equal(changedDirectory.status(),200,await changedDirectory.text());
     assert.equal((await changedDirectory.json()).items.find(row=>row.id===imported)?.arn,canonical);
-    for(const [suffix,action,resource] of [
-      ['canonical','iam:AddGroupMember',canonical],['alias','iam:AddGroupMember',alias],
-      ['directory','iam:ListUsers','*'],
-    ]){
-      const role=await roleFor('Group picker deny '+suffix,[{Effect:'Deny',Action:action,Resource:resource}]);
+    for(const [suffix,resource] of [['canonical',canonical],['alias',alias]]){
+      const role=await roleFor('Group picker write deny '+suffix,[{Effect:'Deny',Action:'iam:AddGroupMember',Resource:resource}]);
       const binding={scope:account,role,subject_kind:'user',subject:user};
       await change(platform,{kind:'grant',...binding});
-      assert.equal((await pickerInRole(editRole,imported)).status(),403,'picker ignored '+suffix+' denial');
+      const candidates=await pickerInRole(editRole,imported);
+      assert.equal(candidates.status(),200,await candidates.text());
+      assert.ok((await candidates.json()).items.some(row=>row.id===user));
+      const before=await rev(page);
+      await change(page,{kind:'group_members',group:imported,users:[user]},403,editRole);
+      assert.equal(await rev(page),before);
+      await change(platform,{kind:'revoke',...binding});
+    }
+    for(const [suffix,action,resource] of [
+      ['canonical','iam:GetGroup',canonical],['alias','iam:GetGroup',alias],['directory','iam:ListUsers','*'],
+    ]){
+      const role=await roleFor('Group picker read deny '+suffix,[{Effect:'Deny',Action:action,Resource:resource}]);
+      const binding={scope:account,role,subject_kind:'user',subject:user};
+      await change(platform,{kind:'grant',...binding});
+      assert.equal((await pickerInRole(editRole,imported)).status(),403,'picker ignored '+suffix+' read denial');
       await change(platform,{kind:'revoke',...binding});
       assert.equal((await pickerInRole(editRole,imported)).status(),200,'picker did not recover after '+suffix);
     }
+    await change(page,{kind:'group_members',group:imported,users:[user]},201,editRole);
+    const afterAdd=await pickerInRole(editRole,imported);
+    assert.equal(afterAdd.status(),200);
+    assert.ok(!(await afterAdd.json()).items.some(row=>row.id===user),'already linked member must be excluded');
+    console.log('Group candidates authorize only ListUsers and exact GetGroup; write denial is checked on submission and existing links stay filtered.');
     const exactEditor=await roleFor('Exact group editor without menu access',[
       {Effect:'Allow',Action:['iam:GetAccount','iam:GetProject','iam:GetRole'],Resource:'*'},
       {Effect:'Allow',Action:'iam:GetGroup',Resource:parentArn},

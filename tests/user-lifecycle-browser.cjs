@@ -264,7 +264,13 @@ const missing='arn:jaco:docs:::bucket/workflow/unregistered';
     assert.notEqual(pickerFirst.data.items[0].id,pickerNext.data.items[0].id);
     assert.equal((await api(admin,'/scoped/workspace-members-page',{...pickerQuery,scope:'a/research'})).status,403);
 
-    assert.equal((await api(guest,'/scoped/workspace-members-page',pickerQuery)).status,403);
+    const readerCandidates=await api(guest,'/scoped/workspace-members-page',pickerQuery);
+    assert.equal(readerCandidates.status,200,'authorized reads do not require AddGroupMember');
+    assert.deepEqual(readerCandidates.data.items,chooserUsers);
+    const readerAdd=await api(guest,'/scoped/changes',{expected_revision:readerCandidates.data.revision,
+      change:{kind:'group_members',group:group.id,users:[firstUser.id]}});
+    assert.equal(readerAdd.status,403);
+    assert.equal((await api(admin,'/scoped/workspace-members-page',pickerQuery)).data.revision,initialOptions.data.revision);
     const invalidBatch=await api(admin,'/scoped/changes',{expected_revision:initialOptions.data.revision,
       change:{kind:'group_members',group:group.id,users:[firstUser.id,'not-a-fixture-user']}});
     assert.equal(invalidBatch.status,403);
