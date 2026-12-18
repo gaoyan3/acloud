@@ -418,7 +418,7 @@ def check_kube_whole_account(c,db,credentials,kube,scope,cluster,role,reader,adm
                       "selected_role_preserves_deny":True,"zero_checks_still_calls_policy":True},sort_keys=True))
 
 
-def check_dense_inventory(c,db,credentials,kube,scope,cluster,role,reader,identity,user,traced,change,unavailable,policies,benchmark=None,role_revocation=None,dns_fixture=None):
+def check_dense_inventory(c,db,credentials,kube,scope,cluster,role,reader,identity,user,traced,change,unavailable,policies,benchmark=None,role_revocation=None,product_fixture=None):
     account=scope.rsplit("/",1)[0]
     change({"kind":"add_member","scope":account,"username":user})
     group=None
@@ -623,8 +623,8 @@ def check_dense_inventory(c,db,credentials,kube,scope,cluster,role,reader,identi
             survivor_keys=[key for key in expected if key[0] in {retained,cluster}]
         else:
             survivor_keys=[key for key in expected if key[0] in {retained,cluster}]
-            if dns_fixture is not None:
-                dns,peer,admin=dns_fixture
+            if product_fixture is not None:
+                iam,dns,peer,admin=product_fixture
                 zones="/api/dns/zones"
                 change({"kind":"grant","scope":account,"role":"system/dns-reader","subject_kind":"group","subject":group})
                 for i in range(12):
@@ -642,16 +642,51 @@ def check_dense_inventory(c,db,credentials,kube,scope,cluster,role,reader,identi
                 assert [row["id"] for row in first_dns["items"]]==[row["id"] for row in dns_baseline[:5]]
                 dns_cursor=first_dns["next_after"]
                 assert dns_cursor is not None
+
+                # The same group is the only grant for the IAM collection.
+                name="Rollover group directory reader"
+                iam_policy=change({"kind":"policy","scope":account,"name":name,"document_json":json.dumps({
+                    "Version":"2012-10-17","Statement":[
+                        {"Effect":"Allow","Action":"iam:ListGroups","Resource":"*"}]})})["id"]
+                iam_role=change({"kind":"role","scope":account,"name":name,"policies":[iam_policy]})["id"]
+                change({"kind":"grant","scope":account,"role":iam_role,"subject_kind":"group","subject":group})
+                group_ids=set()
+                for i in range(4):
+                    label=f"rollover-project-group-{i}"
+                    group_ids.add(change({"kind":"group","scope":peer,"code":label,"name":label})["id"])
+                def iam_read(limit,cursor=None):
+                    payload={"scope":peer,"project_only":True,"limit":limit}
+                    if cursor is not None: payload["cursor"]=cursor
+                    return c.request(iam,"/api/scoped/groups-page",method="POST",cookie=reader,payload=payload)
+
+                def groups_at(revision,limit,cursor=None):
+                    start=len(traced)
+                    data,_=c.expect(iam_read(limit,cursor),{200},"same-session IAM group directory")
+                    calls=traced[start:]
+                    assert len(calls)==1,calls
+                    status,actions,_,requested,evaluated,exact=calls[0]
+                    assert status==200 and actions==["iam:ListGroups"] and exact
+                    assert requested==evaluated==data["revision"]
+                    if revision is not None: assert data["revision"]==revision
+                    return [item["id"] for item in data["items"]],data["next_cursor"]
+
+                all_groups,finished=groups_at(None,4)
+                assert set(all_groups)==group_ids and len(all_groups)==len(group_ids) and finished is None
+                first_groups,iam_cursor=groups_at(None,2)
+                assert first_groups==all_groups[:2] and iam_cursor
             ready,release=Barrier(9),Event()
             def concurrent_page(item):
                 i,(product,selected,continuation)=item
                 if i<8:
                     ready.wait(timeout=10)
                     assert release.wait(timeout=30)
-                if product=="dns":
-                    status,result,_=dns_read(12,dns_cursor if continuation else None)
+                if product in ("dns","iam"):
+                    if product=="dns":
+                        status,result,_=dns_read(12,dns_cursor if continuation else None)
+                    else:
+                        status,result,_=iam_read(4,iam_cursor if continuation else None)
                     assert status==403,(status,continuation)
-                    assert not isinstance(result,dict) or not ({"items","next_after"} & result.keys())
+                    assert not isinstance(result,dict) or not ({"items","next_after","next_cursor"} & result.keys())
                     return
                 params={"scope":account,"limit":100}
                 old_cursor,last=cursors[selected]
@@ -663,8 +698,8 @@ def check_dense_inventory(c,db,credentials,kube,scope,cluster,role,reader,identi
                 assert [(row["cluster"],row["id"]) for row in data["items"]]==wanted
                 assert data["next_cursor"] is None
             jobs=[("kube",s,c) for s in (False,True) for c in (False,True)]
-            if dns_fixture is not None:
-                jobs+= [("dns",False,c) for c in (False,True)]*2
+            if product_fixture is not None:
+                jobs+= [(p,False,c) for p in ("dns","iam") for c in (False,True)]*2
                 jobs*=4
             else:
                 jobs*=8
@@ -679,17 +714,19 @@ def check_dense_inventory(c,db,credentials,kube,scope,cluster,role,reader,identi
                 for result in results: result.result()
             concurrent_calls=traced[concurrent_offset:]
             assert len(concurrent_calls)==len(jobs)
-            counts={"dns:ListZones":0,"kubernetes:ListNodes":0}
+            counts={"dns:ListZones":0,"iam:ListGroups":0,"kubernetes:ListNodes":0}
             for status,actions,_,requested,evaluated,exact in concurrent_calls:
                 assert status==200 and requested==evaluated==revoked and exact
                 matches=counts.keys() & set(actions)
                 assert len(matches)==1
-                counts[next(iter(matches))]+=1
-            if dns_fixture is not None:
-                assert counts=={"dns:ListZones":16,"kubernetes:ListNodes":16}
+                action=next(iter(matches))
+                if action=="iam:ListGroups": assert actions==["iam:ListGroups"],actions
+                counts[action]+=1
+            if product_fixture is not None:
+                assert counts=={"dns:ListZones":16,"iam:ListGroups":16,"kubernetes:ListNodes":16}
                 print(json.dumps({"cross_product_revocation":counts,"policies":policies},sort_keys=True))
             else:
-                assert counts=={"dns:ListZones":0,"kubernetes:ListNodes":32}
+                assert counts=={"dns:ListZones":0,"iam:ListGroups":0,"kubernetes:ListNodes":32}
             print(json.dumps({"group_revocation_first_burst":len(jobs),"policies":policies,
                 "observed_policy_calls":len(concurrent_calls),"same_session":True},sort_keys=True))
         for selected in (False,True):
@@ -702,7 +739,7 @@ def check_dense_inventory(c,db,credentials,kube,scope,cluster,role,reader,identi
         for selected in (False,True):
             old_cursor,last=cursors[selected]
             assert grant_page(selected,16,after=old_cursor,required=restored)[0]==[key for key in expected if key>last][:16]
-        if dns_fixture is not None:
+        if product_fixture is not None:
             start=len(traced)
             restored_dns,_=c.expect(dns_read(12,dns_cursor),{200},"cross-product DNS same-session restore")
             assert [row["id"] for row in restored_dns["items"]]==[row["id"] for row in dns_baseline[5:]]
@@ -710,6 +747,8 @@ def check_dense_inventory(c,db,credentials,kube,scope,cluster,role,reader,identi
             assert len(calls)==1
             status,acts,_,wanted,evaluated,is_exact=calls[0]
             assert status==200 and "dns:ListZones" in acts and wanted==evaluated==restored and is_exact
+            assert groups_at(restored,4,iam_cursor)==(all_groups[2:],None)
+            assert groups_at(restored,4)==(all_groups,None)
         assert measured_calls==8
         print(json.dumps({"same_session_binding_revocation":True,"previous_cursors_rechecked":True,
             "revocation_source":role_revocation,
@@ -782,7 +821,7 @@ def run(args):
                                      reader,traced,change,p,n,args.policies,unavailable)
                 check_dense_inventory(c,db,creds,kube,scope,cluster,kube_role,reader,identity,user,traced,change,unavailable,args.policies,
                                       benchmark=args.kube_inventory_selector_benchmark,
-                                      dns_fixture=(dns,peer,admin) if args.product_group_revocation else None,
+                                      product_fixture=(iam,dns,peer,admin) if args.product_group_revocation else None,
                                       role_revocation=("group" if args.kube_inventory_group_revocation or args.product_group_revocation else
                                                        "direct" if args.kube_inventory_role_revocation else None))
                 return
@@ -937,7 +976,7 @@ def main():
     scenario.add_argument("--kube-inventory-group-revocation", action="store_true",
                           help="verify old cursors after removing and restoring a Kubernetes role through group membership")
     scenario.add_argument("--product-group-revocation", action="store_true",
-                          help="verify concurrent DNS and Kubernetes lists after group membership revocation")
+                          help="verify concurrent IAM, DNS and Kubernetes lists after group membership revocation")
     scenario.add_argument("--kube-inventory-selector-benchmark", choices=("ordinary","complex"),
                           help="time dense authorized lists with simple or multi-ARN Policy selectors")
     scenario.add_argument("--kube-inventory", action="store_true", help="verify Kubernetes node and Pod list authorization")
