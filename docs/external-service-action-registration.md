@@ -53,6 +53,38 @@ python3 tools/check-external-action-catalog.py \
 候选文件使用同一目录结构，例如 `{"actions":[{"name":"billing:ExportInvoices","resourceType":"project"}]}`。
 检查结果只列出新增 Action，不表示该发布已通过审批或已有访问权限。
 
+## 第一阶段：平台审批，不开放注册 API
+
+先使用平台自己的配置发布流程，不另建一套审批系统。服务提交清单作为提案；平台在其控制的发布仓库或配置入口审核同一份内容。
+发布身份由平台现有的发布流程验证，服务不能自行选择命名空间、网关监听器或后端服务。
+
+1. 发布流水线分别读取服务提案、平台分配、已发布目录和内置 Action 目录。提案通过校验，只生成待审核记录，不写 IAM、不改网关。
+2. 平台审核记录同时引用四份输入的摘要、网关生成配置的摘要，以及本次 Action 变更。审核之后只使用这些已核对的版本；任一输入变化重新生成审核记录。
+3. 第一条对接路由使用独立的测试入口，不复用 ACloud 控制台的 `/api` 通配前缀，也不修改现有登录或转发路径。
+   同一个受保护条目负责路由匹配和鉴权，验证匹配发生在重写之前。不能把现有 HTTPRoute 当成鉴权配置。
+4. 独立候选实例用实际授权快照验证 Action、作用域和明确拒绝。受保护入口只在网关能力和后端入口限制都已验证时才接通。
+   若发布平台无法同时约束两者，就只交付配置检查，不把外部路由标记为可用。
+
+上述审批决定的是“是否可以注册、接入这一条路由”，不代替 IAM 对最终用户的鉴权。
+平台审核人也不需要在权限策略里被硬编码成特定用户或角色。
+
+### 运行只读审核示例
+
+从仓库根目录运行。示例文件只用于演示，不能作为生产发布输入：
+
+```sh
+example=docs/examples/gateway-registration/offline-review
+python3 tools/prepare-external-action-release.py \
+  --allocation "$example/allocation.json" \
+  --published "$example/published.json" \
+  --base-registry "$example/base-registry.json" \
+  --candidate "$example/candidate.json"
+```
+
+输出包含新增 Action、重写前的两条路由、输入摘要和 `reviewDigest`。摘要按规范化 JSON 内容计算，格式调整不影响审核结果。
+`applied: false` 表明没有写入数据库或配置网关。这个工具仅接受项目级 GET 路由；平台仍须验证业务操作不会写入，
+并以完整平台目录和实际网关规则验证冲突。单独提供摘要不代表获得了审批，也不能代替发布身份认证。
+
 ## 发布与回滚的版本边界
 
 现有 IAM 从启动文件载入 Action 目录，Policy 边缘按 **授权数据 revision + Bundle 指纹**选择求值版本。

@@ -1,0 +1,6 @@
+{
+  "actions": {
+    "iam:ListUsers": {"resource_types": {"iam-target": "arn:acloud:iam::*:*"}},
+    "dns:ListZones": {"resource_types": {"dns-scope": "arn:acloud:dns::*:scope/*"}}
+  }
+}

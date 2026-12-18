@@ -1,0 +1,10 @@
+{
+  "catalog": {
+    "namespace": "billing",
+    "scope": "project",
+    "reservedNamespaces": ["account"]
+  },
+  "host": "billing.example.test",
+  "upstream": "billing-fixture",
+  "pathPrefix": "/projects/{projectId}/invoices"
+}

@@ -1,0 +1,10 @@
+{
+  "generation": 1,
+  "catalog": {
+    "actions": [{"name": "billing:ListInvoices", "resourceType": "project"}]
+  },
+  "routes": [
+    {"method": "GET", "path": "/projects/{projectId}/invoices/list", "action": "billing:ListInvoices"},
+    {"method": "GET", "path": "/projects/{projectId}/invoices/current", "action": "billing:ListInvoices"}
+  ]
+}
