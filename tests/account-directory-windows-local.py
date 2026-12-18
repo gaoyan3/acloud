@@ -1,5 +1,8 @@
 """Cross-check Account directory admission, search and pagination at scale."""
 import argparse
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
 import json
 import os
 import runpy
@@ -14,6 +17,8 @@ parser.add_argument("--out",type=Path,required=True)
 parser.add_argument("--mode",choices=("first","last","none","unknown-second","paged","system"),required=True)
 parser.add_argument("--benchmark-pairs",type=int,default=0,
                     help="Repeat verified first/terminal page pairs in paged mode (1–128).")
+parser.add_argument("--benchmark-direct",action="store_true",
+                    help="Measure 1/4/8 concurrent clients over direct Policy HTTP; paged mode only.")
 parser.add_argument("--verify-revocation",action="store_true",
                     help="Revoke and restore one account grant between pages in paged mode.")
 parser.add_argument("--accounts",type=int,choices=(270,512,1024,2048),default=270,
@@ -27,6 +32,75 @@ if args.verify_revocation and args.mode!="paged":
     parser.error("--verify-revocation requires --mode paged")
 if not 0<=args.benchmark_pairs<=128 or (args.benchmark_pairs and args.mode!="paged"):
     parser.error("--benchmark-pairs must be 0–128 and nonzero only with --mode paged")
+if args.benchmark_direct and (args.mode!="paged" or not args.benchmark_pairs or args.verify_revocation):
+    parser.error("--benchmark-direct requires paged mode, --benchmark-pairs, and a separate revocation run")
+
+def direct_projections(path,offset,actor,expected,revision):
+    # Join the Policy projection and HTTP access logs by request ID.
+    # Allow bounded time for the last log entries to flush.
+    for _ in range(30):
+        with path.open("rb") as log:
+            log.seek(offset)
+            events=[json.loads(line) for line in log if line.startswith(b"{") and line.endswith(bytes([10]))]
+        widths={line["policy_request_id"]:line["evaluation_programs"] for line in events
+                if line.get("event")=="account_collection_projection" and line.get("username")==actor}
+        completed={line["policy_request_id"]:line for line in events if line.get("event")=="http_request"
+                   and line.get("policy_request_id") in widths}
+        if len(completed)>=sum(expected.values()):
+            break
+        time.sleep(.01)
+    observed=Counter(width for key,width in widths.items() if key in completed)
+    assert observed==expected,(observed,expected)
+    assert all(line["revision"]==revision and line["status"]==200 for line in completed.values())
+    durations={}
+    for key,width in widths.items():
+        if key in completed:
+            durations.setdefault(width,[]).append(completed[key]["duration_us"]/1000)
+    return durations
+
+def latency(samples):
+    ordered=sorted(samples)
+    return dict(p50_ms=round(statistics.median(ordered),3),
+                p95_ms=round(ordered[math.ceil(len(ordered)*.95)-1],3))
+
+def direct_benchmark(path,send,cases,actor,revision,n,pairs):
+    # This fixture has 21 visible accounts, limit 15, and 15 candidates
+    # consumed before the second page. Two 48-program batches, one 18-program
+    # admission proof, then continuation windows of up to 255 account scopes.
+    remaining=n-15-23
+    full,last=divmod(remaining,255)
+    expected=Counter({48:2,18:1})
+    expected[512]+=full
+    if last:
+        expected[2*(last+1)]+=1
+    rows=[]
+    for workers in (1,4,8,4,1):
+        start=path.stat().st_size
+        barrier=Barrier(workers)
+        def client(_):
+            barrier.wait(timeout=15)
+            measured=[]
+            for _ in range(pairs):
+                for label,payload,reference in cases:
+                    begin=time.perf_counter()
+                    status,response,_=send(payload)
+                    measured.append((label,(time.perf_counter()-begin)*1000))
+                    assert status==200 and response==reference,(label,status)
+            return measured
+        begin=time.perf_counter()
+        with ThreadPoolExecutor(max_workers=workers) as executor:
+            measured=[sample for result in executor.map(client,range(workers)) for sample in result]
+        elapsed=time.perf_counter()-begin
+        counts=Counter({width:count*workers*pairs for width,count in expected.items()})
+        durations=direct_projections(path,start,actor,counts,revision)
+        row=dict(clients=workers,pages=len(measured),pages_per_second=round(len(measured)/elapsed,2),
+                 policy_requests=sum(counts.values()),policy_batch_widths=dict(sorted(counts.items())),
+                 page_latency={label:latency(ms for name,ms in measured if name==label) for label,_,_ in cases},
+                 policy_handler_latency={width:latency(times) for width,times in sorted(durations.items())})
+        rows.append(row)
+        print(json.dumps(row),flush=True)
+    return rows
+
 helpers=runpy.run_path(str(Path(__file__).with_name("workspace-role-version-local.py").resolve()))
 console,Relay=helpers["console"],helpers["Relay"]
 actor="fixture-large-account-directory-reader"
@@ -91,7 +165,7 @@ with console.fixture.servers(mysqld=os.environ["ACLOUD_REVIEW_MYSQLD"],mysql=os.
            {group_sql}
            INSERT INTO scoped_grant VALUES ('{kind}','{subject}','{role}','{scope}');""")
     for i in range(0,len(sql),16): iam.root("USE `acloud-iam`;\n"+"\n".join(sql[i:i+16]))
-    with console.serve(args.bin_dir.resolve(),db,creds,args.out.resolve(),fixture_password=password,policy_proxy=relay.listen) as (ports,unavailable):
+    with console.serve(args.bin_dir.resolve(),db,creds,args.out.resolve(),fixture_password=password,policy_proxy=None if args.benchmark_direct else relay.listen) as (ports,unavailable):
         _,headers=console.expect(console.request(ports["iam"],"/api/login",method="POST",
             payload={"username":actor,"password":password}),{200},"fixture login")
         cookie=headers["set-cookie"].split(";",1)[0]
@@ -136,7 +210,15 @@ with console.fixture.servers(mysqld=os.environ["ACLOUD_REVIEW_MYSQLD"],mysql=os.
                 continuation={"limit":15,"after":page["next_after"],"revision":first}
                 end,end_widths=call(directory,continuation,200)
                 assert rows(end)==wanted[15:] and end["next_after"] is None,end
-                if args.benchmark_pairs:
+                if args.benchmark_direct:
+                    phases=direct_benchmark(args.out/"policy.log",lambda payload:console.request(
+                        ports["account"],directory,method="POST",cookie=cookie,payload=payload,intent="account-admin"),
+                        (("first",{"limit":15},page),("terminal",continuation,end)),
+                        actor,first,n,args.benchmark_pairs)
+                    (args.out/"account-directory-direct-benchmark.json").write_text(
+                        json.dumps(dict(accounts=n,visible=len(wanted),pairs_per_client=args.benchmark_pairs,
+                                        phases=phases),indent=2)+"\n")
+                elif args.benchmark_pairs:
                     measurements={"first":[],"terminal":[]}
                     cases=(("first",{"limit":15},page,widths),
                            ("terminal",continuation,end,end_widths))

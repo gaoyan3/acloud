@@ -120,3 +120,14 @@ ACLOUD_REVIEW_MYSQLD="$(command -v mysqld)" ACLOUD_REVIEW_MYSQL="$(command -v my
 使用本机 MySQL 8.4 可执行文件，不连接已有数据库。输出目录下的 `account-directory-benchmark.json` 记录 HTTP 端到端中位耗时、P95 和每页 Policy 批次大小。比较两个版本时在同一台机器上分别使用两个 Release 目录和独立输出目录，交换先后顺序重测。不把延迟作为 CI 通过条件。
 
 如需验证翻页期间撤权，追加 `--verify-revocation`。它在临时库中通过 IAM 接口撤销、恢复一个尾页账号的授权，复用原登录会话。旧游标返回 409；新游标只返回当前可见账号；Policy 停止时返回 503 且不返回账号数据。这项验证也包含在列表规模回归的 `scale-account-directory-paged` 用例中。
+
+要测量不经过测试转发层的并发翻页，在上述环境和构建命令不变的情况下运行：
+
+```sh
+ACLOUD_REVIEW_MYSQLD="$(command -v mysqld)" ACLOUD_REVIEW_MYSQL="$(command -v mysql)" \
+  python3 tests/account-directory-windows-local.py --mode paged --accounts 2048 \
+  --mix-group-grants --benchmark-direct --benchmark-pairs 12 \
+  --bin-dir target/release --out "$(mktemp -d)"
+```
+
+这条命令以 1、4、8、4、1 并发交替读取首屏与尾页。每次校验完整页面，按 Policy 请求 ID 联结服务日志，对照每轮批次数、批次大小和生效版本。结果写入 `account-directory-direct-benchmark.json`，分别报告端到端和 Policy HTTP 处理的 P50/P95；两者不能相互替代。撤权和故障测试仍用上面的独立 `--verify-revocation` 命令，不与直连计时混跑。测试数据与机器资源不代表生产容量。
