@@ -146,23 +146,25 @@ def verify(bin_dir, output):
             assert [row["id"] for row in grants(recipient)["items"]]==[self_role]
             # The role-centric page is generic and lists bindings by exact
             # system role. Ordinary account admins cannot read or replace them.
-            def members(*, cookie=admin, expect=200, available=False, query="", cursor=None, selected=role):
+            def members(*, cookie=admin, expect=200, query="", cursor=None, selected=role):
                 return request(account, "/api/account/system-role-members-page",
-                               {"role": selected, "limit": 15, "query": query, "available": available,
+                               {"role": selected, "limit": 15, "query": query,
                                 **({"cursor": cursor} if cursor else {})}, cookie, expect)
             [initial_admin] = members()["items"]
             assert initial_admin["username"]=="admin" and initial_admin["id"].startswith("u_")
             admin_id=initial_admin["id"]
             assert members(query="not on the list")["items"]==[]
-            assert [r["id"] for r in members(available=True,query="rbac-recipient")["items"]]==[recipient]
-            assert members(available=True,query="admin")["items"]!=members(query="admin")["items"]
+            candidates=request(account,"/api/account/users-page",{"query":"rbac-recipient","limit":15})
+            assert [r["id"] for r in candidates["users"]]==[recipient]
+            assert members(query="rbac-recipient")["items"]==[]
+            request(account,"/api/account/system-role-members-page",{"role":role,"limit":15,"available":True},expect=400)
             def directory(query="", cursor=None, cookie=admin, expect=200):
                 return request(account,"/api/account/system-role-directory-page",
                                {"query":query,"limit":15,**({"cursor":cursor} if cursor else {})},
                                cookie,expect)
             assert [r["id"] for r in directory("Test system role")["items"]]==[arbitrary]
             assert [r["id"] for r in directory("账号管理员")["items"]]==["system/builtin-account-admin"]
-            assert directory(cookie=local)["items"]==[], "account scope cannot expose system role metadata"
+            directory(cookie=local,expect=403)  # Account scope does not grant system-role directory access.
             directory(cookie=None,expect=401)
             directory_first=directory("RBAC option")
             assert len(directory_first["items"])==15
@@ -170,9 +172,8 @@ def verify(bin_dir, output):
             assert len(directory_next["items"])==2 and directory_next["next_cursor"] is None
             directory("unmatched",directory_first["next_cursor"],expect=400)
             directory("RBAC option","invalid",expect=400)
-            assert members(selected=arbitrary)["can_grant"] and members(selected=arbitrary)["can_revoke"]
+            assert {"can_grant","can_revoke"}.isdisjoint(members(selected=arbitrary))
             members(cookie=local,expect=403)
-            members(cookie=local,expect=403,available=True)
             assert members(selected="system/builtin-account-admin")["items"]==[]
             members(cursor="not a cursor",expect=400)
             assert members(selected=arbitrary)["items"]==[]
@@ -205,7 +206,6 @@ def verify(bin_dir, output):
             assert len(front["items"])==15 and len(back["items"])==2 and back["next_cursor"] is None
             assert len({r["id"] for r in front["items"]+back["items"]})==17
             members(selected=arbitrary,query="other filter",cursor=front["next_cursor"],expect=400)
-            members(selected=arbitrary,query="fixture-role-page",cursor=front["next_cursor"],available=True,expect=400)
             mutation(dict(change,role=arbitrary,subject=back["items"][0]["id"],kind="revoke"))
             members(selected=arbitrary,query="fixture-role-page",cursor=front["next_cursor"],expect=409)
             with offline("policy"):

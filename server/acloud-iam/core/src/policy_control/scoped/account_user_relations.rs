@@ -434,26 +434,6 @@ pub(super) fn preview_revoke(g:&Graph,viewer:&str,q:RevokeQuery)->R<Value>{
     Ok(json!({"revision":g.revision}))
 }
 
-fn member_capabilities(g:&Graph,viewer:&str,role:&Entry,person_picker:bool)->R<[bool;2]>{
-    let mut checks=Vec::with_capacity(2);
-    for (index,revoke) in [false,true].into_iter().enumerate(){
-        if !revoke&&!person_picker{continue;}
-        match default_roles::binding_check(g,viewer,"system",role,revoke,false,None){
-            Ok(check)=>checks.push((index,check)),
-            Err(Fault(StatusCode::FORBIDDEN|StatusCode::NOT_FOUND,_))=>(),
-            Err(error)=>return Err(error),
-        }
-    }
-    let refs=checks.iter().map(|(_,check)|check).collect::<Vec<_>>();
-    let decisions=read_batch::visibility(g,viewer,None,&refs)?;
-    if decisions.len()!=checks.len(){return Err(Fault(StatusCode::SERVICE_UNAVAILABLE,"Policy 判定不完整"));}
-    let mut allowed=[false;2];
-    for ((index,_),decision) in checks.into_iter().zip(decisions){
-        allowed[index]=default_roles::check_outcome(&[decision])?;
-    }
-    Ok(allowed)
-}
-
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct RoleMembersQuery {
@@ -475,22 +455,19 @@ pub(super) fn members(g: &Graph, viewer: &str, q: RoleMembersQuery) -> R<Value> 
     account_collection::Authority::require_product_witness(g,viewer)?;
     let role = g.roles.get(&q.role).filter(|r| r.owner == scope).ok_or_else(forbidden)?;
     let arn = g.entry_arn(IamKind::Role, role).ok_or_else(forbidden)?;
-    let workspace = g.scopes.get(scope).ok_or_else(not_found)?;
+    // Listing direct bindings does not require permission to browse picker
+    // candidates or modify bindings. Those operations authorize independently.
     let gates = [
         read_batch::Check::one(scope,IamKind::Role,Some(arn.clone())),
         read_batch::Check::target(scope,"iam:ListRoleGrants",Some(arn)),
-        read_batch::Check::workspace(g,workspace,"iam:ListPersonalUsers"),
     ];
     let decisions=read_batch::visibility(g,viewer,None,&gates.iter().collect::<Vec<_>>())?;
-    let [role_read,member_list,person_picker]=decisions.as_slice()else{
+    if decisions.len()!=gates.len(){
         return Err(Fault(StatusCode::SERVICE_UNAVAILABLE,"Policy 判定不完整"));
-    };
-    for required in [role_read,member_list]{
+    }
+    for required in &decisions{
         if !default_roles::check_outcome(std::slice::from_ref(required))?{return Err(forbidden());}
     }
-    // Directory access affects the grant button, not the existing members.
-    let can_pick=default_roles::check_outcome(std::slice::from_ref(person_picker))?;
-    let [can_grant,can_revoke]=member_capabilities(g,viewer,role,can_pick)?;
     let search = raw.trim().to_lowercase();
     let key = crate::scoped_policy::fingerprint(
         &json!(["system_role_members", viewer, &role.id, &search]).to_string().into_bytes());
@@ -525,5 +502,5 @@ pub(super) fn members(g: &Graph, viewer: &str, q: RoleMembersQuery) -> R<Value> 
             .map_err(|_| bad("分页位置无效"))?))
     } else { None };
     Ok(json!({"revision": g.revision, "role": {"id": role.id, "name": role.name},
-        "items": items, "next_cursor": next_cursor,"can_grant":can_grant,"can_revoke":can_revoke}))
+        "items": items, "next_cursor": next_cursor}))
 }

@@ -48,11 +48,10 @@ function RoleMembers({role,update,userPath,back}){
   const page=useServerPage(memberPath,{roleId:role.id,initialLimit:30});
   const [operation,setOperation]=useState(null),[busy,setBusy]=useState(false),[error,setError]=useState('');
   const rows=page.data?.items??[];
-  const canGrant=page.data?.can_grant===true,canRevoke=page.data?.can_revoke===true;
   const roleName=page.data?.role?.name??role.name;
   const close=()=>{if(!busy)setOperation(null);};
   async function revoke(){
-    if(busy||!page.data||!canRevoke)return;
+    if(busy||!page.data)return;
     setBusy(true);setError('');
     try{
       await update({kind:'revoke',...binding(role),subject:operation.person.id},page.data.revision);
@@ -66,7 +65,7 @@ function RoleMembers({role,update,userPath,back}){
     <div className="account-user-toolbar">
       <Input aria-label="搜索角色成员" placeholder="搜索登录名或姓名" value={page.query} onChange={page.changeQuery} allowClear/>
       <Button onClick={page.refresh}>刷新</Button>
-      {canGrant&&<Button type="primary" onClick={()=>setOperation({kind:'add'})}>添加角色成员</Button>}
+      {page.data&&<Button type="primary" onClick={()=>setOperation({kind:'add'})}>添加角色成员</Button>}
     </div>
     {page.error?<Alert type="error" content={page.error}/>:<>
       <Table rowKey="id" data={rows} size="small" border={false} pagination={false} loading={page.loading}
@@ -76,12 +75,12 @@ function RoleMembers({role,update,userPath,back}){
           {title:'姓名',dataIndex:'name'},
           {title:'角色',render:()=>roleName},
           {title:'授权范围',width:120,render:()=><Tag>系统级</Tag>},
-          ...(canRevoke?[{title:'操作',width:144,render:(_,person)=><>
-            {canGrant&&<Button type="text" size="mini" aria-label={'更换 '+person.username}
-              onClick={()=>setOperation({kind:'replace',person})}>更换</Button>}
+          {title:'操作',width:144,render:(_,person)=><>
+            <Button type="text" size="mini" aria-label={'更换 '+person.username}
+              onClick={()=>setOperation({kind:'replace',person})}>更换</Button>
             <Button type="text" status="danger" size="mini" aria-label={'移除 '+person.username}
               onClick={()=>{setError('');setOperation({kind:'revoke',person});}}>移除</Button>
-          </>}]:[]),
+          </>},
         ]}/>
       <ServerPager state={page} label="角色成员分页" count={rows.length}/>
     </>}
