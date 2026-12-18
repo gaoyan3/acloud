@@ -476,9 +476,14 @@ fn durable_predecessor(
 
 fn compile(raw:&[u8],hash:String,previous:Option<(&Installed,&ReuseInputs)>)
     ->Result<(Installed,Option<Arc<ReuseInputs>>),String>{
-    let mut doc=serde_json::from_slice::<Bundle>(raw).map_err(|e|e.to_string())?;
+    let doc=serde_json::from_slice::<Bundle>(raw).map_err(|e|e.to_string())?;
+    compile_decoded(raw.len(),doc,hash,previous)
+}
+
+fn compile_decoded(wire_bytes:usize,mut doc:Bundle,hash:String,previous:Option<(&Installed,&ReuseInputs)>)
+    ->Result<(Installed,Option<Arc<ReuseInputs>>),String>{
     if doc.revision==0{return Err("zero policy revision".into());}
-    let keep=retains_reuse_metadata(raw.len(),doc.policies.len());
+    let keep=retains_reuse_metadata(wire_bytes,doc.policies.len());
     let revision=doc.revision;
     let sharded=doc.policies.len()>=256;
     let previous=previous.filter(|(live,old)| (keep||sharded)&&old.doc.revision==live.revision
@@ -861,12 +866,20 @@ async fn sync(http:&reqwest::Client,upstream:&reqwest::Url,token:&str,edge:&Arc<
         let verify_started=std::time::Instant::now();
         let hash=fingerprint(&raw);
         if prior.as_ref().is_some_and(|v|v.fingerprint==hash){return Ok(None);}
-        let (next,parsed)={
-            let retained=previous.as_deref();
-            let durable=prior.as_deref().and_then(|installed|durable_predecessor(installed,raw.len(),retained,
-                |revision,limit|edge.cache.lock().ok()?.load_predecessor(revision,limit).ok().flatten()));
-            compile(&raw,hash,prior.as_deref().zip(durable.as_ref().or(retained))).map_err(|_|SyncError::InvalidSnapshot)?
-        };
+        let hash_us=elapsed_us(verify_started);
+        let predecessor_started=std::time::Instant::now();
+        let retained=previous.as_deref();
+        let durable=prior.as_deref().and_then(|installed|durable_predecessor(installed,raw.len(),retained,
+            |revision,limit|edge.cache.lock().ok()?.load_predecessor(revision,limit).ok().flatten()));
+        let predecessor_us=elapsed_us(predecessor_started);
+        let decode_started=std::time::Instant::now();
+        let doc=serde_json::from_slice::<Bundle>(&raw).map_err(|_|SyncError::InvalidSnapshot)?;
+        let incoming_decode_us=elapsed_us(decode_started);
+        let build_started=std::time::Instant::now();
+        let (next,parsed)=compile_decoded(raw.len(),doc,hash,prior.as_deref().zip(durable.as_ref().or(retained)))
+            .map_err(|_|SyncError::InvalidSnapshot)?;
+        let snapshot_build_us=elapsed_us(build_started);
+        drop(durable); // Do not retain the decoded predecessor during persistence.
         if next.revision<rev{return Err(SyncError::RevisionRegressed);}
         let version=next.revision;
         let first=prior.is_none();
@@ -876,7 +889,8 @@ async fn sync(http:&reqwest::Client,upstream:&reqwest::Url,token:&str,edge:&Arc<
         activate(&edge,next,||edge.cache.lock().map_err(|_|"Policy cache unavailable")?
             .save_console_policy(version,json)).map_err(|_|SyncError::CacheWriteFailed)?;
         let timings=PolicyInstallTimings{revision:version,bundle_bytes:raw.len(),body_read_us,worker_queue_us,
-            verify_compile_us,persist_activate_us:elapsed_us(activation_started)};
+            verify_compile_us,hash_us,predecessor_us,incoming_decode_us,snapshot_build_us,
+            persist_activate_us:elapsed_us(activation_started)};
         Ok(Some((parsed,first,timings)))
     }).await.map_err(|_|SyncError::WorkerFailed)??;
     if let Some((parsed,first,timings))=changed{

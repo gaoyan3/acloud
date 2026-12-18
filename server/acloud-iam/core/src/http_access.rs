@@ -182,6 +182,10 @@ pub(crate) struct PolicyInstallTimings {
     pub body_read_us: u64,
     pub worker_queue_us: u64,
     pub verify_compile_us: u64,
+    pub hash_us: u64,
+    pub predecessor_us: u64,
+    pub incoming_decode_us: u64,
+    pub snapshot_build_us: u64,
     pub persist_activate_us: u64,
 }
 
@@ -486,7 +490,8 @@ mod tests {
         log.policy_sync_failure("headers", "upstream_http_error", Some(503), Some(42));
         log.policy_snapshot_active(43); // full: must not wait
         let timings = PolicyInstallTimings { revision: 43, bundle_bytes: 120, body_read_us: 10,
-            worker_queue_us: 5, verify_compile_us: 30, persist_activate_us: 15 };
+            worker_queue_us: 5, verify_compile_us: 30, hash_us: 2, predecessor_us: 8,
+            incoming_decode_us: 5, snapshot_build_us: 13, persist_activate_us: 15 };
         log.policy_snapshot_installed(timings); // full: must not wait
         assert_eq!(log.dropped.load(Ordering::Relaxed), 2);
         let mut lines = Vec::new();
@@ -504,7 +509,8 @@ mod tests {
             serde_json::from_slice::<serde_json::Value>(&lines).unwrap(),
             serde_json::json!({"event":"policy_snapshot_install","service":"acloud-iam-policy","status":"installed",
                 "timings":{"revision":43,"bundle_bytes":120,"body_read_us":10,
-                           "worker_queue_us":5,"verify_compile_us":30,"persist_activate_us":15}})
+                           "worker_queue_us":5,"verify_compile_us":30,"hash_us":2,"predecessor_us":8,
+                           "incoming_decode_us":5,"snapshot_build_us":13,"persist_activate_us":15}})
         );
     }
 

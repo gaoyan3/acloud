@@ -100,6 +100,8 @@ Kubernetes 节点和 Pod 场景加 `--kube-inventory`。用临时数据库中的
 
 用 `ACLOUD_TEST_SPARSE_GRANT_UPDATE_ROUNDS=8 python3 tests/product-policy-rollover-local.py --bin-dir target/release --out /tmp/acloud-sparse-updates --policies 120000 --iam-cross-project-sparse 128` 验证连续策略变更。每次写入返回后立即发起 16 个并发列表任务（8 个并发执行），不预等 Policy 或重试。首屏和旧游标页都必须立即反映撤权或恢复，核对每次 Policy 请求的版本、指纹和调用数；读写延迟分开报告。此用例是连续的写后读批次，不是任意速率下的生产压测。
 
+若要定位更新后的尾延迟，按版本关联 Policy 日志中的 `http_request.snapshot_wait_us` 和 `policy_snapshot_install.timings`。后者保留 `verify_compile_us` 总值，并分别记录 `hash_us`（新包指纹）、`predecessor_us`（旧包读取、校验和解析）、`incoming_decode_us`（新包解析）、`snapshot_build_us`（比较、复用及构建）。`persist_activate_us` 单独记录落盘并激活。只记录耗时，不记录策略内容或指纹。
+
 使用 `--iam-cross-project-pending-revoke` 确定性暂停一次跨项目翻页的第三次 Policy 请求，在真实 Policy 安装撤权版本后再放行旧请求。已选角色和未选角色两种模式下，旧请求都返回 503 且不返回部分数据；随后同一会话用原游标读取最新版本，撤权项目消失，恢复授权后重新出现。
 
 不指定场景时，在同一会话内交替发布 8 次允许和拒绝，覆盖 IAM 用户组、DNS 域名和 Kubernetes 集群的 96 次列表请求。IAM 用户组同时测试首屏和旧游标，全部角色与选中角色都不能绕过显式拒绝。选中角色的两项权限判定合并在一次 Policy 请求中，不按用户组逐行鉴权。
