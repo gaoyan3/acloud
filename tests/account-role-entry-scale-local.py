@@ -52,7 +52,7 @@ def run(binaries, out, mysqld, mysql):
             # and permission to list system roles are independent decisions.
             rules = [
                 {"Effect":"Allow","Action":["iam:GetRole","iam:ListRoleGrants","iam:ListPersonalUsers",
-                    "iam:GetUser","iam:ListGrantOptions","iam:ViewMemberPermissions","iam:RevokeRole"],"Resource":"*"},
+                    "iam:GetUser","iam:ListGrantOptions","iam:ViewMemberPermissions"],"Resource":"*"},
                 {"Effect":"Allow","Action":"iam:ListRoles","Resource":directory},
                 {"Effect":"Deny","Action":"iam:ViewAccountConsole","Resource":directory},
                 {"Effect":"Deny","Action":"iam:GetAccount","Resource":"*"},
@@ -67,16 +67,10 @@ def run(binaries, out, mysqld, mysql):
             observer = login(actor)
 
             def measure(kind, status):
-                revision = 0
-                if kind == "preview" and status != 503:
-                    session,_=expect(request(iam,"/api/session",cookie=admin),{200},"current fixture revision")
-                    revision = session["revision"]
                 offset = len(relay.trace)
                 url,payload,expected = {
                     "directory": ("system-role-directory-page", {"limit":15,"query":name}, [role]),
                     "members": ("system-role-members-page", {"limit":15,"role":role}, [owner]),
-                    "preview": ("user-role-revoke-preview", {
-                        "user":owner,"role":role,"expected_revision":revision-(status==409)}, {"revision":revision}),
                     "options": ("system-role-options-page", {"user":"admin","page":{"limit":15,"query":name}}, [role]),
                 }[kind]
                 data, _ = expect(request(account,"/api/account/"+url,method="POST",
@@ -84,15 +78,18 @@ def run(binaries, out, mysqld, mysql):
                 # Record the transport before its response is released, so the
                 # asynchronous Policy log writer cannot move a check to the next measurement.
                 actual=relay.trace[offset:]
+                fixture.need(not any(action in {"iam:GrantRole","iam:RevokeRole"}
+                                     for _,actions,_,_ in actual for action in actions),
+                             "system-role read evaluated a write permission")
                 if status==200:
-                    result=data if kind=="preview" else [item["id"] for item in data["items"]]
+                    result=[item["id"] for item in data["items"]]
                     fixture.need(result==expected, f"{kind} result changed")
                 else:
                     fixture.need(set(data)=={"error"}, "rejection returned authorization data")
                 return {"http":len(actual),"view_console_named":sum(a=="iam:ViewAccountConsole" for _,actions,_,_ in actual for a in actions)}
 
             def all_reads(status):
-                return {kind:measure(kind,status) for kind in ("directory","members","options","preview")}
+                return {kind:measure(kind,status) for kind in ("directory","members","options")}
 
             before = all_reads(200)
             for i in range(12):
@@ -134,18 +131,14 @@ def run(binaries, out, mysqld, mysql):
                     ("iam:ListPersonalUsers","options"),("iam:ListGrantOptions","options")):
                 set_policy(rules+[allow,{"Effect":"Deny","Action":action,"Resource":"*"}])
                 measure(endpoint,403)
-            for action in ("iam:GetUser","iam:GetRole","iam:ListPersonalUsers","iam:ViewMemberPermissions","iam:RevokeRole"):
-                set_policy(rules+[allow,{"Effect":"Deny","Action":action,"Resource":"*"}])
-                measure("preview",403)
             set_policy(rules+[allow])
-            measure("preview",409)
             fixture.need(all_reads(200)==restored,"independent denies did not recover in the same session")
 
             success = {kind:{"http":calls,"view_console_named":1}
-                for kind,calls in (("directory",3),("members",4),("options",3),("preview",6))}
+                for kind,calls in (("directory",3),("members",3),("options",3))}
             fixture.need(before==after==other_account==restored==recovered==success,
                          "console witness must not create per-account Policy requests")
-            fixture.need(denied=={kind:{"http":3 if kind=="preview" else 2,"view_console_named":1} for kind in success}, "deny checked role rows or ignored the witness")
+            fixture.need(denied=={kind:{"http":2,"view_console_named":1} for kind in success}, "deny checked role rows or ignored the witness")
             print(json.dumps({"before":before,"after_12":after,"denied":denied,"other_account":other_account,
                 "restored":restored,"recovered":recovered,
                 "indeterminate_with_other_allow":still_available,

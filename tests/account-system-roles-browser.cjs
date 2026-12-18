@@ -209,6 +209,7 @@ const password=process.env.ACLOUD_CONSOLE_BROWSER_PASSWORD;
     assert.deepEqual(new Set((await candidatesForReader.json()).users.map(row=>row.id)),new Set([alice,bob]));
     await readerMembers.getByRole('link',{name:'system-role-fixture-alice',exact:true}).click();
     const previewPath='/api/account/user-role-revoke-preview';
+    assert.equal((await post('/account/user-role-revoke-preview',{})).status(),404);
     let previewCount=0,readerWrites=0;
     reader.on('request',r=>{
       const path=new URL(r.url()).pathname;
@@ -283,9 +284,6 @@ const password=process.env.ACLOUD_CONSOLE_BROWSER_PASSWORD;
       {Effect:'Deny',Action:'iam:GetRole',Resource:secondArn}]);
     const readableRelation=await personRoles();
     assert.ok(readableRelation.items.some(row=>row.id===second),'GetRole Deny must not filter an authorized ListRoles collection');
-    assert.equal((await post('/account/user-role-revoke-preview',{
-      user:alice,role:second,expected_revision:readableRelation.revision
-    },reader)).status(),403,'exact revoke preview still requires the named role read in addition to RevokeRole');
     const hiddenSecond=await post('/account/system-role-directory-page',{query:secondName,limit:15},reader);
     assert.equal(hiddenSecond.status(),200);
     assert.deepEqual((await hiddenSecond.json()).items.map(row=>row.id),[second],
@@ -373,9 +371,11 @@ const password=process.env.ACLOUD_CONSOLE_BROWSER_PASSWORD;
     const selfService=ownerRoles.find(row=>row.id==="system/personal-self-service");
     assert.ok(selfService);
     assert.ok(ownerRoles.every(row=>!Object.hasOwn(row,'can_revoke')));
-    const preview=(user,role,expected_revision=rolePage.revision)=>post('/account/user-role-revoke-preview',{user,role,expected_revision});
-    assert.equal((await preview(alice,selfService.id,rolePage.revision-1)).status(),409);
-    assert.equal((await preview(alice,first)).status(),404);
+    const revoke=(role,expected_revision=rolePage.revision)=>post('/account/changes',{
+      expected_revision,change:{kind:'revoke',scope:'system',subject_kind:'user',subject:alice,role}
+    });
+    assert.equal((await revoke(selfService.id,rolePage.revision-1)).status(),409);
+    assert.equal((await revoke(first)).status(),404);
     await readerRoles.getByRole("row").filter({hasText:selfService.name}).waitFor();
     assert.equal(await readerRoles.getByRole("row").filter({hasText:selfService.name}).getByRole("button",{name:"撤销",exact:true}).count(),1);
     await page.goto(origin+"/account/users/detail/roles?user="+encodeURIComponent(alice));
@@ -388,7 +388,9 @@ const password=process.env.ACLOUD_CONSOLE_BROWSER_PASSWORD;
     await page.keyboard.press('Escape');
     await confirm.waitFor({state:'hidden'});
     assert.equal(ownerPreviews,0);
-    assert.equal((await preview(alice,selfService.id)).status(),200,'Escape must not revoke the binding');
+    const afterCancel=await post('/account/user-relations-page',{user:alice,tab:'roles',page:{limit:30}});
+    assert.equal(afterCancel.status(),200);
+    assert.ok((await afterCancel.json()).items.some(row=>row.id===selfService.id),'Escape must not revoke the binding');
     await selfRow.getByRole("button",{name:"撤销",exact:true}).click();
     await confirm.waitFor();
     const bumped=await addRole('验收 · 刷新撤销版本');

@@ -403,39 +403,6 @@ pub(super) fn role_directory(g:&Graph,viewer:&str,q:Page)->R<Value>{
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct RevokeQuery {
-    user:String,
-    role:String,
-    expected_revision:u64,
-}
-
-/// Preview only one current, direct system binding. The mutation independently
-/// rechecks authorization and its revision; a preview grants no write authority.
-pub(super) fn preview_revoke(g:&Graph,viewer:&str,q:RevokeQuery)->R<Value>{
-    let scope="system";
-    let (subject,_)=account_paging::visible_person(g,viewer,&q.user)?;
-    let role=g.roles.get(&q.role).filter(|r|r.owner==scope).ok_or_else(forbidden)?;
-    let change=Change::Revoke{scope:scope.into(),role:role.id.clone(),subject_kind:"user".into(),
-        subject:subject.into()};
-    // The resolved role and subject above restrict this preview to a direct
-    // system user binding. Preserve system access; the write still uses its
-    // own admission and exact authorization when submitted.
-    account_collection::Authority::require_product_witness(g,viewer)?;
-    if !g.access(viewer,scope){return Err(forbidden());}
-    let subject_arn=g.user_arn(subject).ok_or_else(forbidden)?;
-    default_roles::require(g,viewer,scope,"iam:ViewMemberPermissions",Some(subject_arn),None)?;
-    if !g.iam_entry_refs_read_checked(viewer,scope,None,IamKind::Role,role)?{return Err(forbidden());}
-    default_roles::authorize_change(g,viewer,&change,None)?;
-    if q.expected_revision!=g.revision{return Err(conflict());}
-    if !g.grants.get(&("user".into(),subject.into())).is_some_and(|bindings|
-        bindings.iter().any(|(id,target)|id==&role.id&&target==scope)){
-        return Err(not_found());
-    }
-    Ok(json!({"revision":g.revision}))
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 pub(super) struct RoleMembersQuery {
     role: String,
     query: Option<String>,
