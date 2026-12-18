@@ -944,6 +944,79 @@ def check_iam_related_lists(c,iam,scope,peer,admin,reader,identity,traced,change
                       "outage_fail_closed":True},sort_keys=True))
 
 
+
+def check_cross_project_grants(c,iam,scope,peer,reader,user,identity,traced,change,unavailable,policies):
+    account="a/default"
+    change({"kind":"add_member","scope":account,"username":user})
+    def document(action,effect="Allow"):
+        return json.dumps({"Version":"2012-10-17","Statement":[{"Effect":effect,"Action":action,"Resource":"*"}]})
+    def make_policy(where,name,action,effect="Allow"):
+        return change({"kind":"policy","scope":where,"name":name,"document_json":document(action,effect)})["id"]
+    def make_role(where,name,policies):
+        return change({"kind":"role","scope":where,"name":name,"policies":policies,"reusable":where==account})["id"]
+    def grant(where,role,kind,subject):
+        return change({"kind":"grant","scope":where,"role":role,"subject_kind":kind,"subject":subject})
+    listed=["iam:ListRoleGrants","iam:ListScopeRoleGrants"]
+    allow=make_policy(account,"Cross project grant reader",listed+["iam:GetGroup","iam:GetAccount","iam:GetProject"])
+    selected=make_role(account,"Cross project grant reader",[allow])
+    grant(account,selected,"user",identity)
+    group=change({"kind":"group","scope":account,"code":"cross-project-grants","name":"Cross project grants"})["id"]
+    roles=[make_role(account,f"Cross project listed role {i}",[]) for i in range(3)]
+    for where in (scope,peer):
+        for role in roles:
+            grant(where,role,"group",group)
+    guard_name="Cross project deny witness"
+    guard=make_policy(peer,guard_name,"dns:ListZones")
+    grant(peer,make_role(peer,guard_name,[guard]),"user",identity)
+
+    def read(active,limit,after=None,revision=None,outage=False):
+        payload={"scope":account,"all_projects":True,"group":group,"limit":limit}
+        if active: payload["active_role"]={"account":account,"role":selected}
+        if after is not None: payload["cursor"]=after
+        start=len(traced)
+        data,_=c.expect(c.request(iam,"/api/scoped/grants-page",method="POST",cookie=reader,payload=payload),
+                         {503 if outage else 200},"cross project grant list")
+        calls=traced[start:]
+        if outage:
+            assert set(data)=={"error"} and len(calls)==1 and calls[0][0]==502 and calls[0][4] is None,calls
+            return None
+        assert len(calls)==2,calls
+        assert set(calls[0][1])==set(listed+["iam:GetAccount","iam:GetGroup"]),calls
+        assert set(calls[1][1])==set(listed+["iam:GetProject"]),calls
+        for code,_,_,requested,evaluated,exact in calls:
+            assert code==200 and requested==evaluated==data["revision"] and exact,calls
+            if revision is not None: assert revision==evaluated,calls
+        keys=[(row["scope"],row["role"]) for row in data["items"]]
+        return keys,data["next_cursor"]
+
+    expected=sorted((where,role) for where in (scope,peer) for role in roles)
+    cursors={}
+    for active in (False,True):
+        assert read(active,6)==(expected,None)
+        first,cursor=read(active,1)
+        assert first==expected[:1] and cursor
+        cursors[active]=cursor
+    def update(action,effect):
+        return change({"kind":"edit_policy","policy":guard,"name":guard_name,"description":"",
+                       "document_json":document(action,effect)},wait=False)["revision"]
+    for action in (*listed,"iam:GetProject"):
+        revision=update(action,"Deny")
+        allowed=[key for key in expected if key[0]!=peer]
+        for active,cursor in cursors.items():
+            assert read(active,6,revision=revision)==(allowed,None)
+            remaining=[key for key in allowed if key>expected[0]]
+            assert read(active,6,after=cursor,revision=revision)==(remaining,None)
+    revision=update("dns:ListZones","Allow")
+    with unavailable("policy"):
+        for active,cursor in cursors.items():
+            read(active,6,after=cursor,outage=True)
+    for active,cursor in cursors.items():
+        assert read(active,6,after=cursor,revision=revision)==(expected[1:],None)
+    print(json.dumps({"cross_project_grant_rpcs_per_page":2,"rows_one_vs_six":True,
+                      "independent_project_denies":3,"old_cursors":True,"outage_fail_closed":True,
+                      "policies":policies},sort_keys=True))
+
+
 def run(args):
     password = secrets.token_urlsafe(24)
     c, f = console, fixture
@@ -1000,6 +1073,9 @@ def run(args):
             role=change({"kind":"role","scope":scope,"name":n,"policies":[p]})["id"]
             change({"kind":"grant","scope":scope,"role":role,"subject_kind":"user","subject":identity})
             reader=login(user,pw)
+            if args.iam_cross_project_grants:
+                check_cross_project_grants(c,iam,scope,peer,reader,user,identity,traced,change,unavailable,args.policies)
+                return
             if args.iam_related_lists or args.iam_related_baseline or args.iam_grant_page or args.iam_grant_baseline:
                 check_iam_related_lists(c,iam,scope,peer,admin,reader,identity,traced,change,unavailable,args.policies,
                                         args.iam_related_baseline or args.iam_grant_baseline,args.iam_grant_page or args.iam_grant_baseline)
@@ -1199,6 +1275,7 @@ def main():
     parser.add_argument("--out", type=Path, required=True, help="new output directory for local evidence")
     parser.add_argument("--policies", type=int, default=512, choices=(512, 120000))
     scenario=parser.add_mutually_exclusive_group()
+    scenario.add_argument("--iam-cross-project-grants", action="store_true", help="count account admission and child grant Policy requests")
     scenario.add_argument("--iam-grant-page", action="store_true", help="also exercise exact subject role grant pages")
     scenario.add_argument("--iam-grant-baseline", action="store_true", help="measure previous 3-request selected-role grant pages")
     scenario.add_argument("--iam-related-lists", action="store_true", help="verify parent and list rights in one Policy request")
