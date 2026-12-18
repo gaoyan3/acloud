@@ -102,6 +102,8 @@ Kubernetes 节点和 Pod 场景加 `--kube-inventory`。用临时数据库中的
 
 若要定位更新后的尾延迟，按版本关联 Policy 日志中的 `http_request.snapshot_wait_us` 和 `policy_snapshot_install.timings`。后者保留 `verify_compile_us` 总值，并分别记录 `hash_us`（新包指纹）、`predecessor_us`（旧包读取、校验和解析）、`incoming_decode_us`（新包解析）、`snapshot_build_us`（比较、复用及构建）。`persist_activate_us` 单独记录落盘并激活。只记录耗时，不记录策略内容或指纹。
 
+本地设 `IAM_BENCH_PHASES=1` 可进一步查看分片分桶、精确比对和重建耗时。对于同布局、已验证且完整的上一个快照，64 分片路径用两个按 ID 排序的映射比对原始策略内容；新增、删除或内容变化都让对应分片重建。缺少完整前序输入时仍逐分片验证，仅复用能证明未变的分片。
+
 使用 `--iam-cross-project-pending-revoke` 确定性暂停一次跨项目翻页的第三次 Policy 请求，在真实 Policy 安装撤权版本后再放行旧请求。已选角色和未选角色两种模式下，旧请求都返回 503 且不返回部分数据；随后同一会话用原游标读取最新版本，撤权项目消失，恢复授权后重新出现。
 
 不指定场景时，在同一会话内交替发布 8 次允许和拒绝，覆盖 IAM 用户组、DNS 域名和 Kubernetes 集群的 96 次列表请求。IAM 用户组同时测试首屏和旧游标，全部角色与选中角色都不能绕过显式拒绝。选中角色的两项权限判定合并在一次 Policy 请求中，不按用户组逐行鉴权。

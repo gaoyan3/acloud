@@ -2692,9 +2692,13 @@ fn line(r: &mut impl BufRead, b: &mut Vec<u8>) -> Result<bool, String> {
 }
 pub(crate) trait ScopedSource {
     fn body(&self, name:&str)->Option<&str>;
+    #[cfg(feature="scoped-policy")]
+    fn complete_ordered(&self)->Option<&BTreeMap<String,String>>{None}
 }
 impl ScopedSource for BTreeMap<String,String> {
     fn body(&self,name:&str)->Option<&str>{self.get(name).map(String::as_str)}
+    #[cfg(feature="scoped-policy")]
+    fn complete_ordered(&self)->Option<&BTreeMap<String,String>>{Some(self)}
 }
 
 #[cfg(feature="scoped-policy")]
@@ -2799,6 +2803,34 @@ impl Snapshot {
     }
 
     #[cfg(feature="scoped-policy")]
+    fn changed_scoped_slots(shards:&ScopedShards, old:&BTreeMap<String,String>,
+                            next:&BTreeMap<String,String>)->u64{
+        use std::cmp::Ordering;
+        let mut left=old.iter().peekable();
+        let mut right=next.iter().peekable();
+        let mut changed=0;
+        loop{
+            let name=match (left.peek(),right.peek()){
+                (Some((a, before)),Some((b, after)))=>match a.cmp(b){
+                    Ordering::Less=>left.next().map(|(name,_)|name),
+                    Ordering::Greater=>right.next().map(|(name,_)|name),
+                    Ordering::Equal=>{
+                        let name=(*before!=*after).then_some(*a);
+                        left.next();
+                        right.next();
+                        name
+                    }
+                },
+                (Some(_),None)=>left.next().map(|(name,_)|name),
+                (None,Some(_))=>right.next().map(|(name,_)|name),
+                (None,None)=>break,
+            };
+            if let Some(name)=name{changed|=1u64<<shards.slot(name);}
+        }
+        changed
+    }
+
+    #[cfg(feature="scoped-policy")]
     fn load_scoped_sharded_with_width(
         header:serde_json::Value,
         policies:&BTreeMap<String,String>,
@@ -2823,17 +2855,34 @@ impl Snapshot {
         for row in policies {
             partitions[shards.slot(row.0)].push(row);
         }
+        let partition_us = instrument.then(|| started.elapsed().as_micros()).unwrap_or(0);
+        let comparing = instrument.then(Instant::now);
+        // With a complete verified predecessor, compare both sorted maps
+        // exactly in one pass. Partial retained inputs still need per-slot
+        // proof; never infer reuse for omitted documents or from a hash alone.
+        let changed_slots = if width==LARGE_SCOPED_SHARD_COUNT {
+            old.and_then(|(source,_)| source.complete_ordered())
+               .map(|docs|Self::changed_scoped_slots(&shards,docs,policies))
+        }else{None};
+        let mut compare_us = comparing.map_or(0,|start|start.elapsed().as_micros());
+        let mut rebuild_us = 0;
         let mut rebuilt = 0;
         for (slot, rows) in partitions.into_iter().take(width).enumerate() {
             let prior = old.map(|(old, s)| (old, &s.owners[slot]));
-            if let Some((docs, owner)) = prior {
-                if owner.scoped_spans.as_ref().is_some_and(|spans| spans.len() == rows.len())
-                    && rows.iter().all(|(id, body)| docs.body(id) == Some(body.as_str()))
-                {
-                    shards.owners.push(owner.clone());
-                    continue;
-                }
+            let comparing = instrument.then(Instant::now);
+            let reusable = prior.filter(|(docs, owner)| {
+                owner.scoped_spans.as_ref().is_some_and(|spans| spans.len() == rows.len())
+                    && changed_slots.map_or_else(
+                        || rows.iter().all(|(id, body)| docs.body(id) == Some(body.as_str())),
+                        |slots| slots&(1u64<<slot)==0,
+                    )
+            });
+            if let Some(started) = comparing { compare_us += started.elapsed().as_micros(); }
+            if let Some((_, owner)) = reusable {
+                shards.owners.push(owner.clone());
+                continue;
             }
+            let rebuilding = instrument.then(Instant::now);
             rebuilt += 1;
             let source: BindingInput<'_, std::io::Empty> = BindingInput::Scoped {
                 rows: Box::new(rows.into_iter()),
@@ -2842,9 +2891,10 @@ impl Snapshot {
             };
             shards.owners.push(Arc::new(Self::load_rows(source, base.revision,
                 base.actions.clone(), base.required.clone(), Instant::now(), instrument)?));
+            if let Some(started) = rebuilding { rebuild_us += started.elapsed().as_micros(); }
         }
         if instrument {
-            eprintln!("scoped_shards_rebuilt={rebuilt} shard_count={width} elapsed_us={}", started.elapsed().as_micros());
+            eprintln!("scoped_shards_rebuilt={rebuilt} shard_count={width} partition_us={partition_us} compare_us={compare_us} rebuild_us={rebuild_us} elapsed_us={}", started.elapsed().as_micros());
         }
         base.scoped_shards = Some(Box::new(shards));
         Ok(base)
@@ -4224,6 +4274,23 @@ mod tests {
 
     #[cfg(feature="scoped-policy")]
     #[test]
+    fn ordered_shard_diff_marks_insert_delete_and_exact_body_edits() {
+        let shards=ScopedShards{width:LARGE_SCOPED_SHARD_COUNT,hash:Default::default(),owners:Vec::new()};
+        let old=BTreeMap::from([("a".into(),"delete".into()),("b".into(),"same".into()),("c".into(),"权限".into())]);
+        let mut next=old.clone();
+        next.remove("a");
+        next.insert("c".into(),"权限 ".into());
+        next.insert("z".into(),"new".into());
+        let expected=["a","c","z"].into_iter().fold(0,|mask,id|mask|(1u64<<shards.slot(id)));
+        assert_eq!(Snapshot::changed_scoped_slots(&shards,&old,&next),expected);
+        assert_eq!(Snapshot::changed_scoped_slots(&shards,&next,&old),expected);
+        assert_eq!(Snapshot::changed_scoped_slots(&shards,&old,&old),0);
+        assert_eq!(Snapshot::changed_scoped_slots(&shards,&BTreeMap::new(),&next),
+                   next.keys().fold(0,|mask,id|mask|(1u64<<shards.slot(id))));
+    }
+
+    #[cfg(feature="scoped-policy")]
+    #[test]
     fn scoped_shard_word_shift_preserves_mask_deny_and_explain() {
         let first=Snapshot::load_scoped_sharded(header(),&BTreeMap::new(),None).unwrap();
         let owners=first.scoped_shards.as_ref().unwrap();
@@ -4258,6 +4325,16 @@ mod tests {
         assert_eq!(scoped_shard_count(31_999,Some(64)),32);
         let widened=Snapshot::load_scoped_sharded_with_width(header(),&next,Some((&docs,&removed)),64).unwrap();
         let narrowed=Snapshot::load_scoped_sharded_with_width(header(),&docs,Some((&next,&widened)),32).unwrap();
+        // At the same 64-slot width, removal and insertion must rebuild just
+        // the changed slot, even when rules straddle a bitmap word boundary.
+        let wide_removed=Snapshot::load_scoped_sharded_with_width(header(),&docs,Some((&next,&widened)),64).unwrap();
+        let wide_restored=Snapshot::load_scoped_sharded_with_width(header(),&next,Some((&docs,&wide_removed)),64).unwrap();
+        let wide_slot=widened.scoped_shards.as_ref().unwrap().slot("early");
+        for (old,new) in [(&widened,&wide_removed),(&wide_removed,&wide_restored)]{
+            let old=old.scoped_shards.as_ref().unwrap();
+            let new=new.scoped_shards.as_ref().unwrap();
+            for i in 0..old.width { assert_eq!(Arc::ptr_eq(&old.owners[i],&new.owners[i]),i!=wide_slot); }
+        }
         for (old,new) in [(&removed,&widened),(&widened,&narrowed)]{
             let old=old.scoped_shards.as_ref().unwrap();
             let new=new.scoped_shards.as_ref().unwrap();
@@ -4265,7 +4342,7 @@ mod tests {
             assert!(!old.owners.iter().any(|a|new.owners.iter().any(|b|Arc::ptr_eq(a,b))));
         }
         for (snapshot,input) in [(&initial,&docs),(&shifted,&next),(&removed,&docs),
-            (&widened,&next),(&narrowed,&docs)] {
+            (&widened,&next),(&narrowed,&docs),(&wide_removed,&docs),(&wide_restored,&next)] {
             let cold=Snapshot::load_scoped(header(),input).unwrap();
             for (path,expected) in [("alice/private-report",Decision::ExplicitDeny),("alice/public",Decision::Allow),
                                     ("alice/cross-report",Decision::ExplicitDeny),
