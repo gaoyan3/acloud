@@ -111,5 +111,31 @@ class ReleaseTests(unittest.TestCase):
             self.review()
 
 
+    def test_candidate_registry_keeps_base_and_adds_referenced_project_action(self):
+        self.proposal["catalog"]["actions"].append(
+            {"name": "billing:ReservedOnly", "resourceType": "project"})
+        expected = self.review()["reviewDigest"]
+        args = (self.allocation, self.published, self.base, self.proposal, expected)
+        candidate = release.candidate_registry(*args)
+        self.assertEqual(candidate, release.candidate_registry(*args))
+        registry = candidate["registry"]
+        self.assertEqual(set(registry["actions"]) - self.base["actions"].keys(),
+                         {"billing:ListInvoices"})
+        self.assertEqual(registry["actions"]["dns:ListZones"], self.base["actions"]["dns:ListZones"])
+        self.assertEqual(registry["actions"]["billing:ListInvoices"], {
+            "resource_types": {"project": "arn:acloud:billing::*:project/*"},
+            "required_types": ["project"]})
+        self.assertFalse(candidate["applied"])
+        self.assertEqual(candidate["registryDigest"], release.sha(registry))
+        self.assertNotIn("billing:ListInvoices", self.base["actions"])
+
+    def test_candidate_registry_refuses_stale_review(self):
+        before = self.review()["reviewDigest"]
+        self.allocation["upstream"] = "changed-after-review"
+        for digest in (before, None, "f" * 64, "Ｆ" * 64):
+            with self.subTest(digest=digest), self.assertRaisesRegex(ValueError, "review digest changed"):
+                release.candidate_registry(self.allocation, self.published, self.base, self.proposal, digest)
+
+
 if __name__ == "__main__":
     unittest.main()

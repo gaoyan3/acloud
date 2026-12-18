@@ -85,6 +85,13 @@ python3 tools/prepare-external-action-release.py \
 `applied: false` 表明没有写入数据库或配置网关。这个工具仅接受项目级 GET 路由；平台仍须验证业务操作不会写入，
 并以完整平台目录和实际网关规则验证冲突。单独提供摘要不代表获得了审批，也不能代替发布身份认证。
 
+如需在隔离测试中验证 Policy，给同一条命令添加
+`--candidate-registry-for-review "$APPROVED_REVIEW_DIGEST"`，其中摘要来自平台对同一版本的审核记录。
+工具重新计算审核摘要，只有一致才输出候选目录。候选目录只包含路由引用的外部 Action，不包含任何角色绑定或权限策略，也不是部署配置。
+
+本地可用 `python3 tests/external-action-candidate-policy.py target/debug/acloud-iam-policy` 运行真实 Policy 回归。
+默认无授权时不会放行；已有匹配的通配符策略仍可能覆盖新 Action，因此发布前须检查通配符影响。
+
 ## 发布与回滚的版本边界
 
 现有 IAM 从启动文件载入 Action 目录，Policy 边缘按 **授权数据 revision + Bundle 指纹**选择求值版本。

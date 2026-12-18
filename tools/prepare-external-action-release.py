@@ -2,6 +2,8 @@
 """Compile a read-only project route proposal into an offline review record."""
 
 import argparse
+from copy import deepcopy
+import hmac
 import hashlib
 import importlib.util
 import json
@@ -110,14 +112,43 @@ def review(allocation, published, base, proposal):
     return {"review": plan, "reviewDigest": sha(plan), "applied": False}
 
 
+def candidate_registry(allocation, published, base, proposal, expected_digest):
+    """Assemble a disposable registry, not a publication or approval operation."""
+    latest = review(allocation, published, base, proposal)
+    # The caller obtains the expected digest from the trusted platform workflow;
+    # a digest supplied by a service does not prove review took place.
+    if (not isinstance(expected_digest, str)
+            or not re.fullmatch(r"[0-9a-f]{64}", expected_digest, re.ASCII)
+            or not hmac.compare_digest(latest["reviewDigest"], expected_digest)):
+        raise ValueError("review digest changed; regenerate platform review")
+    plan = latest["review"]
+    namespace = plan["namespace"]
+    registry = deepcopy(base)
+    referenced = sorted({row["action"] for row in plan["preRewriteRoutes"]})
+    for action in referenced:
+        registry["actions"][action] = {
+            "resource_types": {"project": f"arn:acloud:{namespace}::*:project/*"},
+            "required_types": ["project"],
+        }
+    return {"kind": "disposable-policy-registry", "registry": registry,
+            "reviewDigest": latest["reviewDigest"], "registryDigest": sha(registry),
+            "applied": False}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for label in ("allocation", "published", "base-registry", "candidate"):
         parser.add_argument("--" + label, required=True)
+    parser.add_argument("--candidate-registry-for-review",
+                        help="assemble a disposable Policy registry after matching the trusted review digest")
     args = parser.parse_args()
     try:
-        report = review(*(catalog.read(path) for path in
-                          (args.allocation, args.published, args.base_registry, args.candidate)))
+        inputs = tuple(catalog.read(path) for path in
+                       (args.allocation, args.published, args.base_registry, args.candidate))
+        if args.candidate_registry_for_review is None:
+            report = review(*inputs)
+        else:
+            report = candidate_registry(*inputs, args.candidate_registry_for_review)
     except (OSError, ValueError, RecursionError) as err:
         parser.exit(2, f"proposal rejected: {err}\n")
     print(json.dumps(report, sort_keys=True))

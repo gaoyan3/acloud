@@ -175,6 +175,7 @@ jobs:
       - run: |
           make test
           python3 tests/policy-replica-convergence.py target/debug/acloud-iam-policy
+          python3 tests/external-action-candidate-policy.py target/debug/acloud-iam-policy
           node --test web/acloud-kubernetes/test/*.test.mjs
       - name: Validate four schemas in a disposable MySQL instance
         run: |
