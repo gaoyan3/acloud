@@ -220,7 +220,7 @@ def trace_policy_http(upstream, traces, *, version_proof=False, before_forward=N
 
 @contextmanager
 def serve(binaries, dbs, credentials, output, *, fixture_password, policy_proxy=None, previous_binaries=None, overlap=None,
-          iam_malloc_arenas=None, iam_started=None):
+          iam_malloc_arenas=None, iam_started=None, check_base_catalog=None):
     names = ("iam", "account", "dns", "kubernetes", "policy")
     if overlap is not None:
         fixture.need(previous_binaries is not None, "mixed replica fixture needs the previous binaries")
@@ -354,6 +354,8 @@ def serve(binaries, dbs, credentials, output, *, fixture_password, policy_proxy=
                 start(service)
             for service in ("account", "dns", "kubernetes", "policy", "iam"):
                 wait(service)
+            if check_base_catalog is not None:
+                check_base_catalog(cached_bundle)
             if iam_started is not None:
                 iam_started(processes["iam"].pid)
             yield port, unavailable
@@ -2198,6 +2200,33 @@ def role_policy_registry_upgrade(ports, unavailable, nodes, password, *, overlap
             "local_restart_and_sync_ms":elapsed_ms}
 
 
+
+def external_action_base_catalog(cached_bundle):
+    """Check preflight against the installed base directory, not the seed file."""
+    spec = spec_from_file_location("external_action_catalog", ROOT / "tools/check-external-action-catalog.py")
+    catalog = module_from_spec(spec)
+    spec.loader.exec_module(catalog)
+    revision, fingerprint, installed = cached_bundle()
+    registry = installed["registry"]
+    empty = {"actions": []}
+    allocation = {"scope": "project", "namespace": "external-fixture", "reservedNamespaces": []}
+    candidate = {"actions": [{"name": "external-fixture:ListFixtures", "resourceType": "project"}]}
+    fixture.need("dns:ListRecords" in registry["actions"], "base catalog omitted runtime DNS actions")
+    report = catalog.check(allocation, empty, candidate, registry)
+    fixture.need(report["newActions"] == ["external-fixture:ListFixtures"] and not report["applied"],
+                 "preflight did not describe the project Action without applying it")
+    for namespace in ("iam", "dns", "kubernetes"):
+        try:
+            catalog.check(dict(allocation, namespace=namespace), empty, empty, registry)
+        except ValueError as exc:
+            fixture.need(str(exc) == "allocation uses a reserved namespace",
+                         "base catalog rejected the allocation for the wrong reason")
+        else:
+            raise AssertionError(f"preflight accepted a base namespace: {namespace}")
+    fixture.need(cached_bundle()[:2] == (revision, fingerprint), "preflight changed Policy snapshot")
+    return {"base_actions": len(registry["actions"]), "conflicts_rejected": 3, "snapshot_unchanged": True}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bin-dir", type=Path, required=True)
@@ -2275,7 +2304,11 @@ def main():
         overlap = {} if args.mixed_iam_replicas else None
         audit_policy_traces = []
         policy_proxy = None if args.previous_bin_dir else lambda port: trace_policy_http(port, audit_policy_traces)
+        def check_base_catalog(cached_bundle):
+            summary["external_action_base_catalog"] = external_action_base_catalog(cached_bundle)
+
         with serve(args.bin_dir, nodes, credentials, args.out, fixture_password=password,
+                   check_base_catalog=None if args.previous_bin_dir else check_base_catalog,
                    policy_proxy=policy_proxy, previous_binaries=args.previous_bin_dir,overlap=overlap) as (ports, unavailable):
             if args.previous_bin_dir:
                 summary.update(role_policy_registry_upgrade(ports, unavailable, nodes, password, overlap=overlap))
