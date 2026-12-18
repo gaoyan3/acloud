@@ -165,7 +165,7 @@ def registry_proxy(old, new):
 
 
 @contextmanager
-def trace_policy_http(upstream, traces, *, version_proof=False):
+def trace_policy_http(upstream, traces, *, version_proof=False, before_forward=None):
     """Record completed requests before returning their real Policy response."""
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *_args):
@@ -174,6 +174,8 @@ def trace_policy_http(upstream, traces, *, version_proof=False):
         def do_POST(self):
             raw = self.rfile.read(int(self.headers["Content-Length"]))
             headers = {k: v for k, v in self.headers.items() if k.lower() not in {"host", "connection"}}
+            if before_forward is not None and self.path == "/v1/scoped/evaluate":
+                before_forward(json.loads(raw))
             conn = http.client.HTTPConnection("127.0.0.1", upstream, timeout=8)
             try:
                 conn.request("POST", self.path, raw, headers)

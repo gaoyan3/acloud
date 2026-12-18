@@ -961,7 +961,8 @@ def seed_sparse_grants(node,count):
         f"('group','{group}','{role}','{path}')" for path,_,_ in projects))
 
 
-def check_cross_project_grants(c,iam,scope,peer,reader,user,identity,traced,change,unavailable,policies,sparse=0):
+def check_cross_project_grants(c,iam,scope,peer,reader,user,identity,traced,change,unavailable,policies,sparse=0,
+                               race=None,wait_revision=None):
     account="a/default"
     reuse=os.environ.get("ACLOUD_TEST_SPARSE_GRANT_REUSE","1")=="1"
     varied=os.environ.get("ACLOUD_TEST_SPARSE_GRANT_VARIANTS")=="1"
@@ -1005,13 +1006,15 @@ def check_cross_project_grants(c,iam,scope,peer,reader,user,identity,traced,chan
     guard=make_policy(peer,guard_name,"dns:ListZones")
     grant(peer,make_role(peer,guard_name,[guard]),"user",identity)
 
-    def read(active,limit,after=None,revision=None,outage=False,budget=None):
+    def request(active,limit,after):
         payload={"scope":account,"all_projects":True,"group":group,"limit":limit}
         if active: payload["active_role"]={"account":account,"role":selected}
         if after is not None: payload["cursor"]=after
+        return c.request(iam,"/api/scoped/grants-page",method="POST",cookie=reader,payload=payload)
+
+    def read(active,limit,after=None,revision=None,outage=False,budget=None):
         start=len(traced)
-        data,_=c.expect(c.request(iam,"/api/scoped/grants-page",method="POST",cookie=reader,payload=payload),
-                         {503 if outage else 200},"cross project grant list")
+        data,_=c.expect(request(active,limit,after),{503 if outage else 200},"cross project grant list")
         calls=traced[start:]
         if outage:
             assert set(data)=={"error"} and len(calls)==1 and calls[0][0]==502 and calls[0][4] is None,calls
@@ -1041,11 +1044,48 @@ def check_cross_project_grants(c,iam,scope,peer,reader,user,identity,traced,chan
         # sparse pages. It must not compile a proof that this page never uses.
         revision=change({"kind":"edit_policy","policy":exclusion,"name":"Sparse project visibility","description":"",
                          "document_json":document("dns:ListZones")},wait=False)["revision"]
+        early={}
         for active in (False,True):
             first,cursor=read(active,1,revision=revision,budget=2)
             assert first==[(f"{account}/release-grants-000",f"{account}/scale-grant-role")] and cursor
-        change({"kind":"edit_policy","policy":exclusion,"name":"Sparse project visibility","description":"",
-                "document_json":doc})
+            early[active]=cursor
+        restored=change({"kind":"edit_policy","policy":exclusion,"name":"Sparse project visibility","description":"",
+                         "document_json":doc})["revision"]
+        if race is not None:
+            for active,early_cursor in early.items():
+                assert read(active,6,after=early_cursor,revision=restored,budget=3)==(expected,None)
+                mark=len(traced)
+                race["skip"]=1
+                race["arrived"].clear()
+                race["release"].clear()
+                race["revision"]=restored
+                race["armed"]=True
+                with ThreadPoolExecutor(max_workers=1) as pool:
+                    pending=pool.submit(request,active,6,early_cursor)
+                    try:
+                        assert race["arrived"].wait(timeout=3),"shared proof never reached Policy relay"
+                        admitted=traced[mark:]
+                        assert len(admitted)==2 and all(t[0]==200 and t[3]==t[4]==restored and t[5]
+                                                       for t in admitted),admitted
+                        revoked=update("iam:ListRoleGrants","Deny")
+                        wait_revision(revoked)
+                    finally:
+                        race["armed"]=False
+                        race["release"].set()
+                    status,body,_=pending.result(timeout=8)
+                assert status==503 and set(body)=={"error"},(status,body)
+                assert "权限版本" in body["error"],body
+                # The administrator's mutation is audited by the same
+                # relay, but is not part of the held list's child checks.
+                third=[t for t in traced[mark+2:] if set(t[1])==set(listed+["iam:GetProject"])]
+                assert len(third)==1 and third[0][0]==503 and third[0][3]==restored and third[0][4] is None,third
+                assert read(active,6,after=early_cursor,revision=revoked,budget=3)==(
+                    [key for key in expected if key[0]!=peer],None)
+                restored=update("dns:ListZones","Allow")
+                assert read(active,6,after=early_cursor,revision=restored,budget=3)==(expected,None)
+            print(json.dumps({"pending_shared_proof_denied":2,"stale_policy_http":503,
+                              "same_session_old_cursor_rechecks":4,"policies":policies},sort_keys=True))
+            return
         elapsed={}
         for active in (False,True):
             _,tail_cursor=read(active,5)
@@ -1093,10 +1133,22 @@ def run(args):
     with database as db:
         creds=f.bootstrap(db,admin_hash=f.fixture_argon2id(password))
         BENCH["seed"](db["iam"], "sparse", args.policies, 128, "unbound")
-        if args.iam_cross_project_sparse: seed_sparse_grants(db["iam"],args.iam_cross_project_sparse)
+        sparse=args.iam_cross_project_sparse or (64 if args.iam_cross_project_pending_revoke else 0)
+        if sparse: seed_sparse_grants(db["iam"],sparse)
         traced=[]
+        race={"arrived":Event(),"release":Event(),"armed":False}
+        def pause_shared_proof(body):
+            if not (race["armed"] and body.get("revision")==race["revision"] and body.get("workspace_projects")):
+                return
+            if race["skip"]:
+                race["skip"]-=1
+                return
+            race["armed"]=False
+            race["arrived"].set()
+            assert race["release"].wait(timeout=8),"did not release captured Policy request"
+        proxy_hook=pause_shared_proof if args.iam_cross_project_pending_revoke else None
         with c.serve(args.bin_dir,db,creds,args.out,fixture_password=password,
-                     policy_proxy=lambda upstream:c.trace_policy_http(upstream,traced,version_proof=True)) as (ports,unavailable):
+                     policy_proxy=lambda upstream:c.trace_policy_http(upstream,traced,version_proof=True,before_forward=proxy_hook)) as (ports,unavailable):
             iam,account,dns,kube,pdp=[ports[x] for x in ("iam","account","dns","kubernetes","policy")]
             def login(username,pw):
                 d,h=c.expect(c.request(iam,"/api/login",method="POST",payload={"username":username,"password":pw}),{200},"fixture login")
@@ -1140,9 +1192,9 @@ def run(args):
             role=change({"kind":"role","scope":scope,"name":n,"policies":[p]})["id"]
             change({"kind":"grant","scope":scope,"role":role,"subject_kind":"user","subject":identity})
             reader=login(user,pw)
-            if args.iam_cross_project_grants or args.iam_cross_project_sparse:
+            if args.iam_cross_project_grants or sparse:
                 check_cross_project_grants(c,iam,scope,peer,reader,user,identity,traced,change,unavailable,args.policies,
-                                           args.iam_cross_project_sparse or 0)
+                                           sparse,race if proxy_hook else None,lambda revision:c.wait_policy_revision(pdp,revision))
                 return
             if args.iam_related_lists or args.iam_related_baseline or args.iam_grant_page or args.iam_grant_baseline:
                 check_iam_related_lists(c,iam,scope,peer,admin,reader,identity,traced,change,unavailable,args.policies,
@@ -1343,6 +1395,7 @@ def main():
     parser.add_argument("--out", type=Path, required=True, help="new output directory for local evidence")
     parser.add_argument("--policies", type=int, default=512, choices=(512, 120000))
     scenario=parser.add_mutually_exclusive_group()
+    scenario.add_argument("--iam-cross-project-pending-revoke", action="store_true", help="verify an in-flight grant page fails closed after a new Policy revision")
     scenario.add_argument("--iam-cross-project-sparse", type=int, choices=(64,128), help="benchmark sparse grant visibility across project windows")
     scenario.add_argument("--iam-cross-project-grants", action="store_true", help="count account admission and child grant Policy requests")
     scenario.add_argument("--iam-grant-page", action="store_true", help="also exercise exact subject role grant pages")
