@@ -128,6 +128,28 @@ pub(super) fn submitted_objects_readable<'a>(
     Ok(allowed.into_iter().map(|count|count==scopes.len()).collect())
 }
 
+// This picker reads one named user and a role collection. Keep the
+// binding-read decision separate: direct grants hide known duplicates only
+// when readable; all-project grants require that read before listing.
+fn user_binding_reads(g:&Graph,actor:&str,scope:&str,user:&str,active:Option<&ActiveRole>,all:bool)->R<bool>{
+    let workspace=g.scopes.get(scope).ok_or_else(forbidden)?;
+    if !g.access(actor,scope)||g.scope_arn(workspace).is_none(){return Err(forbidden());}
+    if let Some(role)=active{g.selected_at(actor,role,scope)?;}
+    if scope!="system"&&!g.tenant_binding_recipient(user,scope){return Err(forbidden());}
+    let arn=g.user_arn(user).ok_or_else(forbidden)?;
+    let collection=read_batch::Check::workspace(g,workspace,"iam:ListGrantOptions");
+    let identity=read_batch::Check::one(scope,IamKind::User,Some(arn));
+    let relations=read_batch::Check::workspace(g,workspace,"iam:ListRoleGrants");
+    let decisions=read_batch::parent_collection_visibility(g,actor,active,&[&collection,&identity,&relations])?;
+    let [list,user,bindings]=decisions.as_slice() else{
+        return Err(Fault(StatusCode::SERVICE_UNAVAILABLE,"Policy 判定不完整"));
+    };
+    if !default_roles::check_outcome(&[*list,*user])?{return Err(forbidden());}
+    let readable=default_roles::check_outcome(&[*bindings])?;
+    if all&&!readable{return Err(forbidden());}
+    Ok(readable)
+}
+
 pub(super) fn page(g:&Graph,actor:&str,q:Query)->R<Value>{
     if !(1..=100).contains(&q.limit)||q.query.len()>256{return Err(bad("分页或搜索参数无效"));}
     if q.group.is_some()&&matches!(&q.target,GrantTarget::Projects{ids} if ids.len()>50){
@@ -142,7 +164,7 @@ pub(super) fn page(g:&Graph,actor:&str,q:Query)->R<Value>{
         }
         Some((role,fixed_role_targets(g,actor,&scopes,role,active,"iam:ListGrantOptions")?))
     }else{
-        if q.group.is_none(){require_targets(g,actor,&scopes,active)?;}
+        if q.group.is_none()&&q.user.is_none(){require_targets(g,actor,&scopes,active)?;}
         None
     };
     // This optional filter is for one exact, already selected editable user.
@@ -153,11 +175,7 @@ pub(super) fn page(g:&Graph,actor:&str,q:Query)->R<Value>{
     let linked=if all{
         if let Some(user)=q.user.as_deref(){
             let canonical=g.user_id(user).ok_or_else(forbidden)?;
-            default_roles::require(g,actor,&q.account,"iam:ListRoleGrants",None,active)?;
-            if !g.tenant_binding_recipient(canonical,&q.account)
-                ||!g.iam_read_checked(actor,&q.account,active,IamKind::User,g.user_arn(canonical).as_deref())?{
-                return Err(forbidden());
-            }
+            user_binding_reads(g,actor,&q.account,canonical,active,true)?;
             g.project_wildcards.get(&("user".into(),canonical.to_owned())).into_iter().flatten()
                 .filter(|(a,_)|a==&q.account).map(|(_,r)|r.as_str()).collect()
         }else if let Some(group)=q.group.as_deref(){
@@ -188,16 +206,8 @@ pub(super) fn page(g:&Graph,actor:&str,q:Query)->R<Value>{
         }
         let scope=scopes[0];
         let canonical=g.user_id(user).ok_or_else(forbidden)?;
-        let arn=g.user_arn(canonical).ok_or_else(forbidden)?;
-        if (scope!="system"&&!g.tenant_binding_recipient(canonical,scope))
-            ||!g.iam_read_checked(actor,scope,active,IamKind::User,Some(arn.as_str()))?{
-            return Err(forbidden());
-        }
-        // Duplicate filtering reads role bindings, not workspace administration.
-        // Without that read capability, don't consult existing grants at all.
-        let may_see=match default_roles::require(g,actor,scope,"iam:ListRoleGrants",None,active){
-            Ok(())=>true,Err(Fault(StatusCode::FORBIDDEN|StatusCode::NOT_FOUND,_))=>false,Err(e)=>return Err(e),
-        };
+        // Without the binding read, don't consult existing grants at all.
+        let may_see=user_binding_reads(g,actor,scope,canonical,active,false)?;
         if may_see{
             g.grants.get(&("user".to_owned(),canonical.to_owned())).into_iter().flatten()
                 .filter(|(_,s)|s==scope).map(|(r,_)|r.as_str()).collect::<BTreeSet<_>>()
