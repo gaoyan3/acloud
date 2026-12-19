@@ -196,7 +196,7 @@ class ContainerServer(Server):
 
 
 @contextmanager
-def docker_servers(image):
+def docker_servers(image, *, capture_statement_text=False):
     docker = shutil.which("docker")
     need(docker is not None, "Docker is required with --mysql-image")
     # Do not use any inherited Docker connection to a different host.
@@ -205,12 +205,13 @@ def docker_servers(image):
     container = "acloud-four-schemas-" + secrets.token_hex(6)
     password = secrets.token_hex(24)
     engine = [docker, "-H", "unix:///var/run/docker.sock"]
+    statement_flags = ["--performance-schema-max-sql-text-length=4096"] if capture_statement_text else []
     with ExitStack() as stack:
         stack.callback(subprocess.run, [*engine, "rm", "-f", container],
                        env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20)
         subprocess.run([*engine, "run", "--detach", "--name", container,
                         "--publish", "127.0.0.1::3306", "-e", "MYSQL_ROOT_PASSWORD", image,
-                        "--mysqlx=OFF", "--local-infile=OFF", "--innodb-buffer-pool-size=64M"],
+                        "--mysqlx=OFF", "--local-infile=OFF", "--innodb-buffer-pool-size=64M", *statement_flags],
                        env={**env, "MYSQL_ROOT_PASSWORD": password},
                        stdout=subprocess.DEVNULL, check=True, timeout=180)
         endpoint = subprocess.check_output([*engine, "port", container, "3306/tcp"],

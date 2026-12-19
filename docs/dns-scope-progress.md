@@ -110,6 +110,14 @@ python3 tests/dns-grant-create-mysql.py --mysql-image mysql:8.4
 
 只读明细接口 `POST /api/scoped/restricted-grant-detail` 使用列表返回的版本，按单个项目、主体类型、主体 ID 和角色定位。IAM 绑定可见不等于能看域名：先按当前选定角色计算 DNS 可见集合，仅向 DNS 查询当中可见的已配置 ID，并再次校验项目公开编号和 IAM 版本。不可见、已删或移出项目的域名只计入「不可展示数量」，不会返回 ID 或名称。列表本身仍只返回数量，不额外查域名；控制台在受限授权行点击「查看明细」后才加载，切换项目、角色、分页或过滤条件会清除已打开的明细。
 
+容量回归在单项目 10,000 个合成域名上对照同一搜索、同一结果。三个重叠绑定，显式拒绝覆盖其中一个域名，最终保留 10 个；按每页 3 个翻完 4 页，无漏项或重复。MySQL 8.4 `EXPLAIN ANALYZE` 确认稀疏查询走主键只取 10 行；`ROWS_EXAMINED` 按整个语句计，稀疏 20、全量 9,999。两种列表均为每页 1 次 IAM 请求，稀疏模式为 2 次 Policy 批量请求，全量为 1 次。CI 自动复跑扫描量、结果和请求预算，不对延迟作断言；本地单并发报告不作为生产容量承诺。
+
+```sh
+ACLOUD_TEST_DNS_LIMITED_SCOPE=1 ACLOUD_TEST_DNS_LIMITED_CAPACITY=10000 \
+  ACLOUD_TEST_MYSQL_IMAGE=mysql:8.4 /usr/bin/python3 tests/default-console-local.py \
+  target/debug/acloud-iam-api /tmp/acloud-dns-capacity
+```
+
 ## 尚未开放的能力
 
 1. 接入授权详情和用户权限回显，区分直接、组和全量授权来源。

@@ -50,12 +50,13 @@ with tempfile.TemporaryDirectory(prefix="acloud-products-") as d,contextlib.Exit
         stack.callback(stop)
         return child
     api_port,iam_port,iam_static_port,kube_static_port,kube_api_port,account_static_port,account_api_port=[port() for _ in range(7)]
+    dns_capacity=int(os.environ.get("ACLOUD_TEST_DNS_LIMITED_CAPACITY","0"))
     if mysql_image := os.environ.get("ACLOUD_TEST_MYSQL_IMAGE"):
         from importlib.util import module_from_spec, spec_from_file_location
         spec=spec_from_file_location("browser_database",repo/"tests/four-service-isolation-local.py")
         database=module_from_spec(spec)
         spec.loader.exec_module(database)
-        node=stack.enter_context(database.docker_servers(mysql_image))["iam"]
+        node=stack.enter_context(database.docker_servers(mysql_image, capture_statement_text=bool(dns_capacity)))["iam"]
         mysql_port,root_password=node.port,node.password
     else:
         mysql_port,root_password=port(),""
@@ -70,6 +71,8 @@ with tempfile.TemporaryDirectory(prefix="acloud-products-") as d,contextlib.Exit
         if os.environ.get("ACLOUD_REVIEW_MYSQL_LIBS"):m_env["LD_LIBRARY_PATH"]=os.environ["ACLOUD_REVIEW_MYSQL_LIBS"]
         data=subprocess.run(m+["--initialize-insecure"],env=m_env,stdout=subprocess.DEVNULL,stderr=subprocess.PIPE)
         if data.returncode:raise RuntimeError(data.stderr.decode())
+        if dns_capacity:
+            m.append("--performance-schema-max-sql-text-length=4096")
         spawn(m+["--bind-address=127.0.0.1",f"--port={mysql_port}","--socket=","--secure-file-priv=NULL",
             "--mysqlx=OFF",f"--pid-file={tmp/'mysql.pid'}"],m_env,label="mysql")
     def connect_root(**kwargs):
@@ -115,7 +118,7 @@ with tempfile.TemporaryDirectory(prefix="acloud-products-") as d,contextlib.Exit
         home_compact=os.environ.get("ACLOUD_TEST_HOME_COMPACT")=="1"
         group_page=os.environ.get("ACLOUD_TEST_GROUP_MEMBERS_PAGING")=="1"
         workspace_switch=os.environ.get("ACLOUD_TEST_WORKSPACE_SWITCH_PAGING")=="1"
-        if home_compact or group_page or workspace_switch:
+        if home_compact or group_page or workspace_switch or dns_capacity:
             import runpy
             trace_policy=runpy.run_path(str(repo/"tests/four-service-console-local.py"))["trace_policy_http"]
             class ReadBudget:
@@ -232,6 +235,10 @@ with tempfile.TemporaryDirectory(prefix="acloud-products-") as d,contextlib.Exit
             with connect_root(database=test_db,ssl_disabled=True,autocommit=True) as db,db.cursor() as cur, \
                  connect_root(database="acloud-dns",ssl_disabled=True,autocommit=True) as dns_db,dns_db.cursor() as dns_cur:
                 limited_scope_fixture["seed"](cur,dns_cur)
+                if dns_capacity:
+                    dns_capacity_fixture=runpy.run_path(str(repo/"tests/dns-limited-capacity-fixture.py"))
+                    dns_capacity_fixture["seed"](cur,dns_cur,dns_capacity)
+        assert not dns_capacity or dns_limited_scope
         dns_window_scale=int(os.environ.get("ACLOUD_TEST_DNS_PICKER_WINDOW_SCALE","0"))
         if dns_window_scale:
             import runpy
@@ -609,6 +616,12 @@ with tempfile.TemporaryDirectory(prefix="acloud-products-") as d,contextlib.Exit
             sys.exit(0)
         if document_store_review:
             document_fixture["verify"](tmp,api,api_port,pw,keys,spawn,port,wait)
+            sys.exit(0)
+        if dns_capacity:
+            with connect_root(database="acloud-dns",ssl_disabled=True,autocommit=True) as db,db.cursor() as cur:
+                dns_capacity_fixture["verify"](backend,dns_env["PORTAL_DNS_BACKEND_URL"],pw,cur,
+                    tmp/"policy-read-budget.jsonl",tmp/"iam-api.log",out/"dns-limited-capacity.json",
+                    dns_capacity,api.parent.name,int(os.environ.get("ACLOUD_TEST_DNS_CAPACITY_ROUNDS","30")))
             sys.exit(0)
         if dns_limited_scope:
             if os.environ.get("ACLOUD_TEST_DNS_LIMITED_BROWSER")=="1":
