@@ -44,7 +44,7 @@ pub(super) fn require_targets(
             checks.push(read_batch::Check::workspace(g,workspace,ACTION));
         }
         let refs=checks.iter().collect::<Vec<_>>();
-        let decisions=read_batch::visibility(g,actor,active,&refs)?;
+        let decisions=read_batch::parent_collection_visibility(g,actor,active,&refs)?;
         if decisions.len()!=refs.len(){return Err(Fault(StatusCode::SERVICE_UNAVAILABLE,"Policy 判定不完整"));}
         for decision in decisions{
             match decision{

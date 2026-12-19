@@ -21,8 +21,8 @@ def run(args):
     args.out.mkdir(parents=True, exist_ok=True)
     with fixture.servers(mysqld=os.environ["ACLOUD_REVIEW_MYSQLD"], mysql=os.environ["ACLOUD_REVIEW_MYSQL"]) as nodes:
         credentials = fixture.bootstrap(nodes, admin_hash=fixture.fixture_argon2id(password))
-        projects = [f"{ACCOUNT}/group-option-p{i:02}" for i in range(35)]
-        numbers = [f"10000000000055{i:02}" for i in range(35)]
+        projects = [f"{ACCOUNT}/group-option-p{i:02}" for i in range(66)]
+        numbers = [f"10000000000055{i:02}" for i in range(66)]
         nodes["iam"].root("USE `acloud-iam`; INSERT INTO scoped_scope VALUES " + ",".join(
             f"('{p}','{ACCOUNT}','project','group-option-p{i:02}','Fixture project {i:02}')"
             for i, p in enumerate(projects)) + "; INSERT INTO scoped_workspace_number VALUES " + ",".join(
@@ -51,13 +51,16 @@ def run(args):
                      for i in range(4)]
             groups = [legacy] + [change(kind="group",scope=ACCOUNT,code=f"group-picker-probe-{i}",name=f"GroupPickerProbe group {i}")
                                  for i in range(1,4)]
-            change(kind="grant", scope=projects[-1], role=roles[0], subject_kind="group", subject=groups[0])
-            change(kind="grant", scope=projects[-1], role=roles[0], subject_kind="user", subject="admin")
+            change(kind="grant", scope=projects[34], role=roles[0], subject_kind="group", subject=groups[0])
+            change(kind="grant", scope=projects[34], role=roles[0], subject_kind="user", subject="admin")
 
             def page(kind, scope, active=None, *, limit=15, cursor=None, expected_status=200, trace=False):
                 target = {"kind":"projects","ids":scope}
                 payload = {"account":ACCOUNT,"target":target,"active_role":active,"limit":limit,"cursor":cursor}
-                if kind=="roles":
+                if kind=="ordinary":
+                    payload.update(kind="role",query="GroupPickerProbe")
+                    actions={"iam:ListGrantOptions":1}
+                elif kind=="roles":
                     payload.update(kind="role",group=groups[0],for_group=True,query="GroupPickerProbe")
                     actions = {"iam:ListGrantOptions":1,"iam:ListRoleGrants":1,"iam:GetGroup":2}
                 elif kind=="groups":
@@ -72,11 +75,13 @@ def run(args):
                 if trace:
                     wire = relay.trace[offset:]
                     bases = 2 if active else 1
-                    chunks = (len(scope)+31)//32
+                    width=64 if kind=="ordinary" else 32
+                    chunks=(len(scope)+width-1)//width
+                    sequential=(args.baseline or (args.ordinary_baseline and kind=="ordinary")) and not (kind=="ordinary" and len(scope)==1)
                     counts = Counter(a for request in wire for a in request[1])
                     assert counts == {a:n*len(scope)*bases for a,n in actions.items()}, counts
                     assert all(r[0]==data["revision"] and r[2]==200 for r in wire), wire
-                    assert len(wire) == chunks*(bases if args.baseline else 1), len(wire)
+                    assert len(wire) == chunks*(bases if sequential else 1), len(wire)
                     stats.append((kind,len(scope),bool(active),len(data["items"]),len(wire)))
                 return data
 
@@ -94,6 +99,14 @@ def run(args):
                     data = page("users",subset,active,trace=True)
                     assert [item["username"] for item in data["items"]]==([] if width==35 else ["admin"])
 
+            for width in (1,35,64,66):
+                for active in (None,selected):
+                    data=page("ordinary",projects[:width],active,trace=True)
+                    assert [row["id"] for row in data["items"]]==sorted(roles)
+                    first=page("ordinary",projects[:width],active,limit=1,trace=True)
+                    assert first["next_cursor"] and first["items"]==data["items"][:1]
+                    assert page("ordinary",projects[:width],active,cursor=first["next_cursor"],trace=True)["items"]==data["items"][1:]
+
             def document(effect, action, **statement):
                 return json.dumps({"Version":"2012-10-17","Statement":[{"Effect":effect,"Action":action,**statement}]})
 
@@ -106,20 +119,24 @@ def run(args):
                 change(kind="edit_policy",policy=policy,name="Picker guard",description="",document_json=doc)
 
             edit(document("Deny","iam:GetGroup",Resource="*",
+                          Condition={"StringEquals":{"acloud:workspaceproject":numbers[34]}}))
+            page("roles",projects[:35],selected,expected_status=403)
+            page("roles",projects[:34],selected,trace=True)
+            edit(document("Deny","iam:ListGrantOptions",Resource="*",
                           Condition={"StringEquals":{"acloud:workspaceproject":numbers[-1]}}))
-            page("roles",projects,selected,expected_status=403)
-            page("roles",projects[:-1],selected,trace=True)
+            page("ordinary",projects,selected,expected_status=403)
+            assert [row["id"] for row in page("ordinary",projects[:-1],selected,trace=True)["items"]]==sorted(roles)
             edit(document("Deny","iam:ListRoleSubjects",Resource="*"))
-            assert sorted(item["id"] for item in page("groups",projects,selected)["items"])==sorted(groups)
-            assert [item["username"] for item in page("users",projects,selected)["items"]]==["admin"]
+            assert sorted(item["id"] for item in page("groups",projects[:35],selected)["items"])==sorted(groups)
+            assert [item["username"] for item in page("users",projects[:35],selected)["items"]]==["admin"]
             edit(document("Deny","iam:GrantRole",Resource="*"))
-            page("roles",projects,selected,trace=True)
+            page("roles",projects[:35],selected,trace=True)
             # Normal access still works when alias complement-proof fallback is needed.
             edit(document("Allow","iam:GetGroup",NotResource="arn:acloud:iam::100000000000:group/fixture-excluded"))
-            assert [item["id"] for item in page("roles",projects,selected)["items"]]==sorted(roles[1:])
+            assert [item["id"] for item in page("roles",projects[:35],selected)["items"]]==sorted(roles[1:])
             with unavailable("policy"):
-                page("roles",projects,selected,expected_status=503)
-            page("roles",projects,selected)
+                page("roles",projects[:35],selected,expected_status=503)
+            page("roles",projects[:35],selected)
     print(json.dumps(stats))
 
 
@@ -128,4 +145,5 @@ if __name__=="__main__":
     p.add_argument("--bin-dir",type=Path,required=True)
     p.add_argument("--out",type=Path,required=True)
     p.add_argument("--baseline",action="store_true")
+    p.add_argument("--ordinary-baseline",action="store_true")
     run(p.parse_args())
