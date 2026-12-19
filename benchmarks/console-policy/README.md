@@ -36,6 +36,19 @@ python3 benchmarks/console-policy/run.py --bin-dir target/release --out /tmp/acl
 - `summary.json` 按更新前、更新中、更新后分别记录从计划发起、实际发送和客户端调度延迟的 P50/P95/P99，以及正确响应和已观察版本数。它不把这些端到端数字当成 Policy 内部 CPU 耗时。
 - 比较两个代码版本时，对各版本重复运行并交换先后顺序，查看调度延迟；同一版本的波动如果和收益相当，不要据此发布。不要提交本地结果或服务日志。
 
+## 授权选择与提交的请求数回归
+
+```sh
+python3 tests/list-policy-regression-local.py --transport --bin-dir target/release --out /tmp/acloud-grant-transport
+```
+
+这组回归需要本地 MySQL 8.4 的 `mysqld` 和 `mysql`、Python 的 `argon2-cffi` 以及上面构建的三个二进制，不需要 Chromium，也不读取已有数据库。每个用例使用独立的临时服务和数据库；`summary.json` 列出五个用例的结果和日志。可用 `--case transport-group-grant-options` 等单独复测。
+
+它核对两类操作，避免把读取候选和实际授权混在一起：
+
+- 用户和用户组的候选列表只检查读取权限；账号、指定项目、全部项目以及分页按各自接口覆盖。选定角色时，普通用户角色选择每页一次 Policy；多项目选择仍按范围分批，检查数不随该页显示的候选行数增长。
+- 实际创建角色、关联策略、授予或撤销角色仍检查提交的具体目标和动作。验证独立拒绝、版本一致性、批量写入原子性以及真实 HTTP 请求数。请求合批不等于减少应有的权限判断。
+
 ## IAM 进程内存对照
 
 Linux/glibc 上，同一套测试二进制可以分别加 `--iam-malloc-arenas default` 和 `--iam-malloc-arenas 2` 对照。前者只对测试 IAM API 进程取消继承的 `MALLOC_ARENA_MAX`，后者只在该进程设为 2；都不改 Policy、MySQL 或镜像的默认配置。请用新输出目录交换运行顺序，记录两次结果，避免把机器波动误认为调参收益。

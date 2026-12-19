@@ -56,6 +56,17 @@ BROWSER_CASES = {
 }
 
 
+# A separate opt-in gate: count real HTTP calls for chooser reads and
+# submitted mutations. No browser, latency threshold, or production target.
+TRANSPORT_CASES = {
+    "transport-user-grant-options": ("iam-user-grant-options-local.py", True),
+    "transport-group-grant-options": ("iam-group-grant-options-local.py", True),
+    "transport-role-policy-links": ("iam-role-link-write-local.py", False),
+    "transport-role-bindings": ("iam-direct-binding-write-local.py", False),
+    "transport-group-role-grants": ("iam-group-grant-batch-local.py", False),
+}
+
+
 SCALE_CASES = {
     "scale-account-directory-paged": ("account-directory-windows-local.py", "--mode", "paged", "--verify-revocation"),
     "scale-account-directory-unknown": ("account-directory-windows-local.py", "--mode", "unknown-second"),
@@ -75,12 +86,14 @@ def main():
     parser.add_argument("--out", type=Path, required=True, help="Parent path for a new regression report")
     selection = parser.add_mutually_exclusive_group()
     selection.add_argument("--scale", action="store_true", help="Run the larger directory and proof fixtures")
-    selection.add_argument("--case", choices=[*CASES, *SCALE_CASES, *BROWSER_CASES], action="append",
-                           help="Run only these cases; repeat to select more")
+    selection.add_argument("--transport", action="store_true", help="Run the chooser and mutation Policy transport checks")
+    selection.add_argument("--case", choices=[*CASES, *SCALE_CASES, *BROWSER_CASES, *TRANSPORT_CASES],
+                           action="append", help="Run only these cases; repeat to select more")
     args = parser.parse_args()
     bins = args.bin_dir.resolve()
-    cases = list(dict.fromkeys(args.case or (SCALE_CASES if args.scale else CASES)))
-    uses_scale = any(name in SCALE_CASES for name in cases)
+    defaults = TRANSPORT_CASES if args.transport else SCALE_CASES if args.scale else CASES
+    cases = list(dict.fromkeys(args.case or defaults))
+    uses_native_mysql = any(name in SCALE_CASES or name in TRANSPORT_CASES for name in cases)
     for binary in ("acloud-iam-api", "acloud-iam-policy", "acloud-dns-server"):
         if not os.access(bins / binary, os.X_OK):
             parser.error(f"missing executable: {bins / binary}")
@@ -92,7 +105,7 @@ def main():
              "ACLOUD_OVERVIEW_", "ACLOUD_ACCOUNT_OBJECT_")
     env = {key: value for key, value in os.environ.items() if not key.startswith(owned) and key != "PYTHONOPTIMIZE"}
     env.update(ACLOUD_TEST_PRODUCT_DOMAINS="1", ACLOUD_TEST_MYSQL_TCP_ONLY="1")
-    if uses_scale:
+    if uses_native_mysql:
         for key, command in (("ACLOUD_REVIEW_MYSQLD", "mysqld"), ("ACLOUD_REVIEW_MYSQL", "mysql")):
             executable = shutil.which(env.get(key) or command)
             if executable is None:
@@ -111,6 +124,11 @@ def main():
                 script, *options = SCALE_CASES[name]
                 args_for_case = [str(suite.with_name(script)), "--bin-dir", str(bins),
                                  "--out", str(root / name), *options]
+            elif name in TRANSPORT_CASES:
+                script, named_args = TRANSPORT_CASES[name]
+                bin_dir, case_out = str(bins), str(root / name)
+                args_for_case = [str(suite.with_name(script)),
+                                 *(["--bin-dir", bin_dir, "--out", case_out] if named_args else [bin_dir, case_out])]
             elif name == SYSTEM_ROLE_CASE:
                 args_for_case = [str(suite.with_name("account-role-entry-scale-local.py")),
                                  "--bin-dir", str(bins), "--out", str(root / name)]
