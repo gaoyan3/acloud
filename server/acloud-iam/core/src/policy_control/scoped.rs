@@ -1468,7 +1468,7 @@ fn write(
             if !scopes.iter().all(|scope|g.can_reference(entry,scope)){return Err(forbidden());}
             if subject_kind=="group"{
                 let group=g.groups.get(&subject).ok_or_else(forbidden)?;
-                if !grant_options_page::submitted_objects_readable(g,actor,active,&scopes,&[(group,IamKind::Group)])?[0]{
+                if !grant_options_page::submitted_group_readable(g,actor,active,&scopes,group)?{
                     return Err(forbidden());
                 }
             }

@@ -123,16 +123,20 @@ pub(super) fn is_visible_duplicate(g:&Graph,kind:&str,id:&str,role:&str,readable
         .any(|(bound,scope)|bound==role&&readable.contains(scope.as_str()))
 }
 
-// Exact checks for objects named in a submitted mutation, not for list rows.
-pub(super) fn submitted_objects_readable<'a>(
-    g:&'a Graph,actor:&'a str,active:Option<&'a ActiveRole>,scopes:&[&'a str],
-    chunk:&[(&'a Entry,IamKind)],
-)->R<Vec<bool>>{
-    let checks=chunk.iter().enumerate().flat_map(|(i,&(item,kind))|scopes.iter().map(move|scope|
-        Ok((i,read_batch::Check::entry(g,scope,kind,item)))));
-    let mut allowed=vec![0;chunk.len()];
-    for index in read_batch::rows(g,actor,active,63,checks){allowed[index?]+=1;}
-    Ok(allowed.into_iter().map(|count|count==scopes.len()).collect())
+// This exact check is only for the submitted group, after GrantRole passes.
+// Share the transport for selected- and all-role reads, keeping both verdicts
+// and the alias/complement fallback. No group reads run for denied writes.
+pub(super) fn submitted_group_readable(
+    g:&Graph,actor:&str,active:Option<&ActiveRole>,scopes:&[&str],group:&Entry,
+)->R<bool>{
+    let mut allowed=true;
+    for scopes in scopes.chunks(64){
+        let checks=scopes.iter().map(|scope|read_batch::Check::entry(g,scope,IamKind::Group,group)).collect::<Vec<_>>();
+        let decisions=read_batch::parent_collection_visibility(g,actor,active,&checks.iter().collect::<Vec<_>>())?;
+        if decisions.len()!=checks.len(){return Err(Fault(StatusCode::SERVICE_UNAVAILABLE,"Policy 判定不完整"));}
+        allowed &= default_roles::check_outcome(&decisions)?;
+    }
+    Ok(allowed)
 }
 
 // This picker reads one named user and a role collection. Keep the

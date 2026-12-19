@@ -252,36 +252,6 @@ pub(super) fn visibility(g: &Graph, actor: &str, active: Option<&ActiveRole>, ch
     Ok(all)
 }
 
-pub(super) fn rows<'a, T: 'a>(
-    g: &'a Graph, actor: &'a str, active: Option<&'a ActiveRole>, page_size: usize,
-    mut candidates: impl Iterator<Item = R<(T, Check<'a>)>> + 'a,
-) -> impl Iterator<Item = R<T>> + 'a {
-    let batch_size = page_size.saturating_add(1).clamp(16, 64);
-    let mut pending = Vec::new().into_iter();
-    let mut stopped = false;
-    std::iter::from_fn(move || {
-        while !stopped {
-            if let Some(row) = pending.next() { return Some(row); }
-            let chunk = match candidates.by_ref().take(batch_size).collect::<R<Vec<_>>>() {
-                Ok(chunk) if chunk.is_empty() => return None,
-                Ok(chunk) => chunk,
-                Err(e) => { stopped = true; return Some(Err(e)); }
-            };
-            let checks: Vec<_> = chunk.iter().map(|(_, check)| check).collect();
-            let decisions = match visibility(g,actor,active,&checks) {
-                Ok(decisions) => decisions,
-                Err(e) => { stopped = true; return Some(Err(e)); }
-            };
-            pending = chunk.into_iter().zip(decisions).filter_map(|((row, _), verdict)| match verdict {
-                Decision::Allow => Some(Ok(row)),
-                Decision::ExplicitDeny | Decision::ImplicitDeny => None,
-                _ => Some(Err(Fault(StatusCode::SERVICE_UNAVAILABLE, "Policy 未能完成权限判定"))),
-            }).collect::<Vec<_>>().into_iter();
-        }
-        None
-    })
-}
-
 /// Keep the common first witness a single check, then grow bounded batches.
 pub(super) fn first_witness<T>(
     mut options:impl Iterator<Item=T>,followup_width:usize,mut evaluate:impl FnMut(&[T])->R<Vec<Decision>>,
