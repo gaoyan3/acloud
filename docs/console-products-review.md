@@ -28,5 +28,7 @@ ACLOUD_TEST_PRODUCT_DOMAINS=1 ACLOUD_TEST_HOME_COMPACT=1 \
 The signed-in reload uses one workspace-context request to check the identity
 and current workspace used by the product links. An invalid scope or failed
 context check must not pass a scope to the destination product. It must not fetch hidden option lists or evaluate write actions.
-The test reports the browser API calls and distinct Policy request IDs
-separately, then verifies navigation to all four products with the same cookie.
+The test reports browser API calls and actual Policy HTTP calls separately,
+including collection requests that do not emit individual decision log rows.
+For each product it verifies same-cookie navigation, one entry request and one
+initial list request, with no write action checks and the exact Policy version.

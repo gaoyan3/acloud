@@ -75,8 +75,12 @@ const host=service=>{
       const url=new URL(request.url());
       if(url.origin===origin&&url.pathname.startsWith('/api/'))pageRequests.push(request.method()+' '+url.pathname);
     };
-    const policyLog=process.env.ACLOUD_CONSOLE_POLICY_LOG;
-    const offset=fs.statSync(policyLog).size;
+    const policyBudget=process.env.ACLOUD_CONSOLE_POLICY_READ_BUDGET;
+    const offset=fs.statSync(policyBudget).size;
+    function readChecks(start){
+      return fs.readFileSync(policyBudget).subarray(start).toString().trim().split('\n')
+        .filter(Boolean).map(line=>JSON.parse(line));
+    }
     page.on('request',track);
     const contextResponse=page.waitForResponse(match(origin,'scoped/workspace-context'));
     await page.goto(origin);
@@ -94,30 +98,13 @@ const host=service=>{
     page.off('request',track);
     assert.deepEqual(pageRequests,['POST /api/scoped/workspace-context']);
     const readActions=new Set(['iam:GetOwnSession','iam:ListOwnWorkspaces','iam:ListWorkspace','iam:GetAccount','iam:GetProject']);
-    function launcherChecks(){
-      return fs.readFileSync(policyLog).subarray(offset).toString().split('\n').flatMap(line=>{
-        if(!line.startsWith('{'))return [];
-        try{const event=JSON.parse(line);return event.event==='policy_decision'?[event]:[];}
-        catch{return [];}
-      });
-    }
-    await assertPolicyReads();
-    async function assertPolicyReads(){
-      const stop=Date.now()+2000;
-      let rows=[];
-      do{
-        rows=launcherChecks();
-        if(rows.some(row=>row.action==='iam:GetAccount'))break;
-        await new Promise(resolve=>setTimeout(resolve,25));
-      }while(Date.now()<stop);
-      const actions=rows.map(row=>row.action);
-      assert.equal(actions.filter(action=>action==='iam:GetOwnSession').length,1,JSON.stringify(actions));
-      assert(actions.includes('iam:GetOwnSession')&&actions.includes('iam:GetAccount'),JSON.stringify(actions));
-      assert(actions.every(action=>readActions.has(action)),JSON.stringify(actions));
-      console.log('Launcher reload: HTTP requests='+pageRequests.length+
-        ', Policy request IDs='+new Set(rows.map(row=>row.policy_request_id)).size+
-        ', read actions='+[...new Set(actions)].sort().join(', '));
-    }
+    const reloadChecks=readChecks(offset);
+    const reloadActions=reloadChecks.flatMap(row=>row.actions);
+    assert.equal(reloadActions.filter(action=>action==='iam:GetOwnSession').length,1,JSON.stringify(reloadActions));
+    assert(reloadActions.includes('iam:GetAccount')&&reloadActions.every(action=>readActions.has(action)),JSON.stringify(reloadActions));
+    assert(reloadChecks.every(row=>row.status===200&&row.version_matches));
+    console.log('Launcher reload: HTTP requests='+pageRequests.length+
+      ', Policy requests='+reloadChecks.length+', read actions='+[...new Set(reloadActions)].sort().join(', '));
     await page.screenshot({path:path.join(process.env.ACLOUD_CONSOLE_OUT,'01-首页轻量会话.png'),animations:'disabled'});
     await page.goto(origin+'/?scope='+encodeURIComponent('a/compact-test'));
     await page.getByTestId('home-iam').waitFor();
@@ -144,16 +131,49 @@ const host=service=>{
     await page.unroute(contextURL);
 
     const inspections=[
-      ['kubernetes','/api/session',body=>body.authenticated&&body.session_view==='home-v1'&&!('scopes' in body)],
-      ['dns','/api/dns/profile?'+new URLSearchParams({scope:accountId}),body=>body.current?.id===accountId&&!('scopes' in body)],
-      ['account','/api/account/summary',body=>body.authenticated&&body.user.id===login.user.id&&!('scopes' in body)],
+      ['iam','POST','/api/scoped/workspace-context','POST','/api/scoped/workspace-members-page'],
+      ['kubernetes','POST','/api/scoped/workspace-context','GET','/api/kubernetes/clusters'],
+      ['dns','GET','/api/dns/profile','GET','/api/dns/zones'],
+      ['account','GET','/api/account/summary','POST','/api/account/accounts-page'],
     ];
-    for(const [service,api,check] of inspections){
-      await page.goto(origin);
-      await page.getByTestId('home-'+service).click();
-      await page.waitForURL(u=>u.origin===host(service));
-      assert.ok(check(await json(api)),service);
-      assert.equal(await page.getByLabel('密码',{exact:true}).count(),0,service);
+    for(const [service,entryMethod,entryPath,listMethod,listPath] of inspections){
+      await page.goto(origin+'/?scope='+encodeURIComponent(accountId));
+      const card=page.getByTestId('home-'+service);
+      await card.waitFor();
+      const hostname=new URL(host(service)).hostname;
+      const site=host(service);
+      const calls=[];
+      const observe=req=>{
+        const url=new URL(req.url());
+        if(url.hostname===hostname&&url.pathname.startsWith('/api/'))
+          calls.push(req.method()+' '+url.pathname);
+      };
+      const started=fs.statSync(policyBudget).size;
+      page.on('request',observe);
+      try{
+        const entered=page.waitForResponse(r=>new URL(r.url()).origin===site&&new URL(r.url()).pathname===entryPath);
+        const listed=page.waitForResponse(r=>new URL(r.url()).origin===site&&new URL(r.url()).pathname===listPath);
+        await card.click();
+        const entry=await entered;
+        assert.equal(entry.status(),200,service);
+        const body=await entry.json();
+        assert.equal(body.authenticated,true,service);
+        assert.equal(body.user.id,login.user.id,service);
+        assert(!('scopes' in body),service);
+        if(service==='dns')assert.equal(body.current?.id,accountId);
+        if(service==='iam'||service==='kubernetes')assert.equal(body.selected?.id,accountId);
+        const list=await listed;
+        assert.equal(list.status(),200,service);
+        await list.json();
+        assert.deepEqual(calls,[entryMethod+' '+entryPath,listMethod+' '+listPath],service);
+        const rows=readChecks(started),actions=rows.flatMap(row=>row.actions);
+        assert(rows.every(row=>row.status===200&&row.version_matches),service);
+        assert(actions.length>0&&actions.every(action=>/^(?:iam|dns|kubernetes):(?:Get|List|View)/.test(action)),JSON.stringify({service,actions}));
+        console.log('Product entry '+service+': HTTP requests='+calls.length+
+          ', Policy requests='+rows.length+
+          ', read actions='+[...new Set(actions)].sort().join(', '));
+        assert.equal(await page.getByLabel('密码',{exact:true}).count(),0,service);
+      }finally{page.off('request',observe);}
     }
     await page.goto(origin);
     await welcome.waitFor();

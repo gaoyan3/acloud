@@ -100,6 +100,19 @@ with tempfile.TemporaryDirectory(prefix="acloud-products-") as d,contextlib.Exit
             if os.environ.get("ACLOUD_TEST_GRANT_OPTIONS_FAULT")=="1":
                 options_fault=stack.enter_context(options_fixture["row_failure_proxy"](edge_port))
         options_policy=f"http://127.0.0.1:{options_fault[0]}" if options_fault else edge_base
+        home_compact=os.environ.get("ACLOUD_TEST_HOME_COMPACT")=="1"
+        if home_compact:
+            import runpy
+            trace_policy=runpy.run_path(str(repo/"tests/four-service-console-local.py"))["trace_policy_http"]
+            class ReadBudget:
+                def append(self,trace):
+                    status,actions,_,requested,served,exact=trace
+                    line=json.dumps({"status":status,"actions":actions,"version_matches":
+                                     bool(exact and requested==served)})+"\n"
+                    with (tmp/"policy-read-budget.jsonl").open("a") as file:
+                        file.write(line)
+            (tmp/"policy-read-budget.jsonl").touch()
+            options_policy=stack.enter_context(trace_policy(edge_port,ReadBudget(),version_proof=True))
         env.update(keys,ACLOUD_SCOPED_POLICY_URL=options_policy)
         edge_bin=api.with_name("acloud-iam-policy")
         edge_cmd=[str(edge_bin),"scoped-policy",f"127.0.0.1:{edge_port}",backend,str(tmp/"scoped-policy.sqlite")]
@@ -427,7 +440,6 @@ with tempfile.TemporaryDirectory(prefix="acloud-products-") as d,contextlib.Exit
             with urllib.request.urlopen(account_env["PORTAL_ACCOUNT_ORIGIN"]+"/account/",timeout=1) as r:return r.status
         assert wait(account_static_ready)==200
         dns_check=os.environ.get("ACLOUD_TEST_DNS")=="1"
-        home_compact=os.environ.get("ACLOUD_TEST_HOME_COMPACT")=="1"
         outage_check=os.environ.get("ACLOUD_TEST_IAM_OUTAGE")=="1"
         console_chrome=os.environ.get("ACLOUD_TEST_CONSOLE_CHROME")=="1"
         dns_env={}
@@ -679,7 +691,8 @@ with tempfile.TemporaryDirectory(prefix="acloud-products-") as d,contextlib.Exit
         else:
             subprocess.run(["node",str(repo/"tests"/browser_script)],env={**os.environ,
                 "ACLOUD_IAM_TEST":iam,"ACLOUD_DIRECT_WEB_PORT":str(iam_port),"ACLOUD_CONSOLE_BROWSER_PASSWORD":pw,"ACLOUD_CONSOLE_OUT":str(out),
-                "ACLOUD_CONSOLE_POLICY_LOG":str(tmp/"scoped-policy.log")},check=True)
+                "ACLOUD_CONSOLE_POLICY_LOG":str(tmp/"scoped-policy.log"),
+                "ACLOUD_CONSOLE_POLICY_READ_BUDGET":str(tmp/"policy-read-budget.jsonl")},check=True)
         if group_page:
             import urllib.error
             login=urllib.request.Request(backend+"/api/login",
