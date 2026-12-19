@@ -95,6 +95,9 @@ class Targets(unittest.TestCase):
                      "tests/httproute_fixture.py", "deploy/k3s/httproute/acloud-account.yaml"):
             self.assertTrue(browser_smoke([path]), path)
         self.assert_images(["tests/account-details-browser.cjs", "tests/default-console-local.py"], [])
+        for case in ("tests/group-members-paging-browser.cjs", "tests/home-compact-browser.cjs"):
+            self.assertTrue(browser_smoke([case]), case)
+            self.assert_images([case], [])
 
     def test_real_git_ranges_and_post_build_race(self):
         script = str(Path(__file__).with_name("ci_targets.py").resolve())

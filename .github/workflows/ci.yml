@@ -240,19 +240,33 @@ jobs:
         run: |
           /usr/bin/python3 tests/iam-browser-smoke.py --mysql-image mysql:8.4 --bin-dir target/debug --dns-dist web/acloud-dns/dist --account-dist web/acloud-account/dist --kube-dist web/acloud-kubernetes/dist --out "$RUNNER_TEMP/acloud-iam-browser"
           /usr/bin/python3 tests/iam-wildcard-role-local.py --mysql-image mysql:8.4 --bin-dir target/debug --out "$RUNNER_TEMP/acloud-iam-wildcard"
+      - name: Prepare product-domain Chromium fixtures
+        run: |
+          set -euo pipefail
+          export TMPDIR="$(mktemp -d "$RUNNER_TEMP/acloud-chromium.XXXXXX")"
+          CHROMIUM_EXECUTABLE="$(cd tests/iam-browser && node --input-type=module -e 'import c from "@sparticuz/chromium"; console.log(await c.executablePath());')"
+          {
+            printf 'CHROMIUM_EXECUTABLE=%s\n' "$CHROMIUM_EXECUTABLE"
+            printf 'PLAYWRIGHT_MODULE=%s\n' "$PWD/tests/iam-browser/node_modules/playwright-core"
+          } >> "$GITHUB_ENV"
       - name: Verify Account details across policy revisions
         env:
           ACLOUD_TEST_ACCOUNT_DETAILS: '1'
           ACLOUD_TEST_MYSQL_IMAGE: mysql:8.4
           ACLOUD_TEST_PRODUCT_DOMAINS: '1'
-        run: |
-          set -euo pipefail
-          export PLAYWRIGHT_MODULE="$PWD/tests/iam-browser/node_modules/playwright-core"
-          export TMPDIR="$(mktemp -d)"
-          trap 'rm -rf "$TMPDIR"' EXIT
-          CHROMIUM_EXECUTABLE="$(cd tests/iam-browser && node --input-type=module -e 'import c from "@sparticuz/chromium"; console.log(await c.executablePath());')"
-          export CHROMIUM_EXECUTABLE
-          /usr/bin/python3 tests/default-console-local.py target/debug/acloud-iam-api "$RUNNER_TEMP/acloud-account-details"
+        run: /usr/bin/python3 tests/default-console-local.py target/debug/acloud-iam-api "$RUNNER_TEMP/acloud-account-details"
+      - name: Verify IAM group member reads and deferred writes
+        env:
+          ACLOUD_TEST_GROUP_MEMBERS_PAGING: '1'
+          ACLOUD_TEST_MYSQL_IMAGE: mysql:8.4
+          ACLOUD_TEST_PRODUCT_DOMAINS: '1'
+        run: /usr/bin/python3 tests/default-console-local.py target/debug/acloud-iam-api "$RUNNER_TEMP/acloud-group-members"
+      - name: Verify product links, re-login and deferred role reads
+        env:
+          ACLOUD_TEST_HOME_COMPACT: '1'
+          ACLOUD_TEST_MYSQL_IMAGE: mysql:8.4
+          ACLOUD_TEST_PRODUCT_DOMAINS: '1'
+        run: /usr/bin/python3 tests/default-console-local.py target/debug/acloud-iam-api "$RUNNER_TEMP/acloud-product-links"
 
   test:
     # Stable check even when docs-only PRs have no service tests to run.

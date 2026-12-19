@@ -78,6 +78,7 @@ def browser_smoke(paths, force=False):
              "tests/workspace-canonical-entry-browser.cjs", "tests/four-service-console-local.py",
              "tests/four-service-isolation-local.py", "tests/test_four_mysql_harness.py",
              "tests/default-console-local.py", "tests/account-details-browser.cjs",
+             "tests/group-members-paging-browser.cjs", "tests/home-compact-browser.cjs",
              "tests/account-person-fixture.cjs", "tests/console_split_fixture.py", "tests/httproute_fixture.py"}
     return force or any(
         p in files
