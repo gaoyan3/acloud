@@ -1,5 +1,7 @@
 # ACloud 开发控制台
 
+[平台能力评估与演进路线图](docs/acloud-roadmap.md) · 查看建设顺序、DNS 数据范围验收样例和高可用验证计划。
+
 **当前开发入口只有新版。** 登录后默认进入 ACloud 首页，再选 IAM 或 Kubernetes。默认部署不再读取账号目录 JSON，也不回退旧页面。
 
 - `server/acloud-iam/{api,policy,server,core}`：IAM 后端、边缘引擎、历史独立服务组件和共享内核。

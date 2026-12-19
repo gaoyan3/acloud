@@ -44,6 +44,10 @@ fn profile_visible(g:&Graph,actor:&str,active:Option<&ActiveRole>,scope:&Scope)-
         "project"=>IamKind::Project,
         _=>return Ok(None),
     };
+    if scope.kind=="project" && g.limited.grants(g,actor,&scope.id).next().is_some(){
+        if !dns_navigation_allowed(g,actor,scope,active)?{return Ok(None);}
+        return Ok(Some(g.iam_read_checked(actor,&scope.id,active,kind,g.scope_arn(scope).as_deref())?));
+    }
     let Some(resource)=dns_resource(g,actor,scope,active)else{return Ok(None);};
     // Keep the legacy Policy availability check for the empty attachment
     // case, which the shared read batch normally resolves locally.
@@ -76,19 +80,38 @@ fn candidates<'a>(g:&'a Graph, account:Option<&'a str>, after:&'a str)->Box<dyn 
 }
 
 struct ProjectChoices<'a>{
+    restricted:BTreeSet<&'a str>,
     navigation:workspace_project_authority::Authority<'a>,
     metadata:workspace_project_authority::Authority<'a>,
+}
+
+// Keep ordinary project projection and IAM label checks independent of
+// restricted DNS grants. Only missing navigation needs concrete zone checks.
+fn restricted_choices<'a>(g:&Graph,actor:&str,active:Option<&ActiveRole>,
+    navigation:&workspace_project_authority::Authority<'_>,projects:&[&'a Scope])->R<BTreeSet<&'a str>>{
+    if g.limited.is_empty(){return Ok(BTreeSet::new());}
+    let candidates=g.limited.project_candidates(g,actor,projects);
+    let mut missing=Vec::new();
+    for &scope in projects{
+        if !candidates.contains(scope.id.as_str()){continue;}
+        if dns_resource(g,actor,scope,active).is_none()||!navigation.visible(scope)?{
+            missing.push(scope);
+        }
+    }
+    dns_scope_plan::navigation(g,actor,active,missing)
 }
 
 impl<'a> ProjectChoices<'a>{
     fn load(g:&'a Graph,actor:&'a str,active:Option<&'a ActiveRole>,
             projects:impl Iterator<Item=&'a Scope>)->R<Self>{
-        let candidates:Vec<_>=projects.filter(|scope|dns_resource(g,actor,scope,active).is_some()).collect();
+        let projects:Vec<_>=projects.collect();
+        let candidates:Vec<_>=projects.iter().copied().filter(|scope|dns_resource(g,actor,scope,active).is_some()).collect();
         let mut navigation=workspace_project_authority::Authority::for_dns(g,actor,active);
         let mut metadata=workspace_project_authority::Authority::new(g,actor,active);
         navigation.compile_bindings(candidates.iter().copied())?;
         metadata.compile_bindings(candidates.into_iter())?;
-        Ok(Self{navigation,metadata})
+        let restricted=restricted_choices(g,actor,active,&navigation,&projects)?;
+        Ok(Self{navigation,metadata,restricted})
     }
 
     fn window(g:&'a Graph,actor:&'a str,active:Option<&'a ActiveRole>,projects:&[&'a Scope])->R<Self>{
@@ -97,13 +120,15 @@ impl<'a> ProjectChoices<'a>{
         let mut navigation=workspace_project_authority::Authority::for_dns(g,actor,active);
         let mut metadata=workspace_project_authority::Authority::new(g,actor,active);
         workspace_project_authority::Authority::dns_picker_window(&mut navigation,&mut metadata,&eligible)?;
-        Ok(Self{navigation,metadata})
+        let restricted=restricted_choices(g,actor,active,&navigation,projects)?;
+        Ok(Self{navigation,metadata,restricted})
     }
 
     fn visible(&self,g:&Graph,actor:&str,active:Option<&ActiveRole>,scope:&Scope)->R<Option<bool>>{
         // Use the same structural eligibility as an explicitly named DNS
         // scope; project and account-wide bindings are not interchangeable.
-        if dns_resource(g,actor,scope,active).is_none()||!self.navigation.visible(scope)?{
+        if !self.restricted.contains(scope.id.as_str()) &&
+            (dns_resource(g,actor,scope,active).is_none()||!self.navigation.visible(scope)?){
             return Ok(None);
         }
         // DNS admission alone exposes the navigation key, not IAM metadata.

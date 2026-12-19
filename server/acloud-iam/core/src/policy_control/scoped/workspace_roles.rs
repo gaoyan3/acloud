@@ -72,12 +72,7 @@ fn workspace<'a>(g:&'a Graph,actor:&str,q:&Query,
     if q.product.is_some(){
         // A DNS choice reads a person's own bindings, not IAM catalogue
         // entries. Use precisely the DNS resource and action for this scope.
-        let Some(resource)=dns_resource(g,actor,scope,None) else{return Err(forbidden());};
-        return match evaluate_scoped_resource(g,actor,"dns:ListZones",&resource,None)?{
-            Decision::Allow=>Ok((scope,false)),
-            Decision::Indeterminate=>Err(Fault(StatusCode::SERVICE_UNAVAILABLE,"Policy 未能完成 DNS 范围鉴权")),
-            _=>Err(forbidden()),
-        };
+        return if dns_navigation_allowed(g,actor,scope,None)?{Ok((scope,false))}else{Err(forbidden())};
     }
     if read_scope(g,actor,scope)?{return Ok((scope,true));}
     // A project-only member can open the parent picker using a real
@@ -219,6 +214,10 @@ pub(super) fn page(g:&Graph,actor:&str,q:&Query)->R<Value>{
         }
     }
     if q.product.is_some(){
+        // Only the DNS picker may advertise restricted roles at this project.
+        for (id,_) in g.limited.grants(g,actor,&at.id){
+            candidates.entry(id).or_default().insert(&at.id);
+        }
         // This is an own-binding directory, not a capability check on each option.
         // DNS operations still evaluate the chosen role and actual target independently.
         let applies=|role:&Entry,bindings:&BTreeSet<&str>|bindings.iter().any(|binding|

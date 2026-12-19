@@ -67,13 +67,17 @@ pub(super) fn roles<'a>(g:&'a Graph,user:&'a str,project:&'a Scope)->impl Iterat
 }
 
 pub(super) fn roles_for_account<'a>(g:&'a Graph,user:&'a str,account:&'a str)->impl Iterator<Item=&'a str>+'a{
+    sources(g,user,account).map(|(role,_)|role)
+}
+
+pub(super) fn sources<'a>(g:&'a Graph,user:&'a str,account:&'a str)->impl Iterator<Item=(&'a str,Option<&'a str>)>+'a{
     let can_apply=!g.project_wildcards.is_empty()&&g.tenant_binding_recipient(user,account);
     let user_rows=can_apply.then(||g.project_wildcards.get(&("user".into(),user.to_owned()))).flatten();
     let groups=can_apply.then(||g.user_groups.get(user)).flatten().into_iter().flatten()
-        .filter_map(move|group|g.project_wildcards.get(&("group".into(),group.clone())));
-    user_rows.into_iter().chain(groups).flat_map(move|rows|
+        .filter_map(move|group|g.project_wildcards.get(&("group".into(),group.clone())).map(|rows|(rows,Some(group.as_str()))));
+    user_rows.into_iter().map(|rows|(rows,None)).chain(groups).flat_map(move|(rows,group)|
         rows.range((account.to_owned(),String::new())..)
-            .take_while(move|(a,_)|a==account).map(|(_,role)|role.as_str()))
+            .take_while(move|(a,_)|a==account).map(move|(_,role)|(role.as_str(),group)))
 }
 
 pub(super) fn add(db:&Db,g:&Graph,actor:&str,account:&str,kind:&str,subject:&str,role:&str,active:Option<&ActiveRole>)->R<String>{

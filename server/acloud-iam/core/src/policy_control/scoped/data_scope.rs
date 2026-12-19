@@ -1,0 +1,959 @@
+//! Restricted bindings are deliberately absent from Graph::grants. A consumer
+//! that cannot represent resource limits must never see a workspace-wide role.
+use super::*;
+use std::collections::HashMap;
+
+const MAX_ZONES: usize = 128;
+
+fn id(raw: &str) -> Result<u128, String> {
+    if raw.len() != 32
+        || !raw
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+    {
+        return Err("invalid limited grant or DNS zone identifier".into());
+    }
+    u128::from_str_radix(raw, 16).map_err(|_| "invalid hexadecimal identifier".into())
+}
+
+#[derive(Default)]
+pub(super) struct Index {
+    // Compact sorted vectors avoid a hash allocation per small grant.
+    zones: HashMap<u128, Vec<u128>>,
+    bindings: Vec<(String, String, String, String, u128)>,
+}
+
+impl Index {
+    pub(super) fn is_empty(&self) -> bool {
+        self.zones.is_empty()
+    }
+    pub(super) fn contains(&self, kind: &str, subject: &str, scope: &str, role: &str) -> bool {
+        self.bindings
+            .binary_search_by(|(k, s, p, r, _)| {
+                (k.as_str(), s.as_str(), p.as_str(), r.as_str()).cmp(&(kind, subject, scope, role))
+            })
+            .is_ok()
+    }
+    fn subjects<'a>(
+        g: &'a Graph,
+        user: &'a str,
+    ) -> impl Iterator<Item = (&'static str, &'a str)> + 'a {
+        let groups = g
+            .user_groups
+            .get(user)
+            .into_iter()
+            .flatten()
+            .filter(move |group| {
+                g.groups
+                    .get(*group)
+                    .is_some_and(|entry| g.tenant_binding_recipient(user, &entry.owner))
+            })
+            .map(|group| ("group", group.as_str()));
+        std::iter::once(("user", user)).chain(groups)
+    }
+
+    // Seek only the current principals' bindings in the picker key range.
+    // This is a candidate index, never proof of membership or visibility.
+    pub(super) fn project_candidates<'a>(
+        &'a self,
+        g: &Graph,
+        user: &str,
+        projects: &[&Scope],
+    ) -> BTreeSet<&'a str> {
+        let mut ids = BTreeSet::new();
+        let Some(lo) = projects.iter().map(|p| p.id.as_str()).min() else {
+            return ids;
+        };
+        let hi = projects.iter().map(|p| p.id.as_str()).max().unwrap_or(lo);
+        for (kind, subject) in Self::subjects(g, user) {
+            let start = self.bindings.partition_point(|(k, s, p, _, _)| {
+                (k.as_str(), s.as_str(), p.as_str()) < (kind, subject, lo)
+            });
+            for (k, s, p, _, _) in &self.bindings[start..] {
+                if k != kind || s != subject || p.as_str() > hi {
+                    break;
+                }
+                ids.insert(p.as_str());
+            }
+        }
+        ids
+    }
+    pub(super) fn grants<'a>(
+        &'a self,
+        g: &'a Graph,
+        user: &'a str,
+        project: &'a str,
+    ) -> impl Iterator<Item = (&'a str, &'a [u128])> + 'a {
+        let eligible = !self.is_empty() && g.tenant_binding_recipient(user, project);
+        Self::subjects(g, user)
+            .take_while(move |_| eligible)
+            .flat_map(move |(kind, subject)| {
+                let prefix = (kind, subject, project);
+                let start = self.bindings.partition_point(|(k, s, p, _, _)| {
+                    (k.as_str(), s.as_str(), p.as_str()) < prefix
+                });
+                self.bindings[start..]
+                    .iter()
+                    .take_while(move |(k, s, p, _, _)| {
+                        (k.as_str(), s.as_str(), p.as_str()) == prefix
+                    })
+                    .map(|(_, _, _, r, key)| (r.as_str(), self.zones[key].as_slice()))
+            })
+    }
+    fn matches<'a>(
+        &'a self,
+        g: &'a Graph,
+        user: &'a str,
+        project: &'a str,
+        zone: u128,
+    ) -> BTreeSet<&'a str> {
+        self.grants(g, user, project)
+            .filter_map(|(r, ids)| ids.binary_search(&zone).is_ok().then_some(r))
+            .collect()
+    }
+    fn header(
+        &mut self,
+        key: u128,
+        (kind, subject): (String, String),
+        scope: String,
+        role: String,
+    ) -> Result<(), String> {
+        if self.zones.insert(key, Vec::new()).is_some() {
+            return Err("duplicate limited grant id".into());
+        }
+        self.bindings.push((kind, subject, scope, role, key));
+        Ok(())
+    }
+    fn resource(&mut self, key: u128, zone: u128) -> Result<(), String> {
+        let zones = self
+            .zones
+            .get_mut(&key)
+            .ok_or("orphan limited grant resource")?;
+        if zones.len() >= MAX_ZONES || zones.last().is_some_and(|last| *last >= zone) {
+            return Err("invalid limited resource order, duplicate or capacity exceeded".into());
+        }
+        zones.push(zone);
+        Ok(())
+    }
+    fn finish(mut self) -> Result<Self, String> {
+        // Flat index for point and prefix searches without a tree per principal.
+        self.bindings.sort_unstable();
+        if self.bindings.windows(2).any(|w| {
+            let (a, b, c, d, _) = &w[0];
+            let (e, f, g, h, _) = &w[1];
+            (a, b, c, d) == (e, f, g, h)
+        }) {
+            return Err("duplicate limited binding".into());
+        }
+        if self.zones.values().any(Vec::is_empty) {
+            return Err("empty limited grant".into());
+        }
+        Ok(self)
+    }
+}
+
+fn header(g: &Graph, index: &mut Index, row: [String; 9]) -> Result<(), String> {
+    let [key, kind, subject, scope, role, owner, service, resource, mode]: [String; 9] = row;
+    let principal = (kind, subject);
+    let valid_subject = match principal.0.as_str() {
+        "user" => g.users.contains_key(&principal.1) && g.workspace_member(&principal.1, &scope),
+        "group" => g
+            .groups
+            .get(&principal.1)
+            .is_some_and(|group| g.contains(&group.owner, &scope)),
+        _ => false,
+    };
+    if service != "dns"
+        || resource != "zone"
+        || mode != "include"
+        || !valid_subject
+        || !g
+            .scopes
+            .get(&scope)
+            .is_some_and(|s| s.kind == "project" && s.public_id.as_ref() == Some(&owner))
+        || !g
+            .roles
+            .get(&role)
+            .is_some_and(|r| g.can_reference(r, &scope))
+        || g.grants
+            .get(&principal)
+            .is_some_and(|rows| rows.binary_search(&(role.clone(), scope.clone())).is_ok())
+    {
+        return Err("invalid or conflicting limited grant".into());
+    }
+    index.header(id(&key)?, principal, scope, role)
+}
+
+// Keep the two scans on the caller's revision snapshot. No nested query
+// while streaming: the connection is occupied until the rows guard drops.
+pub(super) fn load(db: &Db, g: &Graph) -> Result<Index, String> {
+    let mut tables = 0;
+    each(
+        db,
+        "SELECT table_name FROM information_schema.tables WHERE table_schema=DATABASE()
+        AND table_name IN ('scoped_limited_grant','scoped_limited_grant_resource')",
+        |_| {
+            tables += 1;
+            Ok(())
+        },
+    )?;
+    let mut index = Index::default();
+    match tables {
+        0 => return Ok(index), // legacy installation
+        2 => {}
+        _ => return Err("incomplete limited grant schema".into()),
+    }
+    {
+        let mut rows = db.streaming_rows(
+            "SELECT grant_id,subject_kind,subject_id,scope_id,role_id,
+            owner_id,service,resource_type,mode FROM scoped_limited_grant",
+        )?;
+        while let Some(fields) = rows.next_utf8::<9>()? {
+            header(g, &mut index, fields)?;
+        }
+    }
+    let mut rows = db.streaming_rows(
+        "SELECT grant_id,resource_id FROM scoped_limited_grant_resource
+        ORDER BY grant_id,resource_id",
+    )?;
+    while let Some([grant, zone]) = rows.next_utf8::<2>()? {
+        index.resource(id(&grant)?, id(&zone)?)?;
+    }
+    index.finish()
+}
+
+pub(super) fn target_roles<'a>(
+    g: &'a Graph,
+    user: &'a str,
+    scope: &'a Scope,
+    target: &DnsTarget,
+) -> R<BTreeSet<&'a str>> {
+    if g.limited.is_empty() {
+        return Ok(BTreeSet::new());
+    }
+    let zone = match target {
+        DnsTarget::Zone { id } => id,
+        DnsTarget::Record { zone, .. } => zone,
+        DnsTarget::ZoneName { .. } => return Ok(BTreeSet::new()),
+    };
+    Ok(g.limited.matches(
+        g,
+        user,
+        &scope.id,
+        id(zone).map_err(|_| bad("无效的域名 ID"))?,
+    ))
+}
+
+pub(super) fn policy_sets<'g>(
+    g: &'g Graph,
+    actor: &str,
+    base: &Resource,
+    selection: Option<&ActiveRole>,
+    extra: &BTreeSet<&str>,
+) -> (Vec<&'g str>, Option<Vec<&'g str>>) {
+    let policies = |selected: Option<&ActiveRole>| {
+        let mut ids = g.resolve(actor, base, selected);
+        for role in extra {
+            if selected.is_some_and(|s| s.role != *role) {
+                continue;
+            }
+            if let Some(entry) = g.roles.get(*role) {
+                ids.extend(g.linked_policy_ids(entry));
+            }
+        }
+        ids.sort_unstable();
+        ids.dedup();
+        ids
+    };
+    let all = policies(None);
+    let selected = selection.map(|s| policies(Some(s))).filter(|v| v != &all);
+    (all, selected)
+}
+
+// All contexts here belong to ONE concrete target. Never reuse a workspace
+// Allow from this call for another zone or a collection.
+pub(super) fn evaluate_target(
+    g: &Graph,
+    actor: &str,
+    requests: &[(&str, &Resource)],
+    selection: Option<&ActiveRole>,
+    extra: &BTreeSet<&str>,
+) -> R<Vec<Decision>> {
+    let base = requests.first().ok_or_else(forbidden)?.1;
+    let (all, selected) = policy_sets(g, actor, base, selection, extra);
+    let mut checks = Vec::new();
+    let mut bases = String::new();
+    for (action, resource) in requests {
+        checks.push(attachment_input(g, actor, action, resource, &all));
+        bases.push('a');
+        if let Some(ids) = &selected {
+            checks.push(attachment_input(g, actor, action, resource, ids));
+            bases.push('s');
+        }
+    }
+    let results = g.evaluate_logged(checks, g.decision_log(actor, selection, &bases))?;
+    if results.len() != bases.len() {
+        return Err(Fault(StatusCode::SERVICE_UNAVAILABLE, POLICY_UNAVAILABLE));
+    }
+    Ok(results
+        .chunks(if selected.is_some() { 2 } else { 1 })
+        .map(|pair| {
+            if pair[0] == Decision::Allow {
+                *pair.last().unwrap()
+            } else {
+                pair[0]
+            }
+        })
+        .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    const PROJECT: &str = "a/demo/prod";
+    const OWNER: &str = "1234567890123456";
+    pub(super) fn fixture() -> Graph {
+        let mut wire:Wire=serde_json::from_value(json!({
+            "revision":7,"registry":{"actions":{"dns:ListZones":{
+                "resource_types":{"zone":"arn:acloud:dns::*:*"},"required_types":["zone"]
+            }}},
+            "scopes":{
+                "system":{"id":"system","parent":"","name":"root","kind":"system","slug":"system"},
+                "a/demo":{"id":"a/demo","parent":"system","name":"demo","kind":"account","slug":"demo","public_id":"123456789012"},
+                (PROJECT):{"id":PROJECT,"parent":"a/demo","kind":"project","name":"prod","slug":"prod","public_id":OWNER}
+            },
+            "users":{"alice":false,"bob":false},"members":{"alice":{(PROJECT):false},"bob":{"a/demo":false}},
+            "policies":{},"roles":{},"role_policies":{},"resources":{},
+            "groups":{"dev":{"id":"dev","name":"dev","owner":PROJECT,"reusable":false}},
+            "user_groups":{"alice":["dev"]},"grants":[]
+        })).unwrap();
+        register_dns_actions(&mut wire.registry).unwrap();
+        default_roles::registry(&mut wire.registry).unwrap();
+        let entry = Entry {
+            id: "self-service".into(),
+            name: "self-service".into(),
+            owner: "system".into(),
+            reusable: false,
+        };
+        wire.roles.insert(entry.id.clone(), entry.clone());
+        wire.role_policies
+            .insert(entry.id.clone(), BTreeSet::from([entry.id.clone()]));
+        wire.policies.insert(entry.id.clone(),(entry,json!({"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"iam:ListOwnWorkspaces","Resource":"*"}]}).to_string()));
+        for role in ["reader", "writer", "deny"] {
+            let entry = Entry {
+                id: role.into(),
+                owner: PROJECT.into(),
+                name: role.into(),
+                reusable: false,
+            };
+            wire.roles.insert(role.into(), entry.clone());
+            let action = if role == "reader" {
+                "dns:ListZones"
+            } else {
+                "dns:*"
+            };
+            let effect = if role == "deny" { "Deny" } else { "Allow" };
+            let doc=json!({"Version":"2012-10-17","Statement":[{"Effect":effect,"Action":action,"Resource":"*"}]}).to_string();
+            wire.policies.insert(role.into(), (entry, doc));
+            wire.role_policies
+                .insert(role.into(), BTreeSet::from([role.into()]));
+        }
+        // Only the scoped compiler builds DNS child projections.
+        let mut registry = wire.registry.clone();
+        registry["revision"] = json!(wire.revision);
+        let docs = wire
+            .policies
+            .iter()
+            .map(|(id, (_, doc))| (id.clone(), doc.clone()))
+            .collect();
+        let mut graph = wire.compile().unwrap();
+        graph.evaluator = Evaluator::Review(PolicySnapshot::load_scoped(registry, &docs).unwrap());
+        graph
+    }
+    fn row(key: u128, kind: &str, subject: &str, role: &str) -> [String; 9] {
+        [
+            format!("{key:032x}"),
+            kind.into(),
+            subject.into(),
+            PROJECT.into(),
+            role.into(),
+            OWNER.into(),
+            "dns".into(),
+            "zone".into(),
+            "include".into(),
+        ]
+    }
+    #[test]
+    fn invalid_or_conflicting_headers_abort_load() {
+        let mut g = fixture();
+        for (i, bad) in [
+            (0, "ABC"),
+            (1, "other"),
+            (2, "unknown"),
+            (3, "a/demo"),
+            (4, "missing"),
+            (5, "123456789012345679"),
+            (6, "iam"),
+            (7, "record"),
+            (8, "all"),
+        ] {
+            let mut r = row(1, "user", "alice", "reader");
+            r[i] = bad.into();
+            assert!(header(&g, &mut Index::default(), r).is_err());
+        }
+        let mut x = Index::default();
+        header(&g, &mut x, row(1, "user", "alice", "reader")).unwrap();
+        header(&g, &mut x, row(2, "user", "alice", "reader")).unwrap();
+        x.resource(1, 10).unwrap();
+        x.resource(2, 11).unwrap();
+        assert!(x.finish().is_err());
+        g.grants.insert(
+            ("user".into(), "alice".into()),
+            vec![("reader".into(), PROJECT.into())],
+        );
+        assert!(header(&g, &mut Index::default(), row(3, "user", "alice", "reader")).is_err());
+    }
+    #[test]
+    fn malformed_empty_duplicate_or_oversized_sets_never_become_all() {
+        for bad in [
+            "A",
+            "",
+            "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaag",
+            "+0000000000000000000000000000000",
+        ] {
+            assert!(id(bad).is_err());
+        }
+        let new_index = || {
+            let mut x = Index::default();
+            header(&fixture(), &mut x, row(1, "user", "alice", "reader")).unwrap();
+            x
+        };
+        assert!(new_index().finish().is_err());
+        let mut x = new_index();
+        assert!(x.resource(2, 1).is_err());
+        x.resource(1, 0).unwrap();
+        assert!(x.resource(1, 0).is_err());
+        for n in 1..128 {
+            x.resource(1, n).unwrap();
+        }
+        assert!(x.resource(1, 128).is_err());
+    }
+    #[test]
+    fn restricted_roles_never_enter_unrestricted_resolution() {
+        let mut g = fixture();
+        let mut x = Index::default();
+        header(&g, &mut x, row(1, "user", "alice", "reader")).unwrap();
+        x.resource(1, 10).unwrap();
+        header(&g, &mut x, row(2, "group", "dev", "writer")).unwrap();
+        x.resource(2, 11).unwrap();
+        g.limited = x.finish().unwrap();
+        let resource = Resource {
+            id: "other".into(),
+            owner: PROJECT.into(),
+            name: "other".into(),
+            resource_type: "other".into(),
+        };
+        assert!(g.resolve("alice", &resource, None).is_empty());
+        assert!(g.limited.contains("group", "dev", PROJECT, "writer"));
+        assert!(!g.limited.contains("user", "alice", PROJECT, "writer"));
+        assert!(!g.limited.contains("user", "alice", "a/demo", "reader"));
+        assert!(checked_grant(&g, "alice", "user", "alice", "reader", PROJECT).is_err());
+        assert!(checked_grant(&g, "alice", "user", "bob", "reader", PROJECT).is_ok());
+    }
+    #[test]
+    fn group_removal_and_account_suspension_remove_effective_sources() {
+        let mut g = fixture();
+        let mut x = Index::default();
+        header(&g, &mut x, row(1, "user", "alice", "reader")).unwrap();
+        header(&g, &mut x, row(2, "group", "dev", "writer")).unwrap();
+        for zone in [10, 11] {
+            x.resource(1, zone).unwrap();
+        }
+        x.resource(2, 11).unwrap();
+        g.limited = x.finish().unwrap();
+        let roles = |g: &Graph, zone: u128| {
+            g.limited
+                .matches(g, "alice", PROJECT, zone)
+                .into_iter()
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(roles(&g, 10), ["reader"]);
+        assert_eq!(roles(&g, 11), ["reader", "writer"]);
+        assert!(roles(&g, 12).is_empty());
+        assert!(g.limited.matches(&g, "bob", PROJECT, 11).is_empty());
+        g.user_groups.remove("alice");
+        assert_eq!(roles(&g, 11), ["reader"]);
+        g.disabled_accounts
+            .insert("alice".into(), BTreeSet::from(["a/demo".into()]));
+        assert!(roles(&g, 11).is_empty());
+    }
+    #[test]
+    fn target_uses_parent_zone_and_preserves_denies_and_active_role() {
+        let mut g = fixture();
+        let mut x = Index::default();
+        for (n, role) in [(1, "reader"), (2, "writer"), (3, "deny")] {
+            header(&g, &mut x, row(n, "user", "alice", role)).unwrap();
+        }
+        for (grant, zone) in [(1, 10), (1, 11), (2, 11), (2, 12), (3, 12)] {
+            x.resource(grant, zone).unwrap();
+        }
+        g.limited = x.finish().unwrap();
+        let check = |action: &str, target: DnsTarget, role: Option<&str>| {
+            let active = role.map(|id| ActiveRole {
+                account: "a/demo".into(),
+                role: id.into(),
+            });
+            scoped_dns_target(
+                &g,
+                "alice",
+                &g.scopes[PROJECT],
+                active.as_ref(),
+                action,
+                &target,
+            )
+            .ok()
+            .unwrap()
+        };
+        let zone = |n: u128| DnsTarget::Zone {
+            id: format!("{n:032x}"),
+        };
+        let record = |n: u128| DnsTarget::Record {
+            zone: format!("{n:032x}"),
+            id: format!("{:032x}", 11),
+        };
+        assert_eq!(check("dns:ListZones", zone(10), None), Decision::Allow);
+        assert_ne!(check("dns:UpdateRecord", record(10), None), Decision::Allow);
+        assert_eq!(check("dns:UpdateRecord", record(11), None), Decision::Allow);
+        assert_ne!(
+            check("dns:UpdateRecord", record(11), Some("reader")),
+            Decision::Allow
+        );
+        assert_eq!(
+            check("dns:UpdateRecord", record(12), Some("writer")),
+            Decision::ExplicitDeny
+        );
+        assert_ne!(
+            check(
+                "dns:CreateZone",
+                DnsTarget::ZoneName {
+                    name: "new.example".into()
+                },
+                None
+            ),
+            Decision::Allow
+        );
+    }
+    fn list(g: &Graph, role: Option<&str>, record_parent: Option<u128>, v2: bool) -> R<Value> {
+        let target = record_parent.map(|id| json!({"kind":"zone","id":format!("{id:032x}")}));
+        let action = if target.is_some() {
+            "dns:ListRecords"
+        } else {
+            "dns:ListZones"
+        };
+        let protocol = if v2 {
+            "dns-collection-v2"
+        } else {
+            "dns-target-v1"
+        };
+        let q = serde_json::from_value(json!({"protocol":protocol,"scope":PROJECT,
+            "action":action,"role":role,"target":target,"collection":true}))
+        .unwrap();
+        dns_check(g, "alice", q)
+    }
+
+    #[test]
+    fn collection_matches_individual_decisions_across_group_role_deny_and_revoke() {
+        let mut g = fixture();
+        let mut x = Index::default();
+        header(&g, &mut x, row(1, "user", "alice", "reader")).unwrap();
+        header(&g, &mut x, row(2, "group", "dev", "writer")).unwrap();
+        header(&g, &mut x, row(3, "user", "alice", "deny")).unwrap();
+        for (grant, zone) in [(1, 10), (1, 11), (2, 11), (2, 12), (2, 13), (3, 13)] {
+            x.resource(grant, zone).unwrap();
+        }
+        g.limited = x.finish().unwrap();
+        assert!(list(&g, None, None, false).is_err());
+        for role in [None, Some("reader"), Some("writer")] {
+            let plan = list(&g, role, None, true).map_err(|e| e.1).unwrap();
+            assert_eq!(plan["allowed"]["kind"], "only");
+            let active = role.map(|s| ActiveRole {
+                account: "a/demo".into(),
+                role: s.into(),
+            });
+            for n in 9..15 {
+                let id = format!("{n:032x}");
+                let visible = plan["allowed"]["ids"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!(id));
+                let single = scoped_dns_target(
+                    &g,
+                    "alice",
+                    &g.scopes[PROJECT],
+                    active.as_ref(),
+                    "dns:ListZones",
+                    &DnsTarget::Zone { id },
+                );
+                assert_eq!(
+                    visible,
+                    single.ok() == Some(Decision::Allow),
+                    "{role:?} {n}"
+                );
+            }
+        }
+        assert!(list(&g, None, Some(10), true).is_err());
+        list(&g, None, Some(11), true).map_err(|e| e.1).unwrap();
+        assert!(list(&g, None, Some(13), true).is_err());
+        g.user_groups.remove("alice");
+        assert!(list(&g, None, Some(11), true).is_err());
+        assert_eq!(
+            list(&g, None, None, true).ok().unwrap()["allowed"]["ids"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+    }
+    #[test]
+    fn unrestricted_grant_keeps_new_zones_but_respects_local_denies() {
+        let mut g = fixture();
+        g.grants.insert(
+            ("user".into(), "alice".into()),
+            vec![("reader".into(), PROJECT.into())],
+        );
+        let legacy = list(&g, None, None, false).map_err(|e| e.1).unwrap();
+        assert!(legacy.get("allowed").is_none());
+        let mut x = Index::default();
+        header(&g, &mut x, row(1, "group", "dev", "deny")).unwrap();
+        x.resource(1, 10).unwrap();
+        g.limited = x.finish().unwrap();
+        let plan = list(&g, Some("reader"), None, true)
+            .map_err(|e| e.1)
+            .unwrap();
+        assert_eq!(plan["allowed"]["kind"], "all");
+        assert_eq!(
+            plan["denied"],
+            json!({"kind":"finite","ids":[format!("{:032x}",10)]})
+        );
+    }
+    #[test]
+    fn sparse_batches_preserve_all_ids_or_refuse_overflow() {
+        let mut g = fixture();
+        let mut x = Index::default();
+        for n in 0..9u128 {
+            let name = format!("group-{n}");
+            let mut group = g.groups["dev"].clone();
+            group.id = name.clone();
+            g.groups.insert(name.clone(), group);
+            g.user_groups.get_mut("alice").unwrap().insert(name.clone());
+            header(&g, &mut x, row(n, "group", &name, "reader")).unwrap();
+            for i in 0..128 {
+                x.resource(n, n * 128 + i).unwrap();
+            }
+        }
+        g.limited = x.finish().unwrap();
+        assert!(matches!(
+            list(&g, None, None, true),
+            Err(Fault(StatusCode::UNPROCESSABLE_ENTITY, _))
+        ));
+        g.user_groups.get_mut("alice").unwrap().remove("group-8");
+        let plan = list(&g, None, None, true).map_err(|e| e.1).unwrap();
+        assert_eq!(plan["allowed"]["ids"].as_array().unwrap().len(), 1024);
+    }
+    fn nav_fixture() -> Graph {
+        let mut g = fixture();
+        g.scopes.get_mut(PROJECT).unwrap().name = "confidential".into();
+        let mut bindings = Index::default();
+        for (key, kind, name, role, zone) in [
+            (1, "user", "alice", "reader", 11),
+            (2, "group", "dev", "writer", 12),
+        ] {
+            header(&g, &mut bindings, row(key, kind, name, role)).unwrap();
+            bindings.resource(key, zone).unwrap();
+        }
+        g.limited = bindings.finish().unwrap();
+        g.catalog_index = catalog_page::Index::build(&g.scopes, &g.roles, &g.policies, &g.groups);
+        g
+    }
+    fn directory(g: &Graph, scope: Option<&str>, role: Option<&str>, request: Value) -> Value {
+        dns_management_page::read(
+            g,
+            "alice",
+            scope,
+            role.map(str::to_owned),
+            serde_json::from_value(request).unwrap(),
+        )
+        .map_err(|e| e.1)
+        .unwrap()
+    }
+    #[test]
+    fn dns_navigation_keeps_iam_metadata_separate() {
+        let mut g = nav_fixture();
+        for (scope, role) in [
+            (Some(PROJECT), None),
+            (Some(PROJECT), Some("writer")),
+            (Some("a/demo"), Some("reader")),
+            (None, None),
+        ] {
+            let v = directory(&g, scope, role, json!({"mode":"profile"}));
+            assert_eq!(v["current"]["id"], PROJECT);
+            assert_eq!(v["current"]["name"], "prod");
+            assert!(v["current"]["public_id"].is_null());
+        }
+        let projects = |q: &str| {
+            directory(
+                &g,
+                Some(PROJECT),
+                Some("reader"),
+                json!({"mode":"options","limit":10,"kind":"projects","q":q}),
+            )
+        };
+        assert_eq!(projects("prod")["items"][0]["id"], PROJECT);
+        assert_eq!(projects("confidential")["items"], json!([]));
+        assert_eq!(projects(OWNER)["items"], json!([]));
+        let accounts = directory(
+            &g,
+            None,
+            None,
+            json!({"mode":"options","limit":10,"kind":"accounts"}),
+        );
+        assert_eq!(accounts["items"][0]["id"], "a/demo");
+        assert!(accounts["items"][0]["public_id"].is_null());
+        assert!(
+            !dns_navigation_allowed(&g, "alice", &g.scopes["a/demo"], None)
+                .map_err(|e| e.1)
+                .unwrap()
+        );
+        g.user_groups.remove("alice");
+        assert!(
+            directory(&g, Some(PROJECT), Some("writer"), json!({"mode":"profile"}))["current"]
+                .is_null()
+        );
+        g.disabled_accounts
+            .insert("alice".into(), BTreeSet::from(["a/demo".into()]));
+        assert!(directory(&g, Some(PROJECT), None, json!({"mode":"profile"}))["current"].is_null());
+    }
+    #[test]
+    fn dns_picker_requires_self_permission_and_merges_bindings() {
+        let mut g = nav_fixture();
+        let page = |g: &Graph, cursor: Option<&str>| {
+            let query = serde_json::from_value(json!({"account":"a/demo","scope":PROJECT,
+                "product":"dns","limit":1,"selected_role":"writer","cursor":cursor}))
+            .unwrap();
+            workspace_roles::page(g, "alice", &query)
+        };
+        assert!(matches!(
+            page(&g, None),
+            Err(Fault(StatusCode::FORBIDDEN, _))
+        ));
+        g.grants.insert(
+            ("user".into(), "alice".into()),
+            vec![("self-service".into(), "system".into())],
+        );
+        let first = page(&g, None).map_err(|e| e.1).unwrap();
+        assert_eq!(first["items"], json!([{"id":"reader","name":"reader"}]));
+        assert_eq!(first["selected_role"]["id"], "writer");
+        let second = page(&g, Some(first["next_cursor"].as_str().unwrap()))
+            .map_err(|e| e.1)
+            .unwrap();
+        assert_eq!(
+            second["items"],
+            json!([{"id":"self-service","name":"self-service"}])
+        );
+        let third = page(&g, Some(second["next_cursor"].as_str().unwrap()))
+            .map_err(|e| e.1)
+            .unwrap();
+        assert_eq!(third["items"], json!([{"id":"writer","name":"writer"}]));
+        assert!(third["next_cursor"].is_null());
+        assert!(!g.account_roles("alice", "a/demo").contains_key("reader"));
+        g.user_groups.remove("alice");
+        let updated = page(&g, None).map_err(|e| e.1).unwrap();
+        assert!(updated["selected_role"].is_null());
+        let last = page(&g, Some(updated["next_cursor"].as_str().unwrap()))
+            .map_err(|e| e.1)
+            .unwrap();
+        assert!(last["next_cursor"].is_null());
+    }
+    #[test]
+    fn restricted_navigation_isolated_by_project_even_with_same_zone_id() {
+        let mut g = nav_fixture();
+        let other = "a/demo/other";
+        let mut scope = g.scopes[PROJECT].clone();
+        scope.id = other.into();
+        scope.public_id = Some("1234567890123457".into());
+        g.scopes.insert(other.into(), scope);
+        g.members
+            .get_mut("alice")
+            .unwrap()
+            .insert(other.into(), false);
+        let mut bindings = Index::default();
+        for (k, role, p) in [
+            (1, "reader", PROJECT),
+            (2, "deny", PROJECT),
+            (3, "reader", other),
+        ] {
+            let entry = g.roles.get_mut(role).unwrap();
+            entry.owner = "a/demo".into();
+            entry.reusable = true;
+            g.policies.get_mut(role).unwrap().0.owner = "a/demo".into();
+            let mut r = row(k, "user", "alice", role);
+            r[3] = p.into();
+            r[5] = g.scopes[p].public_id.clone().unwrap();
+            header(&g, &mut bindings, r).unwrap();
+            bindings.resource(k, 11).unwrap();
+        }
+        g.limited = bindings.finish().unwrap();
+        let visible = dns_scope_plan::navigation(&g, "alice", None, g.scopes.values())
+            .map_err(|e| e.1)
+            .unwrap();
+        assert_eq!(visible, BTreeSet::from([other]));
+        assert!(
+            directory(&g, Some(PROJECT), Some("reader"), json!({"mode":"profile"}))["current"]
+                .is_null()
+        );
+    }
+    #[test]
+    fn navigation_probes_visible_zones_across_multiple_windows() {
+        let mut g = fixture();
+        let mut bindings = Index::default();
+        for role in ["reader", "deny"] {
+            let entry = g.roles.get_mut(role).unwrap();
+            entry.owner = "a/demo".into();
+            entry.reusable = true;
+            g.policies.get_mut(role).unwrap().0.owner = "a/demo".into();
+        }
+        for n in 0..130u128 {
+            let mut scope = g.scopes[PROJECT].clone();
+            scope.id = format!("a/demo/project-{n:03}");
+            scope.public_id = Some(format!("{}", 1234567890124000 + n));
+            g.members
+                .get_mut("alice")
+                .unwrap()
+                .insert(scope.id.clone(), false);
+            g.scopes.insert(scope.id.clone(), scope.clone());
+            for (key, role, count) in [
+                (2 * n, "reader", 128),
+                (
+                    2 * n + 1,
+                    "deny",
+                    if n == 129 {
+                        128
+                    } else if n == 64 {
+                        127
+                    } else {
+                        1
+                    },
+                ),
+            ] {
+                let mut r = row(key, "user", "alice", role);
+                r[3] = scope.id.clone();
+                r[5] = scope.public_id.clone().unwrap();
+                header(&g, &mut bindings, r).unwrap();
+                for id in 0..count {
+                    bindings.resource(key, id).unwrap();
+                }
+            }
+        }
+        g.limited = bindings.finish().unwrap();
+        let visible = dns_scope_plan::navigation(&g, "alice", None, g.scopes.values())
+            .map_err(|e| e.1)
+            .unwrap();
+        assert_eq!(visible.len(), 129);
+        assert!(visible.contains("a/demo/project-064"));
+        assert!(!visible.contains("a/demo/project-129"));
+        let projects = [
+            &g.scopes["a/demo/project-063"],
+            &g.scopes["a/demo/project-064"],
+        ];
+        assert_eq!(
+            g.limited.project_candidates(&g, "alice", &projects).len(),
+            2
+        );
+        assert!(g
+            .limited
+            .project_candidates(&g, "bob", &projects)
+            .is_empty());
+    }
+    #[test]
+    fn legacy_grant_cannot_silently_accept_a_resource_filter() {
+        let change = json!({"kind":"grant","subject_kind":"user","subject":"alice","role":"reader","scope":PROJECT});
+        assert!(serde_json::from_value::<Change>(change.clone()).is_ok());
+        let mut filtered = change;
+        filtered["data_scope"] =
+            json!({"mode":"include","ids":["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]});
+        assert!(serde_json::from_value::<Change>(filtered).is_err());
+    }
+}
+
+// Only use an isolated MySQL instance initialized with the IAM DDL. All
+// fixture tables shadow the real tables and disappear with the connection.
+#[cfg(test)]
+#[test]
+#[ignore = "requires an isolated MySQL 8.4 database with the IAM schema"]
+fn mysql_streaming_scope_roundtrip() -> Result<(), String> {
+    let db = Db::open(&Config::load()?)?;
+    let graph = tests::fixture();
+    for table in ["scoped_limited_grant", "scoped_limited_grant_resource"] {
+        db.exec(&format!(
+            "CREATE TEMPORARY TABLE template_{table} LIKE {table}"
+        ))?;
+        db.exec(&format!(
+            "CREATE TEMPORARY TABLE {table} LIKE template_{table}"
+        ))?;
+    }
+    assert!(load(&db, &graph)?.is_empty());
+    db.exec("INSERT INTO scoped_limited_grant VALUES
+        ('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa','user','alice','reader','a/demo/prod','1234567890123456','dns','zone','include')")?;
+    assert!(load(&db, &graph).is_err());
+    let values = (0..128)
+        .rev()
+        .map(|i| format!("('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa','{i:032x}')"))
+        .collect::<Vec<_>>();
+    db.exec(&format!(
+        "INSERT INTO scoped_limited_grant_resource VALUES {}",
+        values.join(",")
+    ))?;
+    let x = db.read_only(|| load(&db, &graph))?;
+    assert!(x.contains("user", "alice", "a/demo/prod", "reader"));
+    assert_eq!(
+        x.zones[&id("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")?],
+        (0..128).collect::<Vec<_>>()
+    );
+    db.exec("INSERT INTO scoped_limited_grant_resource VALUES ('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa','ffffffffffffffffffffffffffffffff')")?;
+    assert!(load(&db, &graph).is_err());
+    db.exec("DELETE FROM scoped_limited_grant_resource")?;
+    db.exec("DELETE FROM scoped_limited_grant")?;
+    assert!(load(&db, &graph)?.is_empty());
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "capacity probe: 100k bindings, one million DNS zone links"]
+fn million_zone_links() {
+    let started = std::time::Instant::now();
+    let mut index = Index::default();
+    for n in (0..100_000u128).rev() {
+        index
+            .header(
+                n,
+                ("user".into(), format!("user-{n}")),
+                "a/demo/prod".into(),
+                "reader".into(),
+            )
+            .unwrap();
+        for i in 0..10 {
+            index.resource(n, n * 10 + i).unwrap();
+        }
+    }
+    let index = index.finish().unwrap();
+    let built = started.elapsed();
+    for n in 0..100_000u128 {
+        assert!(index.contains("user", &format!("user-{n}"), "a/demo/prod", "reader"));
+        assert!(index.zones[&n].binary_search(&(n * 10 + 9)).is_ok());
+        assert!(index.zones[&n].binary_search(&(n * 10 + 10)).is_err());
+    }
+    eprintln!("build={built:?}, verify={:?}", started.elapsed() - built);
+}

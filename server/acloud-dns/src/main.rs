@@ -2,6 +2,8 @@
 use acloud_iam_core::http_access::{access, AccessLog, Route};
 mod lifecycle;
 mod records;
+#[cfg(test)]
+mod scope_tests;
 
 use acloud_iam_core::mysql_storage::{bin, number, utf8, Config, Db};
 use axum::{
@@ -36,7 +38,7 @@ fn reply(code: StatusCode, data: Value) -> Response {
 
 struct App { db: Config, iam: reqwest::Url, http: reqwest::Client, record_page_index:bool, lifecycle_token:String, iam_token:String }
 async fn iam_check(app:&App,headers:&HeaderMap,mut check:Value)->R<Value>{
-    check["protocol"]=json!("dns-target-v1");
+    check["protocol"]=json!(if check["collection"]==true{COLLECTION_PROTOCOL}else{"dns-target-v1"});
     let mut cookies=headers.get_all(header::COOKIE).iter();
     let unauth=||Fault(StatusCode::UNAUTHORIZED,"请先登录 ACloud");
     let cookie=cookies.next().ok_or_else(unauth)?;
@@ -227,7 +229,12 @@ fn search_columns(text:&str,columns:&[&str])->String{
 enum RowDenials {Disjoint,Finite(Vec<String>),Whole}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct CollectionPlan {revision:u64,owner:String,root:String,denied:RowDenials,zone_name_allowed:bool}
+#[serde(tag="kind",rename_all="snake_case")]
+enum RowAccess {All{},Only{ids:Vec<String>}}
+const COLLECTION_PROTOCOL:&str="dns-collection-v2";
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CollectionPlan {protocol:String,allowed:RowAccess,revision:u64,owner:String,root:String,denied:RowDenials,zone_name_allowed:bool}
 impl CollectionPlan {
     fn check(&self,workspace:&Workspace,collection:&Collection)->R<()>{
         let valid=self.root.strip_prefix("arn:acloud:dns::").and_then(|arn|arn.split_once(":scope/"))
@@ -248,18 +255,33 @@ impl CollectionPlan {
             RowDenials::Finite(ids)=>!ids.is_empty()&&ids.len()<=1024&&ids.iter().all(|id|valid_id(id)),
             _=>true,
         };
-        if self.revision==0||!lifecycle::owner_id(&self.owner)||!valid||!denials_valid{
+        let allows_valid=match &self.allowed{
+            RowAccess::All{}=>true,
+            RowAccess::Only{ids}=>matches!(collection,Collection::Zones)
+                && !ids.is_empty()&&ids.len()<=1024&&ids.iter().all(|id|valid_id(id))
+                && ids.windows(2).all(|pair|pair[0]<pair[1]),
+        };
+        if self.protocol!=COLLECTION_PROTOCOL||!allows_valid||self.revision==0||!lifecycle::owner_id(&self.owner)||!valid||!denials_valid{
             return Err("invalid IAM DNS collection plan".to_owned().into());
         }
         Ok(())
     }
 }
-fn batch_query(collection:&Collection, scope:&str, owner:&str, after:Option<&str>, q:&str, kind:Option<&str>, chunk:usize,record_page_index:bool,denied:&RowDenials)->String{
+fn batch_query(collection:&Collection, scope:&str, owner:&str, after:Option<&str>, q:&str, kind:Option<&str>, chunk:usize,record_page_index:bool,plan:&CollectionPlan)->String{
     let key=collection.key();
     let after=after.map(|value|format!(" AND {key}>{}",bin(value))).unwrap_or_default();
     let (items,search)=match collection{
-        Collection::Zones=>(format!("SELECT id,name,scope,description,version FROM acloud_dns_zone WHERE scope={} AND owner_id={}",
-            bin(scope),bin(owner)),search_columns(q,&["name","description"])),
+        Collection::Zones=>{
+            // Seek the bounded primary key set before sorting by name. A scope
+            // index scan may otherwise visit the entire project for a sparse page.
+            let (hint,filter)=match &plan.allowed{
+                RowAccess::All{}=>("",String::new()),
+                RowAccess::Only{ids}=>(" FORCE INDEX (PRIMARY)",format!(" AND id IN ({})",
+                    ids.iter().map(|id|bin(id)).collect::<Vec<_>>().join(","))),
+            };
+            (format!("SELECT id,name,scope,description,version FROM acloud_dns_zone{hint} WHERE scope={} AND owner_id={}{filter}",
+                bin(scope),bin(owner)),search_columns(q,&["name","description"]))
+        },
         Collection::Records(zone)=>{
             let kind=kind.map(|value|format!(" AND kind={}",bin(value))).unwrap_or_default();
             // A primary-key scan can burn work on other zones when this
@@ -268,7 +290,7 @@ fn batch_query(collection:&Collection, scope:&str, owner:&str, after:Option<&str
             (format!("{SELECT_RECORD}{hint} WHERE zone_id={}{kind}",bin(zone)),search_columns(q,&["name","kind","value"]))
         }
     };
-    let exclusions=match denied{
+    let exclusions=match &plan.denied{
         RowDenials::Disjoint=>String::new(),
         RowDenials::Whole=>" AND 1=0".to_owned(),
         RowDenials::Finite(ids)=>format!(" AND id NOT IN ({})",ids.iter().map(|id|bin(id)).collect::<Vec<_>>().join(",")),
@@ -295,7 +317,7 @@ async fn list_collection(app:&App,headers:&HeaderMap,q:ListQuery,collection:Coll
     let plan:CollectionPlan=serde_json::from_value(value).map_err(|_|"invalid IAM DNS collection response".to_owned())?;
     plan.check(&w,&collection)?;
     let query=batch_query(&collection,&w.scope,&plan.owner,q.after.as_deref(),term,kind,
-        limit+1,app.record_page_index,&plan.denied);
+        limit+1,app.record_page_index,&plan);
     let key=collection.key();
     let (mut items,zone_name)=in_dns_transaction(app,move|db|{
         let is_records=matches!(&collection,Collection::Records(_));

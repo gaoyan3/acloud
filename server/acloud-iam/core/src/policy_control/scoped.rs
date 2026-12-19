@@ -5,7 +5,11 @@ mod kube_product;
 mod workspace_lifecycle;
 use crate::http_access::{access, AccessLog, Route};
 mod entitlements;
+mod explain;
+mod resource_catalog;
 mod dns_management_page;
+mod data_scope;
+mod dns_scope_plan;
 mod group_members_page;
 mod default_roles;
 mod workspace_members;
@@ -128,12 +132,14 @@ struct Graph {
     members_by_group: BTreeMap<String,BTreeSet<String>>,
     group_member_added: BTreeMap<(String,String),String>,
     grants: BTreeMap<(String,String),Vec<(String,String)>>,
+    limited: data_scope::Index,
     project_wildcards: project_wildcard::Bindings,
     wildcard_order: BTreeMap<String,Vec<(String,String,String)>>,
     entitlements_index: entitlements::page::Index,
     grant_order: BTreeMap<String, Vec<(String,String,String)>>,
     workspace_member_index: workspace_members::Index,
     evaluator: Evaluator,
+    resource_index: resource_catalog::Index,
     catalog_index: catalog_page::Index,
 }
 tokio::task_local! { static POLICY_ENTRY_SERVICE: &'static str; }
@@ -431,15 +437,22 @@ impl Graph {
     }
 
     fn bindings_in<'a,F:Fn(&str)->bool>(&'a self,user:&str,within:F)->impl Iterator<Item=(&'a str,&'a str)>+use<'a,F> {
+        self.binding_sources_in(user,within).map(|(role,scope,_)|(role,scope))
+    }
+
+    fn binding_sources_in<'a,F:Fn(&str)->bool>(&'a self,user:&str,within:F)
+        ->impl Iterator<Item=(&'a str,&'a str,Option<&'a str>)>+use<'a,F>{
         let recipient=user.to_owned();
         let user=recipient.clone();
         std::iter::once(("user",user.clone())).chain(self.user_groups.get(&user).into_iter()
             .flatten().filter(move|g|self.groups.get(*g).is_some_and(|g|self.tenant_binding_recipient(&user,&g.owner)))
             .map(|g|("group",g.clone())))
-            .flat_map(move|(kind,id)|self.grants.get(&(kind.into(),id)).into_iter().flatten())
+            .flat_map(move|(kind,id)|self.grants.get_key_value(&(kind.into(),id)).into_iter()
+                .flat_map(move|((_,subject),rows)|rows.iter().map(move|(role,scope)|
+                    (role,scope,(kind=="group").then_some(subject.as_str())))))
             .filter_map({
                 let mut last_tenant_scope = None;
-                move |(role, scope)| {
+                move |(role, scope, group)| {
                     if !within(scope)||!self.roles.get(role).is_some_and(|entry| self.can_reference(entry, scope)) {
                         return None;
                     }
@@ -456,7 +469,7 @@ impl Graph {
                         };
                         if !eligible { return None; }
                     }
-                    Some((role.as_str(), scope.as_str()))
+                    Some((role.as_str(), scope.as_str(),group))
                 }
             })
     }
@@ -513,6 +526,11 @@ impl Graph {
         self.resolve(user,resource,None)
     }
     fn resolve(&self,user:&str,resource:&Resource, selection:Option<&ActiveRole>)->Vec<&str> {
+        self.resolve_with_sources(user,resource,selection,|_,_,_,_|{})
+    }
+    // The diagnostic path observes the same eligible bindings as enforcement.
+    fn resolve_with_sources(&self,user:&str,resource:&Resource,selection:Option<&ActiveRole>,
+        mut visit:impl FnMut(&Entry,&str,Option<&str>,bool))->Vec<&str>{
         if !self.access(user,&resource.owner) {return vec![];}
         if selection.is_some_and(|s|self.account_of(&resource.owner)!=Some(s.account.as_str())){return vec![];}
         let ancestors=self.ancestry(&resource.owner);
@@ -521,7 +539,7 @@ impl Graph {
         // Normal system/account/project chains fit without heap allocation.
         let mut ancestor_access=[Some(true),None,None];
         let mut scopes=BTreeSet::new();
-        for (role,scope) in self.bindings_in(user,|scope|ancestors.contains(&scope)) {
+        for (role,scope,group) in self.binding_sources_in(user,|scope|ancestors.contains(&scope)) {
             if selection.is_some_and(|s|s.role!=role){continue;}
             let Some(index)=ancestors.iter().position(|id|*id==scope) else{continue;};
             let allowed=match ancestor_access.get_mut(index){
@@ -530,6 +548,7 @@ impl Graph {
             };
             if allowed {
                 if let Some(entry)=self.roles.get(role){
+                    visit(entry,scope,group,false);
                     scopes.extend(self.linked_policy_ids(entry));
                 }
             }
@@ -537,9 +556,10 @@ impl Graph {
         // Only real project resources may inherit the wildcard. Account
         // resources and other accounts never see these attachments.
         if let Some(project)=self.scopes.get(&resource.owner).filter(|s|s.kind=="project"){
-            for role in project_wildcard::roles(self,user,project){
+            for (role,group) in project_wildcard::sources(self,user,&project.parent){
                 if selection.is_some_and(|s|s.role!=role){continue;}
                 if let Some(entry)=self.roles.get(role){
+                    visit(entry,&project.parent,group,true);
                     scopes.extend(self.linked_policy_ids(entry));
                 }
             }
@@ -721,7 +741,9 @@ fn load(db:&Db, head:&Value, remote:&Remote, previous:Option<&Graph>)->Result<Gr
     let catalog_index=catalog_page::Index::build(&scopes,&roles,&policies,&groups);
     let account_catalog_ids=scopes.values().filter(|scope|scope.kind=="account").map(|scope|scope.id.clone()).collect();
     let workspace_member_index=workspace_members::Index::new(&scopes,&members,&disabled_accounts,&users);
-    Ok(Graph{catalog_index,revision,descriptions,scopes,users,login_ids,account_owners,account_catalog_ids,group_codes,group_created,groups_by_code,not_resource_allows,workspace_metadata_policies,disabled_accounts,personal_details,members,policies,roles,role_policies,resources,groups,user_groups,members_by_group,group_member_added,grants,project_wildcards,wildcard_order,grant_order,entitlements_index,workspace_member_index,evaluator})
+    let mut graph=Graph{limited:Default::default(),resource_index:resource_catalog::index(&resources),catalog_index,revision,descriptions,scopes,users,login_ids,account_owners,account_catalog_ids,group_codes,group_created,groups_by_code,not_resource_allows,workspace_metadata_policies,disabled_accounts,personal_details,members,policies,roles,role_policies,resources,groups,user_groups,members_by_group,group_member_added,grants,project_wildcards,wildcard_order,grant_order,entitlements_index,workspace_member_index,evaluator};
+    graph.limited=data_scope::load(db,&graph)?;
+    Ok(graph)
 }
 
 pub(super) fn slug(s:&str)->bool {!s.is_empty()&&s.len()<=48&&s.bytes().all(|b|b.is_ascii_lowercase()||b.is_ascii_digit()||b==b'-'||b==b'_')}
@@ -781,7 +803,7 @@ fn checked_grant<'a>(g:&'a Graph,actor:&str,subject_kind:&str,subject:&str,role:
             .map(|e|e.id.as_str()).ok_or_else(forbidden)?,
         _=>return Err(forbidden()),
     };
-    if g.grants.get(&(subject_kind.to_owned(),subject.to_owned())).into_iter().flatten().any(|(r,s)|r==role&&s==scope){
+    if g.limited.contains(subject_kind,subject,scope,role) || g.grants.get(&(subject_kind.to_owned(),subject.to_owned())).into_iter().flatten().any(|(r,s)|r==role&&s==scope){
         return Err(conflict());
     }
     Ok(subject)
@@ -1563,6 +1585,7 @@ fn local_console_host(origin:&str)->Result<String,String>{
     Ok(authority)
 }
 struct App {
+    actions:resource_catalog::Actions,
     db:Config, registry:Value, live:ArcSwap<Graph>, publisher:Mutex<()>,
     origin:String, host:String, dev_console:bool, sync_token:Option<String>,
     identity:account_product::IdentityClient, lifecycle:workspace_lifecycle::Lifecycle,
@@ -1805,17 +1828,25 @@ fn dns_resource(g:&Graph,actor:&str,scope:&Scope,selection:Option<&ActiveRole>)-
     Some(Resource{id:format!("arn:acloud:dns::{account_id}:scope/{}/{scope_id}",scope.kind),
         owner:scope.id.clone(),name:String::new(),resource_type:"dns-scope".into()})
 }
-fn dns_allowed(g:&Graph,actor:&str,scope:&Scope,selection:Option<&ActiveRole>,action:&str)->R<bool>{
-    let Some(resource)=dns_resource(g,actor,scope,selection) else{return Ok(false)};
-    Ok(evaluate_scoped_resource(g,actor,action,&resource,selection)?==Decision::Allow)
+// Navigation only. Collection plans and concrete operations always
+// evaluate their own resource, even after an accepted workspace check.
+fn dns_navigation_allowed(g:&Graph,actor:&str,scope:&Scope,selection:Option<&ActiveRole>)->R<bool>{
+    if let Some(resource)=dns_resource(g,actor,scope,selection){
+        let outcome=evaluate_scoped_resource(g,actor,"dns:ListZones",&resource,selection)?;
+        if default_roles::check_outcome(&[outcome])?{return Ok(true);}
+        if outcome==Decision::ExplicitDeny{return Ok(false);}
+    }
+    dns_scope_plan::restricted_entry(g,actor,scope,selection)
 }
 
 // A write names exactly one target. A record still inherits applicable DNS
 // permissions from its zone and workspace; all contexts use one Policy RPC.
 fn scoped_dns_target(g:&Graph,actor:&str,scope:&Scope,selection:Option<&ActiveRole>,action:&str,
     target:&DnsTarget)->R<Decision>{
-    let base=dns_resource(g,actor,scope,selection).ok_or_else(forbidden)?;
     let path=target.path(action)?;
+    let extra=data_scope::target_roles(g,actor,scope,target)?;
+    let selected_by_zone=selection.is_some_and(|s|scope.parent==s.account&&extra.contains(s.role.as_str()));
+    let base=dns_resource(g,actor,scope,selection.filter(|_|!selected_by_zone)).ok_or_else(forbidden)?;
     let exact=Resource{id:format!("{}/{path}",base.id),..base.clone()};
     let parent=match target {
         DnsTarget::Record{zone,..}=>Some(Resource{id:format!("{}/zone/{zone}",base.id),..base.clone()}),
@@ -1824,7 +1855,11 @@ fn scoped_dns_target(g:&Graph,actor:&str,scope:&Scope,selection:Option<&ActiveRo
     let mut requests=vec![(action,&base)];
     if let Some(parent)=parent.as_ref(){requests.push((action,parent));}
     requests.push((action,&exact));
-    let decisions=evaluate_scoped_many(g,actor,&requests,selection)?;
+    let decisions=if extra.is_empty(){
+        evaluate_scoped_many(g,actor,&requests,selection)?
+    }else{
+        data_scope::evaluate_target(g,actor,&requests,selection,&extra)?
+    };
     if decisions.len()!=requests.len(){return Ok(Decision::Indeterminate);}
     Ok(combine_dns_allow(decisions))
 }
@@ -1843,31 +1878,30 @@ fn combine_dns_allow(decisions:impl IntoIterator<Item=Decision>)->Decision{
     if uncertain {Decision::Indeterminate} else if allow {Decision::Allow} else {Decision::ImplicitDeny}
 }
 
-fn dns_list_collection(g:&Graph,actor:&str,scope:&Scope,selection:Option<&ActiveRole>,action:&str,target:Option<DnsTarget>)->R<Value>{
-    let base=dns_resource(g,actor,scope,selection).ok_or_else(forbidden)?;
+fn dns_list_collection(g:&Graph,actor:&str,base:&Resource,selection:Option<&ActiveRole>,action:&str,target:Option<DnsTarget>,extra:&BTreeSet<&str>)->R<(DnsCoverage,String,bool)>{
     let zone=match (action,target){
         ("dns:ListZones",None)=>None,
         ("dns:ListRecords",Some(target @ DnsTarget::Zone{..}))=>
             Some(Resource{id:format!("{}/{}",base.id,target.path(action)?),..base.clone()}),
         _=>return Err(bad("无效的 DNS 列表归属")),
     };
-    let mut gates=vec![(action,&base)];
+    let mut gates=vec![(action,base)];
     let project=if let Some(zone)=&zone{
         gates.push((action,zone));
-        gates.extend([("dns:ListZones",&base),("dns:ListZones",zone)]);
+        gates.extend([("dns:ListZones",base),("dns:ListZones",zone)]);
         1
     }else{0};
+    let (all,narrow)=data_scope::policy_sets(g,actor,base,selection,extra);
     let mut checks=vec![];
     let mut bases=String::new();
     let mut indexes=vec![];
     for (action,resource) in gates {
-        let all=g.resolve(actor,resource,None);
         let i=checks.len();
         checks.push(attachment_input(g,actor,action,resource,&all));bases.push('a');
-        let narrower=selection.map(|role|g.resolve(actor,resource,Some(role))).filter(|ids|ids!=&all)
+        let narrower=narrow.as_ref()
             .map(|ids|{
                 let i=checks.len();
-                checks.push(attachment_input(g,actor,action,resource,&ids));bases.push('s');
+                checks.push(attachment_input(g,actor,action,resource,ids));bases.push('s');
                 i
             });
         indexes.push((i,narrower));
@@ -1902,12 +1936,12 @@ fn dns_list_collection(g:&Graph,actor:&str,scope:&Scope,selection:Option<&Active
     let projection=if whole{DnsCoverage::Whole}
         else if unsupported||heads.len()>1024{return Err(Fault(StatusCode::UNPROCESSABLE_ENTITY,"当前 DNS 列表策略不能安全生成过滤范围"));}
         else if heads.is_empty(){DnsCoverage::Disjoint}else{DnsCoverage::Finite(heads)};
-    Ok(json!({"revision":g.revision,"owner":scope.public_id,
-        "root":zone.as_ref().map_or(&base.id,|r|&r.id),"denied":projection,"zone_name_allowed":permitted_zone}))
+    Ok((projection,zone.map_or_else(||base.id.clone(),|r|r.id),permitted_zone))
 }
 
 fn dns_check(g:&Graph,actor:&str,q:DnsCheck)->R<Value>{
-    if q.protocol!="dns-target-v1"{return Err(bad("不兼容的 DNS 鉴权协议"));}
+    let v2=q.protocol==dns_scope_plan::PROTOCOL&&q.collection;
+    if !v2&&q.protocol!="dns-target-v1"{return Err(bad("不兼容的 DNS 鉴权协议"));}
     match (&q.scope,&q.action){
         (Some(scope),Some(a))=>{
             if !DNS_ACTIONS.contains(&a.as_str()){return Err(bad("无效的 DNS 动作"));}
@@ -1915,13 +1949,13 @@ fn dns_check(g:&Graph,actor:&str,q:DnsCheck)->R<Value>{
             let account=g.account_of(scope).ok_or_else(forbidden)?;
             let active=q.role.map(|role|ActiveRole{account:account.to_owned(),role});
             if q.collection{
-                dns_list_collection(g,actor,view,active.as_ref(),a,q.target)
+                dns_scope_plan::plan(g,actor,view,active.as_ref(),a,q.target,v2)
             }else if let Some(target)=q.target{
                 if scoped_dns_target(g,actor,view,active.as_ref(),a,&target)?!=Decision::Allow{return Err(forbidden());}
                 Ok(json!({"revision":g.revision,"owner":view.public_id}))
             }else{
                 if a!="dns:ListZones"{return Err(bad("DNS 操作缺少资源目标"));}
-                if !dns_allowed(g,actor,view,active.as_ref(),a)? {return Err(forbidden());}
+                if !dns_navigation_allowed(g,actor,view,active.as_ref())? {return Err(forbidden());}
                 Ok(json!({"revision":g.revision,"owner":view.public_id}))
             }
         },
@@ -2013,6 +2047,7 @@ async fn core(s:&Arc<App>,req:Request)->R<Response>{
             if !crate::authentic(req.headers(),secret){return Err(Fault(StatusCode::UNAUTHORIZED,"缺少同步凭据"));}
             let g=s.live.load();
             if g.revision<=after {return Ok(StatusCode::NO_CONTENT.into_response());}
+            if !g.limited.is_empty(){return Err(Fault(StatusCode::SERVICE_UNAVAILABLE,"旧评审快照无法表示受限授权"));}
             return Ok(Json(g.wire(s.registry.clone())).into_response());
         }
     }
@@ -2316,6 +2351,21 @@ async fn core(s:&Arc<App>,req:Request)->R<Response>{
             .map_err(|_|Fault(StatusCode::SERVICE_UNAVAILABLE,"用户权限暂不可用"))??;
         return Ok(Json(value).into_response());
     }
+    if method==Method::POST&&path=="/api/scoped/catalog"{
+        let q:resource_catalog::Query=body(req).await?;
+        let g=s.live.load_full();
+        let app=Arc::clone(s);
+        let result=blocking_with_policy_entry(move||resource_catalog::page(&g,&app.actions,&actor,q)).await
+            .map_err(|_|Fault(StatusCode::SERVICE_UNAVAILABLE,POLICY_UNAVAILABLE))??;
+        return Ok(Json(result).into_response());
+    }
+    if method==Method::POST&&path=="/api/scoped/explain"{
+        let q:explain::Query=body(req).await?;
+        let g=s.live.load_full();
+        let result=blocking_with_policy_entry(move||explain::run(&g,&actor,q)).await
+            .map_err(|_|Fault(StatusCode::SERVICE_UNAVAILABLE,POLICY_UNAVAILABLE))??;
+        return Ok(Json(result).into_response());
+    }
     if method==Method::POST&&path=="/api/scoped/check"{
         let check:Check=body(req).await?;
         let g=s.live.load();
@@ -2452,6 +2502,8 @@ fn scoped_log_route(path: &str) -> Route {
         "/api/scoped/workspace-context",
         "/api/scoped/workspace-choices-page",
         "/api/scoped/check",
+        "/api/scoped/explain",
+        "/api/scoped/catalog",
         "/api/scoped/account-admin/changes",
         "/api/scoped/kubernetes/register",
         "/api/scoped/role-policy-preview",
@@ -2500,7 +2552,7 @@ fn serve_at(addr:SocketAddr,registry:&str,origin:String,host:String,dev_console:
     if view.users.is_empty(){return Err("initialize the ACloud administrator with tools/sql/acloud-iam/admin.sql first".into());}
     drop(db);
     let (published,_)=tokio::sync::watch::channel(view.revision);
-    let s=Arc::new(App{db:config,registry,live:ArcSwap::from_pointee(view),publisher:Mutex::new(()),origin,host,dev_console,sync_token,identity,lifecycle,dns_iam_token,kube_iam_token,remote,published,role_policy_audit,group_role_batch,
+    let s=Arc::new(App{db:config,actions:resource_catalog::actions(&registry),registry,live:ArcSwap::from_pointee(view),publisher:Mutex::new(()),origin,host,dev_console,sync_token,identity,lifecycle,dns_iam_token,kube_iam_token,remote,published,role_policy_audit,group_role_batch,
         auth:Mutex::new(HashMap::new()),fails:Mutex::new((Instant::now(),0)),passwords:tokio::sync::Semaphore::new(4)});
     startup.phase("runtime");
     tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build().map_err(|e|e.to_string())?.block_on(async {
@@ -2672,7 +2724,7 @@ impl Wire {
         let users=self.users.into_keys().map(|id|(id,User{username:String::new(),name:String::new()})).collect();
         let project_wildcards=project_wildcard::decode(self.all_projects,&self.scopes,&self.roles,&self.groups,&users)?;
         let engine=PolicySnapshot::load(Cursor::new(raw))?;
-        Ok(Graph{catalog_index:catalog_page::Index::default(),revision:self.revision,scopes:self.scopes,
+        Ok(Graph{limited:Default::default(),resource_index:Default::default(),catalog_index:catalog_page::Index::default(),revision:self.revision,scopes:self.scopes,
             users,
             login_ids:BTreeMap::new(),descriptions:BTreeMap::new(),account_owners:BTreeMap::new(),account_catalog_ids:BTreeSet::new(),group_codes:BTreeMap::new(),group_created:BTreeMap::new(),groups_by_code:BTreeMap::new(),not_resource_allows:BTreeSet::new(),workspace_metadata_policies:BTreeMap::new(),disabled_accounts:BTreeMap::new(),personal_details:BTreeMap::new(),
             members:self.members,policies:self.policies,roles:self.roles,role_policies:self.role_policies,

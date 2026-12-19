@@ -20,6 +20,7 @@ import './scoped.css';
 import '@acloud/console-shell/workspace-surface.css';
 import './ConsoleVisual.css';
 import {editingAction,operationHref,projectDetailHref,projectEditHref,projectFormHref,readWorkspace,userPermissionHref,workspaceHref as href,workspaceSelectionHref} from './workspace.mjs';
+import {AccessCheck} from './AccessCheck.jsx';
 import {PermissionSummary} from './PermissionSummary.jsx';
 import {permissionTraceBack} from './permission-trace.mjs';
 import {OperationPage} from './OperationPage.jsx';
@@ -533,7 +534,9 @@ export function ScopedConsole({session,logout}) {
           scope={scope} scopeKind={selected?.kind} scopeName={ownerText(selected,byScope)||scope} role={role} account={account?.id}
           grantContext={account?{account,scope,scopes,activeRole,submit}:null}
           backHref={href(scope,'members',role)} follow={follow} userHint={currentUserHint?.id===permissionUser?currentUserHint:null}/>
-        :entitlementPage&&scope?<><IamListHeading title={title} description={hint}/>
+        :entitlementPage&&scope?<><IamListHeading title={title} description={hint}>
+          <AccessCheck key={contextKey} activeRole={activeRole} scope={scope} submit={submit}/>
+        </IamListHeading>
           <Entitlements key={contextKey} scope={scope} scopes={scopes} activeRole={activeRole}/>
         </>:auditPage&&scope?<><IamListHeading title="授权变更记录" description={hint}/>
           <GrantAuditPage key={contextKey} scope={scope} scopeKind={selected?.kind}

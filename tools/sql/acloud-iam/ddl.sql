@@ -78,6 +78,23 @@ CREATE TABLE IF NOT EXISTS scoped_grant (
  PRIMARY KEY (subject_kind,subject_id,scope_id,role_id), KEY scope_grants(scope_id,subject_id),
  FOREIGN KEY (role_id) REFERENCES scoped_role(id), FOREIGN KEY (scope_id) REFERENCES scoped_scope(id)
 ) ENGINE=InnoDB;
+-- Never put restricted roles in scoped_grant: legacy readers treat those as unrestricted.
+CREATE TABLE IF NOT EXISTS scoped_limited_grant (
+ grant_id CHAR(32) CHARACTER SET ascii COLLATE ascii_bin PRIMARY KEY,
+ subject_kind ENUM('user','group') NOT NULL, subject_id VARCHAR(200) CHARACTER SET ascii NOT NULL,
+ role_id VARCHAR(200) CHARACTER SET ascii NOT NULL, scope_id VARCHAR(140) CHARACTER SET ascii NOT NULL,
+ owner_id VARCHAR(18) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+ service ENUM('dns') NOT NULL, resource_type ENUM('zone') NOT NULL, mode ENUM('include') NOT NULL,
+ UNIQUE KEY limited_binding(subject_kind,subject_id,scope_id,role_id),
+ KEY limited_scope(scope_id,subject_id),
+ FOREIGN KEY (role_id) REFERENCES scoped_role(id), FOREIGN KEY (scope_id) REFERENCES scoped_scope(id)
+) ENGINE=InnoDB;
+CREATE TABLE IF NOT EXISTS scoped_limited_grant_resource (
+ grant_id CHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+ resource_id CHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+ PRIMARY KEY (grant_id,resource_id),
+ FOREIGN KEY (grant_id) REFERENCES scoped_limited_grant(grant_id) ON DELETE CASCADE
+) ENGINE=InnoDB;
 CREATE TABLE IF NOT EXISTS scoped_project_wildcard_grant (
  subject_kind ENUM('user','group') NOT NULL, subject_id VARCHAR(200) CHARACTER SET ascii NOT NULL,
  role_id VARCHAR(200) CHARACTER SET ascii NOT NULL, account_id VARCHAR(140) CHARACTER SET ascii NOT NULL,
