@@ -268,6 +268,13 @@ jobs:
           ACLOUD_TEST_PRODUCT_DOMAINS: '1'
         run: /usr/bin/python3 tests/default-console-local.py target/debug/acloud-iam-api "$RUNNER_TEMP/acloud-product-links"
 
+      - name: Verify project and role pickers do not reload on selection
+        env:
+          ACLOUD_TEST_WORKSPACE_SWITCH_PAGING: '1'
+          ACLOUD_TEST_MYSQL_IMAGE: mysql:8.4
+          ACLOUD_TEST_PRODUCT_DOMAINS: '1'
+        run: /usr/bin/python3 tests/default-console-local.py target/debug/acloud-iam-api "$RUNNER_TEMP/acloud-picker-paging"
+
   test:
     # Stable check even when docs-only PRs have no service tests to run.
     name: Rust and Web tests

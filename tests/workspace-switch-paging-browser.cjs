@@ -95,6 +95,18 @@ const showName=n=>'分页项目 '+String(n).padStart(2,'0');
       await list.getByRole('option').first().waitFor();
       return list;
     }
+    async function selectWithoutReloadingDirectory(endpoint,select,waitForSelection){
+      const extra=[];
+      const observe=req=>{
+        if(new URL(req.url()).pathname===endpoint)extra.push(req.postDataJSON());
+      };
+      page.on('request',observe);
+      try{
+        await select();
+        await waitForSelection();
+        assert.deepEqual(extra,[],endpoint+' should not be read again when selecting a loaded option');
+      }finally{page.off('request',observe);}
+    }
     async function verifyProjectMenu(product){
       const url=host(product);url.searchParams.set('scope',account);
       await page.goto(url.href);
@@ -125,9 +137,11 @@ const showName=n=>'分页项目 '+String(n).padStart(2,'0');
       if(product==='iam'){
         await page.screenshot({path:path.join(process.env.ACLOUD_CONSOLE_OUT,'iam-project-switch-search.png'),animations:'disabled'});
       }
-      await page.getByRole('option',{name:showName(12),exact:true}).click();
-      await page.waitForURL(u=>urlScope(u)===projectId(12));
-      await chooser.getByText(showName(12),{exact:true}).waitFor();
+      await selectWithoutReloadingDirectory(projects,
+        ()=>page.getByRole('option',{name:showName(12),exact:true}).click(),async()=>{
+          await page.waitForURL(u=>urlScope(u)===projectId(12));
+          await chooser.getByText(showName(12),{exact:true}).waitFor();
+        });
     }
     async function verifyRoleMenu(product){
       const url=host(product);url.searchParams.set('scope',account);
@@ -146,9 +160,10 @@ const showName=n=>'分页项目 '+String(n).padStart(2,'0');
       const option=page.getByRole('option',{name:deep.name,exact:true});
       await option.waitFor();
       assert.equal(await page.getByText(/^已显示全部 /).count(),0);
-      await option.click();
-      await page.waitForURL(url=>url.searchParams.get('role')===deep.id);
-      await page.getByTestId('active-role').getByText(deep.name,{exact:true}).waitFor();
+      await selectWithoutReloadingDirectory(roles,()=>option.click(),async()=>{
+        await page.waitForURL(url=>url.searchParams.get('role')===deep.id);
+        await page.getByTestId('active-role').getByText(deep.name,{exact:true}).waitFor();
+      });
     }
     await verifyProjectMenu('iam');
     await verifyProjectMenu('kubernetes');
@@ -225,6 +240,6 @@ const showName=n=>'分页项目 '+String(n).padStart(2,'0');
     assert.deepEqual((await request(admin,projectDirectory,keyQuery)).items.map(row=>row.id),[lastProject.id]);
     console.log('IAM Project Management: distinct account ListProjects, no per-project detail decision, independent switcher permission and cursor, exact denial and same-session restore.');
     assert.deepEqual(faults,[]);
-    console.log('IAM and deployed Kubernetes: remote virtual scroll over project and role pages, complete server search, selected labels, project eligibility, cursor binding, revocation and explicit reset verified.');
+    console.log('IAM and deployed Kubernetes: remote virtual scroll over project and role pages, complete server search, selected labels, no duplicate directory reads on selection, project eligibility, cursor binding, revocation and explicit reset verified.');
   }finally{await browser.close();}
 })().catch(e=>{console.error(e);process.exitCode=1;});
