@@ -11,6 +11,8 @@ PROJECT = ACCOUNT + "/prod"
 OWNER = "7845000000000001"
 ACTOR = "dns-limited-reader"
 FULL = "dns-all-reader"
+OFFBOARDER = "member-removal-only"
+ACCOUNT_EXIT = "account-exit-reader"
 GROUP = PROJECT + "/developers"
 READER = PROJECT + "/reader"
 EDITOR = PROJECT + "/editor"
@@ -26,13 +28,15 @@ def seed(iam, dns):
     )
     iam.executemany("INSERT INTO scoped_workspace_number VALUES (%s,%s)",
                     [("784500000001", ACCOUNT), (OWNER, PROJECT), ("7845000000000002", ACCOUNT+"/default")])
-    for user in (ACTOR, FULL):
+    for user in (ACTOR, FULL, OFFBOARDER, ACCOUNT_EXIT):
         add_identity_fixture(iam, user, user)
         iam.execute("INSERT INTO scoped_user_login VALUES (%s,%s)", (user, user))
         iam.execute("INSERT INTO scoped_member (user_id,scope_id) VALUES (%s,%s)", (user, PROJECT))
         iam.execute("INSERT INTO scoped_grant VALUES ('user',%s,'system/personal-self-service','system')", (user,))
+    iam.execute("INSERT INTO scoped_member (user_id,scope_id) VALUES (%s,%s)", (ACCOUNT_EXIT, ACCOUNT))
     for role, actions in ((READER, ["dns:ListZones", "dns:ListRecords"]),
-                          (EDITOR, ["dns:ListZones", "dns:ListRecords", "dns:UpdateRecord", "dns:CreateZone"])):
+                          (EDITOR, ["dns:ListZones", "dns:ListRecords", "dns:UpdateRecord", "dns:CreateZone"]),
+                          (PROJECT + "/offboarder", ["iam:RemoveMember"])):
         policy = json.dumps({"Version": "2012-10-17", "Statement": [
             {"Effect": "Allow", "Action": actions, "Resource": "*"},
         ]})
@@ -42,7 +46,8 @@ def seed(iam, dns):
     iam.execute("INSERT INTO scoped_group VALUES (%s,%s,'Developers')", (GROUP, PROJECT))
     iam.execute("INSERT INTO scoped_group_member VALUES (%s,%s)", (GROUP, ACTOR))
     for i, kind, subject, role, labels in (
-        (1, "user", ACTOR, READER, "ab"), (2, "user", ACTOR, EDITOR, "b"), (3, "group", GROUP, READER, "c")
+        (1, "user", ACTOR, READER, "ab"), (2, "user", ACTOR, EDITOR, "b"),
+        (3, "group", GROUP, READER, "c"), (4, "user", ACCOUNT_EXIT, READER, "b")
     ):
         grant = f"{i:032x}"
         iam.execute("INSERT INTO scoped_limited_grant VALUES (%s,%s,%s,%s,%s,%s,'dns','zone','include')",
@@ -50,13 +55,14 @@ def seed(iam, dns):
         iam.executemany("INSERT INTO scoped_limited_grant_resource VALUES (%s,%s)",
                         [(grant, ZONE[label]) for label in labels])
     iam.execute("INSERT INTO scoped_grant VALUES ('user',%s,%s,%s)", (FULL, READER, PROJECT))
+    iam.execute("INSERT INTO scoped_grant VALUES ('user',%s,%s,%s)", (OFFBOARDER, PROJECT+"/offboarder", PROJECT))
     dns.executemany("INSERT INTO acloud_dns_zone VALUES (%s,%s,%s,%s,'',1)",
                     [(zone, label+".scope.test", PROJECT, OWNER) for label, zone in ZONE.items()])
     dns.executemany("INSERT INTO acloud_dns_record VALUES (%s,%s,'api','A','192.0.2.31',300,0,1)",
                     [(RECORD[label], zone) for label, zone in ZONE.items()])
 
 
-def verify(iam, dns, password, service_token):
+def verify(iam, dns, password, service_token, sql):
     def request(url, expected=200, cookie=None, method="GET", body=None, intent=None, bearer=None):
         headers = {"Content-Type": "application/json"}
         if cookie:
@@ -132,3 +138,41 @@ def verify(iam, dns, password, service_token):
     assert labels(call("zones", limit=10, after=first["next_after"])) == ["b.scope.test"]
     call(records("c"), status=403)
     print("Restricted DNS grants: real list/record/write scope, selected role, full-grant control and same-session group revocation passed.", flush=True)
+    offboarder = login(OFFBOARDER)
+    auth, _ = request(iam+"/api/session", cookie=admin)
+    change = {"expected_revision": auth["revision"],
+              "change": {"kind":"remove_member","scope":PROJECT,"user":ACTOR}}
+    request(iam+"/api/scoped/changes", 403, offboarder, "POST", change)
+    assert labels(call("zones")) == ["a.scope.test", "b.scope.test"]
+    sql.execute("SELECT COUNT(*) FROM scoped_limited_grant_audit WHERE subject_id=%s", (ACTOR,))
+    assert sql.fetchone()[0] == 0
+    result, _ = request(iam+"/api/scoped/changes", 201, admin, "POST", change)
+    call("zones", status=403)
+    assert labels(call("zones", cookie=full)) == [label+".scope.test" for label in "abcd"]
+    sql.execute("SELECT subject_kind,subject_id FROM scoped_limited_grant ORDER BY grant_id")
+    assert sql.fetchall() == (("group", GROUP), ("user", ACCOUNT_EXIT))
+    sql.execute("""SELECT a.revision, a.role_id, a.removed_resources, l.operation
+        FROM scoped_limited_grant_audit a JOIN scoped_audit l USING(revision)
+        WHERE a.subject_id=%s ORDER BY a.grant_id""", (ACTOR,))
+    assert [(rev, role, json.loads(ids), op) for rev, role, ids, op in sql.fetchall()] == [
+        (result["revision"], READER, [ZONE["a"], ZONE["b"]], "remove_member"),
+        (result["revision"], EDITOR, [ZONE["b"]], "remove_member"),
+    ]
+    print("Member exit: denied without RevokeRole; authorized exit removed direct bindings, audited exact IDs, and preserved independent group/user grants.", flush=True)
+
+    account_user = login(ACCOUNT_EXIT)
+    assert labels(call("zones", cookie=account_user)) == ["b.scope.test"]
+    account_change = {"expected_revision": result["revision"],
+                      "change": {"kind":"remove_account_access","account":ACCOUNT,"user":ACCOUNT_EXIT}}
+    account_result, _ = request(iam+"/api/scoped/changes", 201, admin, "POST", account_change)
+    call("zones", status=403, cookie=account_user)
+    sql.execute("SELECT COUNT(*) FROM scoped_member WHERE user_id=%s", (ACCOUNT_EXIT,))
+    assert sql.fetchone()[0] == 0
+    sql.execute("SELECT subject_kind,subject_id FROM scoped_limited_grant ORDER BY grant_id")
+    assert sql.fetchall() == (("group", GROUP),)
+    sql.execute("""SELECT a.revision, a.removed_resources, l.operation
+        FROM scoped_limited_grant_audit a JOIN scoped_audit l USING(revision)
+        WHERE a.subject_id=%s""", (ACCOUNT_EXIT,))
+    rev, ids, op = sql.fetchone()
+    assert (rev, json.loads(ids), op) == (account_result["revision"], [ZONE["b"]], "remove_account_access")
+    print("Account exit: member and project-scoped direct grant revoked together; group grant preserved.", flush=True)

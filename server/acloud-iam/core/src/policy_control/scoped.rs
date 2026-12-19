@@ -1094,6 +1094,29 @@ fn group_bound(g:&Graph,group:&str)->bool{
     g.grants.get(&key).is_some_and(|rows|!rows.is_empty())
         ||g.project_wildcards.contains_key(&key)||g.limited.has_subject("group",group)
 }
+fn restricted_member_exit<'a>(
+    g: &'a Graph, actor: &str, q: &Mutation,
+) -> R<Option<(&'a str, Vec<data_scope::RemovedBinding<'a>>)>> {
+    use data_scope::MembershipExit::{AccountTree,Exact};
+    let (subject,scope,mode)=match &q.change {
+        Change::RemoveMember{user,scope}=>(user,scope,Exact),
+        Change::RemoveAccountAccess{user,account}=>(user,account,AccountTree),
+        _=>return Ok(None),
+    };
+    let Some(subject)=g.user_id(subject) else { return Ok(None); };
+    if !g.limited.has_subject("user",subject){
+        return Ok(None);
+    }
+    // Avoid changing the existing Policy path when none of this user's
+    // restricted grants are removed by the requested membership change.
+    if g.limited.member_exit(g,subject,scope,mode)?.is_empty(){
+        return Ok(None);
+    }
+    let rows=default_roles::authorize_restricted_member_exit(
+        g,actor,subject,scope,q.active_role.as_ref(),mode,q.expected_revision,
+    )?;
+    Ok(Some((subject,rows)))
+}
 fn occupied_workspace(g:&Graph,id:&str,except_child:Option<&str>,except_member:Option<&str>)->bool{
     g.scopes.values().any(|s|s.parent==id&&Some(s.id.as_str())!=except_child)
         ||g.members.iter().any(|(user,m)|Some(user.as_str())!=except_member&&m.contains_key(id))
@@ -2418,7 +2441,10 @@ async fn core(s:&Arc<App>,req:Request)->R<Response>{
                 let rev=revision(&db,true)?;
                 if rev!=q.expected_revision||rev!=g.revision{return Err(conflict());}
                 if account_admin{account_admin_change(&g,&actor,&q.change)?;}
-                default_roles::authorize_change(&g,&actor,&q.change,q.active_role.as_ref())?;
+                let restricted_exit=restricted_member_exit(&g,&actor,&q)?;
+                if restricted_exit.is_none(){
+                    default_roles::authorize_change(&g,&actor,&q.change,q.active_role.as_ref())?;
+                }
                 let (op,target)=write(&s,&db,&g,&actor,q.change,q.active_role.as_ref())?;
                 let id=match op{
                     "user"|"role"|"group"|"policy"|"project"=>Some(target.clone()),
@@ -2427,6 +2453,9 @@ async fn core(s:&Arc<App>,req:Request)->R<Response>{
                 };
                 let rev=rev.checked_add(1).ok_or_else(conflict)?;
                 db.exec(&format!("INSERT INTO scoped_audit (revision,actor,operation,target) VALUES ({rev},{},{},{})",bin(actor),bin(op),bin(&target)))?;
+                if let Some((subject,rows))=restricted_exit {
+                    data_scope::persist_member_exit(&db,&g,subject,&rows)?;
+                }
                 db.exec(&format!("UPDATE scoped_revision SET revision={rev} WHERE id=1"))?;
                 let graph=load(&db,&s.registry,&s.remote,Some(&g)).map_err(|_|bad("无法编译作用域或策略；整次写入已回滚"))?;
                 if s.role_policy_audit && matches!(op,"role"|"role_policies"){

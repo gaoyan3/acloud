@@ -17,7 +17,6 @@ fn id(raw: &str) -> Result<u128, String> {
 }
 
 #[derive(Clone, Copy)]
-#[allow(dead_code)] // Used when the member-exit transaction gains restricted-grant auditing.
 pub(super) enum MembershipExit {
     /// Remove the selected membership and its exact-scope grants.
     Exact,
@@ -26,7 +25,6 @@ pub(super) enum MembershipExit {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-#[allow(dead_code)]
 pub(super) struct RemovedBinding<'a> {
     pub grant_id: u128,
     pub scope: &'a str,
@@ -74,7 +72,6 @@ impl Index {
     /// Exact candidates for the owning transaction and audit; never expand or
     /// remove a group's grant when a user leaves. The caller must authorize the
     /// operation and the concrete revocations on the same graph revision.
-    #[allow(dead_code)]
     pub(super) fn member_exit<'a>(
         &'a self, g: &Graph, subject: &str, scope: &str, mode: MembershipExit,
     ) -> R<Vec<RemovedBinding<'a>>> {
@@ -243,7 +240,6 @@ impl Index {
 /// Persist the exact authorized cleanup. Call after inserting the parent
 /// audit event, inside the transaction that removes membership and publishes
 /// the replacement graph. The audit intentionally survives binding deletion.
-#[allow(dead_code)] // Not wired to a public mutation until lifecycle acceptance.
 pub(super) fn persist_member_exit(
     db: &Db, g: &Graph, subject: &str, rows: &[RemovedBinding<'_>],
 ) -> R<()> {

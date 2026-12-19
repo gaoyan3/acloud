@@ -147,9 +147,8 @@ pub(super) fn member_removal_checks<'a>(g:&'a Graph,actor:&str,subject:&str,scop
 
 /// Complete submit-time proof for member cleanup. Consumers must persist the
 /// returned rows and their audit in the transaction for this same revision.
-#[allow(dead_code)] // No cleanup writer is exposed until audit and DB acceptance are ready.
 pub(super) fn authorize_restricted_member_exit<'a>(
-    g: &'a Graph, actor: &str, subject: &str, scope: &'a str, active: Option<&ActiveRole>,
+    g: &'a Graph, actor: &str, subject: &str, scope: &str, active: Option<&ActiveRole>,
     mode: data_scope::MembershipExit, expected_revision: u64,
 )->R<Vec<data_scope::RemovedBinding<'a>>>{
     if g.revision != expected_revision {
