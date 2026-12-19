@@ -1,6 +1,6 @@
 # 外部服务注册 Action 和路由授权（设计草案）
 
-**状态：设计，未实现，示例不能部署。** ACloud 现有控制台路由由
+**状态：离线审核和隔离验证已实现；在线注册和路由发布仍是设计，示例不能部署。** ACloud 现有控制台路由由
 [K3s HTTPRoute](../deploy/k3s/httproute) 转发，各产品后端负责把真实业务操作映射为 IAM Action。
 现有 Policy 边缘节点负责求值，但不是开放给任意业务服务的注册接口。不能把 Policy 内部令牌发给业务方，
 也不需要把外部路由写进 IAM Server 的代码。
@@ -89,7 +89,16 @@ python3 tools/prepare-external-action-release.py \
 `--candidate-registry-for-review "$APPROVED_REVIEW_DIGEST"`，其中摘要来自平台对同一版本的审核记录。
 工具重新计算审核摘要，只有一致才输出候选目录。候选目录只包含路由引用的外部 Action，不包含任何角色绑定或权限策略，也不是部署配置。
 
-本地可用 `python3 tests/external-action-candidate-policy.py target/debug/acloud-iam-policy` 运行真实 Policy 回归。
+从待审核的同一代码版本重新构建 Policy，再运行隔离回归：
+
+```sh
+cargo build --locked -p acloud-iam-policy
+python3 tests/external-action-impact.py target/debug/acloud-iam-policy
+python3 tests/external-action-candidate-policy.py target/debug/acloud-iam-policy
+```
+
+不要用历史压测目录里的 Policy 二进制替代本次构建。旧版本可能仍能正常鉴权，却没有 `iam-action-impact` 命令。
+影响检查报错或超时时不会生成审核结果，不能按零影响继续。
 默认无授权时不会放行；已有匹配的通配符策略仍可能覆盖新 Action，因此发布前须检查通配符影响。
 
 ### 发布前检查现有策略是否匹配新 Action

@@ -5,6 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 import unittest
+from unittest.mock import patch
 
 tool = Path(__file__).resolve().parents[1] / "tools/prepare-external-action-release.py"
 spec = importlib.util.spec_from_file_location("prepare_external_release", tool)
@@ -28,6 +29,20 @@ class ReleaseTests(unittest.TestCase):
 
     def review(self):
         return release.review(self.allocation, self.published, self.base, self.proposal)
+
+    def test_impact_binary_failure_has_actionable_sanitized_error(self):
+        request = {"actions": ["billing:ListInvoices"], "policies": {}}
+        response = subprocess.CompletedProcess([], 2, stdout=b"private-output", stderr=b"private-error")
+        with patch.object(release.subprocess, "run", return_value=response) as run:
+            with self.assertRaisesRegex(ValueError, "intended release and supports iam-action-impact") as error:
+                release.run_impact(sys.executable, request)
+            self.assertNotIn("private-", str(error.exception))
+            self.assertEqual(run.call_args.args[0][1], "iam-action-impact")
+        with patch.object(release.subprocess, "run", side_effect=subprocess.TimeoutExpired(
+                cmd=["policy"], timeout=60, output=b"private-output", stderr=b"private-error")):
+            with self.assertRaisesRegex(ValueError, "timed out; no review was produced") as error:
+                release.run_impact(sys.executable, request)
+            self.assertNotIn("private-", str(error.exception))
 
     def test_route_identities_and_digest(self):
         result = self.review()

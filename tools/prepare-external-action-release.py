@@ -147,10 +147,17 @@ def policy_impact(plan, base, raw, expected_fingerprint, inspect):
 
 def run_impact(binary, request):
     # The executable is selected by the platform CLI operator, never by a manifest.
-    result = subprocess.run([str(Path(binary).resolve(strict=True)), "iam-action-impact"],
-                            input=canonical(request), capture_output=True, timeout=60)
+    executable = str(Path(binary).resolve(strict=True))
+    try:
+        result = subprocess.run([executable, "iam-action-impact"],
+                                input=canonical(request), capture_output=True, timeout=60)
+    except subprocess.TimeoutExpired:
+        raise ValueError("Policy impact evaluation timed out; no review was produced") from None
     if result.returncode != 0:
-        raise ValueError("Policy impact evaluation did not complete")
+        # Policy diagnostics may contain data from the bundle. Do not echo
+        # native stdout or stderr into a review or a release log.
+        raise ValueError("Policy impact evaluation did not complete; verify the Policy binary was built "
+                         "from the intended release and supports iam-action-impact")
     return json.loads(result.stdout, object_pairs_hook=catalog.unique_keys)
 
 
