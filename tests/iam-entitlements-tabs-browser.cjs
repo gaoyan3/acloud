@@ -13,10 +13,15 @@ const origin=process.env.ACLOUD_SCOPE_UI;
     const retired=await page.request.post(origin+oldEndpoint,{data:{scope:'a/default'},headers:{Origin:origin}});
     assert.equal(retired.status(),404,await retired.text());
     const requests=[];
+    const choiceCalls=[];
+    const choices='/api/scoped/workspace-choices-page';
+    const isFilterLookup=r=>new URL(r.url()).pathname===choices&&r.postDataJSON()?.within==='a/default'
+      &&typeof r.postDataJSON()?.include_ancestors==='boolean';
     const obsoleteCalls=[];
     page.on('request',r=>{
       const pathname=new URL(r.url()).pathname;
       if(pathname===endpoint)requests.push(r.postDataJSON());
+      if(isFilterLookup(r))choiceCalls.push(r.postDataJSON());
       if(pathname===oldEndpoint)obsoleteCalls.push(pathname);
     });
     await page.goto(origin+'/iam/entitlements?account=default&project=&role=');
@@ -60,7 +65,22 @@ const origin=process.env.ACLOUD_SCOPE_UI;
     assert.ok(requests.every(x=>x.scope==='a/default'&&x.cursor===null));
     assert.ok(requests.every(x=>x.limit===30),'overview uses the common initial page size');
     assert.deepEqual(obsoleteCalls,[],'overview uses only the paginated endpoint');
+    assert.equal(choiceCalls.length,0,'overview tab reads must not request unopened filter choices');
     const panel=region.getByRole('tabpanel');
+    const scopeFilter=panel.getByRole('combobox',{name:'筛选生效范围',exact:true});
+    const filterOptions=page.waitForResponse(r=>isFilterLookup(r.request()));
+    await scopeFilter.click();
+    const options=await filterOptions;
+    assert.equal(options.status(),200);
+    assert.deepEqual(choiceCalls,[{within:'a/default',include_ancestors:false,query:'',limit:15,cursor:null}]);
+    const available=(await options.json()).items;
+    const account=available.find(row=>row.id==='a/default');
+    assert.ok(account);
+    const filtered=page.waitForResponse(r=>new URL(r.url()).pathname===endpoint
+      &&r.request().postDataJSON()?.filter_scope===account.id);
+    await page.getByRole('option',{name:account.name,exact:true}).click();
+    assert.equal((await filtered).status(),200);
+    assert.equal(requests.at(-1).filter_scope,account.id);
     await panel.locator('.iam-list-toolbar.iam-list-toolbar-split').getByRole('button',{name:'刷新授权全览',exact:true}).waitFor();
     await table.getByRole('columnheader',{name:'主体资源名',exact:true}).waitFor();
     await table.getByRole('columnheader',{name:'角色资源名',exact:true}).waitFor();

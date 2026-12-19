@@ -134,7 +134,7 @@ export function Entitlements({scope,activeRole}) {
         <div className="iam-list-panel iam-ent-list-panel">
         <IamListSearch name="搜索授权关系" value={input} onChange={setInput} onSearch={setQuery}
           placeholder="搜索用户、角色、策略、范围或 ARN" refreshLabel="刷新授权全览" refresh={()=>setRefresh(v=>v+1)}>
-          <RemoteOptions key={tab} endpoint="/scoped/workspace-choices-page"
+          <RemoteOptions loadOnOpen key={tab} endpoint="/scoped/workspace-choices-page"
             params={{within:scope,include_ancestors:tab!=='grants'}} label={tab==='grants'?'筛选生效范围':'筛选所属范围'}
             placeholder={tab==='grants'?'全部生效范围':'全部所属范围'} selected={filterScope} pick={setFilterScope}
             format={item=>item.parent_name?item.parent_name+' / '+item.name:item.name}/>
