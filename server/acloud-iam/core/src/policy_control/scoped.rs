@@ -28,6 +28,7 @@ mod dns_grant_create;
 mod dns_grant_revoke;
 mod restricted_grant_page;
 mod snapshot_refresh;
+mod shared_sessions;
 mod role_policy_audit;
 mod project_wildcard;
 mod project_page;
@@ -1636,6 +1637,7 @@ struct App {
     remote:Remote, published:tokio::sync::watch::Sender<u64>, role_policy_audit:bool, group_role_batch:bool,
     auth:Mutex<HashMap<[u8;32],Session>>, fails:Mutex<(Instant,usize)>,
     passwords:tokio::sync::Semaphore, snapshot_refresh:Option<snapshot_refresh::Refresh>,
+    shared_sessions:Option<shared_sessions::Store>,
 }
 fn digest(s:&str)->[u8;32]{Sha256::digest(s.as_bytes()).into()}
 const COOKIE:&str="acloud_scope_review";
@@ -2102,14 +2104,20 @@ async fn core(s:&Arc<App>,req:Request)->R<Response>{
     let secure=browser_request(s,req.headers(),method==Method::POST)?;
     if req.uri().query().is_some(){return Err(bad("此接口不接受查询参数"));}
     let key=token(req.headers());
-    let me={
+    let login=method==Method::POST&&path=="/api/login";
+    let logout=method==Method::POST&&path=="/api/logout";
+    let (me,observed)=if login||logout{(None,None)}else if let Some(store)=s.shared_sessions.as_ref(){
+        match key{
+            Some(key)=>store.lookup(&s.db,key).await?.map_or((None,None),|(user,revision)|(Some(user),Some(revision))),
+            None=>(None,None),
+        }
+    }else{
         let mut auth=s.auth.lock().unwrap_or_else(|e|e.into_inner());
         auth.retain(|_,v|v.expires>Instant::now());
-        key.and_then(|k|auth.get(&k).map(|v|v.user.clone()))
+        (key.and_then(|k|auth.get(&k).map(|v|v.user.clone())),None)
     };
-    // Logout never grants access and must remain usable during a DB outage.
-    if (me.is_some()||(method==Method::POST&&path=="/api/login"))&&!(method==Method::POST&&path=="/api/logout"){
-        snapshot_refresh::Refresh::require(s).await?;
+    if me.is_some()||login{
+        snapshot_refresh::Refresh::require_observed(s,observed).await?;
     }
     match (&method,path.as_str()) {
         (&Method::GET,"/api/session")=>{
@@ -2139,16 +2147,28 @@ async fn core(s:&Arc<App>,req:Request)->R<Response>{
             };
             // Authorize identity before replacing the existing cookie. Workspace discovery
             // has a separate collection permission and is never performed during login.
-            let data=home_session(&s.live.load(),&user_id)?;
+            let graph=s.live.load_full();
+            let data=home_session(&graph,&user_id)?;
             let keystr=URL_SAFE_NO_PAD.encode(random::<32>()?);
-            let mut a=s.auth.lock().unwrap_or_else(|e|e.into_inner());
-            if let Some(k)=key{a.remove(&k);}
-            if a.len()>=1000{return Err(Fault(StatusCode::SERVICE_UNAVAILABLE,"会话容量已满"));}
-            a.insert(digest(&keystr),Session{user:user_id,expires:Instant::now()+Duration::from_secs(28800)});
-            return Ok(([(header::SET_COOKIE,cookie(&keystr,28800,secure))],Json(data)).into_response());
+            let ttl=shared_sessions::TTL;
+            if let Some(store)=s.shared_sessions.as_ref(){
+                store.issue(&s.db,key,digest(&keystr),user_id,graph.revision).await?;
+            }else{
+                let mut a=s.auth.lock().unwrap_or_else(|e|e.into_inner());
+                a.retain(|_,v|v.expires>Instant::now());
+                if a.len()>=1000&&!key.is_some_and(|old|a.contains_key(&old)){
+                    return Err(Fault(StatusCode::SERVICE_UNAVAILABLE,"会话容量已满"));
+                }
+                if let Some(k)=key{a.remove(&k);}
+                a.insert(digest(&keystr),Session{user:user_id,expires:Instant::now()+Duration::from_secs(ttl.into())});
+            }
+            return Ok(([(header::SET_COOKIE,cookie(&keystr,ttl,secure))],Json(data)).into_response());
         }
         (&Method::POST,"/api/logout")=>{
-            if let Some(k)=key{s.auth.lock().unwrap_or_else(|e|e.into_inner()).remove(&k);}
+            if let Some(k)=key{
+                if let Some(store)=s.shared_sessions.as_ref(){store.revoke(&s.db,k).await?;}
+                else{s.auth.lock().unwrap_or_else(|e|e.into_inner()).remove(&k);}
+            }
             return Ok((StatusCode::NO_CONTENT,[(header::SET_COOKIE,cookie("",0,secure))]).into_response());
         }
         _=>()
@@ -2632,6 +2652,7 @@ fn serve_at(addr:SocketAddr,registry:&str,origin:String,host:String,dev_console:
     let remote=Remote::from_env(check)?;
     let snapshot_refresh=snapshot_refresh::Refresh::from_env()?;
     startup.phase("mysql_schema");
+    let shared_sessions=shared_sessions::Store::from_env(snapshot_refresh.is_some(),&db)?;
     let (view,role_policy_audit,group_role_batch)=db.read_only(||{
         verify_schema(&db)?;
         let role_policy_audit=role_policy_audit::available(&db)?;
@@ -2645,7 +2666,7 @@ fn serve_at(addr:SocketAddr,registry:&str,origin:String,host:String,dev_console:
     drop(db);
     let (published,_)=tokio::sync::watch::channel(view.revision);
     let s=Arc::new(App{db:config,actions:resource_catalog::actions(&registry),registry,live:ArcSwap::from_pointee(view),publisher:Mutex::new(()),origin,host,dev_console,sync_token,identity,lifecycle,dns_iam_token,kube_iam_token,remote,published,role_policy_audit,group_role_batch,
-        auth:Mutex::new(HashMap::new()),fails:Mutex::new((Instant::now(),0)),passwords:tokio::sync::Semaphore::new(4),snapshot_refresh});
+        auth:Mutex::new(HashMap::new()),fails:Mutex::new((Instant::now(),0)),passwords:tokio::sync::Semaphore::new(4),snapshot_refresh,shared_sessions});
     startup.phase("runtime");
     tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build().map_err(|e|e.to_string())?.block_on(async {
         startup.phase("listener");

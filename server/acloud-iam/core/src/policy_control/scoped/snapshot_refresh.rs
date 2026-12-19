@@ -24,7 +24,14 @@ impl Refresh {
     }
 
     pub(super) async fn require(app:&Arc<App>)->R<()>{
+        Self::require_observed(app,None).await
+    }
+
+    pub(super) async fn require_observed(app:&Arc<App>,observed:Option<u64>)->R<()>{
         let Some(refresh)=app.snapshot_refresh.as_ref() else{return Ok(());};
+        // The shared-session query may already carry this request's commit
+        // proof. A mismatch always falls through to a fresh check.
+        if observed==Some(app.live.load().revision){return Ok(());}
         tokio::time::timeout(ADMISSION_BUDGET,async{
             let AtLeast(required)=refresh.probe(app).await? else{return Ok(());};
             // The first probe has released its blocking DB slot. Take a new

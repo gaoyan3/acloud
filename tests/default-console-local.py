@@ -241,10 +241,12 @@ with tempfile.TemporaryDirectory(prefix="acloud-products-") as d,contextlib.Exit
             document_fixture=runpy.run_path(str(repo/"tests/document-store-review-fixture.py"))
             with connect_root(database=test_db,ssl_disabled=True,autocommit=True) as db,db.cursor() as cur:
                 document_fixture["seed"](cur)
-        iam_replica_catchup=os.environ.get("ACLOUD_TEST_IAM_REPLICA_CATCHUP")=="1"
+        iam_replica_shared=os.environ.get("ACLOUD_TEST_IAM_SHARED_SESSION")=="1"
+        iam_replica_catchup=os.environ.get("ACLOUD_TEST_IAM_REPLICA_CATCHUP")=="1" or iam_replica_shared
         iam_replica_baseline=os.environ.get("ACLOUD_TEST_IAM_REPLICA_BASELINE")=="1" or iam_replica_catchup
         if iam_replica_baseline:
-            env["ACLOUD_IAM_SNAPSHOT_CATCHUP"]="0"
+            env["ACLOUD_IAM_SNAPSHOT_CATCHUP"]="1" if iam_replica_shared else "0"
+            env["ACLOUD_IAM_SHARED_SESSIONS"]="1" if iam_replica_shared else "0"
         dns_limited_scope=os.environ.get("ACLOUD_TEST_DNS_LIMITED_SCOPE")=="1" or iam_replica_baseline
         if dns_limited_scope:
             import runpy
@@ -663,16 +665,36 @@ with tempfile.TemporaryDirectory(prefix="acloud-products-") as d,contextlib.Exit
             def set_db_revision(revision):
                 with connect_root(database=test_db,ssl_disabled=True,autocommit=True) as db,db.cursor() as cur:
                     cur.execute("UPDATE scoped_revision SET revision=%s WHERE id=1",(revision,))
+            shared=None
+            if iam_replica_shared:
+                import hashlib
+                def verify_digest_only(token,user):
+                    with connect_root(database=test_db,ssl_disabled=True,autocommit=True) as db,db.cursor() as cur:
+                        cur.execute("SHOW COLUMNS FROM scoped_console_session")
+                        assert {row[0] for row in cur.fetchall()}=={"digest","user_id","expires_at"}
+                        cur.execute("SELECT user_id FROM scoped_console_session WHERE digest=%s",(hashlib.sha256(token.encode()).digest(),))
+                        assert cur.fetchall()==((user,),)
+                def expire(token):
+                    with connect_root(database=test_db,ssl_disabled=True,autocommit=True) as db,db.cursor() as cur:
+                        assert cur.execute("UPDATE scoped_console_session SET expires_at=UTC_TIMESTAMP(6)-INTERVAL 1 SECOND WHERE digest=%s",
+                                           (hashlib.sha256(token.encode()).digest(),))==1
+                def store_available(available):
+                    with connect_root(database=test_db,ssl_disabled=True,autocommit=True) as db,db.cursor() as cur:
+                        if available:
+                            cur.execute("RENAME TABLE test_offline_console_session TO scoped_console_session")
+                        else:
+                            cur.execute("RENAME TABLE scoped_console_session TO test_offline_console_session")
+                shared=dict(verify_digest_only=verify_digest_only,expire=expire,store_available=store_available)
             import runpy
             result=runpy.run_path(str(repo/"tests/iam-replica-baseline-fixture.py"))["verify"](
                 api_port,peer_port,edge_port,peer_edge_port,dns_http,pw,restart_peer,
-                catchup=iam_replica_catchup,set_db_revision=set_db_revision)
-            if iam_replica_catchup:
+                catchup=iam_replica_catchup,set_db_revision=set_db_revision,shared=shared)
+            if iam_replica_catchup and not iam_replica_shared:
                 log=[json.loads(line) for line in (tmp/"iam-api-peer.log").read_text().splitlines() if '"iam_snapshot_catchup"' in line]
                 assert [(row["previous_revision"],row["revision"]) for row in log]==[
                     (result["before_revision"],result["after_revision"])],log
                 result["snapshot_publications"]=len(log)
-            name="iam-replica-catchup" if iam_replica_catchup else "iam-replica-baseline"
+            name="iam-shared-session" if iam_replica_shared else "iam-replica-catchup" if iam_replica_catchup else "iam-replica-baseline"
             (out/(name+".json")).write_text(json.dumps(result,indent=2)+"\n")
             print(json.dumps(result),flush=True)
             sys.exit(0)

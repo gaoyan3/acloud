@@ -16,14 +16,15 @@ request = KIT["request"]
 wait_policy_revision = KIT["wait_policy_revision"]
 
 
-def verify(a, b, policy_a, policy_b, dns_port, password, restart_peer, *, catchup=False, set_db_revision=None):
+def verify(a, b, policy_a, policy_b, dns_port, password, restart_peer, *, catchup=False,
+           set_db_revision=None, shared=None):
     def read(port, path, expected=200, **params):
         status, data, headers = request(port, path, **params)
         assert status == expected, (path, status, expected, data)
         return data, headers
 
-    def login(port, user):
-        data, headers = read(port, "/api/login", method="POST",
+    def login(port, user, cookie=None):
+        data, headers = read(port, "/api/login", method="POST", cookie=cookie,
             payload={"username":user,"password":password})
         assert data["authenticated"] is True
         return headers["set-cookie"].split(";",1)[0], data["revision"]
@@ -43,6 +44,61 @@ def verify(a, b, policy_a, policy_b, dns_port, password, restart_peer, *, catchu
     def zone_names(cookie):
         body,_=read(dns_port,dns_path,cookie=cookie)
         return {row["name"] for row in body["items"]}
+
+    if shared is not None:
+        admin, before=login(a,"gaoyan")
+        independent,_=login(a,"gaoyan")
+        expiring,_=login(b,dns["ACTOR"])
+        token=admin.split("=",1)[1]
+        shared["verify_digest_only"](token,"gaoyan")
+        wait_policy_revision(policy_a,before)
+        wait_policy_revision(policy_b,before)
+        assert read(b,"/api/session",cookie=admin)[0]["authenticated"] is True
+        original=view(a,admin)
+        assert view(b,admin)==original
+        restart_peer()
+        assert view(b,admin)==original
+
+        mutation,_=read(a,"/api/scoped/changes",201,cookie=admin,method="POST",
+            payload={"expected_revision":before,
+                     "change":{"kind":"remove_group_member","group":dns["GROUP"],"user":dns["ACTOR"]}})
+        after=mutation["revision"]
+        assert after==before+1
+        wait_policy_revision(policy_a,after)
+        wait_policy_revision(policy_b,after)
+        current=view(a,admin)
+        assert view(b,admin)==current and current["revision"]==after
+        assert {row["subject"] for row in current["items"]}=={dns["SECOND_GROUP"]}
+
+        rotated,_=login(b,"gaoyan",cookie=admin)
+        for replica in (a,b):
+            view(replica,admin,401)
+            assert view(replica,rotated)==current
+        try:
+            shared["store_available"](False)
+            for replica in (a,b):
+                view(replica,rotated,503)
+            _, failed=read(b,"/api/logout",503,cookie=rotated,method="POST")
+            assert "set-cookie" not in failed
+        finally:
+            shared["store_available"](True)
+        assert view(a,rotated)==current
+        assert view(b,rotated)==current
+
+        read(b,"/api/logout",204,cookie=rotated,method="POST")
+        for replica in (a,b):
+            view(replica,rotated,401)
+            assert view(replica,independent)==current
+            view(replica,"acloud_scope_review="+"x"*43,401)
+
+        shared["expire"](expiring.split("=",1)[1])
+        for replica in (a,b):
+            assert read(replica,"/api/session",cookie=expiring)[0]["authenticated"] is False
+            view(replica,expiring,401)
+        return {"iam":2,"policy":2,"cross_replica_session":True,"survives_restart":True,
+            "same_cookie_uses_new_revision":after,"rotation_revokes_old":True,"store_error_status":503,
+            "failed_logout_preserves_cookie":True,"logout_invalidates_both":True,"independent_session_survives":True,
+            "expired_and_unknown_rejected":True,"persisted_digest_only":True}
 
     admin_a, before = login(a,"gaoyan")
     viewer_a, _ = login(a,dns["ACTOR"])
