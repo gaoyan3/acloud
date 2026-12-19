@@ -189,3 +189,11 @@ ACLOUD_REVIEW_MYSQLD="$(command -v mysqld)" ACLOUD_REVIEW_MYSQL="$(command -v my
 ```
 
 尾页并发按 0、2、6、6、2、0 运行，每轮校验 120 个首页以及所有尾页的完整响应、真实 Policy 请求次数和策略版本。结果写入 `account-directory-mixed-load.json`，同时记录首页请求实际速率、相对计划时刻的延迟和端到端耗时，便于区分发压侧跟不上与接口本身变慢。
+
+### 首页与 DNS 首屏的策略版本回归
+
+```sh
+python3 tests/product-policy-rollover-local.py --bin-dir target/release --out /tmp/acloud-entry-freshness --entry-freshness --policies 120000
+```
+
+同一会话在每次提交变更后立即并发读取工作区、DNS 导航资料和域名列表，不提前等待 Policy 同步。分别检查项目元数据、DNS 列表权限和工作区发现权限被拒绝后的行为；已选角色不得借用其他角色的元数据读取权限。停止 Policy 时不返回数据，恢复后无需重新登录。每个成功判定都核对提交后的版本和指纹；12 万是合成快照规模，不代表生产吞吐。

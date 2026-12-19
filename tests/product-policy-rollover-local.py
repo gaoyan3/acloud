@@ -1319,6 +1319,84 @@ def check_account_detail_policy(c,db,account,login,change,traced,unavailable,pol
                       "same_session":True,"previous_cursor_rechecked":True},sort_keys=True))
 
 
+def check_entry_freshness(c,iam,dns,scope,admin,user,identity,pw,login,change,traced,unavailable,policies):
+    label="Entry freshness fixture"
+    def document(denied=None):
+        rules=[{"Effect":"Allow","Action":"iam:GetProject","Resource":"*"}]
+        if denied:
+            rules.append({"Effect":"Deny","Action":denied,"Resource":"*"})
+        return json.dumps({"Version":"2012-10-17","Statement":rules})
+
+    policy=change({"kind":"policy","scope":"system","name":label,"document_json":document()})["id"]
+    role=change({"kind":"role","scope":"system","name":label,"policies":[policy]})["id"]
+    change({"kind":"grant","scope":"system","role":role,"subject_kind":"user","subject":identity})
+    dns_role="system/dns-reader"
+    initial=change({"kind":"grant","scope":scope,"role":dns_role,"subject_kind":"user","subject":identity})["revision"]
+    zone_path="/api/dns/zones?"+urlencode({"scope":scope})
+    zone,_=c.expect(c.request(dns,zone_path,method="POST",cookie=admin,intent="dns-mutation",
+                              payload={"name":"entry-freshness.test"}),{201},"fixture zone")
+    cookie=login(user,pw)
+    no_role={"scope":scope}
+    selected={"scope":scope,"role":dns_role}
+    paths={
+        "launcher": (iam,"/api/scoped/workspace-context","POST",{"product":"iam",**no_role}),
+        "dns-profile": (dns,"/api/dns/profile?"+urlencode(no_role),"GET",None),
+        "dns-selected-profile": (dns,"/api/dns/profile?"+urlencode(selected),"GET",None),
+        "dns-selected-list": (dns,"/api/dns/zones?"+urlencode(selected),"GET",None),
+    }
+
+    def batch(revision,denied=None,*,offline=False):
+        offset=len(traced)
+        def refresh(key):
+            port,path,method,payload=paths[key]
+            expected=503 if offline else 403 if denied=="dns:ListZones" and key=="dns-selected-list" else 200
+            body,_=c.expect(c.request(port,path,method=method,cookie=cookie,payload=payload),{expected},
+                            "same-session entry refresh: "+key)
+            if expected!=200:
+                assert set(body)=={"error"}, (key,body)
+                return
+            if key!="dns-selected-list":
+                assert body["revision"]==revision, (key,body)
+            if key=="launcher":
+                visible=denied not in {"iam:ListOwnWorkspaces","iam:GetProject"}
+                assert (body["selected"] or {}).get("id")== (scope if visible else None),body
+            elif key.endswith("profile"):
+                row=body["current"]
+                if denied=="dns:ListZones":
+                    assert row is None,body
+                else:
+                    assert row["id"]==scope,body
+                    named=key=="dns-profile" and denied!="iam:GetProject"
+                    assert bool(row["public_id"])==named,body
+            else:
+                assert [row["id"] for row in body["items"]]==[zone["id"]],body
+        with ThreadPoolExecutor(max_workers=8) as workers:
+            keys=list(paths)*(1 if offline else 4)
+            list(workers.map(refresh,keys))
+        calls=traced[offset:]
+        if offline:
+            assert len(calls)==len(keys) and all(s==502 and a==revision and u is None and not exact
+                                               for s,_,_,a,u,exact in calls), calls
+        else:
+            expected=len(keys)+(0 if denied=="iam:ListOwnWorkspaces" else 4)
+            assert len(calls)==expected and all(s==200 and a==u==revision and exact
+                                               for s,_,_,a,u,exact in calls), calls
+        return {"reads":len(keys),"policy_calls":len(calls)}
+
+    results={"initial":batch(initial)}
+    for action in ("iam:GetProject","dns:ListZones","iam:ListOwnWorkspaces",None):
+        # Read immediately after an ordinary committed change; there is no
+        # pre-wait for Policy and no new login or old-decision fallback.
+        current=change({"kind":"edit_policy","policy":policy,"name":label,
+                        "description":"","document_json":document(action)},wait=False)["revision"]
+        results[action or "restored"]=batch(current,action)
+    with unavailable("policy"):
+        results["outage"]=batch(current,offline=True)
+    results["recovered"]=batch(current)
+    print(json.dumps({"entry_freshness":results,"policies":policies,"exact_revision":True,
+                      "same_session":True},sort_keys=True))
+
+
 def run(args):
     password = secrets.token_urlsafe(24)
     c, f = console, fixture
@@ -1377,6 +1455,9 @@ def run(args):
                 "dns":(dns,"/api/dns/zones","dns:ListZones","system/dns-reader","dns-mutation"),
                 "kube":(kube,"/api/kubernetes/clusters","kubernetes:ListClusters","system/kubernetes-reader","cluster-mutation"),
             }
+            if args.entry_freshness:
+                check_entry_freshness(c,iam,dns,scope,admin,user,identity,pw,login,change,traced,unavailable,args.policies)
+                return
             rows=16
             expected={}
             for tag,(port,route,_,role,intent) in sides.items():
@@ -1596,6 +1677,8 @@ def main():
     parser.add_argument("--out", type=Path, required=True, help="new output directory for local evidence")
     parser.add_argument("--policies", type=int, default=512, choices=(512, 120000))
     scenario=parser.add_mutually_exclusive_group()
+    scenario.add_argument("--entry-freshness", action="store_true",
+                          help="verify concurrent IAM entry and DNS profile/list refresh after Policy changes")
     scenario.add_argument("--account-detail-policy", action="store_true",
                           help="verify Account users page freshness, scoped listing, and request budgets")
     scenario.add_argument("--iam-cross-project-pending-revoke", action="store_true", help="verify an in-flight grant page fails closed after a new Policy revision")
