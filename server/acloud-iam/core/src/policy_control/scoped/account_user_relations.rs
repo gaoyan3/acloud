@@ -222,7 +222,18 @@ impl View<'_>{
         let mut grant_access=BTreeMap::new();
         let mut inherited_visible=false;
         loop{
-            let batch:Vec<_>=events.by_ref().take((self.limit+1-rows.len()).clamp(16,32)).collect();
+            // One inherited row may occupy both a Source and a Grant
+            // event. Extend the usual window only until it can cover the
+            // remaining grant candidates and lookahead, within the same cap.
+            let remaining=self.limit+1-rows.len();
+            let minimum=remaining.clamp(16,32);
+            let mut batch=Vec::with_capacity(minimum);
+            let mut candidates=0;
+            for event in events.by_ref().take(32){
+                if matches!(&event,RoleEvent::Grant{..}){candidates+=1;}
+                batch.push(event);
+                if batch.len()>=minimum&&candidates>=remaining{break;}
+            }
             if batch.is_empty(){break;}
             let source_owners:BTreeSet<_>=batch.iter().filter_map(|event|match event{
                 RoleEvent::Source(_,scope) if !source_access.contains_key(scope.id.as_str())=>Some(scope.id.as_str()),
