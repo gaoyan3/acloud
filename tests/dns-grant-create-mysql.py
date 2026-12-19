@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise the unrouted grant creation and revocation transactions on a disposable MySQL schema."""
+"""Exercise the unrouted grant creation, replacement and revocation transactions on a disposable MySQL schema."""
 import argparse
 import os
 from pathlib import Path
@@ -36,7 +36,7 @@ def main():
                    POLICY_MYSQL_PORT=str(node.port), POLICY_MYSQL_DB="acloud-iam",
                    POLICY_MYSQL_USER="grant-fixture", POLICY_MYSQL_PASSWORD=password)
         subprocess.run(["cargo","test","--locked","-p","acloud-iam-core","--features","control",
-                        "--lib","mysql_limited_create_and_revoke_are_revision_fenced_and_atomic","--","--ignored"],
+                        "--lib","mysql_dns_limited_lifecycle_is_revision_fenced_and_atomic","--","--ignored"],
                        cwd=ROOT,env=env,check=True,timeout=300)
 
 

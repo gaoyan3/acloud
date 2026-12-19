@@ -144,6 +144,30 @@ CREATE TABLE IF NOT EXISTS scoped_limited_grant_creation (
  resource_ids JSON NOT NULL,
  FOREIGN KEY (revision) REFERENCES scoped_audit(revision)
 ) ENGINE=InnoDB;
+-- Private audit journal for atomic scope changes; survives binding removal.
+CREATE TABLE IF NOT EXISTS scoped_limited_grant_replacement (
+ revision BIGINT UNSIGNED PRIMARY KEY,
+ grant_id CHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+ scope_id VARCHAR(140) CHARACTER SET ascii NOT NULL,
+ owner_id VARCHAR(18) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+ subject_kind ENUM('user','group') NOT NULL,
+ subject_id VARCHAR(200) CHARACTER SET ascii NOT NULL,
+ role_id VARCHAR(200) CHARACTER SET ascii NOT NULL,
+ service ENUM('dns') NOT NULL,
+ resource_type ENUM('zone') NOT NULL,
+ before_mode ENUM('include','all') NOT NULL,
+ before_resources JSON NOT NULL,
+ after_mode ENUM('include','all') NOT NULL,
+ after_resources JSON NOT NULL,
+ CHECK (JSON_TYPE(before_resources)='ARRAY' AND
+        ((before_mode='include' AND JSON_LENGTH(before_resources) BETWEEN 1 AND 128)
+          OR (before_mode='all' AND JSON_LENGTH(before_resources)=0))),
+ CHECK (JSON_TYPE(after_resources)='ARRAY' AND
+        ((after_mode='include' AND JSON_LENGTH(after_resources) BETWEEN 1 AND 128)
+          OR (after_mode='all' AND JSON_LENGTH(after_resources)=0))),
+ CHECK (before_mode='include' OR after_mode='include'),
+ FOREIGN KEY (revision) REFERENCES scoped_audit(revision)
+) ENGINE=InnoDB;
 CREATE TABLE IF NOT EXISTS scoped_role_policy_audit (
  revision BIGINT UNSIGNED PRIMARY KEY,
  scope_id VARCHAR(140) CHARACTER SET ascii NOT NULL,

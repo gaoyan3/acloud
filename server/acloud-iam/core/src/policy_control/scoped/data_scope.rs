@@ -5,7 +5,7 @@ use std::collections::HashMap;
 
 const MAX_RESOURCES: usize = 128;
 
-fn id(raw: &str) -> Result<u128, String> {
+pub(super) fn id(raw: &str) -> Result<u128, String> {
     if raw.len() != 32
         || !raw
             .bytes()
@@ -314,10 +314,10 @@ pub(super) fn persist_member_exit(
     Ok(())
 }
 
-/// The caller holds the revision lock and has inserted the parent audit.
-pub(super) fn persist_revocation(
-    db:&Db, next:u64, kind:&str, subject:&str, owner:&str, row:&RemovedBinding<'_>,
-) -> R<()> {
+/// Lock one exact binding and compare the full previous resource set.
+pub(super) fn lock_binding_resources(
+    db:&Db, kind:&str, subject:&str, owner:&str, row:&RemovedBinding<'_>,
+) -> R<Vec<String>> {
     let (qid, qsubject, qscope, qowner, qrole) =
         (bin(&format!("{:032x}",row.grant_id)), bin(subject), bin(row.scope), bin(owner), bin(row.role));
     let qkind=bin(kind);
@@ -345,6 +345,17 @@ pub(super) fn persist_revocation(
             return Err(conflict());
         }
     }
+    Ok(ids)
+}
+
+/// The caller holds the revision lock and has inserted the parent audit.
+pub(super) fn persist_revocation(
+    db:&Db, next:u64, kind:&str, subject:&str, owner:&str, row:&RemovedBinding<'_>,
+) -> R<()> {
+    let ids=lock_binding_resources(db,kind,subject,owner,row)?;
+    let (qid,qsubject,qscope,qowner,qrole,qkind)=(bin(&format!("{:032x}",row.grant_id)),
+        bin(subject),bin(row.scope),bin(owner),bin(row.role),bin(kind));
+    let (service,resource_type)=row.target_kind.wire();
     let resources = bin(serde_json::to_string(&ids).map_err(|_| conflict())?);
     let service = bin(service);
     let resource_type = bin(resource_type);
@@ -595,6 +606,7 @@ mod tests {
                 ("exit-membership-only", json!(["iam:RemoveAccountMember", "iam:RemoveMember"]), "Allow"),
                 ("exit-deny-revoke", json!("iam:RevokeRole"), "Deny"),
                 ("grant-operator", json!(["iam:GrantRole","dns:ListZones"]), "Allow"),
+                ("replace-operator", json!(["iam:GrantRole","iam:RevokeRole","dns:ListZones"]), "Allow"),
             ] {
                 let entry = Entry {id:role.into(), owner:tenant.into(), name:role.into(), reusable:true};
                 wire.roles.insert(role.into(), entry.clone());

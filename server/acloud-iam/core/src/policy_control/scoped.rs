@@ -795,7 +795,7 @@ fn grant_scopes<'a>(g:&Graph,actor:&str,account:&'a str,target:&'a GrantTarget)-
     }
 }
 
-fn checked_grant<'a>(g:&'a Graph,actor:&str,subject_kind:&str,subject:&str,role:&str,scope:&str)->R<&'a str>{
+fn grant_subject<'a>(g:&'a Graph,actor:&str,subject_kind:&str,subject:&str,role:&str,scope:&str)->R<&'a str>{
     allowed(g,actor,scope)?;
     if subject_kind=="group"&&scope=="system"{
         return Err(bad("系统授权需要个人身份"));
@@ -808,6 +808,11 @@ fn checked_grant<'a>(g:&'a Graph,actor:&str,subject_kind:&str,subject:&str,role:
             .map(|e|e.id.as_str()).ok_or_else(forbidden)?,
         _=>return Err(forbidden()),
     };
+    Ok(subject)
+}
+
+fn checked_grant<'a>(g:&'a Graph,actor:&str,subject_kind:&str,subject:&str,role:&str,scope:&str)->R<&'a str>{
+    let subject=grant_subject(g,actor,subject_kind,subject,role,scope)?;
     if g.limited.contains(subject_kind,subject,scope,role) || g.grants.get(&(subject_kind.to_owned(),subject.to_owned())).into_iter().flatten().any(|(r,s)|r==role&&s==scope){
         return Err(conflict());
     }
