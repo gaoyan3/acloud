@@ -97,7 +97,7 @@ export function RolePolicyDetachAction({role,policy,revision,submit,close}){
     }finally{setBusy(false);}
   }
   return <Modal title="解除策略关联" visible focusLock maskClosable={false}
-    style={{maxWidth:'calc(100vw - 32px)'}} onCancel={()=>{if(!busy)close(recheck);}}
+    style={{maxWidth:'calc(100vw - 32px)'}} onCancel={()=>{if(!busy)close(recheck,uncertain);}}
     onOk={detach} confirmLoading={busy} okButtonProps={{status:'danger',disabled:revision==null||recheck}}
     okText="确认解除关联" cancelText={recheck?'关闭并核对关联':'取消'}>
     <p>角色：<strong>{role.name}</strong></p>
@@ -143,6 +143,7 @@ function Editor({workspace,role,onChange,refresh,showOwner}){
   const [selected,setSelected]=useState([]);
   const [error,setError]=useState('');
   const [preview,setPreview]=useState(null);
+  const [detaching,setDetaching]=useState(null);
   const [busy,setBusy]=useState(false);
   const [attempt,setAttempt]=useState(0);
   const [uncertain,setUncertain]=useState(false);
@@ -165,10 +166,10 @@ function Editor({workspace,role,onChange,refresh,showOwner}){
       setError('策略关联或权限版本已更新，请重新确认。');
     }else setError(errorText(e));
   }
-  async function prepare(attach,detach,revision){
+  async function prepare(attach,revision){
     if(locked||!revision)return;
     setBusy(true);setError('');
-    const change={kind:'role_policy_delta',role:role.id,attach,detach};
+    const change={kind:'role_policy_delta',role:role.id,attach,detach:[]};
     try{
       const review=await previewChange(change,revision,workspace.active_role);
       setChoosing(false);setPreview({change,review});
@@ -191,7 +192,7 @@ function Editor({workspace,role,onChange,refresh,showOwner}){
     if(!revision||selected.some(p=>p.revision!==revision)){
       setSelected([]);setAttempt(n=>n+1);setError('策略选项已更新，请重新选择。');return;
     }
-    prepare(selected.map(p=>p.id),[],revision);
+    prepare(selected.map(p=>p.id),revision);
   }
   return <>
     <header className="iam-role-policy-summary">
@@ -208,11 +209,19 @@ function Editor({workspace,role,onChange,refresh,showOwner}){
         <LinkedPolicyTable items={page.items} loading={!page.result} showOwner={showOwner}
           actions={p=>
             <Button type="text" status="danger" size="mini" disabled={locked||!page.result?.revision}
-              aria-label={'解除关联 '+p.name} onClick={()=>prepare([],[p.id],page.result?.revision)}>解除关联</Button>}/>}
+              aria-label={'解除关联 '+p.name} onClick={()=>{setError('');setDetaching({policy:p,revision:page.result?.revision});}}>解除关联</Button>}/>}
       <IamListPager label="已关联策略分页" number={page.number} count={page.items.length} hasPage={Boolean(page.result)}
         hasNext={Boolean(page.result?.next_cursor)} limit={page.limit} limitLabel="已关联策略每页条数"
         onLimit={page.size} onPrevious={page.previous} onNext={page.next}/>
     </section>
+    {detaching&&<RolePolicyDetachAction {...detaching} role={role} submit={onChange}
+      close={(recheck,unknown)=>{
+        setDetaching(null);
+        if(!recheck)return;
+        if(unknown)setVerifying(true);
+        else setError('策略关联或权限版本已更新，请重新确认。');
+        setAttempt(n=>n+1);page.applySearch(page.search);
+      }}/>}
     {choosing&&<Modal title="关联策略" visible focusLock maskClosable={false}
       style={{maxWidth:'calc(100vw - 32px)'}} onCancel={()=>{if(!busy){setChoosing(false);setError('');}}}
       onOk={attach} confirmLoading={busy} okButtonProps={{disabled:locked||!selected.length}}
@@ -231,7 +240,6 @@ function Editor({workspace,role,onChange,refresh,showOwner}){
       <p><strong>{preview.review.role.name}</strong></p>
       <p className="scope-ownership-hint" style={{overflowWrap:"anywhere"}}>{preview.review.role.arn||preview.review.role.scope}</p>
       <PolicyPreviewList label="新增关联" items={preview.review.attach}/>
-      <PolicyPreviewList label="解除关联" items={preview.review.detach}/>
       <p>变更可能影响直接获授此角色的用户，以及通过用户组继承此角色的用户。其他策略关联不变。</p>
       {uncertain&&<Alert type="warning" content={error}/>}
     </Modal>}

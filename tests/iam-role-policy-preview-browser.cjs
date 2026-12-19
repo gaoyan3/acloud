@@ -276,9 +276,9 @@ const mockRole={id:'preview-fixture-role',owner:account.id,owner_kind:'account',
       await page.getByRole('button',{name:'管理策略 '+roleName,exact:true}).click();
       const editor=page.getByTestId('manage-relation-role');
       await editor.getByRole('button',{name:'解除关联 '+secondName,exact:true}).click();
-      const review=page.getByRole('dialog',{name:'确认策略关联变更',exact:true});
+      const unlinkReview=page.getByRole('dialog',{name:'解除策略关联',exact:true});
       const detach={kind:'role_policy_delta',role,attach:[],detach:[secondId]};
-      await review.getByRole('list',{name:'解除关联',exact:true}).getByText(secondName,{exact:true}).waitFor();
+      await unlinkReview.getByRole('list',{name:'将解除关联',exact:true}).getByText(secondName,{exact:true}).waitFor();
       let detachAttempts=0,detachRevision;
       await page.route('**/api/scoped/changes',async route=>{
         detachAttempts++;
@@ -288,11 +288,11 @@ const mockRole={id:'preview-fixture-role',owner:account.id,owner_kind:'account',
         detachRevision=(await res.json()).revision;
         await route.abort('connectionreset');
       });
-      const confirmDetach=review.getByRole('button',{name:'确认变更',exact:true});
+      const confirmDetach=unlinkReview.getByRole('button',{name:'确认解除关联',exact:true});
       const editUrl=page.url();
       await confirmDetach.click();
       await page.getByText(/提交结果未知/).waitFor();
-      assert.equal(await review.isVisible(),true,'a lost detach reply must retain the reviewed change');
+      assert.equal(await unlinkReview.isVisible(),true,'a lost detach reply must retain the reviewed change');
       assert.equal(await confirmDetach.isDisabled(),true,'the lost reply must not enable a second write');
       let recoveryReads=0;
       await page.route('**/api/scoped/catalog-page',async route=>{
@@ -301,7 +301,7 @@ const mockRole={id:'preview-fixture-role',owner:account.id,owner_kind:'account',
         return route.continue();
       });
       await page.keyboard.press('Escape');
-      await review.waitFor({state:'hidden'});
+      await unlinkReview.waitFor({state:'hidden'});
       const retry=editor.getByRole('button',{name:'重新读取关联',exact:true});
       await retry.waitFor();
       const editPicker=editor.getByRole('button',{name:'关联策略',exact:true});
@@ -333,6 +333,7 @@ const mockRole={id:'preview-fixture-role',owner:account.id,owner_kind:'account',
       assert.ok(left&&right&&right.x>left.x+left.width&&Math.abs(right.y-left.y)<8);
       const snapshots=process.env.ROLE_POLICY_LAYOUT_SCREENSHOTS;
       if(snapshots)await page.screenshot({path:path.join(snapshots,'关联策略列表.png'),animations:'disabled'});
+      const review=page.getByRole('dialog',{name:'确认策略关联变更',exact:true});
       const chooser=page.getByRole('dialog',{name:'关联策略',exact:true});
       const previewLink=chooser.getByRole('button',{name:'预览关联',exact:true});
       const beforeCancel=writes.length;

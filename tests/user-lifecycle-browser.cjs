@@ -577,7 +577,7 @@ const missing='arn:jaco:docs:::bucket/workflow/unregistered';
     await admin.screenshot({path:path.join(out,'08-角色管理策略.png'),animations:'disabled'});
     const removePolicy=edit.getByRole('button',{name:'解除关联 监控文档规则',exact:true});
     await removePolicy.click();
-    await admin.getByRole('dialog',{name:'确认策略关联变更'}).getByRole('button',{name:'确认变更',exact:true}).click();
+    await admin.getByRole('dialog',{name:'解除策略关联'}).getByRole('button',{name:'确认解除关联',exact:true}).click();
     await removePolicy.waitFor({state:'hidden'});
     await admin.getByRole('link',{name:'返回角色列表',exact:true}).click();
     await edit.waitFor({state:'hidden'});
