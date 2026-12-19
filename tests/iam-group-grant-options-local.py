@@ -1,0 +1,131 @@
+"""Measure the group/role chooser's fixed reads using the real loopback Policy service."""
+import argparse
+from collections import Counter
+import json
+import os
+from pathlib import Path
+import runpy
+import secrets
+
+h = runpy.run_path(str(Path(__file__).with_name("workspace-role-version-local.py")))
+console, fixture, Relay = (h[k] for k in ("console", "f", "Relay"))
+ACCOUNT = "a/default"
+CHOOSER = "/api/scoped/grant-options-page"
+USERS = "/api/scoped/grant-user-options-page"
+
+
+def run(args):
+    relay = Relay(trace_actor="admin")
+    password = secrets.token_urlsafe(24)
+    stats = []
+    args.out.mkdir(parents=True, exist_ok=True)
+    with fixture.servers(mysqld=os.environ["ACLOUD_REVIEW_MYSQLD"], mysql=os.environ["ACLOUD_REVIEW_MYSQL"]) as nodes:
+        credentials = fixture.bootstrap(nodes, admin_hash=fixture.fixture_argon2id(password))
+        projects = [f"{ACCOUNT}/group-option-p{i:02}" for i in range(35)]
+        numbers = [f"10000000000055{i:02}" for i in range(35)]
+        nodes["iam"].root("USE `acloud-iam`; INSERT INTO scoped_scope VALUES " + ",".join(
+            f"('{p}','{ACCOUNT}','project','group-option-p{i:02}','Fixture project {i:02}')"
+            for i, p in enumerate(projects)) + "; INSERT INTO scoped_workspace_number VALUES " + ",".join(
+            f"('{n}','{p}')" for n, p in zip(numbers, projects)) + ";")
+        # Seed a group with an older internal ID and a distinct canonical code.
+        legacy = ACCOUNT + "/group-picker-legacy"
+        nodes["iam"].root("USE `acloud-iam`; "
+            f"INSERT INTO scoped_group VALUES ('{legacy}','{ACCOUNT}','GroupPickerProbe group 0'); "
+            f"INSERT INTO scoped_group_code VALUES ('{legacy}','{ACCOUNT}','group-picker-probe-0');")
+        with console.serve(args.bin_dir.resolve(), nodes, credentials, args.out.resolve(),
+                           fixture_password=password, policy_proxy=relay.listen) as (ports, unavailable):
+            iam = ports["iam"]
+            _, headers = console.expect(console.request(iam, "/api/login", method="POST",
+                payload={"username":"admin","password":password}), {200}, "fixture login")
+            cookie = headers["set-cookie"].split(";", 1)[0]
+            selected = {"account":ACCOUNT,"role":ACCOUNT+"/account-admin"}
+
+            def change(**change):
+                session, _ = console.expect(console.request(iam, "/api/session", cookie=cookie), {200}, "read revision")
+                data, _ = console.expect(console.request(iam, "/api/scoped/changes", method="POST", cookie=cookie,
+                    payload={"expected_revision":session["revision"],"change":change}), {201}, change["kind"])
+                console.wait_policy_revision(ports["policy"], data["revision"])
+                return data.get("id")
+
+            roles = [change(kind="role",scope=ACCOUNT,name=f"GroupPickerProbe role {i}",policies=[],reusable=True)
+                     for i in range(4)]
+            groups = [legacy] + [change(kind="group",scope=ACCOUNT,code=f"group-picker-probe-{i}",name=f"GroupPickerProbe group {i}")
+                                 for i in range(1,4)]
+            change(kind="grant", scope=projects[-1], role=roles[0], subject_kind="group", subject=groups[0])
+            change(kind="grant", scope=projects[-1], role=roles[0], subject_kind="user", subject="admin")
+
+            def page(kind, scope, active=None, *, limit=15, cursor=None, expected_status=200, trace=False):
+                target = {"kind":"projects","ids":scope}
+                payload = {"account":ACCOUNT,"target":target,"active_role":active,"limit":limit,"cursor":cursor}
+                if kind=="roles":
+                    payload.update(kind="role",group=groups[0],for_group=True,query="GroupPickerProbe")
+                    actions = {"iam:ListGrantOptions":1,"iam:ListRoleGrants":1,"iam:GetGroup":2}
+                elif kind=="groups":
+                    payload.update(kind="group",fixed_role=roles[0],for_group=True,query="GroupPickerProbe")
+                    actions = {"iam:ListGrantOptions":1,"iam:ListRoleSubjects":1}
+                else:
+                    payload.update(role=roles[0],query="admin")
+                    actions = {"iam:ListUsers":1,"iam:ListRoleSubjects":1}
+                offset = len(relay.trace)
+                data, _ = console.expect(console.request(iam, USERS if kind=="users" else CHOOSER, method="POST",
+                    cookie=cookie,payload=payload), {expected_status}, f"{kind} chooser")
+                if trace:
+                    wire = relay.trace[offset:]
+                    bases = 2 if active else 1
+                    chunks = (len(scope)+31)//32
+                    counts = Counter(a for request in wire for a in request[1])
+                    assert counts == {a:n*len(scope)*bases for a,n in actions.items()}, counts
+                    assert all(r[0]==data["revision"] and r[2]==200 for r in wire), wire
+                    assert len(wire) == chunks*(bases if args.baseline else 1), len(wire)
+                    stats.append((kind,len(scope),bool(active),len(data["items"]),len(wire)))
+                return data
+
+            for width in (1,32,35):
+                subset = projects[:width]
+                for active in (None,selected):
+                    for kind, objects in (("roles",roles),("groups",groups)):
+                        expected = sorted(objects[1:] if width==35 else objects)
+                        data = page(kind,subset,active,trace=True)
+                        assert [item["id"] for item in data["items"]]==expected
+                        data = page(kind,subset,active,limit=1,trace=True)
+                        assert [item["id"] for item in data["items"]]==expected[:1] and data["next_cursor"]
+                        data = page(kind,subset,active,cursor=data["next_cursor"],trace=True)
+                        assert [item["id"] for item in data["items"]]==expected[1:] and not data["next_cursor"]
+                    data = page("users",subset,active,trace=True)
+                    assert [item["username"] for item in data["items"]]==([] if width==35 else ["admin"])
+
+            def document(effect, action, **statement):
+                return json.dumps({"Version":"2012-10-17","Statement":[{"Effect":effect,"Action":action,**statement}]})
+
+            policy = change(kind="policy",scope=ACCOUNT,name="Picker guard",
+                            document_json=document("Allow","iam:ListRoles",Resource="*"))
+            role = change(kind="role",scope=ACCOUNT,name="Picker guard",policies=[policy])
+            change(kind="grant",scope=ACCOUNT,role=role,subject_kind="user",subject="admin")
+
+            def edit(doc):
+                change(kind="edit_policy",policy=policy,name="Picker guard",description="",document_json=doc)
+
+            edit(document("Deny","iam:GetGroup",Resource="*",
+                          Condition={"StringEquals":{"acloud:workspaceproject":numbers[-1]}}))
+            page("roles",projects,selected,expected_status=403)
+            page("roles",projects[:-1],selected,trace=True)
+            edit(document("Deny","iam:ListRoleSubjects",Resource="*"))
+            assert sorted(item["id"] for item in page("groups",projects,selected)["items"])==sorted(groups)
+            assert [item["username"] for item in page("users",projects,selected)["items"]]==["admin"]
+            edit(document("Deny","iam:GrantRole",Resource="*"))
+            page("roles",projects,selected,trace=True)
+            # Normal access still works when alias complement-proof fallback is needed.
+            edit(document("Allow","iam:GetGroup",NotResource="arn:acloud:iam::100000000000:group/fixture-excluded"))
+            assert [item["id"] for item in page("roles",projects,selected)["items"]]==sorted(roles[1:])
+            with unavailable("policy"):
+                page("roles",projects,selected,expected_status=503)
+            page("roles",projects,selected)
+    print(json.dumps(stats))
+
+
+if __name__=="__main__":
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--bin-dir",type=Path,required=True)
+    p.add_argument("--out",type=Path,required=True)
+    p.add_argument("--baseline",action="store_true")
+    run(p.parse_args())

@@ -64,7 +64,8 @@ pub(super) fn require_targets(
 fn require_group_targets(
     g:&Graph,actor:&str,scopes:&[&str],group:&Entry,active:Option<&ActiveRole>,
 )->R<()>{
-    // Three logical checks per scope, at most four wire inputs with an alias.
+    // At most four wire inputs per scope per role basis. Keep both bases
+    // within the 256-input envelope; Alias + NotResource retains its proof.
     for chunk in scopes.chunks(32){
         let mut checks=Vec::with_capacity(3*chunk.len());
         for &scope in chunk{
@@ -77,7 +78,7 @@ fn require_group_targets(
                 read_batch::Check::entry(g,scope,IamKind::Group,group),
             ]);
         }
-        let decisions=read_batch::visibility(g,actor,active,&checks.iter().collect::<Vec<_>>())?;
+        let decisions=read_batch::parent_collection_visibility(g,actor,active,&checks.iter().collect::<Vec<_>>())?;
         if decisions.len()!=checks.len(){return Err(Fault(StatusCode::SERVICE_UNAVAILABLE,"Policy 判定不完整"));}
         if !default_roles::check_outcome(&decisions)?{return Err(forbidden());}
     }
@@ -101,7 +102,7 @@ pub(super) fn fixed_role_targets<'a>(
             checks.push(read_batch::Check::workspace(g,&g.scopes[scope],collection));
             checks.push(read_batch::Check::target(scope,"iam:ListRoleSubjects",Some(arn.clone())));
         }
-        let decisions=read_batch::visibility(g,actor,active,&checks.iter().collect::<Vec<_>>())?;
+        let decisions=read_batch::parent_collection_visibility(g,actor,active,&checks.iter().collect::<Vec<_>>())?;
         if decisions.len()!=checks.len(){return Err(Fault(StatusCode::SERVICE_UNAVAILABLE,"Policy 判定不完整"));}
         for (&scope,result) in chunk.iter().zip(decisions.chunks_exact(WIDTH)){
             if !default_roles::check_outcome(&result[..1])?{return Err(forbidden());}
