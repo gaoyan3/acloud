@@ -1,5 +1,6 @@
-export function catalogQuery(scope,activeRole,kind,prefix,cursor){
-  return {scope,kind,prefix:prefix.trim(),limit:20,...(cursor?{cursor}:{}),...(activeRole?{active_role:activeRole}:{})};
+export function catalogQuery(scope,activeRole,kind,prefix,cursor,resourceType=""){
+  const type=kind==='resources'?resourceType.trim():'';
+  return {scope,kind,prefix:prefix.trim(),limit:20,...(type?{resource_type:type}:{}),...(cursor?{cursor}:{}),...(activeRole?{active_role:activeRole}:{})};
 }
 
 export function registration(scope,fields){

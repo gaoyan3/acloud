@@ -1,18 +1,36 @@
 //! Exact workspace ownership. Never enumerate descendants through an account grant.
 use super::*;
-pub(super) type Index = BTreeMap<String, Vec<String>>;
+type Ids = Vec<Arc<str>>;
+
+#[derive(Default)]
+pub(super) struct Index {
+    by_owner: BTreeMap<String, Ids>,
+    by_owner_type: BTreeMap<String, BTreeMap<String, Ids>>,
+}
+
 pub(super) fn index(resources: &BTreeMap<String, Resource>) -> Index {
-    let mut by_owner = Index::new();
+    let mut out = Index::default();
     for (id, r) in resources {
-        by_owner
-            .entry(r.owner.clone())
-            .or_default()
-            .push(id.clone());
+        let id: Arc<str> = Arc::from(id.as_str());
+        out.by_owner.entry(r.owner.clone()).or_default().push(id.clone());
+        out.by_owner_type.entry(r.owner.clone()).or_default()
+            .entry(r.resource_type.clone()).or_default().push(id);
     }
-    by_owner
+    out
+}
+
+impl Index {
+    fn ids(&self, scope: &str, resource_type: Option<&str>) -> &[Arc<str>] {
+        match resource_type {
+            Some(ty) => self.by_owner_type.get(scope).and_then(|types| types.get(ty)),
+            None => self.by_owner.get(scope),
+        }
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+    }
 }
 pub(super) struct Actions {
-    ids: Vec<String>,
+    ids: Ids,
     rows: BTreeMap<String, Value>,
     digest: String,
 }
@@ -24,7 +42,7 @@ pub(super) fn actions(registry: &Value) -> Actions {
     {
         rows.insert(id.clone(),json!({"id":id,"resource_types":a["resource_types"],"required_types":a["required_types"]}));
     }
-    let ids = rows.keys().cloned().collect();
+    let ids = rows.keys().map(|id| Arc::from(id.as_str())).collect();
     let digest = crate::scoped_policy::fingerprint(&serde_json::to_vec(&rows).unwrap());
     Actions { ids, rows, digest }
 }
@@ -36,6 +54,7 @@ pub(super) struct Query {
     active_role: Option<ActiveRole>,
     #[serde(default)]
     prefix: String,
+    resource_type: Option<String>,
     limit: usize,
     cursor: Option<String>,
 }
@@ -49,11 +68,14 @@ pub(super) fn page(g: &Graph, actions: &Actions, actor: &str, q: Query) -> R<Val
     if !(1..=100).contains(&q.limit) || q.prefix.len() > 600 {
         return Err(bad("无效的分页或前缀"));
     }
-    let ids: &[String] = if q.kind == "resources" {
-        g.resource_index
-            .get(&q.scope)
-            .map(Vec::as_slice)
-            .unwrap_or_default()
+    if q.resource_type.as_ref().is_some_and(|ty| {
+        q.kind != "resources" || !(1..=48).contains(&ty.len())
+            || !ty.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+    }) {
+        return Err(bad("无效的资源类型"));
+    }
+    let ids = if q.kind == "resources" {
+        g.resource_index.ids(&q.scope, q.resource_type.as_deref())
     } else {
         &actions.ids
     };
@@ -66,10 +88,11 @@ pub(super) fn page(g: &Graph, actions: &Actions, actor: &str, q: Query) -> R<Val
         q.scope,
         q.kind,
         q.prefix,
+        q.resource_type,
         q.limit
     ]);
     let digest = crate::scoped_policy::fingerprint(&serde_json::to_vec(&context).unwrap());
-    let first = ids.partition_point(|id| id < &q.prefix);
+    let first = ids.partition_point(|id| id.as_ref() < q.prefix.as_str());
     let start = if let Some(cursor) = q.cursor {
         let invalid = || bad("目录或查询已变化，请从首页重新加载");
         let (tag, n) = cursor.split_once('.').ok_or_else(invalid)?;
@@ -92,6 +115,7 @@ pub(super) fn page(g: &Graph, actions: &Actions, actor: &str, q: Query) -> R<Val
         .by_ref()
         .take(q.limit)
         .map(|id| {
+            let id = id.as_ref();
             if q.kind == "actions" {
                 actions.rows[id].clone()
             } else {
@@ -120,7 +144,10 @@ mod tests {
  "grants":[{"kind":"user","subject":"admin","role":"operator","scope":"system"},{"kind":"user","subject":"alice","role":"reader","scope":S}]
 })).unwrap();
         default_roles::registry(&mut w.registry).unwrap();
-        for (name, owner) in [("aa", S), ("ab", "a/work/prod"), ("ac", S), ("b", S)] {
+        for (name, owner, ty) in [
+            ("aa", S, "object"), ("ab", "a/work/prod", "object"), ("ac", S, "object"),
+            ("b", S, "bucket"), ("cb", "a/work/prod", "bucket"),
+        ] {
             let id = format!("arn:acloud:docs:::bucket/{name}");
             w.resources.insert(
                 id.clone(),
@@ -128,7 +155,7 @@ mod tests {
                     id,
                     owner: owner.into(),
                     name: name.into(),
-                    resource_type: "object".into(),
+                    resource_type: ty.into(),
                 },
             );
         }
@@ -157,6 +184,7 @@ mod tests {
             scope: S.into(),
             kind: "resources".into(),
             prefix: "arn:acloud:docs:::bucket/a".into(),
+            resource_type: None,
             limit: 1,
             cursor: None,
             active_role: None,
@@ -187,6 +215,25 @@ mod tests {
         assert!(page(&g, &a, "alice", next()).is_err());
         g.revision += 1;
         assert!(page(&g, &a, "admin", next()).is_err());
+    }
+    #[test]
+    fn type_filter_is_exact_scoped_and_bound_to_the_cursor() {
+        let (g, a) = fixture();
+        let q = || Query { resource_type: Some("object".into()), prefix: String::new(), ..query() };
+        let first = page(&g, &a, "admin", q()).unwrap();
+        assert_eq!(first["items"][0]["name"], "aa");
+        let next = || Query { cursor: first["next"].as_str().map(str::to_owned), ..q() };
+        let second = page(&g, &a, "admin", next()).unwrap();
+        assert_eq!(second["items"][0]["name"], "ac");
+        assert!(second["next"].is_null());
+        assert!(page(&g, &a, "admin", Query { resource_type: Some("bucket".into()), ..next() }).is_err());
+        let project = page(&g, &a, "admin", Query { scope: "a/work/prod".into(), ..q() }).unwrap();
+        assert_eq!(project["items"][0]["name"], "ab");
+        assert!(project["next"].is_null());
+        let absent = page(&g, &a, "admin", Query { resource_type: Some("missing".into()), ..q() }).unwrap();
+        assert_eq!(absent["items"], json!([]));
+        assert!(page(&g, &a, "admin", Query { resource_type: Some("obj*".into()), ..q() }).is_err());
+        assert!(page(&g, &a, "admin", Query { kind: "actions".into(), ..q() }).is_err());
     }
     #[test]
     fn separate_permissions_and_bounds() {

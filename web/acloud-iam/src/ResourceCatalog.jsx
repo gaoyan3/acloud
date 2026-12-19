@@ -33,22 +33,24 @@ function Register({scope,revision,submit,pick,back}){
 export function ResourceCatalog({kind,scope,activeRole,submit,pick,back}){
   const resources=kind==='resources';
   const [input,setInput]=useState('');
-  const [query,setQuery]=useState({prefix:'',history:[]});
+  const [typeInput,setTypeInput]=useState('');
+  const [query,setQuery]=useState({prefix:'',type:'',history:[]});
   const [state,setState]=useState({});
   const [register,setRegister]=useState(false);
   const {account,role}=activeRole??{};
   useEffect(()=>{
     const controller=new AbortController();
-    const body=catalogQuery(scope,role?{account,role}:null,kind,query.prefix,query.history.at(-1));
+    const body=catalogQuery(scope,role?{account,role}:null,kind,query.prefix,query.history.at(-1),query.type);
     api('/scoped/catalog',{method:'POST',body:JSON.stringify(body),signal:controller.signal})
       .then(data=>{if(!controller.signal.aborted)setState({data});})
       .catch(e=>{if(!controller.signal.aborted)setState({error:errorText(e)});});
     return ()=>controller.abort();
   },[scope,account,role,kind,query]);
-  function load(history,prefix=query.prefix){
+  function load(history,prefix=query.prefix,type=query.type){
     setInput(prefix);
+    setTypeInput(type);
     setState({});
-    setQuery({prefix,history});
+    setQuery({prefix,type,history});
   }
   const {data,error}=state;
   if(register)return <Register scope={scope} revision={data.revision} submit={submit} pick={pick}
@@ -59,9 +61,11 @@ export function ResourceCatalog({kind,scope,activeRole,submit,pick,back}){
       {resources&&data&&<Button type="primary" onClick={()=>setRegister(true)}>登记资源</Button>}
     </div>
     <p>{resources?'当前工作区的已登记资源 · '+scope:'平台已注册的操作和资源模板，实际权限以检查结果为准。'}</p>
-    <form className="iam-check-actions" onSubmit={e=>{e.preventDefault();load([],input.trim());}}>
+    <form className="iam-check-actions" onSubmit={e=>{e.preventDefault();load([],input.trim(),typeInput.trim());}}>
       <Input aria-label="目录前缀" placeholder={resources?'ARN 前缀，如 arn:acloud:docs:':'操作前缀，如 docs:'}
         maxLength={600} value={input} onChange={setInput} style={{flex:1}}/>
+      {resources&&<Input aria-label="资源类型" placeholder="资源类型，如 object"
+        maxLength={48} value={typeInput} onChange={setTypeInput} style={{flex:1}}/>}
       <Button htmlType="submit">查询</Button>
     </form>
     {error?<Alert type="error" content={error}/>:!data?<p>正在加载…</p>:<>
