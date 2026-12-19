@@ -35,12 +35,26 @@ def seed(iam, dns, scale, *, mixed=False):
     assert 10_000 <= scale <= 1_000_000
     numbers = set(candidate_numbers(scale))
     hidden = max(numbers)
-    for start in range(5, scale + 1, 1000):
-        dns.executemany(
-            "INSERT INTO acloud_dns_zone (id,name,scope,owner_id,description,version) VALUES (%s,%s,%s,%s,'',1)",
-            [(ident(n), f"{PREFIX if n in numbers else 'noise-capacity-'}{n:07d}.scope.test", SCOPE, OWNER)
-             for n in range(start, min(scale + 1, start + 1000))],
-        )
+    start=time.perf_counter()
+    markers=", ".join(["%s"] * len(numbers))
+    # Generate each 10K-row block inside the disposable MySQL, avoiding one
+    # round trip per 1K rows and Python construction of a million SQL tuples.
+    for offset in range(0,scale,10_000):
+        dns.execute(f"""
+            INSERT INTO acloud_dns_zone (id,name,scope,owner_id,description,version)
+            WITH digits AS (
+                SELECT 0 AS d UNION ALL SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3
+                UNION ALL SELECT 4 UNION ALL SELECT 5 UNION ALL SELECT 6
+                UNION ALL SELECT 7 UNION ALL SELECT 8 UNION ALL SELECT 9
+            ), batch AS (
+                SELECT %s + 1 + d0.d + 10*d1.d + 100*d2.d + 1000*d3.d AS n
+                FROM digits d0 CROSS JOIN digits d1 CROSS JOIN digits d2 CROSS JOIN digits d3
+            )
+            SELECT LPAD(LOWER(HEX(n)),32,'0'),
+                CONCAT(IF(n IN ({markers}), %s, 'noise-capacity-'), LPAD(n,7,'0'), '.scope.test'),
+                %s,%s,'',1 FROM batch WHERE n BETWEEN 5 AND %s
+        """,(offset,*sorted(numbers),PREFIX,SCOPE,OWNER,scale))
+    print(f"DNS capacity fixture: loaded {scale:,} zones in {time.perf_counter()-start:.1f}s",flush=True)
     # Three applicable restricted bindings deliberately overlap. The selected
     # reader can see ten distinct zones after another role explicitly denies one.
     all_ids = sorted(map(ident, numbers))

@@ -125,9 +125,10 @@ with tempfile.TemporaryDirectory(prefix="acloud-products-") as d,contextlib.Exit
             class ReadBudget:
                 def append(self,trace):
                     status,actions,_,requested,served,exact=trace
-                    line=json.dumps({"status":status,"actions":actions,"version_matches":
-                                     bool(exact and requested==served),"requested_revision":requested,
-                                     "served_revision":served})+"\n"
+                    record={"status":status,"actions":actions,"version_matches":bool(exact and requested==served)}
+                    if dns_capacity:
+                        record.update(requested_revision=requested,served_revision=served)
+                    line=json.dumps(record)+"\n"
                     with (tmp/"policy-read-budget.jsonl").open("a") as file:
                         file.write(line)
             (tmp/"policy-read-budget.jsonl").touch()
