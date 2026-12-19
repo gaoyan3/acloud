@@ -285,7 +285,9 @@ with tempfile.TemporaryDirectory(prefix="acloud-products-") as d,contextlib.Exit
                 cur.execute("INSERT INTO scoped_policy VALUES (%s,%s,'隐藏一位组员',TRUE,%s)",(role,acct,json.dumps(policy)))
                 cur.execute("INSERT INTO scoped_role_policy VALUES (%s,%s)",(role,role))
                 cur.execute("INSERT INTO scoped_grant VALUES ('user','group-auditor',%s,%s),('user','group-auditor','system/personal-self-service','system')",(role,acct))
-                for key,actions in [("no-list",["iam:GetGroup","iam:GetUser"]),("no-group",["iam:ListUsers","iam:GetUser"])]:
+                cur.execute("INSERT INTO scoped_grant VALUES ('group',%s,%s,%s)",(group,role,scope))
+                for key,actions in [("no-list",["iam:GetGroup","iam:GetUser"]),("no-group",["iam:ListUsers","iam:GetUser"]),
+                    ("roles-only",["iam:GetGroup","iam:ListRoleGrants","iam:ListScopeRoleGrants"])]:
                     narrow=acct+"/"+key
                     doc={"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":actions,"Resource":"*"}]}
                     cur.execute("INSERT INTO scoped_role VALUES (%s,%s,%s,TRUE)",(narrow,acct,key))

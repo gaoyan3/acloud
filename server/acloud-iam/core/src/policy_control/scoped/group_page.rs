@@ -41,6 +41,8 @@ pub(super) fn item(g:&Graph,actor:&str,q:ItemQuery)->R<Value>{
         "id":group.id,"owner":group.owner,"name":group.name,
         "code":g.group_codes.get(&group.id),
         "description":g.descriptions.get(&("group".into(),group.id.clone())),
+        "arn":g.entry_arn(IamKind::Group,group),
+        "created_at":g.group_created.get(&group.id),
     }}))
 }
 

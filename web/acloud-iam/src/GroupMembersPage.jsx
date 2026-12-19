@@ -24,24 +24,31 @@ export function GroupMembersPage({scope,group,activeRole,scopeName,backLabel,bac
   const [input,setInput]=useState(''),[tab,setTab]=useState(readTab);
   const [paging,setPaging]=useState({query:'',limit:IAM_LIST_PAGE_SIZE,trail:[null]});
   const [result,setResult]=useState(null),[retry,setRetry]=useState(0);
+  const [profile,setProfile]=useState(null);
   const [visible,setVisible]=useState(Object.keys(optional));
   const [selected,setSelected]=useState([]);
   const {query,limit,trail}=paging;
   const after=trail.at(-1);
   const account=activeRole?.account,role=activeRole?.role;
-  const key=JSON.stringify([scope,group,account,role,query,limit,after,retry,refresh]);
+  const contextKey=JSON.stringify([scope,group,account,role,refresh]);
+  const key=JSON.stringify([contextKey,query,limit,after,retry]);
   const current=result?.key===key?result:null;
   const page=current?.data;
-  const meta=result?.data?.group;
+  const groupData=tab==='roles'?(profile?.key===contextKey?profile.data:null)
+    :(result?.contextKey===contextKey?result.data:null);
+  const meta=groupData?.group;
   const rows=page?.items??[];
   const picked=rows.filter(row=>selected.includes(row.id));
   const resetPage=()=>{setSelected([]);setPaging(p=>({...p,trail:[null]}));};
   useEffect(()=>setSelected([]),[key,tab]);
   useEffect(()=>{
-    const restore=()=>setTab(readTab());
+    const restore=()=>{
+      const next=readTab();
+      if(next!==tab){setResult(null);setProfile(null);setTab(next);}
+    };
     window.addEventListener('popstate',restore);
     return()=>window.removeEventListener('popstate',restore);
-  },[]);
+  },[tab]);
 
   useEffect(()=>{
     const timer=setTimeout(()=>{
@@ -52,16 +59,31 @@ export function GroupMembersPage({scope,group,activeRole,scopeName,backLabel,bac
   },[input]);
 
   useEffect(()=>{
+    if(tab!=='members')return;
     const controller=new AbortController();
     api('/scoped/group-members-page',{method:'POST',signal:controller.signal,body:JSON.stringify({
       scope,group,query,limit,after,...(role?{active_role:{account,role}}:{})
     })}).then(data=>{
-      if(!controller.signal.aborted)setResult({key,data});
+      if(!controller.signal.aborted)setResult({key,contextKey,data});
     }).catch(error=>{
-      if(!controller.signal.aborted)setResult({key,error:errorText(error)});
+      if(!controller.signal.aborted)setResult({key,contextKey,error:errorText(error)});
     });
     return()=>controller.abort();
-  },[key,scope,group,query,limit,after,account,role]);
+  },[tab,key,contextKey,scope,group,query,limit,after,account,role]);
+
+  // Role grants need the exact group header, not its membership directory.
+  useEffect(()=>{
+    if(tab!=='roles')return;
+    const controller=new AbortController();
+    api('/scoped/group-item',{method:'POST',signal:controller.signal,body:JSON.stringify({
+      scope,group,...(role?{active_role:{account,role}}:{})
+    })}).then(data=>{
+      if(!controller.signal.aborted)setProfile({key:contextKey,data});
+    }).catch(()=>{
+      if(!controller.signal.aborted)setProfile({key:contextKey,data:null});
+    });
+    return()=>controller.abort();
+  },[tab,contextKey,scope,group,account,role]);
 
   const column=(dataIndex,render)=>({title:optional[dataIndex],dataIndex,render});
   const columns=[
@@ -77,7 +99,8 @@ export function GroupMembersPage({scope,group,activeRole,scopeName,backLabel,bac
         onClick={()=>onRemoveMember(row,page.revision,resetPage)}>移出用户</IamTableTextAction>}]:[]),
   ];
   function changeTab(next){
-    setTab(next);
+    if(next===tab)return;
+    setResult(null);setProfile(null);setTab(next);
     const url=new URL(location.href);
     if(next==='roles')url.searchParams.set('detail_tab','roles');else url.searchParams.delete('detail_tab');
     history.replaceState(history.state,'',url);
@@ -88,8 +111,8 @@ export function GroupMembersPage({scope,group,activeRole,scopeName,backLabel,bac
     <header className="iam-group-detail-header">
       <a href={backHref} onClick={follow} className="iam-group-detail-back" aria-label={backLabel} title={backLabel}><IconLeft/></a>
       <h1 id={headingId}>用户组详情</h1>
-      {meta&&onDelete&&<Dropdown trigger="click" droplist={<Menu onClickMenuItem={()=>onDelete(meta,page?.revision)}>
-        <Menu.Item key="delete" disabled={!page}>删除用户组</Menu.Item>
+      {meta&&onDelete&&<Dropdown trigger="click" droplist={<Menu onClickMenuItem={()=>onDelete(meta,groupData.revision)}>
+        <Menu.Item key="delete" disabled={!groupData}>删除用户组</Menu.Item>
       </Menu>}><Button type="text" icon={<IconMore/>} aria-label="更多用户组操作"/></Dropdown>}
     </header>
     {tab==='members'&&current?.error&&<Alert type="error" content={current.error}/>}
