@@ -74,7 +74,7 @@ fn dns_targets_unavailable() -> Fault {
     Fault(StatusCode::SERVICE_UNAVAILABLE, "暂时无法确认 DNS 域名归属")
 }
 
-fn validate_dns_ids(ids: &[String]) -> R<()> {
+pub(super) fn validate_dns_ids(ids: &[String]) -> R<()> {
     if !(1..=128).contains(&ids.len()) {
         return Err(bad("DNS 授权范围参数无效"));
     }

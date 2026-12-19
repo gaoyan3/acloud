@@ -564,6 +564,38 @@ mod tests {
     }
 
     #[test]
+    fn grant_targets_require_every_zone_visible_before_ownership_review() {
+        let mut g = fixture();
+        let mut x = Index::default();
+        header(&g, &mut x, row(1, "user", "alice", "reader")).unwrap();
+        header(&g, &mut x, row(2, "group", "dev", "writer")).unwrap();
+        header(&g, &mut x, row(3, "user", "alice", "deny")).unwrap();
+        for (grant, zone) in [(1, 10), (2, 11), (2, 12), (3, 12)] {
+            x.resource(grant, zone).unwrap();
+        }
+        g.limited = x.finish().unwrap();
+        let check = |g: &Graph, role: Option<&str>, zones: &[u128]| {
+            let active = role.map(|role| ActiveRole {
+                account: "a/demo".into(),
+                role: role.into(),
+            });
+            let ids: Vec<_> = zones.iter().map(|id| format!("{id:032x}")).collect();
+            dns_scope_plan::require_grant_target_visibility(
+                g, "alice", &g.scopes[PROJECT], active.as_ref(), &ids
+            ).err().map(|fault| fault.0)
+        };
+        assert_eq!(check(&g, None, &[11, 10]), None);
+        assert_eq!(check(&g, None, &[10, 12]), Some(StatusCode::FORBIDDEN));
+        assert_eq!(check(&g, None, &[10, 13]), Some(StatusCode::FORBIDDEN));
+        assert_eq!(check(&g, Some("reader"), &[10, 11]), Some(StatusCode::FORBIDDEN));
+        assert_eq!(check(&g, Some("writer"), &[12]), Some(StatusCode::FORBIDDEN));
+        assert_eq!(check(&g, None, &[]), Some(StatusCode::BAD_REQUEST));
+        g.user_groups.remove("alice");
+        assert_eq!(check(&g, None, &[10, 11]), Some(StatusCode::FORBIDDEN));
+        assert_eq!(check(&g, None, &[10]), None);
+    }
+
+    #[test]
     fn collection_matches_individual_decisions_across_group_role_deny_and_revoke() {
         let mut g = fixture();
         let mut x = Index::default();

@@ -258,6 +258,46 @@ pub(super) fn restricted_entry(
     Ok(!navigation(g, actor, selection, [scope])?.is_empty())
 }
 
+struct CollectionPlan {
+    denied: DnsCoverage,
+    root: String,
+    display: bool,
+    only: Option<BTreeSet<String>>,
+}
+
+impl CollectionPlan {
+    fn includes_zone(&self, id: &str) -> bool {
+        let covered = match &self.denied {
+            DnsCoverage::Disjoint => true,
+            DnsCoverage::Finite(ids) => !ids.contains(id),
+            DnsCoverage::Whole | DnsCoverage::Unsupported => false,
+        };
+        covered && self.only.as_ref().is_none_or(|ids| ids.contains(id))
+    }
+}
+
+/// Submit-time check for the chosen DNS zone IDs. Use the same Policy
+/// projection as the DNS directory, without querying its pages or changing them.
+#[allow(dead_code)] // Wired into writes only when restricted grant lifecycle is ready.
+pub(super) fn require_grant_target_visibility(
+    g: &Graph,
+    actor: &str,
+    scope: &Scope,
+    selection: Option<&ActiveRole>,
+    ids: &[String],
+) -> R<()> {
+    super::workspace_lifecycle::validate_dns_ids(ids)?;
+    if scope.kind != "project" {
+        return Err(forbidden());
+    }
+    let visible = collection_plan(g, actor, scope, selection, "dns:ListZones", None, true)?;
+    if ids.iter().all(|id| visible.includes_zone(id)) {
+        Ok(())
+    } else {
+        Err(forbidden())
+    }
+}
+
 pub(super) fn plan(
     g: &Graph,
     actor: &str,
@@ -267,6 +307,28 @@ pub(super) fn plan(
     target: Option<DnsTarget>,
     v2: bool,
 ) -> R<Value> {
+    let plan = collection_plan(g, actor, scope, selection, action, target, v2)?;
+    let mut result = json!({"revision":g.revision,"owner":scope.public_id,"root":plan.root,
+        "denied":plan.denied,"zone_name_allowed":plan.display});
+    if v2 {
+        result["protocol"] = json!(PROTOCOL);
+        result["allowed"] = match plan.only {
+            Some(ids) => json!({"kind":"only","ids":ids}),
+            None => json!({"kind":"all"}),
+        };
+    }
+    Ok(result)
+}
+
+fn collection_plan(
+    g: &Graph,
+    actor: &str,
+    scope: &Scope,
+    selection: Option<&ActiveRole>,
+    action: &str,
+    target: Option<DnsTarget>,
+    v2: bool,
+) -> R<CollectionPlan> {
     let (extra, zones) = match (action, &target) {
         ("dns:ListZones", None) => (BTreeSet::new(), candidates(g, actor, scope)?),
         ("dns:ListRecords", Some(t @ DnsTarget::Zone { .. })) => {
@@ -294,7 +356,7 @@ pub(super) fn plan(
         }
         Err(e) => return Err(e),
     };
-    let mut allowed = Vec::new();
+    let mut allowed = BTreeSet::new();
     if !zones.is_empty() {
         let mut exclusions = BTreeSet::new();
         for (id, visible) in evaluate(g, actor, selection, &base, zones)? {
@@ -302,7 +364,7 @@ pub(super) fn plan(
                 exclusions.insert(format!("{id:032x}"));
             }
             if !wide && visible {
-                allowed.push(format!("{id:032x}"));
+                allowed.insert(format!("{id:032x}"));
             }
         }
         if wide && !exclusions.is_empty() {
@@ -322,15 +384,10 @@ pub(super) fn plan(
             return Err(forbidden());
         }
     }
-    let mut result = json!({"revision":g.revision,"owner":scope.public_id,"root":root,
-        "denied":denied,"zone_name_allowed":display});
-    if v2 {
-        result["protocol"] = json!(PROTOCOL);
-        result["allowed"] = if wide {
-            json!({"kind":"all"})
-        } else {
-            json!({"kind":"only","ids":allowed})
-        };
-    }
-    Ok(result)
+    Ok(CollectionPlan {
+        denied,
+        root,
+        display,
+        only: (!wide).then_some(allowed),
+    })
 }
