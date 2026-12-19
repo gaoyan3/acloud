@@ -11,7 +11,7 @@ import './RolePolicyEditor.css';
 import {IAM_LIST_PAGE_SIZE,IamListPager,IamListSearch} from './IamList.jsx';
 
 export function RolePolicySelect({scope,activeRole,selected,pick,busy,label='关联策略',testId,placeholder='搜索可引用策略',excludeRole,clearSearchOnPick}){
-  return <RemoteOptions endpoint="/scoped/catalog-page" queryParam="search" label={label}
+  return <RemoteOptions loadOnOpen endpoint="/scoped/catalog-page" queryParam="search" label={label}
     testId={testId} placeholder={placeholder} disabled={busy} selected={selected} pick={pick} multiple clearSearchOnPick={clearSearchOnPick}
     params={{workspace:{scope,all_projects:false,active_role:activeRole??null},kind:'policy',assignable:true,...(excludeRole?{exclude_linked_role:excludeRole}:{})}}
     format={p=>p.name+' · '+p.id}/>;

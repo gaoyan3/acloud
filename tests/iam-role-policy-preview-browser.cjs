@@ -55,10 +55,26 @@ const mockRole={id:'preview-fixture-role',owner:account.id,owner_kind:'account',
       policies=[{id,name:policyName}];
     }
     await page.goto(origin+'/iam/roles?account=default&project=&role=');
-    await page.getByRole('button',{name:'新增授权 '+roleName,exact:true}).click();
+    const addQuick=page.getByRole('button',{name:'新增授权 '+roleName,exact:true});
     const dialog=page.getByRole('dialog',{name:'新增授权',exact:true});
     const picker=dialog.getByTestId('quick-role-policies');
+    const candidates=[];
+    const observeCandidate=r=>{
+      if(new URL(r.url()).pathname==='/api/scoped/catalog-page'&&r.postDataJSON()?.exclude_linked_role===role)candidates.push(r);
+    };
+    page.on('request',observeCandidate);
+    await addQuick.click();
+    await picker.waitFor();
+    await dialog.getByRole('button',{name:'取消',exact:true}).click();
+    await dialog.waitFor({state:'hidden'});
+    assert.equal(candidates.length,0,'opening and cancelling policy attach must not fetch candidate policies');
+    await addQuick.click();
+    const opened=page.waitForResponse(r=>new URL(r.url()).pathname==='/api/scoped/catalog-page'
+      &&r.request().postDataJSON()?.exclude_linked_role===role);
     await picker.click();
+    assert.equal((await opened).status(),200,'expanding the control fetches candidates');
+    assert.equal(candidates.length,1);
+    page.off('request',observeCandidate);
     for(const policy of policies){
       await picker.locator('input').fill(policyName);
       await page.getByRole('option',{name:policyName+' · '+policy.id,exact:true}).click();

@@ -201,15 +201,28 @@ const {chromium}=require(process.env.PLAYWRIGHT_MODULE||'playwright-core');
     await page.getByRole('link',{name:'peer-drawer-group',exact:true}).click();
     await page.getByRole('tab',{name:'角色',exact:true}).click();
     const location=page.url();
+    const projectRequests=[];
+    const observeProjects=r=>{
+      if(new URL(r.url()).pathname==='/api'+optionsPath&&r.postDataJSON()?.account===peer)projectRequests.push(r);
+    };
+    page.on('request',observeProjects);
     await open();
-    const pickerRequest=expectResponse(r=>new URL(r.url()).pathname==='/api'+optionsPath
-      &&r.request().postDataJSON()?.account===peer);
+    await pickMode('指定项目（可多选）','账号：Peer owner fixture');
+    const picker=drawer.getByTestId('group-grant-projects');
+    await picker.waitFor();
+    await drawer.getByRole('button',{name:'取消',exact:true}).click();
+    await drawer.waitFor({state:'hidden'});
+    assert.equal(projectRequests.length,0,'choosing project mode and cancelling must not fetch unused options');
+    await open();
     await pickMode('指定项目（可多选）','账号：Peer owner fixture');
     await drawer.getByText(/可选当前账号和系统级中允许在所选项目使用的角色/).waitFor();
-    const picker=drawer.getByTestId('group-grant-projects');
+    const pickerRequest=expectResponse(r=>new URL(r.url()).pathname==='/api'+optionsPath
+      &&r.request().postDataJSON()?.account===peer);
     await picker.click();
     const pickerReply=await pickerRequest;
     assert.equal(pickerReply.status(),200,await pickerReply.text());
+    assert.equal(projectRequests.length,1);
+    page.off('request',observeProjects);
     let options=awaitOptions('projects');
     await page.getByRole('option',{name:/Foreign owner project/}).click();
     const projectOptions=await options;

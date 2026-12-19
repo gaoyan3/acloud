@@ -97,7 +97,7 @@ export function GroupPermissionPicker({group,scope,scopeName,account,activeRole,
     </div>}
     {accountGroup&&mode==='projects'&&<div className="scope-actions">
       <label>项目（最多 50 个）</label>
-      <div style={{width:'min(100%, 440px)'}}><RemoteOptions endpoint="/scoped/grant-project-options-page"
+      <div style={{width:'min(100%, 440px)'}}><RemoteOptions loadOnOpen endpoint="/scoped/grant-project-options-page"
         params={{account:account.id,...(activeRole?{active_role:activeRole}:{})}} label="选择项目" testId="group-grant-projects"
         selected={projects} pick={items=>{
           if(items.length>50){setError('一次最多选择 50 个项目，可分批授权。');return;}
