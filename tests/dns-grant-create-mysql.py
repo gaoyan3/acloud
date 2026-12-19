@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise the unrouted grant creation, replacement and revocation transactions on a disposable MySQL schema."""
+"""Exercise the unrouted grant creation, replacement, conversions and revocation transactions on a disposable MySQL schema."""
 import argparse
 import os
 from pathlib import Path

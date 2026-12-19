@@ -15,55 +15,89 @@ pub(super) struct Pending {
     actor: String,
     request: Request,
     owner: String,
-    replace: Option<u128>,
+    change: ScopeChange,
 }
 
-// Only an exact successful DNS ownership response can produce this proof.
-pub(super) struct Verified(Pending);
+#[derive(Clone,Copy)]
+enum ScopeChange {
+    Create,
+    Narrow,
+    Replace(u128),
+    Expand(u128),
+}
 
-fn authorize(g:&Graph,actor:&str,q:&Request,replace:Option<u128>)->R<String>{
+// A verified DNS ownership response is required whenever the new mode is INCLUDE.
+pub(super) struct Verified(Pending);
+// Expansion is a separate operation, never inferred from absent/empty IDs.
+pub(super) struct Expansion(Pending);
+
+fn authorize(g:&Graph,actor:&str,q:&Request,change:ScopeChange)->R<String>{
     if g.revision!=q.expected_revision {return Err(conflict());}
-    workspace_lifecycle::validate_dns_ids(&q.ids)?;
+    let to_include=!matches!(change,ScopeChange::Expand(_));
+    if to_include {
+        workspace_lifecycle::validate_dns_ids(&q.ids)?;
+    }else if !q.ids.is_empty(){
+        return Err(bad("全量授权不能携带指定域名"));
+    }
     let scope=g.scopes.get(&q.scope).filter(|p|p.kind=="project").ok_or_else(forbidden)?;
     let role=g.roles.get(&q.role).filter(|entry|g.can_reference(entry,&scope.id))
         .ok_or_else(forbidden)?;
     let active=q.active_role.as_ref();
     let grant=default_roles::binding_check(g,actor,&scope.id,role,false,false,active)?;
-    let revoke=if replace.is_some(){
+    let revoke=if !matches!(change,ScopeChange::Create){
         Some(default_roles::binding_check(g,actor,&scope.id,role,true,false,active)?)
     }else{None};
     let checks=std::iter::once(&grant).chain(revoke.as_ref()).collect::<Vec<_>>();
     let decisions=read_batch::parent_collection_visibility(g,actor,active,&checks)?;
     if decisions.len()!=checks.len() {return Err(Fault(StatusCode::SERVICE_UNAVAILABLE,POLICY_UNAVAILABLE));}
     if !default_roles::check_outcome(&decisions)? {return Err(forbidden());}
-    let subject=if let Some(id)=replace{
-        let subject=grant_subject(g,actor,&q.subject_kind,&q.subject,&q.role,&scope.id)?;
-        if g.grants.get(&(q.subject_kind.clone(),subject.to_owned())).into_iter().flatten()
-            .any(|(r,s)|r==&q.role&&s==&q.scope){return Err(conflict());}
-        g.limited.exact_binding(&q.subject_kind,subject,&q.scope,&q.role,data_scope::TargetKind::DnsZone,id)
-            .ok_or_else(not_found)?;
-        subject
-    }else{
+    let subject=if matches!(change,ScopeChange::Create){
         checked_grant(g,actor,&q.subject_kind,&q.subject,&q.role,&scope.id)?
+    }else{
+        let subject=grant_subject(g,actor,&q.subject_kind,&q.subject,&q.role,&scope.id)?;
+        let full=g.grants.get(&(q.subject_kind.clone(),subject.to_owned())).into_iter().flatten()
+            .any(|(r,s)|r==&q.role&&s==&q.scope);
+        match change {
+            ScopeChange::Narrow=>{
+                if !full{return Err(not_found());}
+                if g.limited.contains(&q.subject_kind,subject,&q.scope,&q.role){return Err(conflict());}
+            }
+            ScopeChange::Replace(id)|ScopeChange::Expand(id)=>{
+                if full{return Err(conflict());}
+                g.limited.exact_binding(&q.subject_kind,subject,&q.scope,&q.role,data_scope::TargetKind::DnsZone,id)
+                    .ok_or_else(not_found)?;
+            }
+            ScopeChange::Create=>return Err(conflict()),
+        }
+        subject
     }.to_owned();
-    dns_scope_plan::require_grant_target_visibility(g,actor,scope,active,&q.ids)?;
+    if to_include {dns_scope_plan::require_grant_target_visibility(g,actor,scope,active,&q.ids)?;}
     Ok(subject)
 }
 
 pub(super) fn prepare(g:&Graph,actor:&str,request:Request)->R<Pending>{
-    prepare_change(g,actor,request,None)
+    prepare_change(g,actor,request,ScopeChange::Create)
 }
 
 pub(super) fn prepare_replace(g:&Graph,actor:&str,request:Request,grant_id:&str)->R<Pending>{
     let id=data_scope::id(grant_id).map_err(|_|bad("无效的受限授权标识"))?;
-    prepare_change(g,actor,request,Some(id))
+    prepare_change(g,actor,request,ScopeChange::Replace(id))
 }
 
-fn prepare_change(g:&Graph,actor:&str,mut request:Request,replace:Option<u128>)->R<Pending>{
-    request.subject=authorize(g,actor,&request,replace)?;
+pub(super) fn prepare_narrow(g:&Graph,actor:&str,request:Request)->R<Pending>{
+    prepare_change(g,actor,request,ScopeChange::Narrow)
+}
+
+pub(super) fn prepare_expand(g:&Graph,actor:&str,request:Request,grant_id:&str)->R<Expansion>{
+    let id=data_scope::id(grant_id).map_err(|_|bad("无效的受限授权标识"))?;
+    Ok(Expansion(prepare_change(g,actor,request,ScopeChange::Expand(id))?))
+}
+
+fn prepare_change(g:&Graph,actor:&str,mut request:Request,change:ScopeChange)->R<Pending>{
+    request.subject=authorize(g,actor,&request,change)?;
     request.ids.sort_unstable();
     let owner=g.scopes[&request.scope].public_id.clone().ok_or_else(forbidden)?;
-    Ok(Pending{actor:actor.into(),request,owner,replace})
+    Ok(Pending{actor:actor.into(),request,owner,change})
 }
 
 impl Pending {
@@ -78,6 +112,7 @@ impl Pending {
     /// Must run outside the IAM publisher and MySQL revision locks.
     pub(super) async fn verify(self,g:&Graph,dns:&workspace_lifecycle::Lifecycle)->R<Verified>{
         self.check_snapshot(g)?;
+        if matches!(self.change,ScopeChange::Expand(_)){return Err(conflict());}
         dns.verify_dns_targets(g,&self.request.scope,&self.request.ids).await?;
         Ok(Verified(self))
     }
@@ -88,75 +123,91 @@ impl Verified {
     /// existing revision transaction. The caller rebuilds/publishes the Graph
     /// using the staged revision; a later error rolls everything back.
     pub(super) fn stage(self,db:&Db,g:&Graph)->R<(u64,String)>{
-        let pending=self.0;
-        let q=&pending.request;
-        pending.check_snapshot(g)?;
-        if revision(db,true)?!=q.expected_revision {return Err(conflict());}
-        let scope=bin(&q.scope);
-        let owner=bin(&pending.owner);
-        let active=db.one(&format!("SELECT public_id FROM scoped_workspace_number
-            WHERE scope_id={scope} AND public_id={owner} FOR UPDATE"))?;
-        if active.is_none(){return Err(conflict());}
-        if authorize(g,&pending.actor,q,pending.replace)?!=q.subject {return Err(conflict());}
-        // Cross-table exact binding uniqueness is checked under the same
-        // revision lock even if application state alone shows no conflict.
-        let (kind,subject,role)=(bin(&q.subject_kind),bin(&q.subject),bin(&q.role));
-        let key=format!("subject_kind={kind} AND subject_id={subject} AND scope_id={scope} AND role_id={role}");
-        if db.one(&format!("SELECT 1 FROM scoped_grant WHERE {key} FOR UPDATE"))?.is_some(){
-            return Err(conflict());
-        }
-        if let Some(id)=pending.replace{
-            return stage_replacement(db,g,&pending,id);
-        }
-        if db.one(&format!("SELECT 1 FROM scoped_limited_grant WHERE {key} FOR UPDATE"))?.is_some(){
-            return Err(conflict());
-        }
-        let id=format!("{:032x}",u128::from_be_bytes(random::<16>()
-            .map_err(|_|Fault(StatusCode::SERVICE_UNAVAILABLE,"生成受限授权标识失败"))?));
-        let grant=bin(&id);
-        db.exec(&format!("INSERT INTO scoped_limited_grant
-            (grant_id,subject_kind,subject_id,role_id,scope_id,owner_id,service,resource_type,mode)
-            VALUES ({grant},{kind},{subject},{role},{scope},{owner},'dns','zone','include')"))?;
-        let values=q.ids.iter().map(|id|format!("({grant},{})",bin(id))).collect::<Vec<_>>().join(",");
-        db.exec(&format!("INSERT INTO scoped_limited_grant_resource (grant_id,resource_id) VALUES {values}"))?;
-        let next=q.expected_revision.checked_add(1).ok_or_else(conflict)?;
-        let actor=bin(&pending.actor);
-        db.exec(&format!("INSERT INTO scoped_audit (revision,actor,operation,target)
-            VALUES ({next},{actor},'grant_limited',{grant})"))?;
-        let resources=bin(serde_json::to_string(&q.ids).map_err(|_|bad("无法保存受限授权范围"))?);
-        db.exec(&format!("INSERT INTO scoped_limited_grant_creation
-            (revision,grant_id,scope_id,owner_id,subject_kind,subject_id,role_id,service,resource_type,resource_ids)
-            VALUES ({next},{grant},{scope},{owner},{kind},{subject},{role},'dns','zone',CONVERT({resources} USING utf8mb4))"))?;
-        db.exec(&format!("UPDATE scoped_revision SET revision={next} WHERE id=1"))?;
-        Ok((next,id))
+        stage_change(self.0,db,g)
     }
 }
 
-fn stage_replacement(db:&Db,g:&Graph,pending:&Pending,id:u128)->R<(u64,String)>{
+impl Expansion {
+    pub(super) fn stage(self,db:&Db,g:&Graph)->R<(u64,String)>{
+        stage_change(self.0,db,g)
+    }
+}
+
+fn stage_change(pending:Pending,db:&Db,g:&Graph)->R<(u64,String)>{
     let q=&pending.request;
-    let row=g.limited.exact_binding(&q.subject_kind,&q.subject,&q.scope,&q.role,
-        data_scope::TargetKind::DnsZone,id).ok_or_else(conflict)?;
-    let before=data_scope::lock_binding_resources(db,&q.subject_kind,&q.subject,&pending.owner,&row)?;
-    let id=format!("{id:032x}");
-    // Identical requests are harmless; don't manufacture a new revision or audit.
-    if before==q.ids{return Ok((q.expected_revision,id));}
-    let (grant,scope,owner,kind,subject,role,actor)=(bin(&id),bin(&q.scope),bin(&pending.owner),
-        bin(&q.subject_kind),bin(&q.subject),bin(&q.role),bin(&pending.actor));
-    db.exec(&format!("DELETE FROM scoped_limited_grant_resource WHERE grant_id={grant}"))?;
-    let values=q.ids.iter().map(|id|format!("({grant},{})",bin(id))).collect::<Vec<_>>().join(",");
-    db.exec(&format!("INSERT INTO scoped_limited_grant_resource (grant_id,resource_id) VALUES {values}"))?;
+    pending.check_snapshot(g)?;
+    if revision(db,true)?!=q.expected_revision {return Err(conflict());}
+    let (scope,owner,kind,subject,role,actor)=(bin(&q.scope),bin(&pending.owner),bin(&q.subject_kind),
+        bin(&q.subject),bin(&q.role),bin(&pending.actor));
+    if db.one(&format!("SELECT public_id FROM scoped_workspace_number
+        WHERE scope_id={scope} AND public_id={owner} FOR UPDATE"))?.is_none(){return Err(conflict());}
+    if authorize(g,&pending.actor,q,pending.change)?!=q.subject {return Err(conflict());}
+    let key=format!("subject_kind={kind} AND subject_id={subject} AND scope_id={scope} AND role_id={role}");
+    let full=db.one(&format!("SELECT 1 FROM scoped_grant WHERE {key} FOR UPDATE"))?.is_some();
+    if full!=matches!(pending.change,ScopeChange::Narrow){return Err(conflict());}
+
+    let mut before=Vec::new();
+    let id=match pending.change {
+        ScopeChange::Create|ScopeChange::Narrow=>{
+            if db.one(&format!("SELECT 1 FROM scoped_limited_grant WHERE {key} FOR UPDATE"))?.is_some(){
+                return Err(conflict());
+            }
+            let id=format!("{:032x}",u128::from_be_bytes(random::<16>()
+                .map_err(|_|Fault(StatusCode::SERVICE_UNAVAILABLE,"生成受限授权标识失败"))?));
+            let grant=bin(&id);
+            if full{db.exec(&format!("DELETE FROM scoped_grant WHERE {key}"))?;}
+            db.exec(&format!("INSERT INTO scoped_limited_grant
+                (grant_id,subject_kind,subject_id,role_id,scope_id,owner_id,service,resource_type,mode)
+                VALUES ({grant},{kind},{subject},{role},{scope},{owner},'dns','zone','include')"))?;
+            write_resources(db,&grant,&q.ids)?;
+            id
+        }
+        ScopeChange::Replace(id)|ScopeChange::Expand(id)=>{
+            let row=g.limited.exact_binding(&q.subject_kind,&q.subject,&q.scope,&q.role,
+                data_scope::TargetKind::DnsZone,id).ok_or_else(conflict)?;
+            before=data_scope::lock_binding_resources(db,&q.subject_kind,&q.subject,&pending.owner,&row)?;
+            let id=format!("{id:032x}");
+            let grant=bin(&id);
+            if matches!(pending.change,ScopeChange::Expand(_)){
+                db.exec(&format!("DELETE FROM scoped_limited_grant WHERE grant_id={grant}"))?;
+                add_grant(db,&q.subject_kind,&q.subject,&q.role,&q.scope)?;
+            }else{
+                if before==q.ids{return Ok((q.expected_revision,id));}
+                db.exec(&format!("DELETE FROM scoped_limited_grant_resource WHERE grant_id={grant}"))?;
+                write_resources(db,&grant,&q.ids)?;
+            }
+            id
+        }
+    };
+    let grant=bin(&id);
     let next=q.expected_revision.checked_add(1).ok_or_else(conflict)?;
+    let operation=if matches!(pending.change,ScopeChange::Create){"grant_limited"}else{"replace_grant_scope"};
     db.exec(&format!("INSERT INTO scoped_audit (revision,actor,operation,target)
-        VALUES ({next},{actor},'replace_grant_scope',{grant})"))?;
+        VALUES ({next},{actor},'{operation}',{grant})"))?;
     let encode=|ids:&[String]|serde_json::to_string(ids).map(|s|bin(&s)).map_err(|_|bad("无法保存受限授权范围"));
-    let (before,after)=(encode(&before)?,encode(&q.ids)?);
-    db.exec(&format!("INSERT INTO scoped_limited_grant_replacement
-        (revision,grant_id,scope_id,owner_id,subject_kind,subject_id,role_id,service,resource_type,
-         before_mode,before_resources,after_mode,after_resources)
-        VALUES ({next},{grant},{scope},{owner},{kind},{subject},{role},'dns','zone',
-            'include',CONVERT({before} USING utf8mb4),'include',CONVERT({after} USING utf8mb4))"))?;
+    let after=encode(&q.ids)?;
+    if matches!(pending.change,ScopeChange::Create){
+        db.exec(&format!("INSERT INTO scoped_limited_grant_creation
+            (revision,grant_id,scope_id,owner_id,subject_kind,subject_id,role_id,service,resource_type,resource_ids)
+            VALUES ({next},{grant},{scope},{owner},{kind},{subject},{role},'dns','zone',CONVERT({after} USING utf8mb4))"))?;
+    }else{
+        let before=encode(&before)?;
+        let before_mode=if full{"all"}else{"include"};
+        let after_mode=if matches!(pending.change,ScopeChange::Expand(_)){"all"}else{"include"};
+        db.exec(&format!("INSERT INTO scoped_limited_grant_replacement
+            (revision,grant_id,scope_id,owner_id,subject_kind,subject_id,role_id,service,resource_type,
+             before_mode,before_resources,after_mode,after_resources)
+            VALUES ({next},{grant},{scope},{owner},{kind},{subject},{role},'dns','zone',
+                '{before_mode}',CONVERT({before} USING utf8mb4),'{after_mode}',CONVERT({after} USING utf8mb4))"))?;
+    }
     db.exec(&format!("UPDATE scoped_revision SET revision={next} WHERE id=1"))?;
     Ok((next,id))
+}
+
+fn write_resources(db:&Db,grant:&str,ids:&[String])->R<()>{
+    let values=ids.iter().map(|id|format!("({grant},{})",bin(id))).collect::<Vec<_>>().join(",");
+    db.exec(&format!("INSERT INTO scoped_limited_grant_resource (grant_id,resource_id) VALUES {values}"))?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -241,10 +292,10 @@ mod tests {
                 ('123456789012','a/demo'),('1234567890123456','a/demo/prod')")?;
             db.exec("INSERT INTO scoped_role VALUES
                 ('reader','a/demo/prod','Reader',0),('grant-operator','a/demo','Grant operator',1),
-                ('replace-operator','a/demo','Replace operator',1)")?;
+                ('replace-operator','a/demo','Replace operator',1),('expand-operator','a/demo','Expand operator',1)")?;
             db.exec("INSERT INTO scoped_group VALUES ('dev','a/demo/prod','Development')")?;
             db.exec("INSERT INTO scoped_grant VALUES ('user','bob','grant-operator','a/demo'),
-                ('user','bob','replace-operator','a/demo')")
+                ('user','bob','replace-operator','a/demo'),('user','bob','expand-operator','a/demo')")
         })?;
         let (dns,server)=dns_fixture().await;
         let verified=|g:&Graph,q:Request|prepare(g,"bob",q).ok().unwrap();
@@ -448,6 +499,111 @@ mod tests {
         }
         assert_eq!(revision(&db,false)?,16);
         assert!(g.limited.is_empty());
+
+        let (dns,server)=dns_fixture().await;
+        let target=|revision,kind:&str,subject:&str,selected:&str,all:bool|{
+            let mut q=request(revision,kind,subject);
+            q.active_role.as_mut().unwrap().role=selected.into();
+            if all{q.ids.clear();}
+            q
+        };
+        let audit_pair=|next:u64,grant:&str|->Result<Vec<Vec<u8>>,String>{
+            db.one(&format!("SELECT before_mode,JSON_LENGTH(before_resources),after_mode,JSON_LENGTH(after_resources)
+                FROM scoped_limited_grant_replacement WHERE revision={next} AND grant_id={}",bin(grant)))?
+                .ok_or_else(||"missing conversion audit".into())
+        };
+        let only_subject=|kind:&str,subject:&str|format!(
+            "subject_kind={} AND subject_id={} AND role_id='reader' AND scope_id={}",bin(kind),bin(subject),bin(PROJECT));
+        let exists=|table:&str,key:&str|->Result<bool,String>{
+            Ok(db.one(&format!("SELECT 1 FROM {table} WHERE {key}"))?.is_some())
+        };
+        let subjects=[("user","alice"),("group","dev")];
+        db.committed(||->R<()>{
+            assert_eq!(revision(&db,true)?,16);
+            for (kind,subject) in subjects{add_grant(&db,kind,subject,"reader",PROJECT)?;}
+            db.exec("UPDATE scoped_revision SET revision=17 WHERE id=1")?;
+            Ok(())
+        }).map_err(|e|e.1.to_string())?;
+        g.revision=17;
+        for (kind,subject) in subjects{
+            g.grants.entry((kind.into(),subject.into())).or_default().push(("reader".into(),PROJECT.into()));
+        }
+        let mut restricted=Vec::new();
+        for (kind,subject) in subjects{
+            let key=only_subject(kind,subject);
+            let rev=g.revision;
+            let q=|selected,all|target(rev,kind,subject,selected,all);
+            // Missing IDs cannot expand a binding on an INCLUDE path; an
+            // existing full grant cannot silently become a duplicate.
+            assert_eq!(prepare_narrow(&g,"bob",q("replace-operator",true)).err().unwrap().0,StatusCode::BAD_REQUEST);
+            assert_eq!(prepare(&g,"bob",q("replace-operator",false)).err().unwrap().0,StatusCode::CONFLICT);
+            assert_eq!(prepare_narrow(&g,"bob",q("expand-operator",false)).err().unwrap().0,StatusCode::FORBIDDEN);
+            let plan=||prepare_narrow(&g,"bob",q("replace-operator",false)).ok().unwrap();
+            let invalid=plan().verify(&g,&dns).await.ok().unwrap();
+            assert_eq!(db.committed(||->R<_>{
+                db.exec(&format!("DELETE FROM scoped_grant WHERE {key}"))?;
+                invalid.stage(&db,&g)
+            }).err().unwrap().0,StatusCode::CONFLICT);
+            let rollback=plan().verify(&g,&dns).await.ok().unwrap();
+            assert_eq!(db.committed(||->R<()>{
+                rollback.stage(&db,&g)?;
+                assert!(!exists("scoped_grant",&key)?);
+                assert!(exists("scoped_limited_grant",&key)?);
+                Err(bad("fixture aborts full-to-limited"))
+            }).err().unwrap().0,StatusCode::BAD_REQUEST);
+            assert!(exists("scoped_grant",&key)?&&!exists("scoped_limited_grant",&key)?);
+            assert_eq!(revision(&db,false)?,rev);
+            assert!(db.one(&format!("SELECT 1 FROM scoped_limited_grant_replacement WHERE revision={}",rev+1))?.is_none());
+            let proof=plan().verify(&g,&dns).await.ok().unwrap();
+            let (next,id)=db.committed(||proof.stage(&db,&g)).map_err(|e|e.1.to_string())?;
+            assert_eq!(next,rev+1);
+            assert!(!exists("scoped_grant",&key)?&&exists("scoped_limited_grant",&key)?);
+            assert_eq!(audit_pair(next,&id)?,[b"all".to_vec(),b"0".to_vec(),b"include".to_vec(),b"2".to_vec()]);
+            g.grants.get_mut(&(kind.into(),subject.into())).unwrap()
+                .retain(|(role,scope)|role!="reader"||scope!=PROJECT);
+            g.revision=next;
+            g.limited=data_scope::load(&db,&g)?;
+            assert!(g.limited.contains(kind,subject,PROJECT,"reader"));
+            restricted.push((kind,subject,id));
+        }
+
+        server.abort();
+        let _=server.await;
+        for (kind,subject,id) in restricted{
+            let key=only_subject(kind,subject);
+            let rev=g.revision;
+            let q=|selected,all|target(rev,kind,subject,selected,all);
+            // Expanding requires an explicit mode and both IAM permissions,
+            // but not ListZones or a live DNS service.
+            assert_eq!(prepare_expand(&g,"bob",q("expand-operator",false),&id).err().unwrap().0,StatusCode::BAD_REQUEST);
+            assert_eq!(prepare_expand(&g,"bob",q(ROLE,true),&id).err().unwrap().0,StatusCode::FORBIDDEN);
+            let corrupt=prepare_expand(&g,"bob",q("expand-operator",true),&id).ok().unwrap();
+            assert_eq!(db.committed(||->R<_>{
+                add_grant(&db,kind,subject,"reader",PROJECT)?;
+                corrupt.stage(&db,&g)
+            }).err().unwrap().0,StatusCode::CONFLICT);
+            let rollback=prepare_expand(&g,"bob",q("expand-operator",true),&id).ok().unwrap();
+            assert_eq!(db.committed(||->R<()>{
+                rollback.stage(&db,&g)?;
+                assert!(exists("scoped_grant",&key)?);
+                assert!(!exists("scoped_limited_grant",&key)?);
+                Err(bad("fixture aborts limited-to-full"))
+            }).err().unwrap().0,StatusCode::BAD_REQUEST);
+            assert!(!exists("scoped_grant",&key)?&&exists("scoped_limited_grant",&key)?);
+            assert_eq!(revision(&db,false)?,rev);
+            assert!(db.one(&format!("SELECT 1 FROM scoped_limited_grant_replacement WHERE revision={}",rev+1))?.is_none());
+            let proof=prepare_expand(&g,"bob",q("expand-operator",true),&id).ok().unwrap();
+            let (next,previous)=db.committed(||proof.stage(&db,&g)).map_err(|e|e.1.to_string())?;
+            assert_eq!((next,previous),(rev+1,id.clone()));
+            assert!(exists("scoped_grant",&key)?&&!exists("scoped_limited_grant",&key)?);
+            assert!(!exists("scoped_limited_grant_resource",&format!("grant_id={}",bin(&id)))?);
+            assert_eq!(audit_pair(next,&id)?,[b"include".to_vec(),b"2".to_vec(),b"all".to_vec(),b"0".to_vec()]);
+            g.grants.entry((kind.into(),subject.into())).or_default().push(("reader".into(),PROJECT.into()));
+            g.revision=next;
+            g.limited=data_scope::load(&db,&g)?;
+            assert!(!g.limited.contains(kind,subject,PROJECT,"reader"));
+        }
+        assert_eq!(revision(&db,false)?,21);
         Ok(())
     }
 }

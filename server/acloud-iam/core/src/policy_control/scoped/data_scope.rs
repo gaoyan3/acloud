@@ -607,6 +607,7 @@ mod tests {
                 ("exit-deny-revoke", json!("iam:RevokeRole"), "Deny"),
                 ("grant-operator", json!(["iam:GrantRole","dns:ListZones"]), "Allow"),
                 ("replace-operator", json!(["iam:GrantRole","iam:RevokeRole","dns:ListZones"]), "Allow"),
+                ("expand-operator", json!(["iam:GrantRole","iam:RevokeRole"]), "Allow"),
             ] {
                 let entry = Entry {id:role.into(), owner:tenant.into(), name:role.into(), reusable:true};
                 wire.roles.insert(role.into(), entry.clone());
