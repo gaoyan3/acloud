@@ -29,6 +29,8 @@ mod dns_grant_revoke;
 mod restricted_grant_page;
 mod snapshot_refresh;
 mod shared_sessions;
+#[allow(dead_code)] // Credential reset is not dispatched until Account receipt handling is validated.
+mod password_reset;
 mod readiness;
 mod role_policy_audit;
 mod project_wildcard;

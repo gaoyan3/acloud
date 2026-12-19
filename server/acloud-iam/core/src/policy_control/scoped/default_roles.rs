@@ -20,7 +20,7 @@ pub(super) fn registry(registry:&mut Value)->Result<(),String>{
     for action in WORKSPACE_ACTIONS.iter().chain(ACCOUNT_ACTIONS).copied()
         .chain(SELF.iter().copied())
         .chain(["iam:GetResource","iam:ListWorkspace","iam:ListUsers","iam:ListProjects","iam:ListGroups","iam:ListRoles","iam:ListPolicies","iam:ListRoleGrants","iam:ListScopeRoleGrants","iam:ListRoleSubjects","iam:ListGrantAudit","iam:ListRolePolicyAudit","iam:ListPersonalUsers","iam:SimulateUserAccess","iam:ExplainAccess","iam:ListResources","iam:ListActions",
-            "iam:CreateAccount","iam:DeleteAccount","iam:CreateUser","iam:UpdateUser","iam:DisablePersonalSignIn","iam:EnablePersonalSignIn"]){
+            "iam:CreateAccount","iam:DeleteAccount","iam:CreateUser","iam:UpdateUser","iam:DisablePersonalSignIn","iam:EnablePersonalSignIn","iam:ResetPersonalPassword"]){
         actions.insert(action.into(),json!({"resource_types":{"iam-target":"arn:acloud:iam::*:*"},"required_types":["iam-target"]}));
     }
     Ok(())
