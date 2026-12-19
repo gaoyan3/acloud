@@ -16,10 +16,10 @@ test('登记仅提交当前工作区与精确资源字段',()=>{
   assert.throws(()=>registration('a/x',{...fields,resource_type:'@'}));
 });
 
-test('resource type is scoped to resource queries and retained with a cursor',()=>{
+test('resource type filters both directories and is retained with a cursor',()=>{
   assert.deepEqual(catalogQuery('a/x/p',null,'resources',' arn:acloud:docs: ','v.20',' object '),
     {scope:'a/x/p',kind:'resources',prefix:'arn:acloud:docs:',limit:20,resource_type:'object',cursor:'v.20'});
-  assert.equal(catalogQuery('a/x/p',null,'actions','',null,'object').resource_type,undefined);
+  assert.equal(catalogQuery('a/x/p',null,'actions','',null,'object').resource_type,'object');
 });
 
 test('resource details keep the exact owner context and selected role',()=>{

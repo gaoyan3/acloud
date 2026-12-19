@@ -31,20 +31,33 @@ impl Index {
 }
 pub(super) struct Actions {
     ids: Ids,
+    by_type: BTreeMap<String, Ids>,
     rows: BTreeMap<String, Value>,
     digest: String,
 }
 pub(super) fn actions(registry: &Value) -> Actions {
     let mut rows = BTreeMap::new();
+    let mut by_type: BTreeMap<String, Ids> = BTreeMap::new();
+    let mut ids = Vec::new();
     for (id, a) in registry["actions"]
         .as_object()
         .expect("validated action registry")
     {
         rows.insert(id.clone(),json!({"id":id,"resource_types":a["resource_types"],"required_types":a["required_types"]}));
+        let id: Arc<str> = Arc::from(id.as_str());
+        if let Some(types) = a["resource_types"].as_object() {
+            for ty in types.keys() {
+                by_type.entry(ty.clone()).or_default().push(id.clone());
+            }
+        }
+        ids.push(id);
     }
-    let ids = rows.keys().map(|id| Arc::from(id.as_str())).collect();
+    ids.sort_unstable();
+    for ids in by_type.values_mut() {
+        ids.sort_unstable();
+    }
     let digest = crate::scoped_policy::fingerprint(&serde_json::to_vec(&rows).unwrap());
-    Actions { ids, rows, digest }
+    Actions { ids, by_type, rows, digest }
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -69,7 +82,7 @@ pub(super) fn page(g: &Graph, actions: &Actions, actor: &str, q: Query) -> R<Val
         return Err(bad("无效的分页或前缀"));
     }
     if q.resource_type.as_ref().is_some_and(|ty| {
-        q.kind != "resources" || !(1..=48).contains(&ty.len())
+        !(1..=48).contains(&ty.len())
             || !ty.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
     }) {
         return Err(bad("无效的资源类型"));
@@ -77,7 +90,10 @@ pub(super) fn page(g: &Graph, actions: &Actions, actor: &str, q: Query) -> R<Val
     let ids = if q.kind == "resources" {
         g.resource_index.ids(&q.scope, q.resource_type.as_deref())
     } else {
-        &actions.ids
+        match q.resource_type.as_deref() {
+            Some(ty) => actions.by_type.get(ty).map(Vec::as_slice).unwrap_or_default(),
+            None => actions.ids.as_slice(),
+        }
     };
     let role = q.active_role.as_ref().map(|a| (&a.account, &a.role));
     let context = json!([
@@ -163,7 +179,11 @@ mod tests {
     const S: &str = "a/work";
     fn fixture() -> (Graph, Actions) {
         let mut w:Wire=serde_json::from_value(json!({
- "revision":19,"registry":{"actions":{"docs:Get":{"resource_types":{"object":"arn:acloud:docs:::bucket/*"},"required_types":["object"]}}},
+ "revision":19,"registry":{"actions":{
+    "docs:Get":{"resource_types":{"object":"arn:acloud:docs:::bucket/*"},"required_types":["object"]},
+    "docs:List":{"resource_types":{"bucket":"arn:acloud:docs:::bucket/*"},"required_types":["bucket"]},
+    "docs:Put":{"resource_types":{"bucket":"arn:acloud:docs:::bucket/*","object":"arn:acloud:docs:::bucket/*"},"required_types":["bucket"]}
+ }},
  "scopes":{"system":{"id":"system","parent":"","kind":"system","name":"root","slug":"system"},
  (S):{"id":S,"parent":"system","kind":"account","slug":"work","name":"work","public_id":"123456789012"},
  "a/work/prod":{"id":"a/work/prod","parent":S,"kind":"project","slug":"prod","name":"prod","public_id":"1234567890123456"}},
@@ -261,7 +281,25 @@ mod tests {
         let absent = page(&g, &a, "admin", Query { resource_type: Some("missing".into()), ..q() }).unwrap();
         assert_eq!(absent["items"], json!([]));
         assert!(page(&g, &a, "admin", Query { resource_type: Some("obj*".into()), ..q() }).is_err());
-        assert!(page(&g, &a, "admin", Query { kind: "actions".into(), ..q() }).is_err());
+    }
+    #[test]
+    fn actions_filter_matches_required_and_optional_resource_types_before_paging() {
+        let (g, a) = fixture();
+        let q = || Query {
+            kind: "actions".into(), prefix: "docs:".into(),
+            resource_type: Some("object".into()), ..query()
+        };
+        let first = page(&g, &a, "admin", q()).unwrap();
+        assert_eq!(first["items"][0]["id"], "docs:Get");
+        let next = || Query { cursor: first["next"].as_str().map(str::to_owned), ..q() };
+        let second = page(&g, &a, "admin", next()).unwrap();
+        assert_eq!(second["items"][0]["id"], "docs:Put");
+        assert_eq!(second["items"][0]["required_types"], json!(["bucket"]));
+        assert!(second["next"].is_null());
+        assert!(page(&g, &a, "admin", Query { resource_type: Some("bucket".into()), ..next() }).is_err());
+        let absent = page(&g, &a, "admin", Query { resource_type: Some("missing".into()), ..q() }).unwrap();
+        assert_eq!(absent["items"], json!([]));
+        assert!(matches!(page(&g, &a, "alice", q()), Err(Fault(StatusCode::FORBIDDEN, _))));
     }
     #[test]
     fn details_recheck_exact_resource_scope_and_do_not_leak_to_list_only_users() {

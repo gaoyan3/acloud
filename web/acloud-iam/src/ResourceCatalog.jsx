@@ -105,8 +105,8 @@ function CatalogPage({kind,scope,activeRole,submit,pick,back,canRegister,scopeCo
     <form className="iam-check-actions" onSubmit={e=>{e.preventDefault();load([],input.trim(),typeInput.trim());}}>
       <Input aria-label="目录前缀" placeholder={resources?'ARN 前缀，如 arn:acloud:docs:':'操作前缀，如 docs:'}
         maxLength={600} value={input} onChange={setInput} style={{flex:1}}/>
-      {resources&&<Input aria-label="资源类型" placeholder="资源类型，如 object"
-        maxLength={48} value={typeInput} onChange={setTypeInput} style={{flex:1}}/>}
+      <Input aria-label="资源类型" placeholder="资源类型，如 object"
+        maxLength={48} value={typeInput} onChange={setTypeInput} style={{flex:1}}/>
       <Button htmlType="submit">查询</Button>
     </form>
     {error?<Alert type="error" content={error}/>:!data?<p>正在加载…</p>:<>
