@@ -1,5 +1,5 @@
-//! IAM half of an administrative password reset. This stage is not routed.
-//! A later Account credential update must happen only after the hold commits.
+//! Unrouted IAM stages for administrative password reset.
+//! Account updates the credential after begin commits; only its receipt permits completion.
 use super::*;
 
 const ACTION: &str = "iam:ResetPersonalPassword";
@@ -28,7 +28,7 @@ pub(super) enum Begun {
     Completed(u64),
 }
 
-pub(super) fn begin(app: &App, actor: &str, q: Request<'_>) -> R<Begun> {
+pub(super) fn begin(app: &App, actor: &str, session: [u8;32], q: Request<'_>) -> R<Begun> {
     if app.shared_sessions.is_none() {
         return Err(Fault(StatusCode::SERVICE_UNAVAILABLE,"改密需要启用共享会话"));
     }
@@ -39,7 +39,12 @@ pub(super) fn begin(app: &App, actor: &str, q: Request<'_>) -> R<Begun> {
     let (outcome,next) = db.committed(|| -> R<_> {
         let current = revision(&db,true)?;
         if current != graph.revision || current != q.expected_revision { return Err(conflict()); }
-        if graph.signin_blocked.contains(actor) { return Err(forbidden()); }
+        // A request admitted before logout or global disable cannot use that
+        // stale session to start a new identity operation.
+        if graph.signin_blocked.contains(actor) || db.one(&format!("SELECT 1 FROM scoped_console_session
+            WHERE digest={} AND user_id={} AND expires_at>UTC_TIMESTAMP(6) FOR SHARE",bin(session),bin(actor)))?.is_none() {
+            return Err(forbidden());
+        }
         let target = graph.user_arn(q.user).filter(|_|graph.users.contains_key(q.user)).ok_or_else(forbidden)?;
         default_roles::require(&graph,actor,"system","iam:ViewAccountConsole",None,q.active_role)?;
         default_roles::require(&graph,actor,"system",ACTION,Some(target),q.active_role)?;
@@ -85,6 +90,63 @@ fn stage(db: &Db, actor: &str, q: &Request<'_>, revision: u64) -> R<Begun> {
         VALUES({next},{},'begin_person_password_reset',{user})",bin(actor)))?;
     db.exec(&format!("UPDATE scoped_revision SET revision={next} WHERE id=1"))?;
     Ok(Begun::New(next))
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub(super) enum Finished { New(u64), Already(u64) }
+
+pub(super) fn complete(app:&App,actor:&str,receipt:account_product::ResetReceipt)->R<Finished>{
+    if app.shared_sessions.is_none(){
+        return Err(Fault(StatusCode::SERVICE_UNAVAILABLE,"改密需要启用共享会话"));
+    }
+    let _publisher=app.publisher.lock().map_err(|_|Fault(StatusCode::SERVICE_UNAVAILABLE,"更新暂不可用"))?;
+    let graph=app.live.load_full();
+    let db=Db::open(&app.db)?;
+    let (result,next)=db.committed(||->R<_>{
+        let current=revision(&db,true)?;
+        if current!=graph.revision{return Err(conflict());}
+        let result=finish(&db,actor,&receipt,current)?;
+        let next=if let Finished::New(revision)=result{
+            let next=load(&db,&app.registry,&app.remote,Some(&graph))
+                .map_err(|_|Fault(StatusCode::SERVICE_UNAVAILABLE,"改密完成状态未能提交"))?;
+            if next.revision!=revision{return Err(conflict());}
+            Some(next)
+        }else{None};
+        Ok((result,next))
+    })?;
+    if let Some(graph)=next{
+        let revision=graph.revision;
+        app.live.store(Arc::new(graph));
+        app.published.send_replace(revision);
+    }
+    Ok(result)
+}
+
+// Only an exact Account receipt may complete the still-current hold. A
+// replay must never clear a newer hold or delete a fresh session.
+fn finish(db:&Db,actor:&str,receipt:&account_product::ResetReceipt,revision:u64)->R<Finished>{
+    let user=bin(receipt.subject());
+    let operation=bin(receipt.operation());
+    let held=db.one(&format!("SELECT operation_id FROM scoped_person_reset_hold
+        WHERE user_id={user} FOR UPDATE"))?;
+    let row=db.one(&format!("SELECT user_id,started_revision,COALESCE(CAST(completed_revision AS CHAR),'')
+        FROM scoped_person_reset_operation WHERE operation_id={operation} FOR UPDATE"))?.ok_or_else(conflict)?;
+    if row[0]!=receipt.subject().as_bytes()||number(&row[1])?>revision{return Err(conflict());}
+    let same_hold=held.as_ref().is_some_and(|r|r[0].as_slice()==receipt.operation().as_bytes());
+    if !row[2].is_empty(){
+        let completed=number(&row[2])?;
+        if same_hold||completed>revision{return Err(conflict());}
+        return Ok(Finished::Already(completed));
+    }
+    if !same_hold{return Err(conflict());}
+    let next=revision.checked_add(1).ok_or_else(conflict)?;
+    db.exec(&format!("UPDATE scoped_person_reset_operation SET completed_revision={next}
+        WHERE operation_id={operation} AND user_id={user} AND completed_revision IS NULL"))?;
+    db.exec(&format!("DELETE FROM scoped_person_reset_hold WHERE user_id={user} AND operation_id={operation}"))?;
+    db.exec(&format!("INSERT INTO scoped_audit(revision,actor,operation,target)
+        VALUES({next},{},'finish_person_password_reset',{user})",bin(actor)))?;
+    db.exec(&format!("UPDATE scoped_revision SET revision={next} WHERE id=1"))?;
+    Ok(Finished::New(next))
 }
 
 #[cfg(test)]
@@ -153,6 +215,30 @@ mod tests {
         assert_eq!(attempt(8,"target",OTHER).unwrap_err().0,StatusCode::CONFLICT);
         assert_eq!(attempt(8,"unrelated",OP).unwrap_err().0,StatusCode::CONFLICT);
         assert_eq!(counts()?,[1,1,0,1,1,8]);
+
+        let finish_op=|id,operation|db.committed(||->R<_>{
+            let current=revision(&db,true)?;
+            finish(&db,"fixture",&account_product::ResetReceipt::fixture(id,operation),current)
+        });
+        assert_eq!(finish_op("unrelated",OP).unwrap_err().0,StatusCode::CONFLICT);
+        assert_eq!(finish_op("target",OTHER).unwrap_err().0,StatusCode::CONFLICT);
+        assert_eq!(counts()?,[1,1,0,1,1,8]);
+        db.exec("INSERT INTO scoped_person_signin_block VALUES('target')")?;
+        db.exec("INSERT INTO scoped_audit(revision,actor,operation,target) VALUES(9,'fixture','fixture','fixture')")?;
+        assert_eq!(finish_op("target",OP).unwrap_err().0,StatusCode::SERVICE_UNAVAILABLE);
+        assert!(db.one("SELECT 1 FROM scoped_person_reset_operation WHERE completed_revision IS NULL")?.is_some());
+        assert_eq!(counts()?,[1,1,0,1,1,8]);
+        db.exec("DELETE FROM scoped_audit WHERE revision=9 AND operation='fixture'")?;
+        assert_eq!(finish_op("target",OP).unwrap(),Finished::New(9));
+        assert_eq!(counts()?,[1,0,0,1,1,9]);
+        assert!(db.one("SELECT 1 FROM scoped_person_signin_block WHERE user_id='target'")?.is_some());
+        assert!(db.one("SELECT 1 FROM scoped_audit WHERE revision=9 AND operation='finish_person_password_reset'")?.is_some());
+        assert_eq!(finish_op("target",OP).unwrap(),Finished::Already(9));
+        assert!(matches!(attempt(9,"target",OTHER),Ok(Begun::New(10))));
+        assert_eq!(finish_op("target",OP).unwrap(),Finished::Already(9));
+        assert_eq!(counts()?,[2,1,0,1,2,10]);
+        assert_eq!(db.one("SELECT operation_id FROM scoped_person_reset_hold WHERE user_id='target'")?.unwrap()[0],
+            OTHER.as_bytes());
         Ok(())
     }
 }

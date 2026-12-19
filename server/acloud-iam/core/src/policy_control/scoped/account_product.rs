@@ -21,6 +21,42 @@ struct Credentials<'a> {
 }
 
 #[derive(Serialize)]
+struct PasswordReset<'a> {
+    id: &'a str,
+    operation_id: &'a str,
+    password: &'a str,
+}
+
+// Only the authenticated Account client constructs a runtime receipt. The
+// password is in the request only, never in this value or in the IAM ledger.
+pub(super) struct ResetReceipt(ResetReceiptWire);
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ResetReceiptWire {
+    id: String,
+    operation_id: String,
+}
+
+impl ResetReceipt {
+    pub(super) fn subject(&self)->&str { &self.0.id }
+    pub(super) fn operation(&self)->&str { &self.0.operation_id }
+
+    fn confirm(status:StatusCode,body:&[u8],id:&str,operation:&str)->R<Self>{
+        if !matches!(status,StatusCode::OK|StatusCode::CREATED)||body.len()>512{return Err(unavailable());}
+        let proof:ResetReceiptWire=serde_json::from_slice(body).map_err(|_|unavailable())?;
+        if proof.id!=id||proof.operation_id!=operation{return Err(unavailable());}
+        Ok(Self(proof))
+    }
+
+    #[cfg(test)]
+    pub(super) fn fixture(id:&str,operation:&str)->Self {
+        Self::confirm(StatusCode::CREATED,&serde_json::to_vec(&json!({"id":id,"operation_id":operation})).unwrap(),
+            id,operation).unwrap()
+    }
+}
+
+#[derive(Serialize)]
 struct IdentityWrite<'a> {
     id: &'a str,
     #[serde(flatten)]
@@ -97,6 +133,23 @@ impl IdentityClient {
         self.call("internal/account/verify-password",&Credentials{username,password},&[StatusCode::OK],true).await
     }
 
+    #[allow(dead_code)] // The administrative IAM reset path remains unrouted.
+    pub(super) async fn reset_password(&self,id:&str,operation_id:&str,password:&str)->R<ResetReceipt>{
+        let req=PasswordReset{id,operation_id,password};
+        let route=self.origin.join("internal/account/reset-password").map_err(|_|unavailable())?;
+        let mut response=self.http.post(route).bearer_auth(&self.token).json(&req)
+            .send().await.map_err(|_|unavailable())?;
+        let status=response.status();
+        if status==StatusCode::CONFLICT{return Err(conflict());}
+        if !matches!(status,StatusCode::OK|StatusCode::CREATED){return Err(unavailable());}
+        let mut body=Vec::new();
+        while let Some(chunk)=response.chunk().await.map_err(|_|unavailable())?{
+            if body.len()+chunk.len()>512{return Err(unavailable());}
+            body.extend_from_slice(&chunk);
+        }
+        ResetReceipt::confirm(status,&body,id,operation_id)
+    }
+
     pub(super) fn create(
         &self, id:&str, username:&str, password:&str, display_name:&str, details:&PersonDetails
     )->R<String>{
@@ -114,5 +167,53 @@ impl IdentityClient {
             "internal/account/update-identity",&req,&[StatusCode::OK],false
         ))?;
         if given.as_deref()==Some(id){Ok(())}else{Err(unavailable())}
+    }
+}
+
+
+#[cfg(test)]
+mod reset_client_tests {
+    use super::*;
+    use axum::routing::post;
+
+    const SUBJECT:&str="test-user";
+    const OPERATION:&str="1234567890abcdef1234567890abcdef";
+
+    #[tokio::test]
+    async fn reset_client_requires_an_exact_authenticated_receipt(){
+        let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin=format!("http://{}",listener.local_addr().unwrap());
+        let server=tokio::spawn(async move{
+            let route=post(|h:HeaderMap,Json(body):Json<Value>|async move{
+                assert_eq!(h["authorization"],"Bearer fixture-account-token");
+                assert_eq!(body["id"],SUBJECT);
+                assert_eq!(body["operation_id"],OPERATION);
+                let matching=json!({"id":SUBJECT,"operation_id":OPERATION});
+                match body["password"].as_str().unwrap() {
+                    "fixture-first-candidate" => (StatusCode::CREATED,Json(matching)).into_response(),
+                    "fixture-exact-retry" => (StatusCode::OK,Json(matching)).into_response(),
+                    "fixture-wrong-operation" => (StatusCode::OK,Json(json!({"id":SUBJECT,"operation_id":"wrong"}))).into_response(),
+                    "fixture-wrong-subject" => (StatusCode::CREATED,Json(json!({"id":"other","operation_id":OPERATION}))).into_response(),
+                    "fixture-extra-field" => (StatusCode::CREATED,Json(json!({"id":SUBJECT,"operation_id":OPERATION,"extra":true}))).into_response(),
+                    "fixture-oversized-receipt" => (StatusCode::OK,"x".repeat(513)).into_response(),
+                    "fixture-empty-receipt" => StatusCode::NO_CONTENT.into_response(),
+                    "fixture-conflict" => StatusCode::CONFLICT.into_response(),
+                    _ => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+                }
+            });
+            axum::serve(listener,Router::new().route("/internal/account/reset-password",route)).await
+        });
+        let client=IdentityClient{origin:reqwest::Url::parse(&origin).unwrap(),
+            http:reqwest::Client::builder().no_proxy().build().unwrap(),token:"fixture-account-token".into()};
+        for candidate in ["fixture-first-candidate","fixture-exact-retry"]{
+            let receipt=client.reset_password(SUBJECT,OPERATION,candidate).await.unwrap();
+            assert_eq!((receipt.subject(),receipt.operation()),(SUBJECT,OPERATION));
+        }
+        for candidate in ["fixture-wrong-operation","fixture-wrong-subject","fixture-extra-field",
+            "fixture-oversized-receipt","fixture-empty-receipt","fixture-unavailable"]{
+            assert_eq!(client.reset_password(SUBJECT,OPERATION,candidate).await.err().unwrap().0,StatusCode::SERVICE_UNAVAILABLE);
+        }
+        assert_eq!(client.reset_password(SUBJECT,OPERATION,"fixture-conflict").await.err().unwrap().0,StatusCode::CONFLICT);
+        server.abort();
     }
 }
