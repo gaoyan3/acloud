@@ -190,8 +190,19 @@ pub(super) fn authorize_change(g:&Graph,actor:&str,change:&Change,active:Option<
     let user=|id:&str|g.user_id(id).and_then(|id|g.user_arn(id));
     match change{
         Change::Account{owner_user,..}=>{
-            check("system","iam:CreateAccount",None)?;
-            check("system","iam:DelegateWorkspaceAdmin",owner_user.as_deref().and_then(user))
+            let system=workspace("system")?;
+            if !g.access(actor,&system.id){return Err(forbidden());}
+            if let Some(active)=active{g.selected_at(actor,active,&system.id)?;}
+            let owner_check=match owner_user.as_deref().and_then(user){
+                Some(arn)=>read_batch::Check::target(&system.id,"iam:DelegateWorkspaceAdmin",Some(arn)),
+                // Unresolved owner remains subject to the same scope check;
+                // the transaction rejects it instead of creating an ownerless account.
+                None=>read_batch::Check::workspace(g,system,"iam:DelegateWorkspaceAdmin"),
+            };
+            require_exact_write_checks(g,actor,active,&[
+                read_batch::Check::workspace(g,system,"iam:CreateAccount"),
+                owner_check,
+            ])
         }
         Change::Project{account,..}=>check(account,"iam:CreateProject",None),
         Change::EditWorkspace{id,..}=>{
