@@ -169,18 +169,26 @@ fn authorize_metadata_change(g:&Graph,actor:&str,entry:&Entry,kind:IamKind,actio
     ])
 }
 
-fn authorize_policy_links(g:&Graph,actor:&str,scope:&str,before:&BTreeSet<String>,requested:&[String],active:Option<&ActiveRole>)->R<()>{
+fn authorize_policy_links<'a>(g:&Graph,actor:&str,scope:&'a str,before:&BTreeSet<String>,requested:&[String],
+    active:Option<&ActiveRole>,mut checks:Vec<read_batch::Check<'a>>)->R<()>{
+    if !g.access(actor,scope){return Err(forbidden());}
+    if let Some(active)=active{g.selected_at(actor,active,scope)?;}
+    let prefix=checks.len();
     let next:BTreeSet<_>=requested.iter().cloned().collect();
-    let mut operations=Vec::new();
     for (ids,action) in [(next.difference(before),"iam:AttachPolicy"),(before.difference(&next),"iam:DetachPolicy")]{
         for id in ids{
-            let entry=g.policies.get(id).filter(|(p,_)|g.can_reference(p,scope)).ok_or_else(forbidden)?;
-            let arn=g.entry_arn(IamKind::Policy,&entry.0).ok_or_else(forbidden)?;
-            operations.push((action,Resource{id:arn,owner:scope.to_owned(),name:String::new(),resource_type:"iam-target".into()}));
+            let arn=g.policies.get(id).filter(|(entry,_)|g.can_reference(entry,scope))
+                .and_then(|(entry,_)|g.entry_arn(IamKind::Policy,entry));
+            let Some(arn)=arn else{
+                // Refuse an invalid policy reference only after the caller's
+                // base write permission has been established.
+                require_exact_write_checks(g,actor,active,&checks[..prefix])?;
+                return Err(forbidden());
+            };
+            checks.push(read_batch::Check::target(scope,action,Some(arn)));
         }
     }
-    let requests:Vec<_>=operations.iter().map(|(action,resource)|(*action,resource)).collect();
-    if evaluate_scoped_many(g,actor,&requests,active)?.iter().all(|d|*d==Decision::Allow){Ok(())}else{Err(forbidden())}
+    require_exact_write_checks(g,actor,active,&checks)
 }
 pub(super) fn authorize_change(g:&Graph,actor:&str,change:&Change,active:Option<&ActiveRole>)->R<()>{
     let check=|scope:&str,action:&str,arn:Option<String>|require(g,actor,scope,action,arn,active);
@@ -238,9 +246,10 @@ pub(super) fn authorize_change(g:&Graph,actor:&str,change:&Change,active:Option<
         Change::RemoveAccountAccess{account,user:id}=>check(account,"iam:RemoveAccountMember",user(id)),
         Change::Policy{scope,..}=>check(scope,"iam:CreatePolicy",None),
         Change::Role{scope,policies,..}=>{
-            check(scope,"iam:CreateRole",None)?;
-            if !policies.is_empty(){check(scope,"iam:AttachRolePolicy",None)?;}
-            authorize_policy_links(g,actor,scope,&BTreeSet::new(),policies,active)
+            let view=workspace(scope)?;
+            let mut checks=vec![read_batch::Check::workspace(g,view,"iam:CreateRole")];
+            if !policies.is_empty(){checks.push(read_batch::Check::workspace(g,view,"iam:AttachRolePolicy"));}
+            authorize_policy_links(g,actor,scope,&BTreeSet::new(),policies,active,checks)
         }
         Change::EditPolicy{policy:id,..}=>{
             let (target,_)=g.policies.get(id).ok_or_else(forbidden)?;
@@ -260,9 +269,12 @@ pub(super) fn authorize_change(g:&Graph,actor:&str,change:&Change,active:Option<
         }
         Change::RolePolicies{role:id,policies}=>{
             let target=role(id)?;
-            check(&target.owner,"iam:AttachRolePolicy",g.entry_arn(IamKind::Role,target))?;
+            let view=workspace(&target.owner)?;
+            let role=g.entry_arn(IamKind::Role,target)
+                .map(|arn|read_batch::Check::target(&view.id,"iam:AttachRolePolicy",Some(arn)))
+                .unwrap_or_else(||read_batch::Check::workspace(g,view,"iam:AttachRolePolicy"));
             let empty=BTreeSet::new();
-            authorize_policy_links(g,actor,&target.owner,g.role_policies.get(id).unwrap_or(&empty),policies,active)
+            authorize_policy_links(g,actor,&view.id,g.role_policies.get(id).unwrap_or(&empty),policies,active,vec![role])
         }
         Change::RolePolicyDelta{role:id,attach,detach}=>{
             let target=role(id)?;
