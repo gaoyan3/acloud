@@ -44,7 +44,7 @@ fn profile_visible(g:&Graph,actor:&str,active:Option<&ActiveRole>,scope:&Scope)-
         "project"=>IamKind::Project,
         _=>return Ok(None),
     };
-    if scope.kind=="project" && g.limited.grants(g,actor,&scope.id).next().is_some(){
+    if scope.kind=="project" && g.limited.grants(g,actor,&scope.id,data_scope::TargetKind::DnsZone).next().is_some(){
         if !dns_navigation_allowed(g,actor,scope,active)?{return Ok(None);}
         return Ok(Some(g.iam_read_checked(actor,&scope.id,active,kind,g.scope_arn(scope).as_deref())?));
     }
@@ -89,8 +89,8 @@ struct ProjectChoices<'a>{
 // restricted DNS grants. Only missing navigation needs concrete zone checks.
 fn restricted_choices<'a>(g:&Graph,actor:&str,active:Option<&ActiveRole>,
     navigation:&workspace_project_authority::Authority<'_>,projects:&[&'a Scope])->R<BTreeSet<&'a str>>{
-    if g.limited.is_empty(){return Ok(BTreeSet::new());}
-    let candidates=g.limited.project_candidates(g,actor,projects);
+    if !g.limited.has_kind(data_scope::TargetKind::DnsZone){return Ok(BTreeSet::new());}
+    let candidates=g.limited.project_candidates(g,actor,projects,data_scope::TargetKind::DnsZone);
     let mut missing=Vec::new();
     for &scope in projects{
         if !candidates.contains(scope.id.as_str()){continue;}

@@ -18,7 +18,7 @@ type Zones<'a> = BTreeMap<u128, BTreeSet<&'a str>>;
 fn candidates<'a>(g: &'a Graph, actor: &'a str, scope: &'a Scope) -> R<Zones<'a>> {
     let mut zones = Zones::new();
     let mut work = 0;
-    for (role, ids) in g.limited.grants(g, actor, &scope.id) {
+    for (role, ids) in g.limited.grants(g, actor, &scope.id, data_scope::TargetKind::DnsZone) {
         work += ids.len();
         if work > MAX_LINKS {
             return Err(capacity());
@@ -182,7 +182,7 @@ pub(super) fn navigation<'a>(
     projects: impl IntoIterator<Item = &'a Scope>,
 ) -> R<BTreeSet<&'a str>> {
     let mut visible = BTreeSet::new();
-    if g.limited.is_empty() {
+    if !g.limited.has_kind(data_scope::TargetKind::DnsZone) {
         return Ok(visible);
     }
     let mut batch = Batch::default();

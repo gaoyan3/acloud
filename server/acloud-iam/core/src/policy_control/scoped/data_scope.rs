@@ -3,7 +3,7 @@
 use super::*;
 use std::collections::HashMap;
 
-const MAX_ZONES: usize = 128;
+const MAX_RESOURCES: usize = 128;
 
 fn id(raw: &str) -> Result<u128, String> {
     if raw.len() != 32
@@ -11,9 +11,34 @@ fn id(raw: &str) -> Result<u128, String> {
             .bytes()
             .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
     {
-        return Err("invalid limited grant or DNS zone identifier".into());
+        return Err("invalid limited grant or resource identifier".into());
     }
     u128::from_str_radix(raw, 16).map_err(|_| "invalid hexadecimal identifier".into())
+}
+
+// Closed set: production storage still admits DNS zones only. A second
+// namespace can be exercised without enabling an unverified product adapter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum TargetKind {
+    DnsZone,
+    #[cfg(test)]
+    DocsBucket,
+}
+
+impl TargetKind {
+    fn wire(self) -> (&'static str,&'static str) {
+        match self {
+            Self::DnsZone => ("dns","zone"),
+            #[cfg(test)]
+            Self::DocsBucket => ("docs","bucket"),
+        }
+    }
+    fn from_storage(service:&str,resource:&str)->Result<Self,String>{
+        match (service,resource) {
+            ("dns","zone")=>Ok(Self::DnsZone),
+            _=>Err("unsupported limited grant resource kind".into()),
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -29,45 +54,68 @@ pub(super) struct RemovedBinding<'a> {
     pub grant_id: u128,
     pub scope: &'a str,
     pub role: &'a str,
+    target_kind: TargetKind,
     pub resources: &'a [u128],
 }
 
 const MAX_EXIT_BINDINGS: usize = 512;
 
+struct Binding {
+    subject_kind: String,
+    subject: String,
+    scope: String,
+    target_kind: TargetKind,
+    role: String,
+    id: u128,
+}
+
+impl Binding {
+    fn subject_key(&self) -> (&str,&str) {
+        (&self.subject_kind,&self.subject)
+    }
+    fn scope_key(&self) -> (&str,&str,&str) {
+        (&self.subject_kind,&self.subject,&self.scope)
+    }
+    fn target_key(&self) -> (&str,&str,&str,TargetKind) {
+        (&self.subject_kind,&self.subject,&self.scope,self.target_kind)
+    }
+    fn order_key(&self) -> (&str,&str,&str,TargetKind,&str) {
+        (&self.subject_kind,&self.subject,&self.scope,self.target_kind,&self.role)
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Index {
     // Compact sorted vectors avoid a hash allocation per small grant.
-    zones: HashMap<u128, Vec<u128>>,
-    bindings: Vec<(String, String, String, String, u128)>,
+    resources: HashMap<u128, Vec<u128>>,
+    kinds: BTreeSet<TargetKind>,
+    bindings: Vec<Binding>,
 }
 
 impl Index {
     pub(super) fn is_empty(&self) -> bool {
-        self.zones.is_empty()
+        self.resources.is_empty()
     }
+    pub(super) fn has_kind(&self,kind:TargetKind)->bool {
+        self.kinds.contains(&kind)
+    }
+    // A full-scope role must not silently override a restriction in any product.
     pub(super) fn contains(&self, kind: &str, subject: &str, scope: &str, role: &str) -> bool {
-        self.bindings
-            .binary_search_by(|(k, s, p, r, _)| {
-                (k.as_str(), s.as_str(), p.as_str(), r.as_str()).cmp(&(kind, subject, scope, role))
-            })
-            .is_ok()
+        let key=(kind,subject,scope);
+        let start=self.bindings.partition_point(|b|b.scope_key()<key);
+        self.bindings[start..].iter().take_while(|b|b.scope_key()==key).any(|b|b.role==role)
     }
     pub(super) fn has_subject(&self, kind: &str, subject: &str) -> bool {
         let key = (kind, subject);
-        let start = self.bindings.partition_point(|(k, s, _, _, _)| {
-            (k.as_str(), s.as_str()) < key
-        });
-        self.bindings.get(start).is_some_and(|(k, s, _, _, _)| {
-            (k.as_str(), s.as_str()) == key
-        })
+        let start = self.bindings.partition_point(|b|b.subject_key()<key);
+        self.bindings.get(start).is_some_and(|b|b.subject_key()==key)
     }
     // These are infrequent deletion checks, not data-plane evaluation.
-    // Reuse the complete snapshot instead of allocating reverse maps per binding.
     pub(super) fn uses_role(&self, role: &str) -> bool {
-        self.bindings.iter().any(|(_, _, _, r, _)| r == role)
+        self.bindings.iter().any(|b|b.role==role)
     }
     pub(super) fn uses_scope(&self, scope: &str) -> bool {
-        self.bindings.iter().any(|(_, _, s, _, _)| s == scope)
+        self.bindings.iter().any(|b|b.scope==scope)
     }
     /// Exact candidates for the owning transaction and audit; never expand or
     /// remove a group's grant when a user leaves. The caller must authorize the
@@ -82,14 +130,10 @@ impl Index {
             return Err(bad("无效的成员退出范围"));
         }
         let key = ("user", subject);
-        let start = self.bindings.partition_point(|(k, s, _, _, _)| {
-            (k.as_str(), s.as_str()) < key
-        });
+        let start = self.bindings.partition_point(|b|b.subject_key()<key);
         let mut out = Vec::new();
-        for (kind, id, bound, role, grant_id) in self.bindings[start..].iter()
-            .take_while(|(k, s, _, _, _)| (k.as_str(), s.as_str()) == key)
-        {
-            debug_assert_eq!((kind.as_str(), id.as_str()), key);
+        for entry in self.bindings[start..].iter().take_while(|b|b.subject_key()==key) {
+            let (bound,role,grant_id)=(&entry.scope,&entry.role,entry.id);
             let inside_account = workspace.kind == "account" && g.account_of(bound) == Some(scope);
             let remove = bound == scope || inside_account && match mode {
                 MembershipExit::AccountTree => true,
@@ -108,10 +152,11 @@ impl Index {
                 return Err(Fault(StatusCode::UNPROCESSABLE_ENTITY, "受限授权过多，请先分批撤销"));
             }
             out.push(RemovedBinding {
-                grant_id: *grant_id,
+                grant_id,
                 scope: bound,
                 role,
-                resources: self.zones.get(grant_id).ok_or_else(|| {
+                target_kind: entry.target_kind,
+                resources: self.resources.get(&grant_id).ok_or_else(|| {
                     Fault(StatusCode::SERVICE_UNAVAILABLE, "受限授权快照不完整")
                 })?,
             });
@@ -144,6 +189,7 @@ impl Index {
         g: &Graph,
         user: &str,
         projects: &[&Scope],
+        target_kind: TargetKind,
     ) -> BTreeSet<&'a str> {
         let mut ids = BTreeSet::new();
         let Some(lo) = projects.iter().map(|p| p.id.as_str()).min() else {
@@ -151,14 +197,14 @@ impl Index {
         };
         let hi = projects.iter().map(|p| p.id.as_str()).max().unwrap_or(lo);
         for (kind, subject) in Self::subjects(g, user) {
-            let start = self.bindings.partition_point(|(k, s, p, _, _)| {
-                (k.as_str(), s.as_str(), p.as_str()) < (kind, subject, lo)
-            });
-            for (k, s, p, _, _) in &self.bindings[start..] {
-                if k != kind || s != subject || p.as_str() > hi {
+            let start = self.bindings.partition_point(|b|b.scope_key()<(kind,subject,lo));
+            for binding in &self.bindings[start..] {
+                if binding.subject_key()!=(kind,subject)||binding.scope.as_str()>hi {
                     break;
                 }
-                ids.insert(p.as_str());
+                if binding.target_kind==target_kind {
+                    ids.insert(binding.scope.as_str());
+                }
             }
         }
         ids
@@ -168,21 +214,16 @@ impl Index {
         g: &'a Graph,
         user: &'a str,
         project: &'a str,
+        target_kind: TargetKind,
     ) -> impl Iterator<Item = (&'a str, &'a [u128])> + 'a {
-        let eligible = !self.is_empty() && g.tenant_binding_recipient(user, project);
+        let eligible = self.has_kind(target_kind) && g.tenant_binding_recipient(user, project);
         Self::subjects(g, user)
             .take_while(move |_| eligible)
             .flat_map(move |(kind, subject)| {
-                let prefix = (kind, subject, project);
-                let start = self.bindings.partition_point(|(k, s, p, _, _)| {
-                    (k.as_str(), s.as_str(), p.as_str()) < prefix
-                });
-                self.bindings[start..]
-                    .iter()
-                    .take_while(move |(k, s, p, _, _)| {
-                        (k.as_str(), s.as_str(), p.as_str()) == prefix
-                    })
-                    .map(|(_, _, _, r, key)| (r.as_str(), self.zones[key].as_slice()))
+                let prefix=(kind,subject,project,target_kind);
+                let start=self.bindings.partition_point(|b|b.target_key()<prefix);
+                self.bindings[start..].iter().take_while(move |b|b.target_key()==prefix)
+                    .map(|b|(b.role.as_str(),self.resources[&b.id].as_slice()))
             })
     }
     fn matches<'a>(
@@ -190,10 +231,11 @@ impl Index {
         g: &'a Graph,
         user: &'a str,
         project: &'a str,
-        zone: u128,
+        target_kind: TargetKind,
+        resource: u128,
     ) -> BTreeSet<&'a str> {
-        self.grants(g, user, project)
-            .filter_map(|(r, ids)| ids.binary_search(&zone).is_ok().then_some(r))
+        self.grants(g, user, project,target_kind)
+            .filter_map(|(r, ids)| ids.binary_search(&resource).is_ok().then_some(r))
             .collect()
     }
     fn header(
@@ -202,35 +244,33 @@ impl Index {
         (kind, subject): (String, String),
         scope: String,
         role: String,
+        target_kind: TargetKind,
     ) -> Result<(), String> {
-        if self.zones.insert(key, Vec::new()).is_some() {
+        if self.resources.insert(key, Vec::new()).is_some() {
             return Err("duplicate limited grant id".into());
         }
-        self.bindings.push((kind, subject, scope, role, key));
+        self.kinds.insert(target_kind);
+        self.bindings.push(Binding{subject_kind:kind,subject,scope,target_kind,role,id:key});
         Ok(())
     }
-    fn resource(&mut self, key: u128, zone: u128) -> Result<(), String> {
-        let zones = self
-            .zones
+    fn resource(&mut self, key: u128, id: u128) -> Result<(), String> {
+        let resources = self
+            .resources
             .get_mut(&key)
             .ok_or("orphan limited grant resource")?;
-        if zones.len() >= MAX_ZONES || zones.last().is_some_and(|last| *last >= zone) {
+        if resources.len() >= MAX_RESOURCES || resources.last().is_some_and(|last| *last >= id) {
             return Err("invalid limited resource order, duplicate or capacity exceeded".into());
         }
-        zones.push(zone);
+        resources.push(id);
         Ok(())
     }
     fn finish(mut self) -> Result<Self, String> {
         // Flat index for point and prefix searches without a tree per principal.
-        self.bindings.sort_unstable();
-        if self.bindings.windows(2).any(|w| {
-            let (a, b, c, d, _) = &w[0];
-            let (e, f, g, h, _) = &w[1];
-            (a, b, c, d) == (e, f, g, h)
-        }) {
+        self.bindings.sort_unstable_by(|a,b|a.order_key().cmp(&b.order_key()));
+        if self.bindings.windows(2).any(|w|w[0].order_key()==w[1].order_key()) {
             return Err("duplicate limited binding".into());
         }
-        if self.zones.values().any(Vec::is_empty) {
+        if self.resources.values().any(Vec::is_empty) {
             return Err("empty limited grant".into());
         }
         Ok(self)
@@ -261,7 +301,8 @@ pub(super) fn persist_member_exit(
             AND subject_kind='user' AND subject_id={qsubject} AND scope_id={qscope}
             AND owner_id={qowner} AND role_id={qrole} FOR UPDATE"
         ))?.ok_or_else(conflict)?;
-        if stored.len()!=3 || stored[2]!=b"include" {
+        let (service,resource_type)=row.target_kind.wire();
+        if stored.len()!=3 || stored[0]!=service.as_bytes() || stored[1]!=resource_type.as_bytes() || stored[2]!=b"include" {
             return Err(conflict());
         }
         let ids: Vec<String> = row.resources.iter().map(|n| format!("{n:032x}")).collect();
@@ -280,8 +321,8 @@ pub(super) fn persist_member_exit(
             }
         }
         let resources = bin(serde_json::to_string(&ids).map_err(|_| conflict())?);
-        let service = bin(utf8(&stored[0])?);
-        let resource_type = bin(utf8(&stored[1])?);
+        let service = bin(service);
+        let resource_type = bin(resource_type);
         db.exec(&format!(
             "INSERT INTO scoped_limited_grant_audit
             (revision,grant_id,scope_id,owner_id,subject_kind,subject_id,role_id,service,resource_type,mode,removed_resources)
@@ -303,9 +344,8 @@ fn header(g: &Graph, index: &mut Index, row: [String; 9]) -> Result<(), String> 
             .is_some_and(|group| g.contains(&group.owner, &scope)),
         _ => false,
     };
-    if service != "dns"
-        || resource != "zone"
-        || mode != "include"
+    let target_kind=TargetKind::from_storage(&service,&resource)?;
+    if mode != "include"
         || !valid_subject
         || !g
             .scopes
@@ -321,7 +361,7 @@ fn header(g: &Graph, index: &mut Index, row: [String; 9]) -> Result<(), String> 
     {
         return Err("invalid or conflicting limited grant".into());
     }
-    index.header(id(&key)?, principal, scope, role)
+    index.header(id(&key)?, principal, scope, role,target_kind)
 }
 
 // Keep the two scans on the caller's revision snapshot. No nested query
@@ -356,8 +396,8 @@ pub(super) fn load(db: &Db, g: &Graph) -> Result<Index, String> {
         "SELECT grant_id,resource_id FROM scoped_limited_grant_resource
         ORDER BY grant_id,resource_id",
     )?;
-    while let Some([grant, zone]) = rows.next_utf8::<2>()? {
-        index.resource(id(&grant)?, id(&zone)?)?;
+    while let Some([grant, resource]) = rows.next_utf8::<2>()? {
+        index.resource(id(&grant)?, id(&resource)?)?;
     }
     index.finish()
 }
@@ -368,7 +408,7 @@ pub(super) fn target_roles<'a>(
     scope: &'a Scope,
     target: &DnsTarget,
 ) -> R<BTreeSet<&'a str>> {
-    if g.limited.is_empty() {
+    if !g.limited.has_kind(TargetKind::DnsZone) {
         return Ok(BTreeSet::new());
     }
     let zone = match target {
@@ -380,6 +420,7 @@ pub(super) fn target_roles<'a>(
         g,
         user,
         &scope.id,
+        TargetKind::DnsZone,
         id(zone).map_err(|_| bad("无效的域名 ID"))?,
     ))
 }
@@ -473,6 +514,20 @@ mod tests {
         })).unwrap();
         register_dns_actions(&mut wire.registry).unwrap();
         default_roles::registry(&mut wire.registry).unwrap();
+        wire.registry["actions"]["docs:Get"]=json!({
+            "resource_types":{"object":"arn:jaco:docs:::bucket/*"},"required_types":["object"]
+        });
+        for (role,action,effect) in [
+            ("document-reader","docs:Get","Allow"),
+            ("document-deny","*","Deny"),
+        ]{
+            let entry=Entry{id:role.into(),name:role.into(),owner:PROJECT.into(),reusable:false};
+            wire.roles.insert(role.into(),entry.clone());
+            wire.role_policies.insert(role.into(),BTreeSet::from([role.into()]));
+            wire.policies.insert(role.into(),(entry,json!({"Version":"2012-10-17","Statement":[
+                {"Effect":effect,"Action":action,"Resource":"*"}
+            ]}).to_string()));
+        }
         let entry = Entry {
             id: "self-service".into(),
             name: "self-service".into(),
@@ -598,7 +653,7 @@ mod tests {
             (3, "user", "alice", "a/foreign/prod"), (4, "group", "dev", PROJECT),
             (5, "user", "bob", PROJECT),
         ] {
-            index.header(id, (kind.into(), subject.into()), scope.into(), "reader".into()).unwrap();
+            index.header(id, (kind.into(), subject.into()), scope.into(), "reader".into(), TargetKind::DnsZone).unwrap();
             index.resource(id, id * 10).unwrap();
         }
         let index = index.finish().unwrap();
@@ -720,6 +775,52 @@ mod tests {
         assert!(checked_grant(&g, "alice", "user", "bob", "reader", PROJECT).is_ok());
     }
     #[test]
+    fn same_numeric_id_isolated_by_product_with_real_policy_engine() {
+        let mut g=fixture();
+        let mut index=Index::default();
+        for (key,subject_kind,subject,role,resource_kind,targets) in [
+            (1,"user","alice","writer",TargetKind::DnsZone,vec![10]),
+            (2,"user","alice","document-reader",TargetKind::DocsBucket,vec![10,12]),
+            (3,"group","dev","document-deny",TargetKind::DocsBucket,vec![10]),
+            // Reusing a role in a second product must not erase the typed binding.
+            (4,"user","alice","writer",TargetKind::DocsBucket,vec![12]),
+        ] {
+            index.header(key,(subject_kind.into(),subject.into()),PROJECT.into(),role.into(),resource_kind).unwrap();
+            for target in targets {index.resource(key,target).unwrap();}
+        }
+        g.limited=index.finish().unwrap();
+        let dns_check=|g:&Graph,n:u128| {
+            scoped_dns_target(g,"alice",&g.scopes[PROJECT],None,"dns:ListZones",
+                &DnsTarget::Zone{id:format!("{n:032x}")}).ok().unwrap()
+        };
+        let docs_check=|g:&Graph,n:u128| {
+            let resource=Resource{id:format!("arn:jaco:docs:::bucket/{n:032x}/report"),
+                owner:PROJECT.into(),name:"report".into(),resource_type:"object".into()};
+            let extra=g.limited.matches(g,"alice",PROJECT,TargetKind::DocsBucket,n);
+            evaluate_target(g,"alice",&[("docs:Get",&resource)],None,&extra).ok().unwrap()[0]
+        };
+        assert_eq!(dns_check(&g,10),Decision::Allow);
+        assert_eq!(docs_check(&g,10),Decision::ExplicitDeny);
+        assert_eq!(dns_check(&g,12),Decision::ImplicitDeny);
+        assert_eq!(docs_check(&g,12),Decision::Allow);
+        assert_eq!(docs_check(&g,13),Decision::ImplicitDeny);
+        assert!(g.limited.contains("user","alice",PROJECT,"document-reader"));
+        assert_eq!(g.limited.member_exit(&g,"alice",PROJECT,MembershipExit::Exact).ok().unwrap().len(),3);
+        g.user_groups.remove("alice");
+        assert_eq!(docs_check(&g,10),Decision::Allow);
+        assert_eq!(dns_check(&g,10),Decision::Allow);
+        let mut docs_only=Index::default();
+        docs_only.header(8,("user".into(),"alice".into()),PROJECT.into(),"document-reader".into(),
+            TargetKind::DocsBucket).unwrap();
+        docs_only.resource(8,10).unwrap();
+        g.limited=docs_only.finish().unwrap();
+        let projects=[&g.scopes[PROJECT]];
+        assert!(g.limited.project_candidates(&g,"alice",&projects,TargetKind::DnsZone).is_empty());
+        assert!(g.limited.project_candidates(&g,"alice",&projects,TargetKind::DocsBucket).contains(PROJECT));
+        // The test adapter must not activate storage on deployed IAM servers.
+        assert!(TargetKind::from_storage("docs","bucket").is_err());
+    }
+    #[test]
     fn group_removal_and_account_suspension_remove_effective_sources() {
         let mut g = fixture();
         let mut x = Index::default();
@@ -732,7 +833,7 @@ mod tests {
         g.limited = x.finish().unwrap();
         let roles = |g: &Graph, zone: u128| {
             g.limited
-                .matches(g, "alice", PROJECT, zone)
+                .matches(g, "alice", PROJECT, TargetKind::DnsZone, zone)
                 .into_iter()
                 .map(str::to_owned)
                 .collect::<Vec<_>>()
@@ -740,7 +841,7 @@ mod tests {
         assert_eq!(roles(&g, 10), ["reader"]);
         assert_eq!(roles(&g, 11), ["reader", "writer"]);
         assert!(roles(&g, 12).is_empty());
-        assert!(g.limited.matches(&g, "bob", PROJECT, 11).is_empty());
+        assert!(g.limited.matches(&g, "bob", PROJECT, TargetKind::DnsZone, 11).is_empty());
         g.user_groups.remove("alice");
         assert_eq!(roles(&g, 11), ["reader"]);
         g.disabled_accounts
@@ -1158,12 +1259,12 @@ mod tests {
             &g.scopes["a/demo/project-064"],
         ];
         assert_eq!(
-            g.limited.project_candidates(&g, "alice", &projects).len(),
+            g.limited.project_candidates(&g, "alice", &projects, TargetKind::DnsZone).len(),
             2
         );
         assert!(g
             .limited
-            .project_candidates(&g, "bob", &projects)
+            .project_candidates(&g, "bob", &projects, TargetKind::DnsZone)
             .is_empty());
     }
     #[test]
@@ -1208,7 +1309,7 @@ fn mysql_streaming_scope_roundtrip() -> Result<(), String> {
     let x = db.read_only(|| load(&db, &graph))?;
     assert!(x.contains("user", "alice", "a/demo/prod", "reader"));
     assert_eq!(
-        x.zones[&id("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")?],
+        x.resources[&id("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")?],
         (0..128).collect::<Vec<_>>()
     );
     db.exec("INSERT INTO scoped_limited_grant_resource VALUES ('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa','ffffffffffffffffffffffffffffffff')")?;
@@ -1257,14 +1358,20 @@ fn mysql_member_exit_audit_atomic() -> Result<(), String> {
     let add_audit = ||db.exec("INSERT INTO scoped_audit (revision,actor,operation,target)
         VALUES (8,'bob','remove_member','a/demo/prod:alice')");
     let save = ||persist_member_exit(&db,&g,"alice",&plan).map_err(|fault|fault.1.to_string());
-    let refused = db.committed(|| -> R<()> {
-        add_audit()?;
-        let wrong = RemovedBinding {
-            grant_id: plan[0].grant_id, scope: plan[0].scope, role: plan[0].role, resources: &[11]
-        };
-        persist_member_exit(&db, &g, "alice", &[wrong])
-    });
-    assert!(matches!(refused, Err(Fault(StatusCode::CONFLICT, _))));
+    for (target_kind,resources) in [
+        (TargetKind::DocsBucket,plan[0].resources),
+        (TargetKind::DnsZone,&[11][..]),
+    ]{
+        let refused = db.committed(|| -> R<()> {
+            add_audit()?;
+            let wrong = RemovedBinding {
+                grant_id: plan[0].grant_id, scope: plan[0].scope, role: plan[0].role,
+                target_kind, resources
+            };
+            persist_member_exit(&db, &g, "alice", &[wrong])
+        });
+        assert!(matches!(refused, Err(Fault(StatusCode::CONFLICT, _))));
+    }
     let rolled_back = db.committed(|| -> Result<(),String> {
         add_audit()?; save()?;
         assert!(db.one("SELECT grant_id FROM scoped_limited_grant LIMIT 1")?.is_none());
@@ -1303,6 +1410,7 @@ fn million_zone_links() {
                 ("user".into(), format!("user-{n}")),
                 "a/demo/prod".into(),
                 "reader".into(),
+                TargetKind::DnsZone,
             )
             .unwrap();
         for i in 0..10 {
@@ -1313,8 +1421,8 @@ fn million_zone_links() {
     let built = started.elapsed();
     for n in 0..100_000u128 {
         assert!(index.contains("user", &format!("user-{n}"), "a/demo/prod", "reader"));
-        assert!(index.zones[&n].binary_search(&(n * 10 + 9)).is_ok());
-        assert!(index.zones[&n].binary_search(&(n * 10 + 10)).is_err());
+        assert!(index.resources[&n].binary_search(&(n * 10 + 9)).is_ok());
+        assert!(index.resources[&n].binary_search(&(n * 10 + 10)).is_err());
     }
     eprintln!("build={built:?}, verify={:?}", started.elapsed() - built);
 }

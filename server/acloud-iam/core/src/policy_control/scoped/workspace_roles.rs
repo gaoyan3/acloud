@@ -215,7 +215,7 @@ pub(super) fn page(g:&Graph,actor:&str,q:&Query)->R<Value>{
     }
     if q.product.is_some(){
         // Only the DNS picker may advertise restricted roles at this project.
-        for (id,_) in g.limited.grants(g,actor,&at.id){
+        for (id,_) in g.limited.grants(g,actor,&at.id,data_scope::TargetKind::DnsZone){
             candidates.entry(id).or_default().insert(&at.id);
         }
         // This is an own-binding directory, not a capability check on each option.
