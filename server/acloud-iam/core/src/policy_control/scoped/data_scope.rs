@@ -16,6 +16,26 @@ fn id(raw: &str) -> Result<u128, String> {
     u128::from_str_radix(raw, 16).map_err(|_| "invalid hexadecimal identifier".into())
 }
 
+#[derive(Clone, Copy)]
+#[allow(dead_code)] // Used when the member-exit transaction gains restricted-grant auditing.
+pub(super) enum MembershipExit {
+    /// Remove the selected membership and its exact-scope grants.
+    Exact,
+    /// Remove this user's access and direct bindings across the account.
+    AccountTree,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+#[allow(dead_code)]
+pub(super) struct RemovedBinding<'a> {
+    pub grant_id: u128,
+    pub scope: &'a str,
+    pub role: &'a str,
+    pub resources: &'a [u128],
+}
+
+const MAX_EXIT_BINDINGS: usize = 512;
+
 #[derive(Default)]
 pub(super) struct Index {
     // Compact sorted vectors avoid a hash allocation per small grant.
@@ -51,6 +71,57 @@ impl Index {
     pub(super) fn uses_scope(&self, scope: &str) -> bool {
         self.bindings.iter().any(|(_, _, s, _, _)| s == scope)
     }
+    /// Exact candidates for the owning transaction and audit; never expand or
+    /// remove a group's grant when a user leaves. The caller must authorize the
+    /// operation and the concrete revocations on the same graph revision.
+    #[allow(dead_code)]
+    pub(super) fn member_exit<'a>(
+        &'a self, g: &Graph, subject: &str, scope: &str, mode: MembershipExit,
+    ) -> R<Vec<RemovedBinding<'a>>> {
+        let workspace = g.scopes.get(scope).ok_or_else(not_found)?;
+        if !matches!(workspace.kind.as_str(), "account" | "project")
+            || matches!(mode, MembershipExit::AccountTree) && workspace.kind != "account"
+        {
+            return Err(bad("无效的成员退出范围"));
+        }
+        let key = ("user", subject);
+        let start = self.bindings.partition_point(|(k, s, _, _, _)| {
+            (k.as_str(), s.as_str()) < key
+        });
+        let mut out = Vec::new();
+        for (kind, id, bound, role, grant_id) in self.bindings[start..].iter()
+            .take_while(|(k, s, _, _, _)| (k.as_str(), s.as_str()) == key)
+        {
+            debug_assert_eq!((kind.as_str(), id.as_str()), key);
+            let inside_account = workspace.kind == "account" && g.account_of(bound) == Some(scope);
+            let remove = bound == scope || inside_account && match mode {
+                MembershipExit::AccountTree => true,
+                MembershipExit::Exact => {
+                    // A child with an independent project membership keeps its grant.
+                    !g.members.get(subject).is_some_and(|members| {
+                        g.ancestry(bound).into_iter()
+                            .any(|ancestor| ancestor != scope && members.contains_key(ancestor))
+                    })
+                }
+            };
+            if !remove {
+                continue;
+            }
+            if out.len() == MAX_EXIT_BINDINGS {
+                return Err(Fault(StatusCode::UNPROCESSABLE_ENTITY, "受限授权过多，请先分批撤销"));
+            }
+            out.push(RemovedBinding {
+                grant_id: *grant_id,
+                scope: bound,
+                role,
+                resources: self.zones.get(grant_id).ok_or_else(|| {
+                    Fault(StatusCode::SERVICE_UNAVAILABLE, "受限授权快照不完整")
+                })?,
+            });
+        }
+        Ok(out)
+    }
+
     fn subjects<'a>(
         g: &'a Graph,
         user: &'a str,
@@ -399,6 +470,44 @@ mod tests {
             "zone".into(),
             "include".into(),
         ]
+    }
+    #[test]
+    fn member_exit_distinguishes_exact_account_tree_and_group_grants() {
+        let mut g = fixture();
+        let add_project = |g: &mut Graph, id: &str, parent: &str, number: &str| {
+            let sample = g.scopes[PROJECT].clone();
+            g.scopes.insert(id.into(), Scope {
+                id: id.into(), parent: parent.into(), public_id: Some(number.into()), ..sample
+            });
+        };
+        add_project(&mut g, "a/demo/other", "a/demo", "1234567890123457");
+        g.scopes.insert("a/foreign".into(), Scope {
+            id: "a/foreign".into(), name: "foreign".into(), slug: "foreign".into(),
+            parent: "system".into(), kind: "account".into(),
+            description: String::new(), public_id: Some("123456789013".into()),
+        });
+        add_project(&mut g, "a/foreign/prod", "a/foreign", "1234567890123458");
+        g.members.get_mut("alice").unwrap().insert("a/demo".into(), false);
+        g.members.get_mut("alice").unwrap().insert("a/foreign".into(), false);
+        let mut index = Index::default();
+        for (id, kind, subject, scope) in [
+            (1, "user", "alice", PROJECT), (2, "user", "alice", "a/demo/other"),
+            (3, "user", "alice", "a/foreign/prod"), (4, "group", "dev", PROJECT),
+            (5, "user", "bob", PROJECT),
+        ] {
+            index.header(id, (kind.into(), subject.into()), scope.into(), "reader".into()).unwrap();
+            index.resource(id, id * 10).unwrap();
+        }
+        let index = index.finish().unwrap();
+        let ids = |scope, mode| {
+            index.member_exit(&g, "alice", scope, mode).unwrap()
+                .into_iter().map(|row| (row.grant_id, row.resources[0])).collect::<BTreeSet<_>>()
+        };
+        assert_eq!(ids(PROJECT, MembershipExit::Exact), BTreeSet::from([(1,10)]));
+        assert_eq!(ids("a/demo", MembershipExit::Exact), BTreeSet::from([(2,20)]));
+        assert_eq!(ids("a/demo", MembershipExit::AccountTree), BTreeSet::from([(1,10),(2,20)]));
+        assert!(matches!(index.member_exit(&g, "alice", PROJECT, MembershipExit::AccountTree),
+            Err(Fault(StatusCode::BAD_REQUEST, _))));
     }
     #[test]
     fn restricted_bindings_block_dependency_deletion_even_for_empty_groups() {
