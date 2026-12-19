@@ -516,7 +516,7 @@ const tabs={users:'用户',projects:'项目',groups:'用户组',roles:'角色',p
       const rowDecisions=actorEvents.filter(event=>event.event==='policy_decision');
       assert.equal(rowDecisions.filter(event=>['iam:getgroup','iam:getrole'].includes(event.action.toLowerCase())).length,0,
         'relationship lists must not evaluate individual group or role rows');
-      assert.equal(wire.length,tab==='roles'?4:2);
+      assert.equal(wire.length,tab==='roles'?3:2);
       const directory=rowDecisions.filter(event=>event.action==='iam:ListPersonalUsers');
       const exact=rowDecisions.filter(event=>event.action==='iam:GetUser');
       assert.equal(directory.length,1);
@@ -568,6 +568,45 @@ const tabs={users:'用户',projects:'项目',groups:'用户组',roles:'角色',p
     assert.deepEqual((await readScale({query:denyFixture.code})).items,[]);
     await create({kind:'revoke',...perSourceGrant});
     assert.equal((await readScale({query:denyFixture.code})).items[0].source_id,denyId);
+    const inspectedProjectArn=(await api(actor,'/scoped/projects-page',{account,query:'visible',limit:15})).items
+      .find(row=>row.id===project)?.arn;
+    assert.ok(inspectedProjectArn);
+    const listRoleDeny=await policy('system','来源项目角色列表拒绝',[
+      {Effect:'Deny',Action:'iam:ListRoles',Resource:inspectedProjectArn},
+    ]);
+    const listRoleDenyRole=await create({kind:'role',scope:'system',name:'来源项目角色列表拒绝',policies:[listRoleDeny]});
+    const listRoleDenyGrant={role:listRoleDenyRole,scope:'system',subject_kind:'user',subject:delegateUser};
+    await create({kind:'grant',...listRoleDenyGrant});
+    assert.deepEqual((await readScale()).items,[]);
+    assert.deepEqual((await api(observer,relations,{user:scaleSubject,tab:'groups',page:{limit:30}})).items.map(row=>row.id).sort(),
+      fixtures.map(row=>row.id).sort());
+    await create({kind:'revoke',...listRoleDenyGrant});
+    assert.deepEqual((await readScale()).items.map(row=>row.source_id),sixteenSources.result.items.map(row=>row.source_id));
+    console.log('Matched project proof: ListRoles Deny leaves group discovery intact, and removal restores the original role page.');
+    // An account-owned source can grant a project role. That source's
+    // owner must not accidentally borrow the project scope's proof.
+    await create({kind:'add_member',scope:account,username:scaleSubject});
+    const accountSource=await create({kind:'group',scope:account,code:'scale-account-source',name:'跨范围来源'});
+    await create({kind:'group_member',group:accountSource,user:scaleSubject});
+    await create({kind:'grant',scope:project,subject_kind:'group',subject:accountSource,role:inherited});
+    const mixed=async()=>readScale({query:'跨范围来源'});
+    const mixedVisible=await mixed();
+    assert.deepEqual(mixedVisible.items.map(row=>[row.source_id,row.scope]),[[accountSource,project]]);
+    const mixedGroup=(await api(observer,relations,{user:scaleSubject,tab:'groups',page:{limit:30,query:'跨范围来源'}})).items[0];
+    assert.equal(mixedGroup.id,accountSource);
+    assert.equal(mixedGroup.scope,account);
+    const crossScopePolicy=await policy('system','拒绝账号来源但保留项目范围',[
+      {Effect:'Deny',Action:'iam:GetGroup',Resource:mixedGroup.arn},
+    ]);
+    const crossScopeRole=await create({kind:'role',scope:'system',name:'独立账号来源检查',policies:[crossScopePolicy]});
+    const crossScopeBinding={role:crossScopeRole,scope:'system',subject_kind:'user',subject:delegateUser};
+    await create({kind:'grant',...crossScopeBinding});
+    assert.deepEqual((await mixed()).items,[]);
+    assert.deepEqual((await readScale({query:denyFixture.code})).items.map(row=>row.source_id),[denyId]);
+    await create({kind:'revoke',...crossScopeBinding});
+    assert.deepEqual((await mixed()).items.map(row=>row.source_id),[accountSource]);
+    console.log('Unmatched scope proof: account source and project grant remain independent.');
+
     console.log('Group source collection: 1 vs 16 inherited groups, '+oneSource.requests+' vs '+sixteenSources.requests+
       ' Policy RPCs, no named GetGroup checks; exact deny hides the row before pagination and revoke restores it.');
     console.log('Personal details: account, direct and inherited roles and groups; paged, refreshable, scope-hidden and denied cases verified.');

@@ -244,12 +244,13 @@ impl View<'_>{
                 _=>None,
             }).collect();
             let roles=Some(Collection::Roles);
-            // A coincident account set shares its base proofs. Keep the
-            // independent ListRoles outcome out of source visibility.
-            let shared=!source_owners.is_empty()&&source_owners==grant_scopes
-                &&source_owners.iter().all(|id|g.scopes[*id].kind=="account");
-            let (source_scope,grants)=if shared{
+            // Coincident workspace sets can share their base checks, but
+            // source visibility must not depend on the ListRoles result.
+            let coincident=!source_owners.is_empty()&&source_owners==grant_scopes;
+            let (source_scope,grants)=if coincident&&source_owners.iter().all(|id|g.scopes[*id].kind=="account"){
                 (None,Window::matching_account_roles(g,viewer,arn,grant_scopes)?)
+            }else if coincident&&source_owners.iter().all(|id|g.scopes[*id].kind=="project"){
+                (None,Window::load(g,viewer,arn,roles,grant_scopes)?)
             }else{
                 (Some(Window::load(g,viewer,arn,None,source_owners)?),
                     Window::load(g,viewer,arn,roles,grant_scopes)?)
@@ -266,7 +267,7 @@ impl View<'_>{
                     }else{
                         let lookup=if let Some(source_scope)=&source_scope{
                             source_scope.contains(scope)
-                        }else{grants.contains_account_source(scope)};
+                        }else{grants.contains_source(scope)};
                         if let Ok(allowed)=lookup{
                             source_access.insert(scope.id.as_str(),allowed);
                             !allowed
@@ -286,7 +287,7 @@ impl View<'_>{
                         }else if let Some(source_scope)=&source_scope{
                             visible_scope(g,viewer,arn,source_scope,&mut source_access,scope,None)?
                         }else{
-                            let allowed=grants.contains_account_source(scope)?;
+                            let allowed=grants.contains_source(scope)?;
                             source_access.insert(scope.id.as_str(),allowed);
                             allowed
                         };

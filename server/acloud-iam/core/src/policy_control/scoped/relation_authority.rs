@@ -15,7 +15,10 @@ impl Collection {
 fn unavailable()->Fault{Fault(StatusCode::SERVICE_UNAVAILABLE,"无法确认用户关系范围权限")}
 
 enum CheckSlot { Absent, Compiled(usize) }
-type ProjectChecks=Vec<CheckSlot>;
+struct ProjectChecks {
+    source:Vec<CheckSlot>,
+    collection:Option<CheckSlot>,
+}
 
 pub(super) struct Window<'a>{
     g:&'a Graph,
@@ -66,8 +69,11 @@ impl<'a> Window<'a>{
                             slots.push(CheckSlot::Compiled(requests.len()));
                             requests.push(attachment_input(g,viewer,action,&resource,&classes[pos]));
                         }
+                        // The optional collection check is independent of
+                        // these three source-visibility checks.
+                        let collection=if collection.is_some(){slots.pop()}else{None};
                         let i=programs.len();
-                        programs.push(slots);
+                        programs.push(ProjectChecks{source:slots,collection});
                         active.insert(pos,i);
                         i
                     })
@@ -93,21 +99,30 @@ impl<'a> Window<'a>{
         Ok(Self{g,viewer,accounts,projects:BTreeMap::new(),programs:Vec::new(),projections:Vec::new()})
     }
 
-    pub(super) fn contains_account_source(&self,scope:&Scope)->R<bool>{
-        if scope.kind!="account"{return Err(unavailable());}
-        self.accounts.as_ref().ok_or_else(unavailable)?.project_account_label(scope)
+    pub(super) fn contains_source(&self,scope:&Scope)->R<bool>{
+        if !self.g.access(self.viewer,&scope.id){return Ok(false);}
+        match scope.kind.as_str(){
+            "account"=>self.accounts.as_ref().ok_or_else(unavailable)?.project_account_label(scope),
+            "project"=>self.contains_project(scope,false),
+            _=>Err(unavailable()),
+        }
     }
 
     pub(super) fn contains(&self,scope:&Scope)->R<bool>{
         if !self.g.access(self.viewer,&scope.id){return Ok(false);}
-        if scope.kind=="account"{
-            return self.accounts.as_ref().ok_or_else(unavailable)?.contains(scope);
+        match scope.kind.as_str(){
+            "account"=>self.accounts.as_ref().ok_or_else(unavailable)?.contains(scope),
+            "project"=>self.contains_project(scope,true),
+            _=>Ok(false),
         }
-        if scope.kind!="project"{return Ok(false);}
+    }
+
+    fn contains_project(&self,scope:&Scope,include_collection:bool)->R<bool>{
         let Some(pos)=self.projects.get(scope.id.as_str()).ok_or_else(unavailable)? else{return Ok(false);};
         let Some(id)=scope.public_id.as_deref() else{return Err(unavailable());};
+        let checks=self.programs.get(*pos).ok_or_else(unavailable)?;
         let mut allowed=true;
-        for slot in self.programs.get(*pos).ok_or_else(unavailable)?{
+        for slot in checks.source.iter().chain(checks.collection.iter().filter(|_|include_collection)){
             match slot{
                 CheckSlot::Absent=>allowed=false,
                 CheckSlot::Compiled(index)=>match self.projections.get(*index).and_then(Option::as_ref).and_then(|p|p.lookup(id)){
