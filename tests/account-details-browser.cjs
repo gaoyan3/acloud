@@ -699,6 +699,69 @@ const tabs={users:'用户',projects:'项目',groups:'用户组',roles:'角色',p
       await api(owner,post,{...q,tab:'users'},403);
       console.log('Account Users tab: menu denial does not block exact reads; project ListUsers Deny removes only its rows, and account ListUsers Deny blocks the entire tab.');
     }
+    // Cross the 32-event window more than once: exact project groups and
+    // account-owned groups which grant into a second project share the page.
+    const secondProject=account+'/acl-asymmetric-a';
+    const secondRole=await create({kind:'role',scope:secondProject,name:'跨项目来源角色'});
+    const expected=new Map(fixtures.map(row=>[row.id,{scope:project,role:inherited}]));
+    expected.set(accountSource,{scope:project,role:inherited});
+    for(let i=0;i<31;i++){
+      const code='mixed-source-'+String(i).padStart(2,'0');
+      const sourceScope=i%3===0?account:i%3===1?secondProject:project;
+      const scope=i%3===2?project:secondProject;
+      const role=scope===project?inherited:secondRole;
+      const group=await create({kind:'group',scope:sourceScope,code,name:'混合来源 '+code});
+      await create({kind:'group_member',group,user:scaleSubject});
+      await create({kind:'grant',scope,subject_kind:'group',subject:group,role});
+      expected.set(group,{scope,role});
+    }
+    const sorted=[...expected.keys()].sort();
+    assert.equal(sorted.length,48);
+    const pageTuple=page=>page.items.map(row=>[row.source_id,row.scope,row.id]);
+    const tuples=ids=>ids.map(id=>[id,expected.get(id).scope,expected.get(id).role]);
+    async function collectMixed(ids,{cursor,revision:required}={}){
+      const counts=[];
+      for(let offset=0;offset<ids.length;offset+=15){
+        const page=await readScale(cursor?{cursor}:{});
+        assert.equal(page.revision,required);
+        assert.deepEqual(pageTuple(page),tuples(ids.slice(offset,offset+15)));
+        assert.equal(Boolean(page.next_cursor),offset+15<ids.length);
+        counts.push(page.items.length);
+        cursor=page.next_cursor;
+      }
+      return counts;
+    }
+    const firstMixed=await readScale();
+    assert.deepEqual(pageTuple(firstMixed),tuples(sorted.slice(0,15)));
+    assert.deepEqual(await collectMixed(sorted,{revision}),[15,15,15,3]);
+    const afterFirst=sorted.slice(15);
+    const specific=afterFirst.find(id=>expected.get(id).scope===project);
+    assert.ok(specific);
+    const groupList=await api(observer,relations,{user:scaleSubject,tab:'groups',page:{limit:50}});
+    assert.equal(groupList.items.length,48);
+    const exactRow=groupList.items.find(row=>row.id===specific);
+    assert.ok(exactRow?.arn);
+    const secondProjectArn=(await api(actor,'/scoped/projects-page',{account,query:'acl-asymmetric-a',limit:15})).items
+      .find(row=>row.id===secondProject)?.arn;
+    assert.ok(secondProjectArn);
+    const mixedDeny=await policy('system','混合分页拒绝',[
+      {Effect:'Deny',Action:'iam:GetGroup',Resource:exactRow.arn},
+      {Effect:'Deny',Action:'iam:ListRoles',Resource:secondProjectArn},
+    ]);
+    const mixedDenyRole=await create({kind:'role',scope:'system',name:'混合分页拒绝',policies:[mixedDeny]});
+    const mixedBinding={role:mixedDenyRole,scope:'system',subject_kind:'user',subject:delegateUser};
+    await create({kind:'grant',...mixedBinding});
+    const readable=id=>id!==specific&&expected.get(id).scope!==secondProject;
+    const reduced=sorted.filter(readable);
+    assert.ok(reduced.length>15&&reduced.length<sorted.length);
+    await collectMixed(reduced,{revision});
+    await collectMixed(afterFirst.filter(readable),{cursor:firstMixed.next_cursor,revision});
+    const stillGroups=await api(observer,relations,{user:scaleSubject,tab:'groups',page:{limit:50}});
+    assert.deepEqual(stillGroups.items.map(row=>row.id).sort(),sorted);
+    await create({kind:'revoke',...mixedBinding});
+    assert.deepEqual(await collectMixed(afterFirst,{cursor:firstMixed.next_cursor,revision}),[15,15,3]);
+    await collectMixed(sorted,{revision});
+    console.log('Mixed role sources: 48 groups across account and two projects, four pages, independent source/project Deny and old-cursor recovery in the same session.');
     assert.deepEqual(errors,[]);
     console.log('Account detail: five tabs, exact requested account and authorized projects, one row per user, server cursor/search, refresh, and cross-account/hidden project denial verified.');
   }finally{await browser.close();}
