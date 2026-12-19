@@ -1,7 +1,12 @@
-//! Exercise the real IAM read handler and an independent Policy process with
+//! Exercise the real IAM read handler and two independent Policy processes with
 //! the same sessions across scope changes. Mutation helpers only run in-process.
 use super::*;
-use std::process::{Child,Command,Stdio};
+use std::{
+    ffi::OsString,
+    net::SocketAddr,
+    process::{Child,Command,Stdio},
+    sync::atomic::{AtomicBool,AtomicUsize,Ordering},
+};
 
 const PROJECT:&str="a/demo/prod";
 const OWNER:&str="1234567890123456";
@@ -9,6 +14,64 @@ const OWNER:&str="1234567890123456";
 struct Policy(Child);
 impl Drop for Policy {
     fn drop(&mut self){let _=self.0.kill();let _=self.0.wait();}
+}
+
+fn launch_policy(addr:SocketAddr,upstream:&str,cache:OsString,sync:&str,check:&str)->Result<Policy,String>{
+    Command::new(std::env::var_os("ACLOUD_TEST_GRANT_POLICY_BINARY").ok_or("missing Policy fixture binary")?)
+        .args(["scoped-policy",&addr.to_string(),upstream]).arg(cache)
+        .env("ACLOUD_SCOPED_SYNC_TOKEN",sync).env("ACLOUD_SCOPED_CHECK_TOKEN",check)
+        .env("ACLOUD_POLICY_DECISION_LOG","0").stdout(Stdio::null()).spawn()
+        .map(Policy).map_err(|e|e.to_string())
+}
+
+async fn ready_revision(http:&reqwest::Client,origin:&str)->Option<u64>{
+    let reply=http.get(format!("{origin}/ready")).send().await.ok()?;
+    reply.json::<Value>().await.ok()?["revision"].as_u64()
+}
+
+async fn wait_revision(http:&reqwest::Client,origin:&str,revision:u64)->Result<(),String>{
+    let deadline=tokio::time::Instant::now()+Duration::from_secs(12);
+    loop{
+        if ready_revision(http,origin).await==Some(revision){return Ok(());}
+        if tokio::time::Instant::now()>=deadline{return Err(format!("Policy did not publish revision {revision}"));}
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+}
+
+async fn wait_listener(http:&reqwest::Client,origin:&str)->Result<(),String>{
+    let deadline=tokio::time::Instant::now()+Duration::from_secs(8);
+    loop{
+        if http.get(format!("{origin}/ready")).send().await.is_ok(){return Ok(());}
+        if tokio::time::Instant::now()>=deadline{return Err("Policy listener never started".into());}
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+}
+
+fn cache_copy(path:&OsString,label:&str)->OsString{
+    let mut named=path.clone();
+    named.push(label);
+    named
+}
+
+// Test-only network switch: forward the real evaluator request and its
+// revision headers to one of two fixed loopback processes.
+async fn evaluate_via(http:reqwest::Client,endpoint:String,req:axum::extract::Request)->Response{
+    let (parts,body)=req.into_parts();
+    let mut headers=parts.headers;
+    for header in [header::HOST,header::CONNECTION,header::CONTENT_LENGTH,header::TRANSFER_ENCODING]{
+        headers.remove(header);
+    }
+    let Ok(body)=to_bytes(body,1024*1024).await else{return StatusCode::BAD_REQUEST.into_response();};
+    let Ok(reply)=http.post(endpoint).headers(headers).body(body).send().await else{
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let status=reply.status();
+    let mut headers=reply.headers().clone();
+    for header in [header::CONNECTION,header::CONTENT_LENGTH,header::TRANSFER_ENCODING]{headers.remove(header);}
+    match reply.bytes().await{
+        Ok(body)=>(status,headers,body).into_response(),
+        Err(_)=>StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    }
 }
 
 fn secret()->String{URL_SAFE_NO_PAD.encode(random::<32>().unwrap())}
@@ -59,19 +122,32 @@ impl SessionClient {
         Ok(())
     }
 
-    async fn zone(&self,id:&str,revision:u64,allowed:bool)->Result<(),String>{
+    async fn zone_reply(&self,id:&str)->Result<(StatusCode,Value),String>{
         let body=json!({"protocol":"dns-target-v1","scope":PROJECT,"role":"reader",
             "action":"dns:ListRecords","target":{"kind":"zone","id":id}});
         let response=self.http.post(format!("{}/api/scoped/dns/authorize",self.origin))
             .header(header::COOKIE,&self.cookie).bearer_auth(&self.service).json(&body)
             .send().await.map_err(|e|e.to_string())?;
-        assert_eq!(response.status(),if allowed{StatusCode::OK}else{StatusCode::FORBIDDEN});
-        if allowed{
-            let result:Value=response.json().await.map_err(|e|e.to_string())?;
-            assert_eq!(result["revision"],revision);
+        let status=response.status();
+        let reply=response.json().await.map_err(|e|e.to_string())?;
+        Ok((status,reply))
+    }
+
+    async fn unavailable(&self,id:&str)->Result<(),String>{
+        for (status,reply) in [self.collection().await?,self.zone_reply(id).await?]{
+            assert_eq!(status,StatusCode::SERVICE_UNAVAILABLE,"{reply}");
+            for key in ["allowed","owner","revision","items"]{assert!(reply.get(key).is_none(),"{reply}");}
         }
         Ok(())
     }
+
+    async fn zone(&self,id:&str,revision:u64,allowed:bool)->Result<(),String>{
+        let (status,result)=self.zone_reply(id).await?;
+        assert_eq!(status,if allowed{StatusCode::OK}else{StatusCode::FORBIDDEN},"{result}");
+        if allowed{assert_eq!(result["revision"],revision);}
+        Ok(())
+    }
+
 }
 
 fn target(scope:&str,subject_kind:&str,subject:&str,revision:u64,ids:Vec<String>,role:&str)->Request{
@@ -105,10 +181,26 @@ pub(super) async fn verify(db:&Db)->Result<(),String>{
     })?;
     let iam=tokio::net::TcpListener::bind("127.0.0.1:0").await.map_err(|e|e.to_string())?;
     let origin=format!("http://{}",iam.local_addr().map_err(|e|e.to_string())?);
-    let edge_addr=std::net::TcpListener::bind("127.0.0.1:0").and_then(|l|l.local_addr()).map_err(|e|e.to_string())?;
-    let edge_origin=format!("http://{edge_addr}");
+    let proxy=tokio::net::TcpListener::bind("127.0.0.1:0").await.map_err(|e|e.to_string())?;
+    let proxy_origin=format!("http://{}",proxy.local_addr().map_err(|e|e.to_string())?);
+    let edge_ports=[std::net::TcpListener::bind("127.0.0.1:0").map_err(|e|e.to_string())?,
+        std::net::TcpListener::bind("127.0.0.1:0").map_err(|e|e.to_string())?];
+    let edge_a=edge_ports[0].local_addr().map_err(|e|e.to_string())?;
+    let edge_b=edge_ports[1].local_addr().map_err(|e|e.to_string())?;
+    drop(edge_ports);
+    let origin_a=format!("http://{edge_a}");
+    let origin_b=format!("http://{edge_b}");
+    let selected=Arc::new(AtomicUsize::new(0));
+    let which=selected.clone();
+    let http=reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(8)).build().map_err(|e|e.to_string())?;
+    let forward=http.clone();
+    let proxy_app=Router::new().route("/v1/scoped/evaluate",axum::routing::post(move|req:axum::extract::Request|{
+        let addr=[edge_a,edge_b][which.load(Ordering::SeqCst)];
+        evaluate_via(forward.clone(),format!("http://{addr}/v1/scoped/evaluate"),req)
+    }));
+    let switch=tokio::spawn(async move{axum::serve(proxy,proxy_app).await});
     let (check,sync,service)=(secret(),secret(),secret());
-    let remote=Remote::from_origin(&edge_origin,check.clone())?;
+    let remote=Remote::from_origin(&proxy_origin,check.clone())?;
     let mut registry=json!({"actions":{}});
     register_dns_actions(&mut registry)?;
     default_roles::registry(&mut registry).map_err(|e|e.to_string())?;
@@ -116,10 +208,9 @@ pub(super) async fn verify(db:&Db)->Result<(),String>{
     let (published,_)=tokio::sync::watch::channel(view.revision);
     let (dns,dns_server)=tests::dns_fixture().await;
     let mut auth=HashMap::new();
-    let http=reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(8)).build().map_err(|e|e.to_string())?;
     let session=|auth:&mut HashMap<[u8;32],Session>,user:&str|{
         let raw=secret();
-        auth.insert(digest(&raw),Session{user:user.into(),expires:Instant::now()+Duration::from_secs(60)});
+        auth.insert(digest(&raw),Session{user:user.into(),expires:Instant::now()+Duration::from_secs(240)});
         SessionClient{http:http.clone(),origin:origin.clone(),service:service.clone(),cookie:format!("{COOKIE}={raw}")}
     };
     let alice=session(&mut auth,"alice");
@@ -133,29 +224,32 @@ pub(super) async fn verify(db:&Db)->Result<(),String>{
         passwords:tokio::sync::Semaphore::new(4)});
     let router=Router::new().fallback(handler).with_state(app.clone());
     let server=tokio::spawn(async move{axum::serve(iam,router).await});
-    let _policy=Policy(Command::new(std::env::var_os("ACLOUD_TEST_GRANT_POLICY_BINARY").ok_or("missing Policy fixture binary")?)
-        .args(["scoped-policy",&edge_addr.to_string(),&origin])
-        .arg(std::env::var_os("ACLOUD_TEST_GRANT_POLICY_CACHE").ok_or("missing disposable Policy cache")?)
-        .env("ACLOUD_SCOPED_SYNC_TOKEN",&sync).env("ACLOUD_SCOPED_CHECK_TOKEN",&check)
-        .env("ACLOUD_POLICY_DECISION_LOG","0").stdout(Stdio::null()).spawn().map_err(|e|e.to_string())?);
-
-    let expected=|revision|{
-        let http=&http;
-        let edge_origin=&edge_origin;
-        async move{
-            let deadline=tokio::time::Instant::now()+Duration::from_secs(10);
-            loop{
-                if let Ok(reply)=http.get(format!("{edge_origin}/ready")).send().await{
-                    if let Ok(payload)=reply.json::<Value>().await{
-                        if payload["revision"]==revision{return Ok::<_,String>(());}
-                    }
-                }
-                if tokio::time::Instant::now()>=deadline{return Err(format!("Policy did not publish revision {revision}"));}
-                tokio::time::sleep(Duration::from_millis(40)).await;
+    let peer=tokio::net::TcpListener::bind("127.0.0.1:0").await.map_err(|e|e.to_string())?;
+    let peer_origin=format!("http://{}",peer.local_addr().map_err(|e|e.to_string())?);
+    let pause=Arc::new(AtomicBool::new(false));
+    let gate=pause.clone();
+    let peer_app=Router::new().fallback(handler).with_state(app.clone())
+        .layer(axum::middleware::from_fn(move|req:axum::extract::Request,next:axum::middleware::Next|{
+            let gate=gate.clone();
+            async move{
+                if gate.load(Ordering::SeqCst){return StatusCode::SERVICE_UNAVAILABLE.into_response();}
+                let reply=next.run(req).await;
+                // Also hold a long poll that was already in flight when paused.
+                if gate.load(Ordering::SeqCst){StatusCode::SERVICE_UNAVAILABLE.into_response()}else{reply}
             }
-        }
-    };
-    expected(21).await?;
+        }));
+    let gated=tokio::spawn(async move{axum::serve(peer,peer_app).await});
+    let cache=std::env::var_os("ACLOUD_TEST_GRANT_POLICY_CACHE").ok_or("missing disposable Policy cache")?;
+    let _primary=launch_policy(edge_a,&origin,cache.clone(),&sync,&check)?;
+    let peer_cache=cache_copy(&cache,"-warm");
+    let mut secondary=launch_policy(edge_b,&peer_origin,peer_cache.clone(),&sync,&check)?;
+    wait_revision(&http,&origin_a,21).await?;
+    wait_revision(&http,&origin_b,21).await?;
+    selected.store(1,Ordering::SeqCst);
+    alice.check(21,None).await?;
+    selected.store(0,Ordering::SeqCst);
+    pause.store(true,Ordering::SeqCst);
+    let expected=|rev|wait_revision(&http,&origin_a,rev);
     alice.check(21,None).await?;
     carol.check(21,None).await?;
     let (z10,z11,z12)=(format!("{:032x}",10),format!("{:032x}",11),format!("{:032x}",12));
@@ -173,6 +267,29 @@ pub(super) async fn verify(db:&Db)->Result<(),String>{
     alice.check(rev,Some(&[&z10,&z11])).await?;
     alice.zone(&z12,rev,false).await?;
     carol.check(rev,None).await?;
+    assert_eq!(ready_revision(&http,&origin_b).await,Some(21));
+    selected.store(1,Ordering::SeqCst);
+    alice.unavailable(&z10).await?;
+    // Warm restarts can restore the old SQLite snapshot but must reject
+    // requests already fenced to the new revision.
+    drop(secondary);
+    secondary=launch_policy(edge_b,&peer_origin,peer_cache,&sync,&check)?;
+    wait_revision(&http,&origin_b,21).await?;
+    alice.unavailable(&z10).await?;
+    // A cold process has no snapshot at all and must likewise fail closed.
+    drop(secondary);
+    secondary=launch_policy(edge_b,&peer_origin,cache_copy(&cache,"-cold"),&sync,&check)?;
+    wait_listener(&http,&origin_b).await?;
+    assert_eq!(ready_revision(&http,&origin_b).await,None);
+    alice.unavailable(&z10).await?;
+    selected.store(0,Ordering::SeqCst);
+    alice.check(rev,Some(&[&z10,&z11])).await?;
+    pause.store(false,Ordering::SeqCst);
+    wait_revision(&http,&origin_b,rev).await?;
+    selected.store(1,Ordering::SeqCst);
+    alice.check(rev,Some(&[&z10,&z11])).await?;
+    alice.zone(&z12,rev,false).await?;
+    selected.store(0,Ordering::SeqCst);
 
     let proof=narrow(&app.live.load(),"group","dev",22)?.verify(&app.live.load(),&app.lifecycle).await
         .map_err(|e|e.1.to_string())?;
@@ -217,6 +334,48 @@ pub(super) async fn verify(db:&Db)->Result<(),String>{
             carol.zone(&z12,next,true).await?;
         }
     }
+    let (dns,proof_server)=tests::dns_fixture().await;
+    let proof=narrow(&app.live.load(),"group","dev",25)?.verify(&app.live.load(),&dns).await
+        .map_err(|e|e.1.to_string())?;
+    let a=app.clone();
+    let (rev,grant_id)=tokio::task::spawn_blocking(move||proof.publish(&a).map_err(|e|e.1.to_string()))
+        .await.map_err(|e|e.to_string())??;
+    assert_eq!(rev,26);
+    expected(rev).await?;
+    wait_revision(&http,&origin_b,rev).await?;
+    selected.store(1,Ordering::SeqCst);
+    carol.check(rev,Some(&[&z10,&z11])).await?;
+    carol.zone(&z10,rev,true).await?;
+    selected.store(0,Ordering::SeqCst);
+    pause.store(true,Ordering::SeqCst);
+    let revoke=dns_grant_revoke::Request{expected_revision:26,scope:PROJECT.into(),
+        subject_kind:"group".into(),subject:"dev".into(),role:"reader".into(),grant_id,
+        active_role:Some(ActiveRole{account:"a/demo".into(),role:"expand-operator".into()})};
+    let a=app.clone();
+    let (next,_)=tokio::task::spawn_blocking(move||commit_and_publish(&a,|db,g|{
+        Ok((revoke.stage(db,g,"bob")?,String::new()))
+    }).map_err(|e|e.1.to_string())).await.map_err(|e|e.to_string())??;
+    assert_eq!(next,27);
+    expected(next).await?;
+    for index in [1,0]{
+        selected.store(index,Ordering::SeqCst);
+        // Losing the selected role can deny locally before reaching Policy.
+        // Neither a denied nor a temporarily unavailable replica may return old data.
+        for (status,reply) in [carol.collection().await?,carol.zone_reply(&z10).await?]{
+            assert!(matches!(status,StatusCode::FORBIDDEN|StatusCode::SERVICE_UNAVAILABLE),"{reply}");
+            assert!(reply.get("allowed").is_none()&&reply.get("owner").is_none());
+        }
+    }
+    assert_eq!(ready_revision(&http,&origin_b).await,Some(26));
+    pause.store(false,Ordering::SeqCst);
+    wait_revision(&http,&origin_b,27).await?;
+    selected.store(1,Ordering::SeqCst);
+    carol.zone(&z10,27,false).await?;
+    alice.check(27,None).await?;
+    drop(secondary);
     server.abort();
+    switch.abort();
+    gated.abort();
+    proof_server.abort();
     Ok(())
 }
