@@ -440,6 +440,55 @@ const tabs={users:'用户',projects:'项目',groups:'用户组',roles:'角色',p
       assert.ok((await api(observer,relations,query('roles'))).items.length);
     }
     console.log('Personal editor profile: one Policy HTTP, both independent decisions, ID-only lookup, invalid-query and Deny boundaries verified.');
+
+    const exactEditDeny=await policy('system','个人资料提交明确拒绝',[
+      {Effect:'Deny',Action:'iam:UpdateUser',Resource:'arn:acloud:iam:::user/'+target.id},
+    ]);
+    const editDenyRole=await create({kind:'role',scope:'system',name:'个人资料提交明确拒绝',policies:[exactEditDeny]});
+    const editDenyBinding={role:editDenyRole,scope:'system',subject_kind:'user',subject:delegateUser};
+    await create({kind:'grant',...editDenyBinding});
+    const editUrl=host('account')+'/users?edit='+encodeURIComponent(target.id);
+    const editor=observer.getByTestId('form-person');
+    const changePath='/api/account/changes';
+    const submitted=[];
+    const trackEdit=req=>{if(new URL(req.url()).pathname===changePath)submitted.push(req.postDataJSON());};
+    const personalDecisions=since=>fs.readFileSync(profilePolicyLog).subarray(since).toString().split('\n')
+      .filter(line=>line.startsWith('{')&&line.endsWith('}')).map(JSON.parse)
+      .filter(row=>row.event==='policy_decision'&&row.username===delegateUser&&row.action==='iam:UpdateUser');
+    observer.on('request',trackEdit);
+    const beforeCancel=fs.statSync(profilePolicyLog).size;
+    await observer.goto(editUrl);
+    await editor.getByRole('textbox',{name:'姓名',exact:true}).fill('取消后不能保存');
+    await editor.getByRole('link',{name:'取消',exact:true}).click();
+    await observer.getByRole('heading',{name:'个人用户',exact:true}).waitFor();
+    assert.deepEqual(submitted,[]);
+    assert.deepEqual(personalDecisions(beforeCancel),[]);
+    await observer.goto(editUrl);
+    const nameField=editor.getByRole('textbox',{name:'姓名',exact:true});
+    assert.equal(await nameField.inputValue(),target.name);
+    await nameField.fill('明确拒绝后不能保存');
+    const beforeSubmit=fs.statSync(profilePolicyLog).size;
+    const attempt=observer.waitForResponse(r=>new URL(r.url()).pathname===changePath);
+    await editor.getByRole('button',{name:'保存',exact:true}).click();
+    assert.equal((await attempt).status(),403);
+    await observer.getByTestId('personal-user-editor').locator('.arco-alert').waitFor();
+    assert.equal(observer.url(),editUrl);
+    assert.equal(submitted.length,1);
+    assert.equal(submitted[0].change.kind,'edit_person');
+    assert.equal(submitted[0].change.user,target.id);
+    const writes=personalDecisions(beforeSubmit);
+    assert.equal(writes.length,1);
+    assert.equal(writes[0].decision,'explicit_deny');
+    assert.equal(writes[0].resource,'arn:acloud:iam:::user/'+target.id);
+    assert.equal(writes[0].requested_revision,revision);
+    const unchanged=await api(observer,profileRoute,profileInput);
+    assert.equal(unchanged.revision,revision);
+    assert.equal(unchanged.users[0].name,target.name);
+    observer.off('request',trackEdit);
+    await create({kind:'revoke',...editDenyBinding});
+    await observer.goto(host('account')+'/users');
+    console.log('Personal profile edit: open and cancel do not check UpdateUser; confirmed write uses current Policy and explicit Deny leaves data unchanged.');
+
     const firstRoles=await api(observer,relations,query('roles'));
     assert.ok(firstRoles.next_cursor);
     const secondRoles=await api(observer,relations,query('roles',{cursor:firstRoles.next_cursor}));
