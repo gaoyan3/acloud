@@ -3,13 +3,14 @@ import {Button} from '@arco-design/web-react';
 import {EscapeSelect as Select} from '@acloud/console-shell';
 import {api,errorText} from './api.mjs';
 
-export function useServerPage(path,{userId,account,tab,roleId,initialLimit=15}={}){
+export function useServerPage(path,{userId,account,tab,roleId,initialLimit=15,enabled=true}={}){
   const [query,setQuery]=useState(''),[limit,setLimit]=useState(initialLimit),[trail,setTrail]=useState([]);
   const [retry,setRetry]=useState(0),[versionChanged,setVersionChanged]=useState(false),[result,setResult]=useState(null);
   const search=query.trim(),cursor=trail.at(-1);
   const key=JSON.stringify([path,userId,account,tab,roleId,search,limit,trail,retry]);
   const current=result?.key===key?result:null;
   useEffect(()=>{
+    if(!enabled)return;
     const ctl=new AbortController();
     const timer=setTimeout(async()=>{
       try{
@@ -25,11 +26,11 @@ export function useServerPage(path,{userId,account,tab,roleId,initialLimit=15}={
       }
     },search&&!cursor?180:0);
     return()=>{clearTimeout(timer);ctl.abort();};
-  },[key,search,limit,cursor,path,userId,account,tab,roleId]);
+  },[key,search,limit,cursor,path,userId,account,tab,roleId,enabled]);
   const data=current?.data;
   const nextPage=data?.next_cursor?{cursor:data.next_cursor}:data?.next_after?{after:data.next_after,revision:data.revision}:null;
   return {
-    data,hasNext:Boolean(nextPage),query,limit,page:trail.length+1,error:current?.error,loading:!current,versionChanged,
+    data,hasNext:Boolean(nextPage),query,limit,page:trail.length+1,error:current?.error,loading:enabled&&!current,versionChanged,
     changeQuery(next){if(next===query)return;setVersionChanged(false);setTrail([]);setQuery(next);},
     changeLimit(next){setVersionChanged(false);setTrail([]);setLimit(next);},
     refresh(){setVersionChanged(false);setTrail([]);setRetry(n=>n+1);},

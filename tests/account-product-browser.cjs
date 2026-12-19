@@ -120,6 +120,28 @@ const one='a/engineering',two='a/delivery';
     await admin.goto(host('account')+'/');
     assert.equal(await admin.getByText(/数据版本/).count(),0);
     assert.equal(await admin.getByLabel('密码',{exact:true}).count(),0);
+    const ownerReads=[];
+    const observeOwners=request=>{
+      if(new URL(request.url()).pathname==='/api/account/owner-options-page')ownerReads.push(request);
+    };
+    admin.on('request',observeOwners);
+    const createAccount=admin.getByRole('button',{name:'新建账号',exact:true});
+    const ownerPicker=admin.getByRole('combobox',{name:'账号负责人',exact:true});
+    await createAccount.click();
+    await ownerPicker.waitFor();
+    await admin.getByRole('button',{name:'取消',exact:true}).click();
+    await ownerPicker.waitFor({state:'hidden'});
+    assert.equal(ownerReads.length,0,'unused account-owner selector must not request choices');
+    await createAccount.click();
+    const blankOwners=admin.waitForResponse(r=>new URL(r.url()).pathname==='/api/account/owner-options-page'
+      &&r.request().postDataJSON()?.query==='');
+    await ownerPicker.click();
+    assert.equal((await blankOwners).status(),200);
+    assert.equal(ownerReads.length,1,'opening account-owner selector loads its first page once');
+    await admin.keyboard.press('Escape');
+    await admin.getByRole('button',{name:'取消',exact:true}).click();
+    await ownerPicker.waitFor({state:'hidden'});
+    admin.off('request',observeOwners);
     const create=async(page,type,code,name,accountOwner)=>{
       await page.getByRole('button',{name:'新建'+type,exact:true}).click();
       await page.locator('form [name=id]').fill(code);
