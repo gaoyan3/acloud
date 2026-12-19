@@ -217,6 +217,14 @@ with tempfile.TemporaryDirectory(prefix="acloud-products-") as d,contextlib.Exit
         dns_project_picker_sets=os.environ.get("ACLOUD_TEST_DNS_PROJECT_PICKER_SETS")
         dns_account_picker_sets=os.environ.get("ACLOUD_TEST_DNS_ACCOUNT_PICKER_SETS")
         dns_default_sets=os.environ.get("ACLOUD_TEST_DNS_DEFAULT_SETS")
+        dns_limited_scope=os.environ.get("ACLOUD_TEST_DNS_LIMITED_SCOPE")=="1"
+        if dns_limited_scope:
+            import runpy
+            assert not seeded
+            limited_scope_fixture=runpy.run_path(str(repo/"tests/dns-limited-scope-fixture.py"))
+            with connect_root(database=test_db,ssl_disabled=True,autocommit=True) as db,db.cursor() as cur, \
+                 connect_root(database="acloud-dns",ssl_disabled=True,autocommit=True) as dns_db,dns_db.cursor() as dns_cur:
+                limited_scope_fixture["seed"](cur,dns_cur)
         dns_window_scale=int(os.environ.get("ACLOUD_TEST_DNS_PICKER_WINDOW_SCALE","0"))
         if dns_window_scale:
             import runpy
@@ -591,6 +599,9 @@ with tempfile.TemporaryDirectory(prefix="acloud-products-") as d,contextlib.Exit
             assert wait(policy_ready)
             check(200)
             print("Account detail member sets: 200 before, 503 during, 200 after real Policy restart",flush=True)
+            sys.exit(0)
+        if dns_limited_scope:
+            limited_scope_fixture["verify"](backend,dns_env["PORTAL_DNS_BACKEND_URL"],pw)
             sys.exit(0)
         if dns_window_scale:
             if os.environ.get("ACLOUD_TEST_IAM_PICKER_WINDOW")=="1":

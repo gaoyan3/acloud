@@ -1,0 +1,118 @@
+"""DNS grant acceptance with real IAM, Policy and DNS in a disposable harness."""
+import json
+from urllib.error import HTTPError
+from urllib.parse import urlencode
+from urllib.request import Request, urlopen
+
+from console_split_fixture import add_identity_fixture
+
+ACCOUNT = "a/dns-limited"
+PROJECT = ACCOUNT + "/prod"
+OWNER = "7845000000000001"
+ACTOR = "dns-limited-reader"
+FULL = "dns-all-reader"
+GROUP = PROJECT + "/developers"
+READER = PROJECT + "/reader"
+EDITOR = PROJECT + "/editor"
+ZONE = {label: f"{i:032x}" for i, label in enumerate("abcd", 1)}
+RECORD = {label: f"{i:032x}" for i, label in enumerate("abcd", 11)}
+
+
+def seed(iam, dns):
+    iam.execute(
+        "INSERT INTO scoped_scope VALUES (%s,'system','account','dns-limited','DNS limited fixture'),"
+        "(%s,%s,'project','prod','Production'),(%s,%s,'project','default','Default')",
+        (ACCOUNT, PROJECT, ACCOUNT, ACCOUNT+"/default", ACCOUNT),
+    )
+    iam.executemany("INSERT INTO scoped_workspace_number VALUES (%s,%s)",
+                    [("784500000001", ACCOUNT), (OWNER, PROJECT), ("7845000000000002", ACCOUNT+"/default")])
+    for user in (ACTOR, FULL):
+        add_identity_fixture(iam, user, user)
+        iam.execute("INSERT INTO scoped_user_login VALUES (%s,%s)", (user, user))
+        iam.execute("INSERT INTO scoped_member (user_id,scope_id) VALUES (%s,%s)", (user, PROJECT))
+        iam.execute("INSERT INTO scoped_grant VALUES ('user',%s,'system/personal-self-service','system')", (user,))
+    for role, actions in ((READER, ["dns:ListZones", "dns:ListRecords"]),
+                          (EDITOR, ["dns:ListZones", "dns:ListRecords", "dns:UpdateRecord", "dns:CreateZone"])):
+        policy = json.dumps({"Version": "2012-10-17", "Statement": [
+            {"Effect": "Allow", "Action": actions, "Resource": "*"},
+        ]})
+        iam.execute("INSERT INTO scoped_role VALUES (%s,%s,%s,FALSE)", (role, PROJECT, role))
+        iam.execute("INSERT INTO scoped_policy VALUES (%s,%s,%s,FALSE,%s)", (role, PROJECT, role, policy))
+        iam.execute("INSERT INTO scoped_role_policy VALUES (%s,%s)", (role, role))
+    iam.execute("INSERT INTO scoped_group VALUES (%s,%s,'Developers')", (GROUP, PROJECT))
+    iam.execute("INSERT INTO scoped_group_member VALUES (%s,%s)", (GROUP, ACTOR))
+    for i, kind, subject, role, labels in (
+        (1, "user", ACTOR, READER, "ab"), (2, "user", ACTOR, EDITOR, "b"), (3, "group", GROUP, READER, "c")
+    ):
+        grant = f"{i:032x}"
+        iam.execute("INSERT INTO scoped_limited_grant VALUES (%s,%s,%s,%s,%s,%s,'dns','zone','include')",
+                    (grant, kind, subject, role, PROJECT, OWNER))
+        iam.executemany("INSERT INTO scoped_limited_grant_resource VALUES (%s,%s)",
+                        [(grant, ZONE[label]) for label in labels])
+    iam.execute("INSERT INTO scoped_grant VALUES ('user',%s,%s,%s)", (FULL, READER, PROJECT))
+    dns.executemany("INSERT INTO acloud_dns_zone VALUES (%s,%s,%s,%s,'',1)",
+                    [(zone, label+".scope.test", PROJECT, OWNER) for label, zone in ZONE.items()])
+    dns.executemany("INSERT INTO acloud_dns_record VALUES (%s,%s,'api','A','192.0.2.31',300,0,1)",
+                    [(RECORD[label], zone) for label, zone in ZONE.items()])
+
+
+def verify(iam, dns, password):
+    def request(url, expected=200, cookie=None, method="GET", body=None, intent=None):
+        headers = {"Content-Type": "application/json"}
+        if cookie:
+            headers["Cookie"] = cookie
+        if intent:
+            headers["X-ACloud-Intent"] = intent
+        req = Request(url, method=method, headers=headers, data=None if body is None else json.dumps(body).encode())
+        try:
+            with urlopen(req, timeout=10) as res:
+                payload = res.read()
+                assert res.status == expected, (url, res.status, expected, payload)
+                return (json.loads(payload) if payload else None, res.headers)
+        except HTTPError as e:
+            payload = e.read()
+            assert e.code == expected, (url, e.code, expected, payload)
+            return json.loads(payload), e.headers
+
+    def login(username):
+        _, headers = request(iam+"/api/login", method="POST", body={"username": username, "password": password})
+        return headers["Set-Cookie"].split(";", 1)[0]
+
+    actor, full, admin = (login(user) for user in (ACTOR, FULL, "gaoyan"))
+    def call(path, *, cookie=actor, status=200, role=None, method="GET", body=None, **params):
+        query = {"scope": PROJECT, **params}
+        if role:
+            query["role"] = role
+        return request(dns+"/api/dns/"+path+"?"+urlencode(query), status, cookie, method, body,
+                       None if method == "GET" else "dns-mutation")[0]
+    def records(label):
+        return "zones/"+ZONE[label]+"/records"
+    def labels(data):
+        return [row["name"] for row in data["items"]]
+
+    assert call("profile")["current"]["id"] == PROJECT
+    assert labels(call("zones")) == [label+".scope.test" for label in "abc"]
+    assert labels(call("zones", cookie=full)) == [label+".scope.test" for label in "abcd"]
+    assert labels(call("zones", role=EDITOR)) == ["b.scope.test"]
+    assert labels(call("zones", q="d.scope.test")) == []
+    first = call("zones", limit=1)
+    assert labels(first) == ["a.scope.test"]
+    assert first["next_after"]
+    assert labels(call("zones", limit=10, after=first["next_after"])) == ["b.scope.test", "c.scope.test"]
+    for label in "abc":
+        assert call(records(label))["items"][0]["id"] == RECORD[label]
+    call(records("d"), status=403)
+    updated = {"name": "api", "type": "A", "value": "192.0.2.32", "ttl": 300, "version": 1}
+    call(records("a")+"/"+RECORD["a"], status=403, method="PATCH", body=updated)
+    assert call(records("a"))["items"][0]["version"] == 1
+    got = call(records("b")+"/"+RECORD["b"], role=EDITOR, method="PATCH", body=updated)
+    assert (got["value"], got["version"]) == ("192.0.2.32", 2)
+    call("zones", status=403, role=EDITOR, method="POST", body={"name": "not-granted.scope.test"})
+    auth, _ = request(iam+"/api/session", cookie=admin)
+    request(iam+"/api/scoped/changes", expected=201, cookie=admin, method="POST",
+            body={"expected_revision": auth["revision"],
+                  "change": {"kind":"remove_group_member", "group": GROUP, "user": ACTOR}})
+    assert labels(call("zones")) == ["a.scope.test", "b.scope.test"]
+    assert labels(call("zones", limit=10, after=first["next_after"])) == ["b.scope.test"]
+    call(records("c"), status=403)
+    print("Restricted DNS grants: real list/record/write scope, selected role, full-grant control and same-session group revocation passed.", flush=True)
