@@ -64,9 +64,12 @@ pub(super) fn require_targets(
 fn require_group_targets(
     g:&Graph,actor:&str,scopes:&[&str],group:&Entry,active:Option<&ActiveRole>,
 )->R<()>{
-    // At most four wire inputs per scope per role basis. Keep both bases
-    // within the 256-input envelope; Alias + NotResource retains its proof.
-    for chunk in scopes.chunks(32){
+    // Two workspace checks and up to two ARN aliases per target per role
+    // basis. With no selected role there is only one basis, so all 50 targets
+    // fit within the 256-input limit. Keep the byte bound and alias proofs in
+    // read_batch; multiple bases still use the original conservative width.
+    let width=if active.is_some(){32}else{64};
+    for chunk in scopes.chunks(width){
         let mut checks=Vec::with_capacity(3*chunk.len());
         for &scope in chunk{
             let workspace=&g.scopes[scope]; // validated by grant_scopes

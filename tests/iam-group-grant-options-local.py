@@ -78,7 +78,8 @@ def run(args):
                 if trace:
                     wire = relay.trace[offset:]
                     bases = 2 if active else 1
-                    width=64 if kind=="ordinary" else 32
+                    single_basis_group=kind=="roles" and not active and not args.group_batch_baseline
+                    width=64 if kind=="ordinary" or single_basis_group else 32
                     chunks=(len(scope)+width-1)//width
                     sequential=(args.baseline or (args.ordinary_baseline and kind=="ordinary")) and not (kind=="ordinary" and len(scope)==1)
                     counts = Counter(a for request in wire for a in request[1])
@@ -140,8 +141,9 @@ def run(args):
 
             edit(document("Deny","iam:GetGroup",Resource="*",
                           Condition={"StringEquals":{"acloud:workspaceproject":numbers[34]}}))
-            page("roles",projects[:35],selected,expected_status=403)
-            page("roles",projects[:34],selected,trace=True)
+            for active in (None,selected):
+                page("roles",projects[:35],active,expected_status=403)
+                page("roles",projects[:34],active,trace=True)
             edit(document("Deny","iam:ListGrantOptions",Resource="*",
                           Condition={"StringEquals":{"acloud:workspaceproject":numbers[-1]}}))
             page("ordinary",projects,selected,expected_status=403)
@@ -153,10 +155,13 @@ def run(args):
             page("roles",projects[:35],selected,trace=True)
             # Normal access still works when alias complement-proof fallback is needed.
             edit(document("Allow","iam:GetGroup",NotResource="arn:acloud:iam::100000000000:group/fixture-excluded"))
-            assert [item["id"] for item in page("roles",projects[:35],selected)["items"]]==sorted(roles[1:])
+            for active in (None,selected):
+                assert [item["id"] for item in page("roles",projects[:35],active)["items"]]==sorted(roles[1:])
             with unavailable("policy"):
-                page("roles",projects[:35],selected,expected_status=503)
-            page("roles",projects[:35],selected)
+                for active in (None,selected):
+                    assert set(page("roles",projects[:50],active,expected_status=503))=={"error"}
+            for active in (None,selected):
+                assert [item["id"] for item in page("roles",projects[:50],active)["items"]]==sorted(roles[1:])
     print(json.dumps(stats))
 
 
@@ -166,4 +171,5 @@ if __name__=="__main__":
     p.add_argument("--out",type=Path,required=True)
     p.add_argument("--baseline",action="store_true")
     p.add_argument("--ordinary-baseline",action="store_true")
+    p.add_argument("--group-batch-baseline",action="store_true",help="expect the old unselected group target chunk size")
     run(p.parse_args())
