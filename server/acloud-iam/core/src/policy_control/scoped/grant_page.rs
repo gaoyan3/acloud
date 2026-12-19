@@ -30,7 +30,7 @@ fn scope_kind(scope:&Scope)->Option<IamKind>{
 // Metadata admission is intentionally independent of the selected role.
 // The two list decisions still narrow to that role and honor all-role Deny.
 fn local_collection<'a>(g:&'a Graph,actor:&str,obj:&'a Scope,active:Option<&ActiveRole>,
-    named:Option<(read_batch::Check<'a>,bool)>)->R<(bool,bool,bool)>{
+    named:Option<(read_batch::Check<'a>,bool)>,additional:&[read_batch::Check<'a>])->R<(bool,bool,bool)>{
     if !g.access(actor,&obj.id){return Ok((false,false,false));}
     let metadata=scope_kind(obj);
     let mut checks=vec![
@@ -46,7 +46,9 @@ fn local_collection<'a>(g:&'a Graph,actor:&str,obj:&'a Scope,active:Option<&Acti
         checks.push(check);
         requires_others
     });
-    let decisions=read_batch::parent_collection_visibility(g,actor,active,&checks.iter().collect::<Vec<_>>())?;
+    let extra_start=checks.len();
+    let checks=checks.iter().chain(additional).collect::<Vec<_>>();
+    let decisions=read_batch::parent_collection_visibility(g,actor,active,&checks)?;
     if decisions.len()!=checks.len(){return Err(Fault(StatusCode::SERVICE_UNAVAILABLE,"Policy 判定不完整"));}
     if metadata.is_some()&&!default_roles::check_outcome(&decisions[meta_index..meta_index+1])?{
         return Ok((false,false,false));
@@ -58,6 +60,7 @@ fn local_collection<'a>(g:&'a Graph,actor:&str,obj:&'a Scope,active:Option<&Acti
             return Err(forbidden());
         }
     }
+    if !additional.is_empty()&&!default_roles::check_outcome(&decisions[extra_start..])?{return Err(forbidden());}
     Ok((true,list,others))
 }
 
@@ -78,8 +81,23 @@ pub(super) fn authorize_restricted(g:&Graph,actor:&str,scope:&Scope,active:Optio
     user:Option<&str>,group:Option<&str>)->R<()>{
     if let Some(role)=active{g.selected_at(actor,role,&scope.id)?;}
     let (named,_)=named_target(g,actor,&scope.id,user,group,false)?;
-    let (local,list,others)=local_collection(g,actor,scope,active,named)?;
+    let (local,list,others)=local_collection(g,actor,scope,active,named,&[])?;
     if !local||!list||(!others&&user!=Some(actor)){return Err(forbidden());}
+    Ok(())
+}
+
+pub(super) fn authorize_inherited_restricted(g:&Graph,actor:&str,scope:&Scope,active:Option<&ActiveRole>,
+    user:&str)->R<()>{
+    if let Some(role)=active{g.selected_at(actor,role,&scope.id)?;}
+    let (named,_)=named_target(g,actor,&scope.id,Some(user),None,false)?;
+    let mut checks=vec![read_batch::Check::workspace(g,scope,"iam:ListGroups")];
+    if user!=actor{
+        checks.push(read_batch::Check::target(&scope.id,"iam:ViewMemberPermissions",g.user_arn(user)));
+    }
+    // The collection grants visibility of group binding summaries, not GetGroup
+    // details. Keep the exact user's identity gate and group list gate separate.
+    let (local,list,others)=local_collection(g,actor,scope,active,named,&checks)?;
+    if !local||!list||!others{return Err(forbidden());}
     Ok(())
 }
 
@@ -101,7 +119,7 @@ pub(super) fn page(g:&Graph,actor:&str,q:Query)->R<Value>{
     // cross-project candidates are considered. Keep the group ARN aliases and
     // require the broader ListScopeRoleGrants decision except for one's own user.
     let (named,name)=named_target(g,actor,scope,q.user.as_deref(),q.group.as_deref(),q.all_projects)?;
-    let (local,local_list,local_others)=local_collection(g,actor,obj,active,named)?;
+    let (local,local_list,local_others)=local_collection(g,actor,obj,active,named,&[])?;
     if exact.is_some()&&!local_list{return Err(forbidden());}
     let exact_user=q.user.as_deref();
     let exact_projects:BTreeSet<_>=exact.filter(|_|q.all_projects).into_iter()

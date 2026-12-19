@@ -5,6 +5,7 @@ use super::*;
 #[serde(tag = "kind", content = "id", rename_all = "snake_case", deny_unknown_fields)]
 enum Filter {
     User(String),
+    InheritedUser(String),
     Group(String),
     Role(String),
 }
@@ -22,14 +23,30 @@ pub(super) struct Query {
 impl Filter {
     fn id(&self) -> &str {
         match self {
-            Self::User(id) | Self::Group(id) | Self::Role(id) => id,
+            Self::User(id) | Self::InheritedUser(id) | Self::Group(id) | Self::Role(id) => id,
         }
     }
-    fn sql(&self) -> String {
+    fn sql(&self,g:&Graph,actor:&str,scope:&Scope) -> String {
         let id = bin(self.id());
         // Keep the indexable ASCII equality and independently require an exact ID.
         match self {
             Self::User(_) => format!(" AND b.subject_kind='user' AND b.subject_id=CONVERT({id} USING ascii) AND BINARY b.subject_id={id}"),
+            Self::InheritedUser(user) => {
+                if !g.member_scope_for_inspection(actor,user,&scope.id) {
+                    return " AND FALSE".into();
+                }
+                let owners=g.ancestry(&scope.id).into_iter()
+                    .filter(|owner|g.member_scope_for_inspection(actor,user,owner))
+                    .map(|owner|format!("CONVERT({} USING ascii)",bin(owner)))
+                    .collect::<Vec<_>>().join(",");
+                // One SQL membership predicate inside the version-pinned read.
+                // Restrict the group to its authorized ancestor, never sibling projects.
+                format!(" AND b.subject_kind='group' AND EXISTS (
+                    SELECT 1 FROM scoped_group_member m JOIN scoped_group gp ON gp.id=m.group_id
+                    WHERE m.user_id=CONVERT({id} USING ascii) AND BINARY m.user_id={id}
+                      AND m.group_id=b.subject_id AND BINARY m.group_id=BINARY b.subject_id
+                      AND gp.owner IN ({owners}))")
+            }
             Self::Group(_) => format!(" AND b.subject_kind='group' AND b.subject_id=CONVERT({id} USING ascii) AND BINARY b.subject_id={id}"),
             Self::Role(_) => format!(" AND b.role_id=CONVERT({id} USING ascii) AND BINARY b.role_id={id}"),
         }
@@ -57,6 +74,7 @@ pub(super) fn page(s: &App, actor: &str, q: Query) -> R<Value> {
             let arn = g.entry_arn(IamKind::Role,role).ok_or_else(forbidden)?;
             default_roles::require(&g,actor,&scope.id,"iam:ListRoleSubjects",Some(arn),active)?;
         }
+        Some(Filter::InheritedUser(id)) => grant_page::authorize_inherited_restricted(&g,actor,scope,active,id)?,
         Some(Filter::User(id)) => grant_page::authorize_restricted(&g,actor,scope,active,Some(id),None)?,
         Some(Filter::Group(id)) => grant_page::authorize_restricted(&g,actor,scope,active,None,Some(id))?,
         None => grant_page::authorize_restricted(&g,actor,scope,active,None,None)?,
@@ -68,7 +86,7 @@ pub(super) fn page(s: &App, actor: &str, q: Query) -> R<Value> {
     let mut condition = format!("b.scope_id=CONVERT({} USING ascii) AND BINARY b.scope_id={} AND b.owner_id={}",
         bin(&q.scope),bin(&q.scope),bin(owner));
     if let Some(filter) = q.filter.as_ref() {
-        condition.push_str(&filter.sql());
+        condition.push_str(&filter.sql(&g,actor,scope));
     }
     if let Some(id) = after {
         condition.push_str(&format!(" AND b.grant_id>{}",bin(&id)));

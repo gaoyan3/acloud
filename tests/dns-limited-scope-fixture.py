@@ -16,11 +16,13 @@ ACCOUNT_EXIT = "account-exit-reader"
 VIEWER = "limited-binding-viewer"
 DENIED_VIEWER = "limited-binding-denied-viewer"
 GROUP = PROJECT + "/developers"
+SECOND_GROUP = PROJECT + "/auditors"
 READER = PROJECT + "/reader"
 EDITOR = PROJECT + "/editor"
 BINDING_READER = PROJECT + "/binding-reader"
 ROLE_READER = PROJECT + "/role-reader"
 BINDING_DENY = PROJECT + "/binding-deny"
+GROUP_VIEWER = PROJECT + "/group-binding-viewer"
 ZONE = {label: f"{i:032x}" for i, label in enumerate("abcd", 1)}
 RECORD = {label: f"{i:032x}" for i, label in enumerate("abcd", 11)}
 
@@ -43,6 +45,7 @@ def seed(iam, dns):
                           (EDITOR, ["dns:ListZones", "dns:ListRecords", "dns:UpdateRecord", "dns:CreateZone"]),
                           (PROJECT + "/offboarder", ["iam:RemoveMember"]),
                           (BINDING_READER, ["iam:ListRoleGrants","iam:ListScopeRoleGrants","iam:GetProject","iam:GetUser","iam:GetGroup"]),
+                          (GROUP_VIEWER, ["iam:ListRoleGrants","iam:ListScopeRoleGrants","iam:GetProject","iam:GetUser","iam:ListGroups","iam:ViewMemberPermissions"]),
                           (ROLE_READER, ["iam:ListRoleSubjects"]),
                           (BINDING_DENY, ["iam:ListRoleGrants","iam:ListRoleSubjects"])):
         policy = json.dumps({"Version": "2012-10-17", "Statement": [
@@ -52,10 +55,13 @@ def seed(iam, dns):
         iam.execute("INSERT INTO scoped_policy VALUES (%s,%s,%s,FALSE,%s)", (role, PROJECT, role, policy))
         iam.execute("INSERT INTO scoped_role_policy VALUES (%s,%s)", (role, role))
     iam.execute("INSERT INTO scoped_group VALUES (%s,%s,'Developers')", (GROUP, PROJECT))
+    iam.execute("INSERT INTO scoped_group VALUES (%s,%s,'Auditors')", (SECOND_GROUP, PROJECT))
     iam.execute("INSERT INTO scoped_group_member VALUES (%s,%s)", (GROUP, ACTOR))
+    iam.execute("INSERT INTO scoped_group_member VALUES (%s,%s)", (SECOND_GROUP, ACTOR))
     for i, kind, subject, role, labels in (
         (1, "user", ACTOR, READER, "ab"), (2, "user", ACTOR, EDITOR, "b"),
-        (3, "group", GROUP, READER, "c"), (4, "user", ACCOUNT_EXIT, READER, "b")
+        (3, "group", GROUP, READER, "c"), (4, "user", ACCOUNT_EXIT, READER, "b"),
+        (5, "group", SECOND_GROUP, READER, "a")
     ):
         grant = f"{i:032x}"
         iam.execute("INSERT INTO scoped_limited_grant VALUES (%s,%s,%s,%s,%s,%s,'dns','zone','include')",
@@ -66,7 +72,7 @@ def seed(iam, dns):
     iam.execute("INSERT INTO scoped_grant VALUES ('user',%s,%s,%s)", (OFFBOARDER, PROJECT+"/offboarder", PROJECT))
     iam.executemany("INSERT INTO scoped_grant VALUES ('user',%s,%s,%s)",
                     [(user, role, PROJECT) for user in (VIEWER,DENIED_VIEWER)
-                     for role in (BINDING_READER, ROLE_READER)] + [(DENIED_VIEWER,BINDING_DENY,PROJECT)])
+                     for role in (BINDING_READER, ROLE_READER,GROUP_VIEWER)] + [(DENIED_VIEWER,BINDING_DENY,PROJECT)])
     dns.executemany("INSERT INTO acloud_dns_zone VALUES (%s,%s,%s,%s,'',1)",
                     [(zone, label+".scope.test", PROJECT, OWNER) for label, zone in ZONE.items()])
     dns.executemany("INSERT INTO acloud_dns_record VALUES (%s,%s,'api','A','192.0.2.31',300,0,1)",
@@ -125,7 +131,7 @@ def verify(iam, dns, password, service_token, sql):
 
     bindings_url = iam + "/api/scoped/restricted-grants-page"
     def bindings(cookie=admin, expected=200, **overrides):
-        return request(bindings_url, expected, cookie, "POST", {"scope":PROJECT,"limit":2,**overrides})[0]
+        return request(bindings_url, expected, cookie, "POST", {"scope":PROJECT,"limit":3,**overrides})[0]
 
     first_bindings = bindings()
     binding_cursor = first_bindings["next_cursor"]
@@ -133,13 +139,14 @@ def verify(iam, dns, password, service_token, sql):
     assert second_bindings["next_cursor"] is None
     configured = first_bindings["items"] + second_bindings["items"]
     assert {(row["subject"], row["role"], row["resource_count"]) for row in configured} == {
-        (ACTOR, READER, 2), (ACTOR, EDITOR, 1), (GROUP, READER, 1), (ACCOUNT_EXIT, READER, 1)}
+        (ACTOR, READER, 2), (ACTOR, EDITOR, 1), (GROUP, READER, 1), (ACCOUNT_EXIT, READER, 1),
+        (SECOND_GROUP, READER, 1)}
     direct = {"kind":"user","id":ACTOR}
     assert {row["role"] for row in bindings(filter=direct)["items"]} == {READER,EDITOR}
     assert bindings(filter={"kind":"group","id":GROUP})["items"][0]["subject_kind"] == "group"
     role_filter = {"kind":"role","id":READER}
     role_page = bindings(filter=role_filter)
-    assert {r["subject"] for r in role_page["items"] + bindings(filter=role_filter,cursor=role_page["next_cursor"])["items"]} == {ACTOR,GROUP,ACCOUNT_EXIT}
+    assert {r["subject"] for r in role_page["items"] + bindings(filter=role_filter,cursor=role_page["next_cursor"])["items"]} == {ACTOR,GROUP,SECOND_GROUP,ACCOUNT_EXIT}
     assert bindings(scope=ACCOUNT+"/default")["items"] == []
     bindings(scope=ACCOUNT, expected=400)
     bindings(scope=ACCOUNT+"/default",cursor=binding_cursor,expected=400)
@@ -151,7 +158,7 @@ def verify(iam, dns, password, service_token, sql):
     selected_role_reader = {"account":ACCOUNT,"role":ROLE_READER}
     assert len(bindings(cookie=viewer,filter=direct,active_role=selected_binding_role)["items"]) == 2
     bindings(cookie=viewer,filter=role_filter,active_role=selected_binding_role,expected=403)
-    assert len(bindings(cookie=viewer,filter=role_filter,active_role=selected_role_reader)["items"]) == 2
+    assert len(bindings(cookie=viewer,filter=role_filter,active_role=selected_role_reader)["items"]) == 3
     bindings(cookie=viewer,active_role=selected_role_reader,expected=403)
     bindings(cookie=denied_viewer,active_role=selected_binding_role,expected=403)
     bindings(cookie=denied_viewer,filter=role_filter,active_role=selected_role_reader,expected=403)
@@ -160,6 +167,20 @@ def verify(iam, dns, password, service_token, sql):
         assert row["scope"]==PROJECT and row["mode"]=="include"
     assert all(z not in json.dumps(configured) for z in ZONE.values())
     print("Current restricted bindings: project and generation, user/group/role filters, pagination, selected role, explicit denial and redaction passed.",flush=True)
+
+    inherited = {"kind":"inherited_user","id":ACTOR}
+    group_view = {"account":ACCOUNT,"role":GROUP_VIEWER}
+    first_inherited = bindings(filter=inherited,limit=1,cookie=viewer,active_role=group_view)
+    group_cursor = first_inherited["next_cursor"]
+    second_inherited = bindings(filter=inherited,limit=1,cursor=group_cursor,cookie=viewer,active_role=group_view)
+    assert second_inherited["next_cursor"] is None
+    assert {r["subject"] for r in first_inherited["items"]+second_inherited["items"]} == {GROUP,SECOND_GROUP}
+    assert bindings(filter={"kind":"inherited_user","id":FULL})["items"] == []
+    assert bindings(filter=inherited,scope=ACCOUNT+"/default")["items"] == []
+    bindings(filter=inherited,active_role=selected_binding_role,cookie=viewer,expected=403)
+    bindings(filter=inherited,active_role=group_view,cookie=denied_viewer,expected=403)
+    bindings(filter=direct,cursor=group_cursor,cookie=viewer,active_role=group_view,expected=400)
+    assert all(z not in json.dumps([first_inherited,second_inherited]) for z in ZONE.values())
 
     assert call("profile")["current"]["id"] == PROJECT
     assert labels(call("zones")) == [label+".scope.test" for label in "abc"]
@@ -183,6 +204,9 @@ def verify(iam, dns, password, service_token, sql):
     request(iam+"/api/scoped/changes", expected=201, cookie=admin, method="POST",
             body={"expected_revision": auth["revision"],
                   "change": {"kind":"remove_group_member", "group": GROUP, "user": ACTOR}})
+    bindings(filter=inherited,cursor=group_cursor,cookie=viewer,active_role=group_view,expected=409)
+    assert [r["subject"] for r in bindings(filter=inherited,cookie=viewer,active_role=group_view)["items"]] == [SECOND_GROUP]
+    print("Inherited summaries: current membership, exact project, independent list authorization, and old cursor rejection after leaving a group passed.",flush=True)
     assert labels(call("zones")) == ["a.scope.test", "b.scope.test"]
     assert labels(call("zones", limit=10, after=first["next_after"])) == ["b.scope.test"]
     call(records("c"), status=403)
@@ -199,7 +223,7 @@ def verify(iam, dns, password, service_token, sql):
     call("zones", status=403)
     assert labels(call("zones", cookie=full)) == [label+".scope.test" for label in "abcd"]
     sql.execute("SELECT subject_kind,subject_id FROM scoped_limited_grant ORDER BY grant_id")
-    assert sql.fetchall() == (("group", GROUP), ("user", ACCOUNT_EXIT))
+    assert sql.fetchall() == (("group", GROUP), ("user", ACCOUNT_EXIT), ("group", SECOND_GROUP))
     sql.execute("""SELECT a.revision, a.role_id, a.removed_resources, l.operation
         FROM scoped_limited_grant_audit a JOIN scoped_audit l USING(revision)
         WHERE a.subject_id=%s ORDER BY a.grant_id""", (ACTOR,))
@@ -218,7 +242,7 @@ def verify(iam, dns, password, service_token, sql):
     sql.execute("SELECT COUNT(*) FROM scoped_member WHERE user_id=%s", (ACCOUNT_EXIT,))
     assert sql.fetchone()[0] == 0
     sql.execute("SELECT subject_kind,subject_id FROM scoped_limited_grant ORDER BY grant_id")
-    assert sql.fetchall() == (("group", GROUP),)
+    assert sql.fetchall() == (("group", GROUP), ("group", SECOND_GROUP))
     sql.execute("""SELECT a.revision, a.removed_resources, l.operation
         FROM scoped_limited_grant_audit a JOIN scoped_audit l USING(revision)
         WHERE a.subject_id=%s""", (ACCOUNT_EXIT,))
@@ -228,7 +252,7 @@ def verify(iam, dns, password, service_token, sql):
 
     bindings(cursor=binding_cursor,expected=409)
     assert bindings(filter=direct)["items"] == []
-    assert [r["subject"] for r in bindings(filter=role_filter)["items"]] == [GROUP]
+    assert [r["subject"] for r in bindings(filter=role_filter)["items"]] == [GROUP,SECOND_GROUP]
     print("Current restricted bindings: old cursor rejected after revocation; new page only shows the remaining group grant.",flush=True)
 
     audit_url = iam + "/api/scoped/restricted-grant-audit-page"

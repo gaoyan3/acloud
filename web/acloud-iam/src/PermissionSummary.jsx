@@ -1,6 +1,6 @@
 import React,{useEffect,useRef,useState} from 'react';
 import '@arco-design/web-react/es/Tabs/style/css.js';
-import {Alert,Button,Empty,Form,Input,Table,Tabs,Tag} from '@arco-design/web-react';
+import {Alert,Button,Empty,Form,Input,Space,Table,Tabs,Tag} from '@arco-design/web-react';
 import {EscapeModal as Modal,EscapeSelect as Select} from '@acloud/console-shell';
 import {IconSearch} from '@arco-design/web-react/icon';
 import {api,errorText} from './api.mjs';
@@ -200,6 +200,7 @@ export function PermissionSummary({user,scope,scopeName,scopeKind,role,account,b
   const validView=value=>value==='restricted'&&!restrictedHere?'permissions':value;
   const [view,setActiveView]=useState(()=>validView(readPermissionView()));
   const activeView=validView(view);
+  const [restrictedSource,setRestrictedSource]=useState('user');
   const [filters,setFilters]=useState(readPermissionFilters);
   const [groupDraft,setGroupDraft]=useState('');
   const [grantOpen,setGrantOpen]=useState(false);
@@ -328,10 +329,21 @@ export function PermissionSummary({user,scope,scopeName,scopeKind,role,account,b
             </>}
           </div>
         </Tabs.TabPane>
-        {restrictedHere&&<Tabs.TabPane key="restricted" title="直接受限授权">
-          {activeView==='restricted'&&<RestrictedGrantPage scope={scope} scopeName={scopeName}
-            activeRole={base.active_role} filter={{kind:'user',id:user}} refresh={refresh}
-            description="只显示授予此用户的直接绑定，不包含从用户组继承的受限授权。"/>}
+        {restrictedHere&&<Tabs.TabPane key="restricted" title="受限授权">
+          {activeView==='restricted'&&<>
+            <IamListToolbar>
+              <Space role="group" aria-label="受限授权来源">
+                {[['user','直接授权'],['inherited_user','用户组继承']].map(([source,label])=>
+                  <Button key={source} type={restrictedSource===source?'primary':'outline'}
+                    aria-pressed={restrictedSource===source} onClick={()=>setRestrictedSource(source)}>{label}</Button>)}
+              </Space>
+            </IamListToolbar>
+            <RestrictedGrantPage key={restrictedSource} scope={scope} scopeName={scopeName}
+              activeRole={base.active_role} filter={{kind:restrictedSource,id:user}} refresh={refresh}
+              description={restrictedSource==='user'
+                ?'只显示授予此用户的直接绑定，不包含从用户组继承的受限授权。'
+                :'只显示此用户当前所属用户组在该项目的受限绑定，不代表实际访问许可。'}/>
+          </>}
         </Tabs.TabPane>}
       </Tabs>
     </div>}

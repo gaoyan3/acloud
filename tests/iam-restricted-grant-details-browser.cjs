@@ -33,7 +33,7 @@ const monitored=new Set([restricted,'/api/scoped/user-permissions-page','/api/sc
       if(monitored.has(path))seen.push(path);
     });
     for(const [kind,id,path,params,defaultTab,tab,loaded] of [
-      ['user',user,'users/permissions',{user},'角色','直接受限授权','关联角色分页'],
+      ['user',user,'users/permissions',{user},'角色','受限授权','关联角色分页'],
       ['group',group,'groups/actions',{action:'members',id:group},'用户','受限授权','组员分页'],
       ['role',fixtureRole,'roles/actions',{action:'detail',id:fixtureRole},'关联策略','受限授权',null],
     ]){
@@ -56,6 +56,18 @@ const monitored=new Set([restricted,'/api/scoped/user-permissions-page','/api/sc
       assert.equal(await region.getByRole('button',{name:/撤销|新增|添加/}).count(),0);
       if(kind==='user'){
         await region.getByText(/不包含从用户组继承/).waitFor();
+        const sourceStart=seen.length;
+        const [inheritedReply]=await Promise.all([
+          page.waitForResponse(r=>new URL(r.url()).pathname===restricted&&
+            r.request().postDataJSON().filter?.kind==='inherited_user'),
+          page.getByRole('button',{name:'用户组继承',exact:true}).click(),
+        ]);
+        assert.equal(inheritedReply.status(),200,await inheritedReply.text());
+        assert.deepEqual(inheritedReply.request().postDataJSON(),{scope,active_role:{account,role},
+          filter:{kind:'inherited_user',id},limit:30,cursor:null});
+        await region.getByText(/当前所属用户组/).waitFor();
+        await region.getByText(/本页 0 条/).waitFor();
+        assert.deepEqual(seen.slice(sourceStart),[restricted]);
         seen.length=0;
         await page.reload();
         await page.getByRole('tab',{name:tab,exact:true,selected:true}).waitFor();
@@ -67,7 +79,7 @@ const monitored=new Set([restricted,'/api/scoped/user-permissions-page','/api/sc
     seen.length=0;
     await page.goto(url('users/permissions',{user,view:'restricted'},''));
     await page.getByRole('tab',{name:'角色',exact:true,selected:true}).waitFor();
-    assert.equal(await page.getByRole('tab',{name:'直接受限授权',exact:true}).count(),0);
+    assert.equal(await page.getByRole('tab',{name:'受限授权',exact:true}).count(),0);
     assert.ok(!seen.includes(restricted));
     await change({kind:'delete_group',group});
     await change({kind:'delete_role',role:fixtureRole});
