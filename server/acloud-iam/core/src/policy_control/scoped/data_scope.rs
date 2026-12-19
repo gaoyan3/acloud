@@ -34,6 +34,23 @@ impl Index {
             })
             .is_ok()
     }
+    pub(super) fn has_subject(&self, kind: &str, subject: &str) -> bool {
+        let key = (kind, subject);
+        let start = self.bindings.partition_point(|(k, s, _, _, _)| {
+            (k.as_str(), s.as_str()) < key
+        });
+        self.bindings.get(start).is_some_and(|(k, s, _, _, _)| {
+            (k.as_str(), s.as_str()) == key
+        })
+    }
+    // These are infrequent deletion checks, not data-plane evaluation.
+    // Reuse the complete snapshot instead of allocating reverse maps per binding.
+    pub(super) fn uses_role(&self, role: &str) -> bool {
+        self.bindings.iter().any(|(_, _, _, r, _)| r == role)
+    }
+    pub(super) fn uses_scope(&self, scope: &str) -> bool {
+        self.bindings.iter().any(|(_, _, s, _, _)| s == scope)
+    }
     fn subjects<'a>(
         g: &'a Graph,
         user: &'a str,
@@ -382,6 +399,35 @@ mod tests {
             "zone".into(),
             "include".into(),
         ]
+    }
+    #[test]
+    fn restricted_bindings_block_dependency_deletion_even_for_empty_groups() {
+        let mut g = fixture();
+        for role in g.roles.values_mut() {
+            role.owner = "system".into();
+            role.reusable = true;
+        }
+        for (policy, _) in g.policies.values_mut() {
+            policy.owner = "system".into();
+        }
+        g.groups.get_mut("dev").unwrap().owner = "a/demo".into();
+        g.user_groups.clear();
+        g.members_by_group.clear();
+        g.members.clear();
+        assert!(!role_bound(&g, "reader"));
+        assert!(!group_bound(&g, "dev"));
+        assert!(!occupied_workspace(&g, PROJECT, None, None));
+        let mut index = Index::default();
+        header(&g, &mut index, row(1, "group", "dev", "reader")).unwrap();
+        index.resource(1, 10).unwrap();
+        g.limited = index.finish().unwrap();
+        assert!(role_bound(&g, "reader"));
+        assert!(group_bound(&g, "dev"));
+        assert!(occupied_workspace(&g, PROJECT, None, None));
+        assert!(!role_bound(&g, "writer"));
+        assert!(!group_bound(&g, "dev-copy"));
+        assert!(!g.limited.uses_scope("a/demo"));
+        assert!(!g.limited.has_subject("user", "dev"));
     }
     #[test]
     fn invalid_or_conflicting_headers_abort_load() {

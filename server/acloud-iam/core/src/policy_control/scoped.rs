@@ -1085,6 +1085,15 @@ fn insert_default_project(db:&Db,account:&str)->Result<(),String>{
         bin(&key),bin(account),bin(DEFAULT_PROJECT)))?;
     save_workspace_number(db,&key,&allocate_workspace_number(db,"project")?)
 }
+fn role_bound(g:&Graph,role:&str)->bool{
+    g.entitlements_index.subjects_of(role).is_some()
+        ||project_wildcard::uses_role(g,role)||g.limited.uses_role(role)
+}
+fn group_bound(g:&Graph,group:&str)->bool{
+    let key=("group".into(),group.to_owned());
+    g.grants.get(&key).is_some_and(|rows|!rows.is_empty())
+        ||g.project_wildcards.contains_key(&key)||g.limited.has_subject("group",group)
+}
 fn occupied_workspace(g:&Graph,id:&str,except_child:Option<&str>,except_member:Option<&str>)->bool{
     g.scopes.values().any(|s|s.parent==id&&Some(s.id.as_str())!=except_child)
         ||g.members.iter().any(|(user,m)|Some(user.as_str())!=except_member&&m.contains_key(id))
@@ -1094,6 +1103,7 @@ fn occupied_workspace(g:&Graph,id:&str,except_child:Option<&str>,except_member:O
         ||g.resources.values().any(|r|r.owner==id)
         ||g.grants.values().any(|rows|rows.iter().any(|(_,scope)|scope==id))
         ||g.project_wildcards.values().any(|rows|rows.iter().any(|(account,_)|account==id))
+        ||g.limited.uses_scope(id)
 }
 fn write(
     app:&App, db:&Db, g:&Graph, actor:&str, change:Change, active:Option<&ActiveRole>
@@ -1330,7 +1340,7 @@ fn write(
             let entry=g.roles.get(&role).ok_or_else(not_found)?;
             allowed(g,actor,&entry.owner)?;
             // The complete, revision-fenced graph includes bindings the actor cannot list.
-            if g.entitlements_index.subjects_of(&role).is_some()||project_wildcard::uses_role(g,&role){
+            if role_bound(g,&role){
                 return Err(Fault(StatusCode::CONFLICT,"角色仍绑定用户或用户组，请先撤销授权"));
             }
             if g.role_policies.get(&role).is_some_and(|ids|!ids.is_empty()){
@@ -1413,8 +1423,7 @@ fn write(
             if g.members_by_group.get(&group).is_some_and(|ids|!ids.is_empty()){
                 return Err(Fault(StatusCode::CONFLICT,"用户组仍有成员，请先移除成员"));
             }
-            if g.grants.get(&("group".into(),group.clone())).is_some_and(|rows|!rows.is_empty())
-                ||g.project_wildcards.contains_key(&("group".into(),group.clone())){
+            if group_bound(g,&group){
                 return Err(Fault(StatusCode::CONFLICT,"用户组仍绑定角色，请先撤销授权"));
             }
             db.exec(&format!("DELETE FROM scoped_group WHERE id={}",bin(&group)))?;
