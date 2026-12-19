@@ -54,7 +54,8 @@ def run(args):
             change(kind="grant", scope=projects[34], role=roles[0], subject_kind="group", subject=groups[0])
             change(kind="grant", scope=projects[34], role=roles[0], subject_kind="user", subject="admin")
 
-            def page(kind, scope, active=None, *, limit=15, cursor=None, expected_status=200, trace=False):
+            def page(kind, scope, active=None, *, limit=15, cursor=None, expected_status=200, trace=False,
+                     query=None):
                 target = {"kind":"projects","ids":scope}
                 payload = {"account":ACCOUNT,"target":target,"active_role":active,"limit":limit,"cursor":cursor}
                 if kind=="ordinary":
@@ -69,6 +70,8 @@ def run(args):
                 else:
                     payload.update(role=roles[0],query="admin")
                     actions = {"iam:ListUsers":1,"iam:ListRoleSubjects":1}
+                if query is not None:
+                    payload["query"]=query
                 offset = len(relay.trace)
                 data, _ = console.expect(console.request(iam, USERS if kind=="users" else CHOOSER, method="POST",
                     cookie=cookie,payload=payload), {expected_status}, f"{kind} chooser")
@@ -106,6 +109,23 @@ def run(args):
                     first=page("ordinary",projects[:width],active,limit=1,trace=True)
                     assert first["next_cursor"] and first["items"]==data["items"][:1]
                     assert page("ordinary",projects[:width],active,cursor=first["next_cursor"],trace=True)["items"]==data["items"][1:]
+
+            # Compare 40, 1 and 0 matching roles through real Policy
+            # transport at the same revision. Only target count drives cost.
+            dense = [change(kind="role",scope=ACCOUNT,name=f"DenseGrantFixture {i:02}",
+                            policies=[],reusable=True) for i in range(40)]
+            for width in (2,50):  # 50 is the group drawer limit.
+                for active in (None,selected):
+                    subset=projects[:width]
+                    data=page("roles",subset,active,query="DenseGrantFixture",limit=40,trace=True)
+                    assert sorted(item["id"] for item in data["items"])==sorted(dense)
+                    first=page("roles",subset,active,query="DenseGrantFixture",limit=1,trace=True)
+                    assert first["items"]==data["items"][:1] and first["next_cursor"]
+                    rest=page("roles",subset,active,query="DenseGrantFixture",limit=40,
+                              cursor=first["next_cursor"],trace=True)
+                    assert rest["items"]==data["items"][1:] and not rest["next_cursor"]
+                    absent=page("roles",subset,active,query="DenseGrantFixture absent",trace=True)
+                    assert absent["items"]==[] and not absent["next_cursor"]
 
             def document(effect, action, **statement):
                 return json.dumps({"Version":"2012-10-17","Statement":[{"Effect":effect,"Action":action,**statement}]})

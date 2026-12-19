@@ -196,6 +196,46 @@ const {chromium}=require(process.env.PLAYWRIGHT_MODULE||'playwright-core');
     const stale=await post('/scoped/changes',{expected_revision:beforeDenied-1,change:roleBatch});
     assert.equal(stale.status(),409,await stale.text());
     assert.equal(await revision(),beforeDenied);
+    // Exercise the same denial through the real drawer, not just the write API.
+    // Candidate reads must not hide a role that this session cannot grant.
+    await page.goto(origin+'/iam/groups?account=peer-owner-demo&project=&role='+encodeURIComponent(narrow));
+    await page.getByRole('link',{name:'peer-drawer-group',exact:true}).click();
+    await page.getByRole('tab',{name:'角色',exact:true}).click();
+    await open();
+    await pickMode('指定项目（可多选）','账号：Peer owner fixture');
+    const deniedPicker=drawer.getByTestId('group-grant-projects');
+    await deniedPicker.click();
+    let narrowedOptions=awaitOptions('projects');
+    await page.getByRole('option',{name:/Foreign owner project/}).click();
+    assert.equal((await narrowedOptions).status(),200);
+    await drawer.getByText('授权给用户组',{exact:true}).click();
+    await deniedPicker.locator('input').press('Enter');
+    narrowedOptions=expectResponse(r=>new URL(r.url()).pathname==='/api/scoped/grant-options-page'&&
+      r.request().postDataJSON()?.target?.ids?.length===2);
+    await page.getByRole('option',{name:/Another group project/}).click();
+    const narrowedReply=await narrowedOptions;
+    assert.equal(narrowedReply.status(),200);
+    const narrowedQuery=narrowedReply.request().postDataJSON();
+    assert.deepEqual(narrowedQuery.active_role,active_role);
+    assert.equal((await narrowedReply.json()).items.some(item=>item.id===secondReusable),true,
+      'a write denial must not hide a readable candidate');
+    await drawer.getByText('授权给用户组',{exact:true}).click();
+    await rowBy('Shared group project role').locator('label').click();
+    await rowBy(secondName).locator('label').click();
+    const deniedConfirmation=changeResponse();
+    await drawer.getByRole('button',{name:'确认授权',exact:true}).click();
+    const rejected=await deniedConfirmation;
+    assert.equal(rejected.status(),403,await rejected.text());
+    assert.deepEqual(rejected.request().postDataJSON().change,roleBatch);
+    await drawer.getByRole('alert').waitFor();
+    assert.equal(await revision(),beforeDenied,'a denied browser confirmation advances no revision');
+    const unchangedAfterConfirmation=await post('/scoped/grants-page',{scope:peer,all_projects:true,group:peerGroup,limit:30});
+    assert.equal(unchangedAfterConfirmation.status(),200,await unchangedAfterConfirmation.text());
+    assert.deepEqual((await unchangedAfterConfirmation.json()).items,[]);
+    await drawer.getByRole('button',{name:'取消',exact:true}).click();
+    await drawer.waitFor({state:'hidden'});
+    console.log('Selected-role denial remains visible as a candidate and rejects the confirmed group batch atomically.');
+
     await change({kind:'revoke',scope:peer,role:narrow,subject_kind:'user',subject:'admin'});
     await page.goto(origin+'/iam/groups?account=peer-owner-demo&project=&role=');
     await page.getByRole('link',{name:'peer-drawer-group',exact:true}).click();
@@ -246,15 +286,31 @@ const {chromium}=require(process.env.PLAYWRIGHT_MODULE||'playwright-core');
     assert.ok(roleIds.includes(peerReusable)&&roleIds.includes('system/dns-reader')&&!roleIds.includes(peerRoleId));
     await drawer.getByText('授权给用户组',{exact:true}).click();
     assert.equal(await drawer.getByRole('button',{name:'确认授权',exact:true}).isDisabled(),true);
+    const drawerRequests=[];
+    const observeDrawer=r=>{
+      const path=new URL(r.url()).pathname;
+      if(path.startsWith('/api/'))drawerRequests.push(path);
+    };
+    page.on('request',observeDrawer);
     await rowBy('Shared group project role').locator('label').click();
+    await drawer.getByRole('complementary',{name:'已选角色'}).getByText('已选 1 项',{exact:true}).waitFor();
+    assert.deepEqual(drawerRequests,[],'checking a candidate must not run another read or a grant preflight');
     const roleSearch=drawer.getByRole('textbox',{name:'搜索可授予角色'});
     const searched=expectResponse(r=>new URL(r.url()).pathname==='/api/scoped/grant-options-page'
       &&r.request().postDataJSON()?.query===secondName);
     await roleSearch.fill(secondName);
     assert.equal((await searched).status(),200);
     await rowBy('Shared group project role').waitFor({state:'hidden'});
+    assert.deepEqual(drawerRequests.splice(0),['/api/scoped/grant-options-page'],'search fetches only one candidate page');
     await rowBy(secondName).locator('label').click();
     await drawer.getByRole('complementary',{name:'已选角色'}).getByText('已选 2 项',{exact:true}).waitFor();
+    assert.deepEqual(drawerRequests,[],'adding a second role must not precompute write permission');
+    await drawer.getByRole('button',{name:'移除 '+secondName,exact:true}).click();
+    await drawer.getByRole('complementary',{name:'已选角色'}).getByText('已选 1 项',{exact:true}).waitFor();
+    await rowBy(secondName).locator('label').click();
+    await drawer.getByRole('complementary',{name:'已选角色'}).getByText('已选 2 项',{exact:true}).waitFor();
+    assert.deepEqual(drawerRequests,[],'removing and reselecting a role are local until confirmation');
+    page.off('request',observeDrawer);
     if(process.env.GROUP_BATCH_SCREENSHOT_OUT)await page.screenshot({path:process.env.GROUP_BATCH_SCREENSHOT_OUT});
     // Drop the browser's response only after the real, atomic grant commits.
     const changeEndpoint='**/api/scoped/changes';
@@ -315,6 +371,7 @@ const {chromium}=require(process.env.PLAYWRIGHT_MODULE||'playwright-core');
     assert.equal(unchanged.status(),200,await unchanged.text());
     assert.deepEqual((await unchanged.json()).items,[]);
     assert.equal(page.url(),location);
+    console.log('Multi-project group picker: select/remove does not call the API, search reads one page, confirm writes once.');
     console.log('Lost multi-project grant reply: one commit, exact bindings and audit in both projects, Escape only refreshes.');
 
     const read=(target)=>post('/scoped/grant-options-page',{account:peer,target,group:peerGroup,kind:'role',for_group:true,limit:100});
