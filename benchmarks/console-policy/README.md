@@ -99,6 +99,8 @@ python3 tests/product-policy-rollover-local.py --bin-dir target/release --out /t
 
 稀疏账号用户列表可用 `python3 tests/account-detail-user-sparse-local.py --bin-dir target/release --out /tmp/acloud-sparse-account-users --max-requests 3`。测试账号有 170 个有成员的项目，操作者只能列出其中 20 个项目的用户。第一页 15 条和 50 条都检查结果与精确策略版本。第一次子项目检查保留原有小批；如果同一页需要更多批且项目策略组合足够少，后续项目复用同一请求内的 Policy 判定计划。仍按实际所属项目过滤，不缓存跨请求的授权。可用 `--local-variants`（不加 `--max-requests`）复测较多策略组合下的原有分批路径。报告包含本地耗时用于对照，不是生产延迟承诺。
 
+要验证较大快照下的连续撤权和恢复，在同一个用例里加 `--policies 120000 --concurrent-updates --max-requests 3`。每次提交策略后，不等 Policy 就绪，在原会话立即发起 16 个列表读取（并发 8 个），混合首屏、旧游标和两种页大小。四次变更共检查 64 次读取，验证结果、精确策略版本与鉴权请求总量；不是持续吞吐测试。
+
 要单独检查 Policy 重启后紧接着更新的场景，可在上述命令加 `--partial-after-restore`。该模式将停机复测放在部分资源更新前；首个列表如果超时会报告失败，不重试或接受旧版本。
 
 DNS 记录场景独立运行：给上述命令加 `--dns-records`。覆盖记录级拒绝在分页前生效、旧游标沿用、名称搜索与记录类型筛选、拒绝父域名下的记录列表，以及仅拒绝域名列表时隐藏域名标签。已选角色和未选角色都会检查，每个受测列表请求只调用一次 Policy，并校验策略版本。测试同时限制每次调用中的判定数：单项目 DNS 域名列表最多 2 项；Kubernetes 集群列表最多 2 项，列表不预计算编辑或删除权限；DNS 记录的两个动作各最多 4 项。判定数不随页内行数增长。另验证 Policy 停机时返回 503 且没有记录，恢复后原会话仍排除已撤权记录。

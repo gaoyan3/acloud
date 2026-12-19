@@ -1,5 +1,6 @@
 """Real Account user pages whose visible project-only users are sparse."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
@@ -29,6 +30,8 @@ def run(args):
     args.out.mkdir(parents=True,exist_ok=True)
     with f.servers(mysqld=os.environ["ACLOUD_REVIEW_MYSQLD"],mysql=os.environ["ACLOUD_REVIEW_MYSQL"]) as db:
         creds=f.bootstrap(db,admin_hash=f.fixture_argon2id(password))
+        if args.policies:
+            helpers["BENCH"]["seed"](db["iam"],"sparse",args.policies,128,"unbound")
         def sql(table, rows):
             return f"INSERT INTO {table} VALUES "+",".join(rows)+";"
         db["iam"].root("USE `acloud-iam`;" +
@@ -38,7 +41,8 @@ def run(args):
             sql("scoped_user_login",(f"('{u}','{u}')" for u in people)) +
             sql("scoped_member",(f"('{u}','{projects[i//2]}')" for i,u in enumerate(people))))
         with c.serve(args.bin_dir.resolve(),db,creds,args.out.resolve(),fixture_password=password,
-                     policy_proxy=lambda upstream:c.trace_policy_http(upstream,traces,version_proof=True)) as (ports,unavailable):
+                     policy_proxy=lambda upstream:c.trace_policy_http(upstream,traces,version_proof=True,
+                         listen_backlog=32 if args.concurrent_updates else None)) as (ports,unavailable):
             iam,account,pdp=(ports[k] for k in ("iam","account","policy"))
             def login(user):
                 _,header=c.expect(c.request(iam,"/api/login",method="POST",
@@ -120,6 +124,38 @@ def run(args):
             with unavailable("policy"):
                 read(changed,50,old,status=503)
             assert read(changed,50,old)[:2]==(wanted,None)
+            if args.concurrent_updates:
+                pages=0
+                policy_calls=0
+                jobs=[(limit,cursor) for _ in range(4) for limit in (15,50) for cursor in (None,old)]
+                with ThreadPoolExecutor(max_workers=8) as workers:
+                    for excluded in (set(),{155,160},set(),{160,166}):
+                        current=change("edit_policy",policy=policy,name=name,description="",
+                                       document_json=doc(allowed,excluded),wait=False)["revision"]
+                        visible=[user for i,user in enumerate(people) if i//2 in allowed-excluded]
+                        offset=len(traces)
+                        def concurrent_page(job):
+                            limit,cursor=job
+                            wanted=[row for row in visible if cursor is None or row>expected[14]]
+                            result,_=c.expect(c.request(account,ROUTE,method="POST",cookie=cookie,intent="account-admin",
+                                payload={"account":ACCOUNT,"tab":"users","query":NEEDLE,"limit":limit,"cursor":cursor}),
+                                {200},"concurrent same-session list after Policy change")
+                            assert result["revision"]==current
+                            assert [row["id"] for row in result["items"]]==wanted[:limit]
+                            assert bool(result["next_cursor"])==(len(wanted)>limit)
+                        list(workers.map(concurrent_page,jobs))
+                        wire=traces[offset:]
+                        admission={"iam:ViewAccountConsole","iam:ListUsers","iam:GetAccount"}
+                        assert sum(set(actions)==admission for _,actions,*_ in wire)==len(jobs),wire
+                        assert all(code==200 and asked==used==current and exact and
+                                   set(actions) in (admission,{"iam:ListUsers"})
+                                   for code,actions,_,asked,used,exact in wire),wire
+                        if args.max_requests is not None:
+                            assert len(wire)<=len(jobs)*args.max_requests,wire
+                        pages+=len(jobs)
+                        policy_calls+=len(wire)
+                results.append({"concurrent_pages":pages,"published_versions":4,
+                                "policy_requests":policy_calls,"synthetic_policies":args.policies})
     print(json.dumps(results,sort_keys=True))
 
 
@@ -128,5 +164,7 @@ if __name__=="__main__":
     p.add_argument("--bin-dir",type=Path,required=True)
     p.add_argument("--out",type=Path,required=True)
     p.add_argument("--max-requests",type=int)
+    p.add_argument("--policies",type=int,choices=(512,120000),help="seed a synthetic Policy snapshot")
+    p.add_argument("--concurrent-updates",action="store_true",help="verify immediate same-session bursts after four changes")
     p.add_argument("--local-variants",action="store_true",help="exercise the bounded proof fallback")
     run(p.parse_args())
