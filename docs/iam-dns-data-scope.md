@@ -190,7 +190,7 @@ ACLOUD_TEST_PRODUCT_DOMAINS=1 ACLOUD_TEST_DNS=1 ACLOUD_TEST_DNS_PAGING=1 \
 
 ### 8.2 已核实的协议和发布边界
 
-- [DNS 列表](../server/acloud-dns/src/main.rs#L298) 每批读取 max(limit + 1, 24) 行。每页 20 条、项目 100 万行、只有 10 条可见且没有搜索条件时，按现有顺序扫描算法，若没有提前超时，需约 41,667 个数据批次才能确认末页。实际还可能发生重复尝试。
+- 历史扫描基线：按每批 24 行顺序扫 100 万行、只有 10 条可见时，最多约 41,667 批。当前 DNS 接收 Policy 给出的有限白名单时，按主键查询候选集合，再排序分页；全量路径按作用域索引查询。两者的实测比较、鉴权批次及适用范围见 [DNS 范围进度](dns-scope-progress.md)。
 - [IAM 批量求值](../server/acloud-iam/core/src/policy_control/scoped.rs#L1761) 每组最多 128 个资源，活动角色的策略集与完整集不同时会追加检查。[Policy 接口](../server/acloud-iam/core/src/scoped_policy.rs#L265) 同时限制 256 个 checks 和 512 KiB 的请求体。按对象数切批不能保证满足字节限制。
 - [IAM 加载](../server/acloud-iam/core/src/policy_control/scoped.rs#L642) 组装完整 Bundle，执行 wire.compile、编码和指纹计算。当前授权更新也会走这条路径。[Policy 端](../server/acloud-iam/core/src/scoped_policy.rs#L195) 只有在快照不超过 8 MiB 且策略数不超过 50,000 时才保留复用所需的输入；超过任一阈值会走完整编译。复用路径在 256 条策略处还有分支。不能假定只改授权一定免编译。
 - [快照接收](../server/acloud-iam/core/src/scoped_policy.rs#L372) 上限为 64 MiB。策略集膨胀超过这个上限可能导致新版本无法安装。当前 [Policy 版本等待](../server/acloud-iam/core/src/scoped_policy.rs#L277) 约 1.2 秒，[IAM 调用超时](../server/acloud-iam/core/src/scoped_policy.rs#L154) 为 3 秒。它们是现有超时配置，不能当成服务延迟目标。

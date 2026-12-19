@@ -621,7 +621,8 @@ with tempfile.TemporaryDirectory(prefix="acloud-products-") as d,contextlib.Exit
             with connect_root(database="acloud-dns",ssl_disabled=True,autocommit=True) as db,db.cursor() as cur:
                 dns_capacity_fixture["verify"](backend,dns_env["PORTAL_DNS_BACKEND_URL"],pw,cur,
                     tmp/"policy-read-budget.jsonl",tmp/"iam-api.log",out/"dns-limited-capacity.json",
-                    dns_capacity,api.parent.name,int(os.environ.get("ACLOUD_TEST_DNS_CAPACITY_ROUNDS","30")))
+                    dns_capacity,api.parent.name,int(os.environ.get("ACLOUD_TEST_DNS_CAPACITY_ROUNDS","30")),
+                    {"iam":api_child.pid,"policy":edge_child.pid,"dns":dns_child.pid})
             sys.exit(0)
         if dns_limited_scope:
             if os.environ.get("ACLOUD_TEST_DNS_LIMITED_BROWSER")=="1":

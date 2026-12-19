@@ -1,6 +1,10 @@
 """Compare identical sparse and whole-project DNS pages in disposable MySQL."""
 import json
 import math
+import os
+from pathlib import Path
+import platform
+import re
 import statistics
 import time
 from urllib.parse import urlencode
@@ -85,9 +89,38 @@ def percentile(values, p):
     return round(sorted(values)[math.ceil(p * len(values)) - 1], 3)
 
 
-def verify(iam, dns, password, sql, policy_trace, iam_log, output, scale, build, rounds=30):
+def memory_kib(processes):
+    values = {}
+    for service, pid in processes.items():
+        try:
+            status = Path(f"/proc/{pid}/status").read_text()
+        except OSError:
+            continue
+        values[service] = {key.lower() + "_kib": int(value)
+                           for key, value in re.findall(r"^(VmRSS|VmHWM):\s+(\d+) kB$", status, re.M)}
+    return values
+
+
+def local_host():
+    cgroup = {}
+    for key in ("cpu.max", "memory.max"):
+        try:
+            cgroup[key] = (Path("/sys/fs/cgroup") / key).read_text().strip()
+        except OSError:
+            pass
+    return {
+        "system": platform.system(), "architecture": platform.machine(),
+        "visible_cpu_threads": len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count(),
+        "cgroup_limits": cgroup,
+    }
+
+
+def verify(iam, dns, password, sql, policy_trace, iam_log, output, scale, build, rounds=30, processes=None):
     assert 10 <= rounds <= 300
+    processes = processes or {}
     enable_statements(sql)
+    sql.execute("SELECT VERSION(), @@innodb_buffer_pool_size")
+    mysql_version, innodb_pool = sql.fetchone()
     sql.execute("SELECT COUNT(*) FROM acloud_dns_zone WHERE scope=%s AND owner_id=%s", (SCOPE, OWNER))
     assert sql.fetchone()[0] == scale
     chosen = candidate_numbers(scale)
@@ -103,6 +136,7 @@ def verify(iam, dns, password, sql, policy_trace, iam_log, output, scale, build,
         sent[label] = headers["Set-Cookie"].split(";", 1)[0]
     args = {"scope": SCOPE, "role": ROLE, "limit": 20}
     endpoint = dns + "/api/dns/zones"
+    before_memory = memory_kib(processes)
     baseline = call(endpoint, sent["full"], args=args)[0]
     assert len(baseline["items"]) == 20 and baseline["next_after"]
     for label in USERS:
@@ -154,8 +188,9 @@ def verify(iam, dns, password, sql, policy_trace, iam_log, output, scale, build,
         assert statement.startswith(SQL_PREFIX) and ";" not in statement and not statement.endswith("...")
         sql.execute("EXPLAIN ANALYZE " + statement)
         plans[label] = sql.fetchone()[0]
-    assert "using PRIMARY" in plans["sparse"], plans["sparse"]
-    assert "rows=10" in plans["sparse"], plans["sparse"]
+    primary = next((line for line in plans["sparse"].splitlines() if "using PRIMARY" in line), "")
+    actual = re.search(r"\(actual time=[^)]* rows=(\d+) loops=1\)$", primary)
+    assert actual and int(actual.group(1)) == len(reference), plans["sparse"]
     count = 0
     page_ids = []
     cursor = None
@@ -172,7 +207,10 @@ def verify(iam, dns, password, sql, policy_trace, iam_log, output, scale, build,
         "zone_rows": scale, "allowed_zones": len(reference), "serial_rounds_per_shape": rounds,
         "concurrency": 1, "build": build, "iam_requests_per_page": iam_total // (2 * rounds),
         "comparison": "same filter and result; full scans by name, sparse seeks configured IDs",
-        "sparse_pagination_pages": count,
+        "sparse_pagination_pages": count, "sparse_primary_actual_rows": int(actual.group(1)),
+        "host": local_host(),
+        "mysql_version": mysql_version, "mysql_buffer_pool_bytes": innodb_pool,
+        "service_memory": {"before": before_memory, "after": memory_kib(processes)},
     }
     for label in USERS:
         result[label] = {
