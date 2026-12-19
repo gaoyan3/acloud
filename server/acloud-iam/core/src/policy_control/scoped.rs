@@ -2234,8 +2234,14 @@ async fn core(s:&Arc<App>,req:Request)->R<Response>{
                 return account_paging::read(s.live.load_full(),actor,move|g,actor|account_user_relations::role_options(g,actor,q)).await;
             }
             "/api/scoped/account-admin/user-relations-page"=>{
-                let q=body(req).await?;
-                return account_paging::read(s.live.load_full(),actor,move|g,actor|account_user_relations::page(g,actor,q)).await;
+                let q:account_user_relations::Query=body(req).await?;
+                let app=s.clone();
+                return account_paging::read(s.live.load_full(),actor,move|g,actor|{
+                    let restricted=q.restricted();
+                    let page=account_user_relations::page(g,actor,q)?;
+                    if restricted{restricted_grant_page::ensure_current(&app,g.revision)?;}
+                    Ok(page)
+                }).await;
             }
             "/api/scoped/account-admin/user-accounts-page"=>{
                 let q=body(req).await?;

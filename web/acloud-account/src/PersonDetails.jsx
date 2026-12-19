@@ -8,7 +8,7 @@ import {api,errorText} from './api.mjs';
 import {ResourceName} from './ResourceName.jsx';
 import './AccountDetails.css';
 
-const tabs={accounts:'关联账号',roles:'角色',groups:'用户组'};
+const tabs={accounts:'关联账号',roles:'角色',groups:'用户组',restricted_roles:'受限角色'};
 const own=tab=>Object.hasOwn(tabs,tab);
 const status={
   account:['账号级','arcoblue'],projects:['仅项目','green'],
@@ -38,11 +38,14 @@ function columns(tab){
       return <Tag color={color}>{label}</Tag>;
     }},
   ];
+  const role=tab==='roles'||tab==='restricted_roles';
   return [
-    {title:tabs[tab]+'名称',dataIndex:'name',render:text,width:175},
-    ...(tab==='roles'?[{title:'授权来源',render:(_,row)=>text(row.source==='group'?'用户组：'+row.source_name:'直接授予'),width:168}]:[]),
-    {title:tab==='roles'?'授权范围':'归属范围',dataIndex:'scope_name',render:(name,row)=>
+    {title:(role?'角色':tabs[tab])+'名称',dataIndex:'name',render:text,width:175},
+    ...(role?[{title:'授权来源',render:(_,row)=>text(row.source==='group'?'用户组：'+row.source_name:tab==='restricted_roles'?'用户授权':'直接授予'),width:168}]:[]),
+    {title:role?'授权范围':'归属范围',dataIndex:'scope_name',render:(name,row)=>
       text((row.all_projects?'全部项目（*）':({project:'项目',account:'账号',system:'系统级'})[row.scope_kind])+' · '+name),width:180},
+    ...(tab==='restricted_roles'?[{title:'数据范围',width:195,render:(_,row)=>text(row.data_scope?.mode==='include'
+      ?'指定资源 · '+row.data_scope.resource_count+' 项（'+row.data_scope.service+' / '+row.data_scope.resource_type+'）':'—')}]:[]),
     {title:'状态',dataIndex:'suspended',render:value=>value?<Tag color="red">账号已停用</Tag>:'—',width:105},
     {title:'资源名',dataIndex:'arn',render:arn=><ResourceName arn={arn}/>,width:196},
   ];
@@ -123,8 +126,8 @@ function PersonTab({id,tab,onUser}){
     </Modal>}
     {picker&&user&&<SystemRolePicker userId={id} username={user.username} onChanged={page.refresh} onClose={()=>setPicker(false)}/>}
     {page.error?<div className="ac-account-detail-error"><Alert type="error" content={page.error}/></div>:
-      <Table columns={fields} data={rows} rowKey={row=>JSON.stringify([row.id,row.scope,row.source,row.source_id,Boolean(row.all_projects)])}
-        border={false} size="small" scroll={{x:accounts?535:tab==='roles'?909:656}} pagination={false}
+      <Table columns={fields} data={rows} rowKey={row=>JSON.stringify([row.id,row.scope,row.source,row.source_id,Boolean(row.all_projects),row.data_scope?.service,row.data_scope?.resource_type])}
+        border={false} size="small" scroll={{x:accounts?535:tab==='roles'?909:tab==='restricted_roles'?1019:656}} pagination={false}
         loading={page.loading} noDataElement={<Empty description={'没有可查看的'+label+'记录'}/>}/>}
     <ServerPager state={page} label={label+'分页'} count={rows.length} testId={accounts?'personal-user-accounts-pagination':undefined}/>
   </section>;

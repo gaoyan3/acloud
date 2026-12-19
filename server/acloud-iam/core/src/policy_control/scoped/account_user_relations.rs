@@ -6,16 +6,23 @@ use std::ops::Bound::{Excluded,Included,Unbounded};
 
 #[derive(Deserialize,Serialize,Clone,Copy)]
 #[serde(rename_all="snake_case")]
-enum Tab { Roles, Groups }
+enum Tab { Roles, Groups, RestrictedRoles }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Page { #[serde(default)] query:String, limit:usize, cursor:Option<String> }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Query { user:String, tab:Tab, page:Page }
+impl Query {
+    pub(super) fn restricted(&self)->bool{matches!(self.tab,Tab::RestrictedRoles)}
+}
 
 #[derive(Deserialize,Serialize)]
-enum Position { Group(String), Role(bool,String,bool,String,String) }
+enum Position {
+    Group(String),
+    Role(bool,String,bool,String,String),
+    RestrictedRole(bool,String,String,data_scope::TargetKind,String,u64),
+}
 
 struct View<'a>{
     g:&'a Graph,viewer:&'a str,subject:&'a str,user:&'a User,arn:Option<String>,
@@ -93,7 +100,7 @@ fn system_visible(g:&Graph,viewer:&str,scope:&Scope,subject_arn:&str,collection:
         read_batch::Check::one(&scope.id,IamKind::User,Some(subject_arn.into())),
     ];
     if let Some(action)=collection{
-        checks.push(read_batch::Check::workspace(g,scope,action.action()));
+        checks.extend(action.actions().iter().map(|&action|read_batch::Check::workspace(g,scope,action)));
     }
     let decisions=read_batch::visibility(g,viewer,None,&checks.iter().collect::<Vec<_>>())?;
     if decisions.len()!=checks.len(){return Err(Fault(StatusCode::SERVICE_UNAVAILABLE,"Policy 判定不完整"));}
@@ -130,7 +137,7 @@ enum RoleEvent<'a>{
     Source(&'a Entry,&'a Scope),
     Grant {
         subject:&'a str, group:Option<&'a Entry>, role:&'a Entry,
-        scope:&'a Scope, all:bool,
+        scope:&'a Scope, all:bool, restricted:Option<(data_scope::TargetKind,usize)>,
     },
 }
 
@@ -174,42 +181,62 @@ impl View<'_>{
         }
         Ok((rows,None))
     }
-    fn roles(&mut self,after:Option<Position>)->R<(Vec<Value>,Option<Position>)>{
-        let after=match after{None=>None,Some(Position::Role(g,s,a,r,p))=>Some((g,s,a,r,p)),_=>return Err(bad("分页位置无效"))};
+    fn roles(&mut self,after:Option<Position>,restricted:bool)->R<(Vec<Value>,Option<Position>)>{
+        let (ordinary_after,restricted_after)=match after{
+            None=>(None,None),
+            Some(Position::Role(g,s,a,r,p)) if !restricted=>(Some((g,s,a,r,p)),None),
+            Some(Position::RestrictedRole(g,s,p,t,r,revision)) if restricted=>{
+                if revision!=self.g.revision{return Err(conflict());}
+                (None,Some((g,s,p,t,r)))
+            }
+            _=>return Err(bad("分页位置无效")),
+        };
+        let source_after=ordinary_after.as_ref().map(|k|(k.0,k.1.as_str()))
+            .or_else(||restricted_after.as_ref().map(|k|(k.0,k.1.as_str())));
         let g=self.g;
         let subject=self.subject;
         let viewer=self.viewer;
         let Some(arn)=self.arn.as_deref()else{return Ok((Vec::new(),None));};
         let groups=g.user_groups.get(subject).into_iter().flat_map(|set|
-            set.range::<str,_>((after.as_ref().filter(|x|x.0).map_or(Unbounded,|x|Included(x.1.as_str())),Unbounded)));
+            set.range::<str,_>((source_after.filter(|x|x.0).map_or(Unbounded,|x|Included(x.1)),Unbounded)));
         let sources=std::iter::once((false,subject)).chain(groups.map(|id|(true,id.as_str())));
-        let after=after.as_ref();
+        let after=ordinary_after.as_ref();
+        let restricted_after=restricted_after.as_ref();
         let search=self.query.as_str();
         let mut events=sources.flat_map(|(inherited,source)|{
             let group=inherited.then(||g.groups.get(source)).flatten();
             let src=group.and_then(|e|g.scopes.get(&e.owner).filter(|s|g.access(viewer,&s.id)).map(|s|(e,s)));
-            let key=(if inherited{"group"}else{"user"}.into(),source.to_owned());
-            let grants=g.grants.get(&key).map(Vec::as_slice).unwrap_or_default();
-            let wildcard=g.project_wildcards.get(&key);
-            let eligible=!after.is_some_and(|k|inherited<k.0)&&(!inherited||src.is_some())
-                &&(!grants.is_empty()||wildcard.is_some());
-            let offset=after.filter(|k|k.0==inherited&&k.1==source);
-            let start=offset.map_or(0,|k|if k.2{grants.len()}else{
-                grants.partition_point(|(role,scope)|(role,scope)<=(&k.3,&k.4))
+            let kind=if inherited{"group"}else{"user"};
+            let eligible=!source_after.is_some_and(|(g,s)|(inherited,source)<(g,s))&&(!inherited||src.is_some());
+            let summary_after=restricted_after.filter(|k|k.0==inherited&&k.1==source)
+                .map(|k|(k.2.as_str(),k.3,k.4.as_str()));
+            let summaries=(restricted&&eligible).then(||g.limited.subject_summaries(kind,source,summary_after))
+                .into_iter().flatten().map(|(scope,target,role,count)|(role,scope,false,Some((target,count))));
+            let ordinary_and_wildcard=(!restricted&&eligible).then(||{
+                let key=(kind.into(),source.to_owned());
+                let grants=g.grants.get(&key).map(Vec::as_slice).unwrap_or_default();
+                let wildcard=g.project_wildcards.get(&key);
+                let offset=after.filter(|k|k.0==inherited&&k.1==source);
+                let start=offset.map_or(0,|k|if k.2{grants.len()}else{
+                    grants.partition_point(|(role,scope)|(role,scope)<=(&k.3,&k.4))
+                });
+                grants[start..].iter().map(|(id,scope)|(id.as_str(),scope.as_str(),false,None))
+                    .chain(wildcard.into_iter().flatten()
+                        .filter(move |(scope,id)|offset.is_none_or(|k|!k.2||(scope,id)>(&k.4,&k.3)))
+                        .map(|(scope,id)|(id.as_str(),scope.as_str(),true,None)))
             });
-            let ordinary=grants[start..].iter().map(|(id,scope)|(id,scope,false));
-            let all=wildcard.into_iter().flatten()
-                .filter(move |(scope,id)|offset.is_none_or(|k|!k.2||(scope,id)>(&k.4,&k.3)))
-                .map(|(scope,id)|(id,scope,true));
-            let candidates=ordinary.chain(all).filter_map(move |(id,scope_id,all)|{
+            let mut candidates=summaries.chain(ordinary_and_wildcard.into_iter().flatten()).filter_map(move |(id,scope_id,all,limited)|{
                 let (role,scope)=(g.roles.get(id)?,g.scopes.get(scope_id)?);
                 if !g.can_reference(role,scope_id)||!g.access(viewer,scope_id){return None;}
-                if !search.is_empty()&&![id.as_str(),role.name.as_str(),scope.id.as_str(),scope.name.as_str(),
+                if limited.is_some()&&(scope.kind!="project"||!g.member_scope_for_inspection(viewer,subject,scope_id)
+                    ||group.is_some_and(|e|!g.contains(&e.owner,scope_id)||!g.member_scope_for_inspection(viewer,subject,&e.owner))){
+                    return None;
+                }
+                if !search.is_empty()&&![id,role.name.as_str(),scope.id.as_str(),scope.name.as_str(),
                     group.map_or("",|e|e.name.as_str()),if all{"全部项目 *"}else{""}]
                     .iter().any(|field|field.to_lowercase().contains(search)){return None;}
-                Some(RoleEvent::Grant{subject:source,group,role,scope,all})
-            });
-            let mut candidates=eligible.then_some(candidates).into_iter().flatten().peekable();
+                Some(RoleEvent::Grant{subject:source,group,role,scope,all,restricted:limited})
+            }).peekable();
             // The source is not being disclosed when none of its grants
             // are candidates for this query/page. Avoid checking it then.
             let source_gate=src.filter(|_|candidates.peek().is_some())
@@ -243,7 +270,7 @@ impl View<'_>{
                 RoleEvent::Grant{scope,..} if !grant_access.contains_key(scope.id.as_str())=>Some(scope.id.as_str()),
                 _=>None,
             }).collect();
-            let roles=Some(Collection::Roles);
+            let roles=Some(if restricted{Collection::RestrictedRoles}else{Collection::Roles});
             // Coincident workspace sets can share their base checks, but
             // source visibility must not depend on the ListRoles result.
             let coincident=!source_owners.is_empty()&&source_owners==grant_scopes;
@@ -293,15 +320,22 @@ impl View<'_>{
                         };
                         inherited_visible=source_allowed&&group_visible(g,group,&source_plans)?;
                     }
-                    RoleEvent::Grant{subject:source,group,role,scope,all}=>{
+                    RoleEvent::Grant{subject:source,group,role,scope,all,restricted}=>{
                         if group.is_some()&&!inherited_visible{continue;}
                         if !visible_scope(g,viewer,arn,&grants,&mut grant_access,scope,roles)?{continue;}
                         if rows.len()==self.limit{return Ok((rows,last));}
-                        rows.push(json!({"id":role.id,"name":role.name,"arn":g.entry_arn(IamKind::Role,role),
+                        let mut row=json!({"id":role.id,"name":role.name,"arn":g.entry_arn(IamKind::Role,role),
                             "source":if group.is_some(){"group"}else{"user"},"source_id":source,
                             "source_name":group.map(|e|&e.name),"all_projects":all,"scope":scope.id,"scope_name":scope.name,"scope_kind":scope.kind,
-                            "suspended":g.account_disabled(subject,&scope.id)||group.is_some_and(|e|g.account_disabled(subject,&e.owner))}));
-                        last=Some(Position::Role(group.is_some(),source.into(),all,role.id.clone(),scope.id.clone()));
+                            "suspended":g.account_disabled(subject,&scope.id)||group.is_some_and(|e|g.account_disabled(subject,&e.owner))});
+                        last=Some(if let Some((target,count))=restricted{
+                            let (service,resource_type)=target.wire();
+                            row["data_scope"]=json!({"mode":"include","service":service,"resource_type":resource_type,"resource_count":count});
+                            Position::RestrictedRole(group.is_some(),source.into(),scope.id.clone(),target,role.id.clone(),g.revision)
+                        }else{
+                            Position::Role(group.is_some(),source.into(),all,role.id.clone(),scope.id.clone())
+                        });
+                        rows.push(row);
                     }
                 }
             }
@@ -311,7 +345,8 @@ impl View<'_>{
 }
 
 pub(super) fn page(g:&Graph,viewer:&str,q:Query)->R<Value>{
-    if !matches!(q.page.limit,15|30|50)||q.page.query.len()>256{return Err(bad("分页或搜索参数无效"));}
+    let valid_limit=if q.restricted(){(1..=50).contains(&q.page.limit)}else{matches!(q.page.limit,15|30|50)};
+    if !valid_limit||q.page.query.len()>256{return Err(bad("分页或搜索参数无效"));}
     let (subject,user)=account_paging::visible_person(g,viewer,&q.user)?;
     let query=q.page.query.trim().to_lowercase();
     let ctx=crate::scoped_policy::fingerprint(&serde_json::to_vec(&json!(["account_person",viewer,subject,q.tab,&query]))
@@ -324,7 +359,7 @@ pub(super) fn page(g:&Graph,viewer:&str,q:Query)->R<Value>{
         Ok(position)
     }).transpose()?;
     let mut view=View{g,viewer,subject,user,arn:g.user_arn(subject),limit:q.page.limit,query};
-    let (items,next)=match q.tab{Tab::Roles=>view.roles(after)?,Tab::Groups=>view.groups(after)?};
+    let (items,next)=match q.tab{Tab::Roles=>view.roles(after,false)?,Tab::RestrictedRoles=>view.roles(after,true)?,Tab::Groups=>view.groups(after)?};
     let cursor=next.map(|key|serde_json::to_vec(&(&ctx,key)).map(|bytes|URL_SAFE_NO_PAD.encode(bytes))
         .map_err(|_|bad("分页位置无效"))).transpose()?;
     Ok(json!({"revision":g.revision,"user":{"id":subject,"name":view.user.name,"username":view.user.username},

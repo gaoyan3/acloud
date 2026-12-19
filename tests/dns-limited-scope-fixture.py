@@ -15,6 +15,8 @@ OFFBOARDER = "member-removal-only"
 ACCOUNT_EXIT = "account-exit-reader"
 VIEWER = "limited-binding-viewer"
 DENIED_VIEWER = "limited-binding-denied-viewer"
+RELATION_READER = "account-limited-reader"
+RELATION_DENIED = "account-limited-denied-reader"
 GROUP = PROJECT + "/developers"
 SECOND_GROUP = PROJECT + "/auditors"
 READER = PROJECT + "/reader"
@@ -43,6 +45,24 @@ def seed(iam, dns):
         iam.execute("INSERT INTO scoped_member (user_id,scope_id) VALUES (%s,%s)", (user, PROJECT))
         iam.execute("INSERT INTO scoped_grant VALUES ('user',%s,'system/personal-self-service','system')", (user,))
     iam.execute("INSERT INTO scoped_member (user_id,scope_id) VALUES (%s,%s)", (ACCOUNT_EXIT, ACCOUNT))
+    relation_actions=["iam:ViewAccountConsole","iam:ListPersonalUsers","iam:GetUser",
+        "iam:ViewMemberPermissions","iam:GetProject","iam:ListRoles","iam:GetGroup","iam:ListRoleGrants","iam:ListScopeRoleGrants"]
+    for user in (RELATION_READER,RELATION_DENIED):
+        add_identity_fixture(iam,user,user)
+        iam.execute("INSERT INTO scoped_user_login VALUES (%s,%s)",(user,user))
+        iam.execute("INSERT INTO scoped_grant VALUES ('user',%s,'system/personal-self-service','system')",(user,))
+        role="system/"+user
+        statements=[{"Effect":"Allow","Action":relation_actions,"Resource":"*"}]
+        if user==RELATION_DENIED:
+            statements.append({"Effect":"Deny","Action":"iam:ListScopeRoleGrants","Resource":"*"})
+        else:
+            statements.append({"Effect":"Deny","Action":"iam:GetGroup",
+                "Resource":f"arn:acloud:iam::784500000001:project/{OWNER}/group/developers"})
+        iam.execute("INSERT INTO scoped_role VALUES (%s,'system',%s,FALSE)",(role,user))
+        iam.execute("INSERT INTO scoped_policy VALUES (%s,'system',%s,FALSE,%s)",
+                    (role,user,json.dumps({"Version":"2012-10-17","Statement":statements})))
+        iam.execute("INSERT INTO scoped_role_policy VALUES (%s,%s)",(role,role))
+        iam.execute("INSERT INTO scoped_grant VALUES ('user',%s,%s,'system')",(user,role))
     for role, actions in ((READER, ["dns:ListZones", "dns:ListRecords"]),
                           (EDITOR, ["dns:ListZones", "dns:ListRecords", "dns:UpdateRecord", "dns:CreateZone"]),
                           (PROJECT + "/offboarder", ["iam:RemoveMember"]),
@@ -87,7 +107,7 @@ def seed(iam, dns):
                     [(RECORD[label], zone) for label, zone in ZONE.items()])
 
 
-def verify(iam, dns, password, service_token, sql):
+def verify(iam, dns, password, service_token, sql, account):
     def request(url, expected=200, cookie=None, method="GET", body=None, intent=None, bearer=None):
         headers = {"Content-Type": "application/json"}
         if cookie:
@@ -137,6 +157,42 @@ def verify(iam, dns, password, service_token, sql):
             query["role"] = role
         return request(dns+"/api/dns/"+path+"?"+urlencode(query), status, cookie, method, body,
                        None if method == "GET" else "dns-mutation")[0]
+    def relations(cookie=admin, tab="restricted_roles", user=ACTOR, expected=200, **opts):
+        return request(account+"/api/account/user-relations-page",expected,cookie,"POST",
+            {"user":user,"tab":tab,"page":{"limit":15,**opts}},intent="account-admin")[0]
+
+    personal=relations()
+    assert personal["next_cursor"] is None
+    expected_rows={("user",ACTOR,READER,2),("user",ACTOR,EDITOR,1),
+        ("group",GROUP,READER,1),("group",SECOND_GROUP,READER,1)}
+    def role_keys(response):
+        return {(r["source"],r["source_id"],r["id"],r["data_scope"]["resource_count"]) for r in response["items"]}
+    assert role_keys(personal)==expected_rows,personal
+    first=relations(limit=1)
+    cursor=first["next_cursor"]
+    assert cursor and len(first["items"])==1
+    relations(cursor=cursor,user=FULL,expected=400)
+    relations(cursor=cursor,query="other",expected=400)
+    relations(cursor=cursor,tab="roles",expected=400)
+    collected=role_keys(first)
+    continuation=cursor
+    while continuation:
+        step=relations(limit=1,cursor=continuation)
+        rows=role_keys(step)
+        assert len(rows)==1 and not (rows & collected)
+        collected |= rows
+        continuation=step["next_cursor"]
+    assert collected==expected_rows
+    assert all(r["scope"]==PROJECT and r["data_scope"]["mode"]=="include" for r in personal["items"])
+    assert all(z not in json.dumps(personal) and ".scope.test" not in json.dumps(personal) for z in ZONE.values())
+    assert not any(r["id"] in (READER,EDITOR) for r in relations(tab="roles")["items"])
+    assert role_keys(relations(query="Auditors"))=={("group",SECOND_GROUP,READER,1)}
+    assert role_keys(relations(login(RELATION_READER)))==expected_rows-{("group",GROUP,READER,1)}
+    denied=login(RELATION_DENIED)
+    assert relations(denied,tab="roles",user=FULL)["items"],"ordinary relations must remain visible"
+    assert relations(denied)["items"]==[]
+    print("Account restricted relations: direct and inherited summaries, full bindings separate, independent list and group visibility, no DNS names or IDs.",flush=True)
+
     def records(label):
         return "zones/"+ZONE[label]+"/records"
     def labels(data):
@@ -275,6 +331,8 @@ def verify(iam, dns, password, service_token, sql):
     request(iam+"/api/scoped/changes", expected=201, cookie=admin, method="POST",
             body={"expected_revision": auth["revision"],
                   "change": {"kind":"remove_group_member", "group": GROUP, "user": ACTOR}})
+    relations(limit=1,cursor=cursor,expected=409)
+    assert role_keys(relations())==expected_rows-{("group",GROUP,READER,1)}
     bindings(filter=inherited,cursor=group_cursor,cookie=viewer,active_role=group_view,expected=409)
     assert [r["subject"] for r in bindings(filter=inherited,cookie=viewer,active_role=group_view)["items"]] == [SECOND_GROUP]
     print("Inherited summaries: current membership, exact project, independent list authorization, and old cursor rejection after leaving a group passed.",flush=True)

@@ -23,10 +23,19 @@ api=Path(sys.argv[1]).resolve()
 out=Path(sys.argv[2]).resolve()
 out.mkdir(parents=True,exist_ok=True)
 
+allocated_ports=set()
+
 def port():
-    with socket.socket() as s:
-        s.bind(("127.0.0.1",0))
-        return s.getsockname()[1]
+    # Closing a probe lets the OS select its port again before the first
+    # fixture listener starts. Never assign that port to a second service.
+    for _ in range(100):
+        with socket.socket() as s:
+            s.bind(("127.0.0.1",0))
+            chosen=s.getsockname()[1]
+        if chosen not in allocated_ports:
+            allocated_ports.add(chosen)
+            return chosen
+    raise RuntimeError("could not allocate a distinct loopback fixture port")
 
 def wait(check):
     for _ in range(200):
@@ -49,7 +58,6 @@ with tempfile.TemporaryDirectory(prefix="acloud-products-") as d,contextlib.Exit
                 except subprocess.TimeoutExpired: child.kill();child.wait()
         stack.callback(stop)
         return child
-    api_port,iam_port,iam_static_port,kube_static_port,kube_api_port,account_static_port,account_api_port=[port() for _ in range(7)]
     dns_capacity=int(os.environ.get("ACLOUD_TEST_DNS_LIMITED_CAPACITY","0"))
     dns_mixed=os.environ.get("ACLOUD_TEST_DNS_CAPACITY_MIXED")=="1"
     if mysql_image := os.environ.get("ACLOUD_TEST_MYSQL_IMAGE"):
@@ -59,6 +67,7 @@ with tempfile.TemporaryDirectory(prefix="acloud-products-") as d,contextlib.Exit
         spec.loader.exec_module(database)
         node=stack.enter_context(database.docker_servers(mysql_image, capture_statement_text=bool(dns_capacity)))["iam"]
         mysql_port,root_password=node.port,node.password
+        allocated_ports.add(mysql_port)
     else:
         mysql_port,root_password=port(),""
         datadir=tmp/"mysql";datadir.mkdir()
@@ -76,6 +85,7 @@ with tempfile.TemporaryDirectory(prefix="acloud-products-") as d,contextlib.Exit
             m.append("--performance-schema-max-sql-text-length=4096")
         spawn(m+["--bind-address=127.0.0.1",f"--port={mysql_port}","--socket=","--secure-file-priv=NULL",
             "--mysqlx=OFF",f"--pid-file={tmp/'mysql.pid'}"],m_env,label="mysql")
+    api_port,iam_port,iam_static_port,kube_static_port,kube_api_port,account_static_port,account_api_port=[port() for _ in range(7)]
     def connect_root(**kwargs):
         return pymysql.connect(host="127.0.0.1",port=mysql_port,user="root",password=root_password,**kwargs)
 
@@ -633,7 +643,7 @@ with tempfile.TemporaryDirectory(prefix="acloud-products-") as d,contextlib.Exit
                 import runpy
                 proxy=runpy.run_path(str(repo/"tests/iam-browser-smoke.py"))["browser_origin"]
                 dist=Path(os.environ.get("ACLOUD_TEST_IAM_DIST",repo/"web/acloud-iam/dist")).resolve()
-                with proxy(dist,{"iam":api_port,"account":account_api_port,"dns":dns_http,"kubernetes":kube_api_port}) as origin:
+                with proxy(dist,{"iam":api_port,"account":account_api_port,"dns":dns_http,"kubernetes":kube_api_port},account_dist=account_dist) as origin:
                     result=spawn(["node",str(repo/"tests/iam-restricted-grant-readback-browser.cjs")],
                                  {**os.environ,"ACLOUD_SCOPE_UI":origin,"ACLOUD_CONSOLE_BROWSER_PASSWORD":pw},
                                  label="restricted-grant-readback-browser")
@@ -641,7 +651,7 @@ with tempfile.TemporaryDirectory(prefix="acloud-products-") as d,contextlib.Exit
                     print((tmp/"restricted-grant-readback-browser.log").read_text(),end="",flush=True)
             with connect_root(database=test_db,ssl_disabled=True,autocommit=True) as db,db.cursor() as cur:
                 limited_scope_fixture["verify"](backend,dns_env["PORTAL_DNS_BACKEND_URL"],pw,
-                                                keys["ACLOUD_DNS_LIFECYCLE_TOKEN"],cur)
+                                                keys["ACLOUD_DNS_LIFECYCLE_TOKEN"],cur,account_env["PORTAL_ACCOUNT_BACKEND_URL"])
             sys.exit(0)
         if dns_window_scale:
             if os.environ.get("ACLOUD_TEST_IAM_PICKER_WINDOW")=="1":

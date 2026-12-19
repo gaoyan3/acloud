@@ -132,6 +132,32 @@ const hiddenName='b.scope.test', hiddenId='00000000000000000000000000000002';
     await page.goto(overviewUrl('',''));
     await overviewRegion.waitFor();
     assert.equal(await restrictedTab.count(),0,'account overview cannot select a project implicitly');
+    const personal=await browser.newPage();
+    personal.setDefaultTimeout(15000);
+    const admin=await personal.request.post(origin+'/api/login',{data:{username:'gaoyan',
+      password:process.env.ACLOUD_CONSOLE_BROWSER_PASSWORD},headers:{Origin:origin}});
+    assert.equal(admin.status(),200,await admin.text());
+    const calls=[];
+    personal.on('request',r=>{
+      if(new URL(r.url()).pathname==='/api/account/user-relations-page')calls.push(r.postDataJSON().tab);
+    });
+    await personal.goto(origin+'/account/users/detail/accounts?'+new URLSearchParams({user:subject}));
+    const personalTabs=personal.getByTestId('personal-user-details');
+    await personalTabs.getByRole('heading',{name:subject,exact:true}).waitFor();
+    assert.deepEqual(calls,[]);
+    await personalTabs.getByRole('tab',{name:'受限角色',exact:true}).click();
+    const limited=personalTabs.getByRole('region',{name:'受限角色列表',exact:true});
+    await limited.getByRole('row').filter({hasText:'指定资源 · 2 项'}).filter({hasText:'用户授权'}).waitFor();
+    await limited.getByText('用户组：Developers',{exact:true}).waitFor();
+    assert.deepEqual(calls,['restricted_roles']);
+    assert.equal(await limited.getByRole('button',{name:'撤销',exact:true}).count(),0);
+    await personalTabs.getByRole('tab',{name:'角色',exact:true}).click();
+    const normal=personalTabs.getByRole('region',{name:'角色列表',exact:true});
+    await normal.getByText('直接授予',{exact:true}).first().waitFor();
+    assert.equal(await normal.getByText('指定资源',{exact:false}).count(),0);
+    assert.deepEqual(calls,['restricted_roles','roles']);
+    await personal.close();
+    console.log('Account personal user detail: restricted roles load only on entry, source/count shown, no write action.');
     console.log('Authorization overview: full/restricted readback; lazy project list, exact role and DNS visibility.');
     console.log('Restricted DNS readback: actual browser and backend, zero prefetch, partial/hidden names, exact selected role, dismissal and stale refresh passed.');
   }finally{

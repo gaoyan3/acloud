@@ -18,7 +18,8 @@ pub(super) fn id(raw: &str) -> Result<u128, String> {
 
 // Closed set: production storage still admits DNS zones only. A second
 // namespace can be exercised without enabling an unverified product adapter.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
+#[serde(rename_all="snake_case")]
 pub(super) enum TargetKind {
     DnsZone,
     #[cfg(test)]
@@ -26,7 +27,7 @@ pub(super) enum TargetKind {
 }
 
 impl TargetKind {
-    fn wire(self) -> (&'static str,&'static str) {
+    pub(super) fn wire(self) -> (&'static str,&'static str) {
         match self {
             Self::DnsZone => ("dns","zone"),
             #[cfg(test)]
@@ -125,6 +126,19 @@ impl Index {
             target_kind:target,
             resources:self.resources.get(&row.id)?.as_slice(),
         })
+    }
+    /// Bounded administrative callers iterate only one subject's ordered range.
+    /// The projection carries counts, never the resource IDs.
+    pub(super) fn subject_summaries<'a>(
+        &'a self, kind:&'a str, subject:&'a str, after:Option<(&str,TargetKind,&str)>,
+    ) -> impl Iterator<Item=(&'a str,TargetKind,&'a str,usize)>+'a {
+        let prefix=(kind,subject);
+        let start=match after{
+            Some((scope,target,role))=>self.bindings.partition_point(|b|b.order_key()<=(kind,subject,scope,target,role)),
+            None=>self.bindings.partition_point(|b|b.subject_key()<prefix),
+        };
+        self.bindings[start..].iter().take_while(move |b|b.subject_key()==prefix)
+            .map(|b|(b.scope.as_str(),b.target_kind,b.role.as_str(),self.resources[&b.id].len()))
     }
     pub(super) fn has_subject(&self, kind: &str, subject: &str) -> bool {
         let key = (kind, subject);

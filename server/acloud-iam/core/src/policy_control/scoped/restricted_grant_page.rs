@@ -178,7 +178,7 @@ pub(super) async fn detail(s:&Arc<App>,actor:String,q:Detail)->R<Value>{
         "unavailable_count":total.checked_sub(entries.len()).ok_or_else(conflict)?,"items":entries}))
 }
 
-fn ensure_current(s:&App,expected:u64)->R<()>{
+pub(super) fn ensure_current(s:&App,expected:u64)->R<()>{
     let db=Db::open(&s.db)?;
     if revision(&db,false)?!=expected||s.live.load().revision!=expected{return Err(conflict());}
     Ok(())

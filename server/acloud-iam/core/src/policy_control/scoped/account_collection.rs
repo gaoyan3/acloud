@@ -19,6 +19,9 @@ impl Purpose<'_>{
             Self::ViewerRelation(_)|Self::InspectedRelation(_,None,_)=> &[(METADATA,"account"),("iam:GetUser","user"),("iam:ViewMemberPermissions","iam-target")],
             Self::InspectedRelation(_,Some(super::relation_authority::Collection::Groups),_)=>
                 &[(METADATA,"account"),("iam:GetUser","user"),("iam:ViewMemberPermissions","iam-target"),("iam:ListGroups","iam-target")],
+            Self::InspectedRelation(_,Some(super::relation_authority::Collection::RestrictedRoles),_)=>
+                &[(METADATA,"account"),("iam:GetUser","user"),("iam:ViewMemberPermissions","iam-target"),
+                  ("iam:ListRoles","iam-target"),("iam:ListRoleGrants","iam-target"),("iam:ListScopeRoleGrants","iam-target")],
             Self::InspectedRelation(_,Some(super::relation_authority::Collection::Roles),_)=>
                 &[(METADATA,"account"),("iam:GetUser","user"),("iam:ViewMemberPermissions","iam-target"),("iam:ListRoles","iam-target")],
         }

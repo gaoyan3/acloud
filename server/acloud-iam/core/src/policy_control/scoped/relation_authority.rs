@@ -5,10 +5,14 @@ use crate::iam_runtime::workspace_project_projection::{self as project, Visibili
 use workspace_project_authority::ProjectAttachments;
 
 #[derive(Clone,Copy,Eq,Ord,PartialEq,PartialOrd)]
-pub(super) enum Collection { Groups, Roles }
+pub(super) enum Collection { Groups, Roles, RestrictedRoles }
 impl Collection {
-    pub(super) fn action(self)->&'static str{
-        match self{Self::Groups=>"iam:ListGroups",Self::Roles=>"iam:ListRoles"}
+    pub(super) fn actions(self)->&'static [&'static str]{
+        match self{
+            Self::Groups=>&["iam:ListGroups"],
+            Self::Roles=>&["iam:ListRoles"],
+            Self::RestrictedRoles=>&["iam:ListRoles","iam:ListRoleGrants","iam:ListScopeRoleGrants"],
+        }
     }
 }
 
@@ -17,7 +21,7 @@ fn unavailable()->Fault{Fault(StatusCode::SERVICE_UNAVAILABLE,"无法确认用�
 enum CheckSlot { Absent, Compiled(usize) }
 struct ProjectChecks {
     source:Vec<CheckSlot>,
-    collection:Option<CheckSlot>,
+    collection:Vec<CheckSlot>,
 }
 
 pub(super) struct Window<'a>{
@@ -49,7 +53,9 @@ impl<'a> Window<'a>{
         let mut programs=Vec::new();
         let mut requests=Vec::new();
         let actions=[Some(("iam:ViewMemberPermissions","iam-target",true)),Some(("iam:GetUser","user",true)),
-            Some(("iam:GetProject","project",false)),collection.map(|c|(c.action(),"iam-target",false))];
+            Some(("iam:GetProject","project",false))];
+        let actions=actions.into_iter().flatten().chain(collection.into_iter().flat_map(Collection::actions)
+            .map(|&action|(action,"iam-target",false))).collect::<Vec<_>>();
         for (account,scopes) in per_account{
             let (common,overrides,classes)=ProjectAttachments::load(g,viewer,account,None).input_classes(g)?;
             let mut active=BTreeMap::<usize,usize>::new();
@@ -59,7 +65,7 @@ impl<'a> Window<'a>{
                     Some(if let Some(&i)=active.get(&pos){i}else{
                         let arn=g.scope_arn(seed).ok_or_else(unavailable)?;
                         let mut slots=Vec::new();
-                        for (action,kind,fixed) in actions.into_iter().flatten(){
+                        for &(action,kind,fixed) in &actions{
                             if !g.registry_action(action){
                                 slots.push(CheckSlot::Absent);
                                 continue;
@@ -71,7 +77,7 @@ impl<'a> Window<'a>{
                         }
                         // The optional collection check is independent of
                         // these three source-visibility checks.
-                        let collection=if collection.is_some(){slots.pop()}else{None};
+                        let collection=slots.split_off(3);
                         let i=programs.len();
                         programs.push(ProjectChecks{source:slots,collection});
                         active.insert(pos,i);
