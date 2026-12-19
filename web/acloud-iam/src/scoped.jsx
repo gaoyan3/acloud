@@ -30,7 +30,7 @@ import {GroupMemberDrawer} from './GroupMemberDrawer.jsx';
 import {GroupPermissionPicker} from './GroupPermissionPicker.jsx';
 import {Entitlements} from './Entitlements.jsx';
 import {GrantScopeForm,RemoteOptions,RoleSubjectGrantDialog,SystemGrantForm} from './GrantScopeForm.jsx';
-import {GrantPage} from './GrantPage.jsx';
+import {WorkspaceGrantPage} from './GrantPage.jsx';
 import {GrantAuditPage} from './GrantAuditPage.jsx';
 import {ProjectDetails} from './ProjectDetails.jsx';
 import {ProjectEditor,ProjectManagement,ProjectEditTarget} from './ProjectManagement.jsx';
@@ -543,7 +543,8 @@ export function ScopedConsole({session,logout}) {
             scopeName={ownerText(selected,byScope)} activeRole={activeRole}/>
         </>:grantPage&&scope?<><IamListHeading title={title} description={hint}/>
           {error&&<p role="alert" className="scope-error">{error}</p>}
-          <GrantPage key={contextKey} scope={scope} accountScope={selected?.kind==='account'} activeRole={activeRole}
+          <WorkspaceGrantPage key={contextKey} scope={scope} scopeKind={selected?.kind} scopeName={ownerText(selected,byScope)}
+            accountScope={selected?.kind==='account'} activeRole={activeRole}
             byScope={byScope} refresh={refresh} toolbarActions={action('grant','新增授权')}
             onRevoke={(g,revision)=>submit(revokeChange(g),revision)}/>
         </>

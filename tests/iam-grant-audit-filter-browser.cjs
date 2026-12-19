@@ -8,6 +8,8 @@ const account={kind:'account',id:'a/default',name:'default'};
 const project={kind:'project',id:'a/default/default',name:'默认项目',parent:account.id};
 const endpoint='/api/scoped/grant-audit-page';
 const restrictedEndpoint='/api/scoped/restricted-grant-audit-page';
+const restrictedBindingsEndpoint='/api/scoped/restricted-grants-page';
+const bindingsEndpoint='/api/scoped/grants-page';
 const activeRole='a/default/account-admin';
 const roleName='Audit fixture role';
 const subjectName='Audit fixture group';
@@ -49,6 +51,15 @@ const initialRow={revision:307,operation:'grant',actor_username:'admin',subject_
           resource_type:'zone',mode:'selected',resource_count:2,created_at:initialRow.created_at,scope}];
         return route.fulfill({json:{revision:308,items,next_cursor:'deny-page'}});
       });
+      await page.route('**'+bindingsEndpoint,route=>route.fulfill({json:{revision:307,items:[],next_cursor:null}}));
+      await page.route('**'+restrictedBindingsEndpoint,route=>{
+        const {scope,cursor}=route.request().postDataJSON();
+        if(cursor==='old-revision')return route.fulfill({status:409,json:{error:'stale cursor'}});
+        return route.fulfill({json:{revision:307,next_cursor:'old-revision',items:[{
+          scope,subject_kind:'group',subject:'restricted-fixture-group',role:'restricted-reader',
+          service:'dns',resource_type:'zone',mode:'include',resource_count:3,
+        }]}});
+      });
       await page.route('**'+endpoint,route=>{
         const {scope,filter,operation}=route.request().postDataJSON();
         const keys=filter?.field==='actor'?['actor_username']:
@@ -71,6 +82,11 @@ const initialRow={revision:307,operation:'grant',actor_username:'admin',subject_
       await change({kind:'grant',scope:project.id,subject_kind:'group',subject:group,role});
       row={...initialRow,role,subject:group,revision:rev};
     }
+    const bindingReads=[];
+    page.on('request',req=>{
+      const uri=new URL(req.url()).pathname;
+      if(uri===bindingsEndpoint||uri===restrictedBindingsEndpoint)bindingReads.push(uri);
+    });
     await page.goto(origin+'/iam/grants?account=default&project=default&role='+encodeURIComponent(activeRole));
     const nav=page.getByRole('navigation',{name:'管理工作区',exact:true});
     const bindingLink=nav.getByRole('link',{name:'授权绑定',exact:true});
@@ -94,6 +110,38 @@ const initialRow={revision:307,operation:'grant',actor_username:'admin',subject_
       assert.ok((await list.json()).items.some(item=>item.role===row.role&&item.scope===project.id));
       await bindings.getByRole('row').filter({hasText:roleName}).waitFor();
     }
+    const ordinaryTab=page.getByRole('tab',{name:'普通授权',exact:true});
+    assert.equal(await ordinaryTab.getAttribute('aria-selected'),'true');
+    assert.ok(!bindingReads.includes(restrictedBindingsEndpoint),'ordinary tab must not preload restricted bindings');
+    const beforeRestricted=bindingReads.length;
+    const restrictedRead=page.waitForResponse(r=>new URL(r.url()).pathname===restrictedBindingsEndpoint);
+    await page.getByRole('tab',{name:'受限授权',exact:true}).click();
+    const read=await restrictedRead;
+    assert.equal(read.status(),200,await read.text());
+    const body=read.request().postDataJSON();
+    assert.deepEqual(body,{scope:project.id,active_role:{account:account.id,role:activeRole},filter:null,limit:30,cursor:null});
+    const restrictedBindings=page.getByRole('region',{name:'受限授权绑定列表'});
+    await restrictedBindings.getByText(/本页 [0-9]+ 条/).waitFor();
+    assert.deepEqual(bindingReads.slice(beforeRestricted),[restrictedBindingsEndpoint]);
+    assert.equal(await page.getByRole('button',{name:'新增授权',exact:true}).count(),0);
+    if(dist){
+      await restrictedBindings.getByText('指定资源 · 3 项',{exact:true}).waitFor();
+      await restrictedBindings.getByRole('button',{name:'下一页',exact:true}).click();
+      await restrictedBindings.getByText('授权数据已更新，请刷新后从第一页查看。',{exact:true}).waitFor();
+      assert.equal(await restrictedBindings.getByText('restricted-fixture-group',{exact:true}).count(),0);
+      const fresh=page.waitForResponse(r=>new URL(r.url()).pathname===restrictedBindingsEndpoint&&
+        r.request().postDataJSON().cursor===null);
+      await restrictedBindings.getByRole('button',{name:'返回第一页',exact:true}).click();
+      assert.equal((await fresh).status(),200);
+      await restrictedBindings.getByText('用户组授权',{exact:true}).waitFor();
+    }
+    const beforeOrdinary=bindingReads.length;
+    const ordinaryRead=page.waitForResponse(r=>new URL(r.url()).pathname===bindingsEndpoint);
+    await ordinaryTab.click();
+    assert.equal((await ordinaryRead).status(),200);
+    assert.deepEqual(bindingReads.slice(beforeOrdinary),[bindingsEndpoint]);
+    if(!dist)assert.equal(await page.getByRole('textbox',{name:'搜索授权绑定'}).inputValue(),roleName);
+    console.log('Restricted binding tab reads only on demand, uses the exact project and selected role, and keeps ordinary list state.');
     const requested=[];
     page.on('request',req=>requested.push(new URL(req.url()).pathname));
     const firstPage=page.waitForResponse(r=>new URL(r.url()).pathname===endpoint);
@@ -405,6 +453,14 @@ const initialRow={revision:307,operation:'grant',actor_username:'admin',subject_
     const unknown=list.getByText(/提交结果未知/);
     await unknown.waitFor();
     assert.equal(await uncertainButton.isDisabled(),true,'the stale list must not allow retrying a revoke');
+    const switchRead=page.waitForResponse(r=>new URL(r.url()).pathname===restrictedBindingsEndpoint);
+    await page.getByRole('tab',{name:'受限授权',exact:true}).click();
+    assert.equal((await switchRead).status(),200);
+    const ordinaryReload=page.waitForResponse(r=>new URL(r.url()).pathname===bindingsEndpoint);
+    await page.getByRole('tab',{name:'普通授权',exact:true}).click();
+    assert.equal((await ordinaryReload).status(),200);
+    await unknown.waitFor();
+    assert.equal(attempts,1,'changing tabs must not resend or dismiss an uncertain revoke');
     failRead=true;
     await list.getByRole('button',{name:'刷新并核对授权',exact:true}).click();
     await list.getByText('fixture list read unavailable',{exact:true}).waitFor();

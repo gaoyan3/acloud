@@ -1,13 +1,29 @@
 import React,{useEffect,useState} from 'react';
-import {Alert,Button,Input,Table} from '@arco-design/web-react';
+import {Alert,Button,Input,Table,Tabs} from '@arco-design/web-react';
 import {EscapePopconfirm as Popconfirm} from '@acloud/console-shell';
 import {IAM_LIST_PAGE_SIZE,IamListPager,IamListSearch,IamListToolbar,IamListText,IamTableTextAction} from './IamList.jsx';
 import {api,errorText} from './api.mjs';
 import {IconRight,IconSearch} from '@arco-design/web-react/icon';
 import {roleOwnerLabel} from './GrantScopeForm.jsx';
 import {GroupPermissionPolicies} from './GroupPermissionPolicies.jsx';
+import {RestrictedGrantPage} from './RestrictedGrantPage.jsx';
 
-export function GrantPage({scope,accountScope,accountName,activeRole,byScope,refresh,onRevoke,user,group,roleHref,follow,compact=false,groupPermissions=null,toolbarActions}) {
+export function WorkspaceGrantPage({scopeKind,scopeName,...props}){
+  const [tab,setTab]=useState('ordinary');
+  if(scopeKind!=='project')return <GrantPage {...props}/>;
+  return <Tabs className="iam-catalogue-detail-tabs" type="line" activeTab={tab}
+    onChange={setTab} lazyload destroyOnHide={false} animation={false}>
+    <Tabs.TabPane key="ordinary" title="普通授权">
+      <GrantPage {...props} visible={tab==='ordinary'}/>
+    </Tabs.TabPane>
+    <Tabs.TabPane key="restricted" title="受限授权">
+      {tab==='restricted'&&<RestrictedGrantPage scope={props.scope} scopeName={scopeName}
+        activeRole={props.activeRole} refresh={props.refresh}/>}
+    </Tabs.TabPane>
+  </Tabs>;
+}
+
+export function GrantPage({scope,accountScope,accountName,activeRole,byScope,refresh,onRevoke,user,group,roleHref,follow,compact=false,groupPermissions=null,toolbarActions,visible=true}) {
   const [text,setText]=useState('');
   const [query,setQuery]=useState('');
   const [limit,setLimit]=useState(compact&&!groupPermissions&&!accountScope?15:IAM_LIST_PAGE_SIZE);
@@ -24,6 +40,7 @@ export function GrantPage({scope,accountScope,accountName,activeRole,byScope,ref
   const data=state?.key===requestKey?state.data:null;
   const error=failure?.key===requestKey?failure.message:null;
   useEffect(()=>{
+    if(!visible)return;
     const abort=new AbortController();
     api('/scoped/grants-page',{method:'POST',signal:abort.signal,body:JSON.stringify({
       scope,all_projects:accountScope,query,limit,cursor,
@@ -39,7 +56,7 @@ export function GrantPage({scope,accountScope,accountName,activeRole,byScope,ref
     })
       .catch(e=>{if(!abort.signal.aborted)setFailure({key:requestKey,message:errorText(e)});});
     return()=>abort.abort();
-  },[requestKey]);
+  },[requestKey,visible]);
   const targetScope=r=>r.all_projects?'全部项目（*） · '+(r.scope_name??r.scope):
     r.scope===scope&&accountScope?'账号：'+(r.scope_name??accountName??byScope?.get(r.scope)?.name??r.scope):
     r.scope_kind==='project'&&accountScope?'项目：'+(r.scope_name??r.scope):
