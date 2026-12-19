@@ -432,6 +432,7 @@ const host=service=>{
         assert.equal(new URL(page.url()).pathname,url.pathname,service);
         assert.deepEqual([...new URL(page.url()).searchParams].sort(),[...url.searchParams].sort(),service);
         assert.deepEqual(calls,[scope],service+' must not read another scope or retry on denial');
+        return body;
       }finally{page.off('request',observe);}
     }
 
@@ -465,6 +466,65 @@ const host=service=>{
       await openInventory(service,listPath,'resume-sibling',sibling,200,{id:inventoryFixtures.get(service)[1]});
     }
     console.log('Denied product inventory: DNS and Kubernetes keep the requested project pinned; explicit sibling navigation succeeds.');
+    const productWriteDeny=await adminChange({kind:'policy',scope:sibling,name:'产品目录禁止修改',
+      document_json:JSON.stringify({Version:'2012-10-17',Statement:[
+        {Effect:'Deny',Action:['dns:UpdateZone','kubernetes:UpdateCluster'],Resource:'*'},
+      ]})});
+    const productWriteRole=await adminChange({kind:'role',scope:sibling,name:'产品目录禁止修改',policies:[productWriteDeny]});
+    await adminChange({kind:'grant',scope:sibling,subject_kind:'user',subject:'gaoyan',role:productWriteRole});
+    for(const [service,path,action,name,button,dialogName] of [
+      ['dns','/api/dns/zones','dns:UpdateZone','sibling-scope.test','编辑域名','编辑域名'],
+      ['kubernetes','/api/kubernetes/clusters','kubernetes:UpdateCluster','sibling scope cluster','修改','修改集群 · sibling scope cluster'],
+    ]){
+      const id=inventoryFixtures.get(service)[1];
+      const original=await openInventory(service,path,'resume-sibling',sibling,200,{id});
+      const open=page.getByRole('button',{name:button+' '+name,exact:true});
+      const dialog=page.getByRole('dialog',{name:dialogName,exact:true});
+      const input=service==='dns'?dialog.getByTestId('dns-zone-description'):
+        dialog.getByRole('textbox',{name:'集群名称',exact:true});
+      const productAPI=[];
+      const capture=req=>{
+        const u=new URL(req.url());
+        if(u.origin===host(service)&&u.pathname.startsWith('/api/'))productAPI.push(req.method()+' '+u.pathname);
+      };
+      page.on('request',capture);
+      try{
+        const beforeOpen=fs.statSync(policyBudget).size;
+        await open.click();
+        await input.fill('取消后不应写入');
+        await dialog.getByRole('button',{name:'取消',exact:true}).click();
+        await dialog.waitFor({state:'hidden'});
+        await open.click();
+        await input.fill('拒绝后不应写入');
+        assert.deepEqual(productAPI,[],service+' editor open and cancel');
+        assert.deepEqual(readChecks(beforeOpen),[],service+' editor preflight');
+        const expectedPath=path+'/'+encodeURIComponent(id);
+        const changed=page.waitForResponse(r=>{
+          const u=new URL(r.url());
+          return u.origin===host(service)&&u.pathname===expectedPath&&r.request().method()==='PATCH';
+        });
+        const beforeWrite=fs.statSync(policyBudget).size;
+        await dialog.getByRole('button',{name:'保存',exact:true}).click();
+        const denied=await changed;
+        assert.equal(denied.status(),403,service);
+        await dialog.locator('.arco-alert').waitFor();
+        assert.equal(new URL(denied.url()).searchParams.get('scope'),sibling);
+        assert.deepEqual(productAPI,['PATCH '+expectedPath]);
+        const checks=readChecks(beforeWrite);
+        assert.equal(checks.length,1,JSON.stringify({service,checks}));
+        assert.ok(checks[0].version_matches,JSON.stringify({service,checks}));
+        // A DNS zone write keeps workspace inheritance plus the exact
+        // zone decision. Kubernetes keeps the list witness and target write.
+        const expectedActions=service==='dns'?[action,action]:['kubernetes:ListClusters',action];
+        assert.deepEqual(checks[0].actions.slice().sort(),expectedActions.slice().sort());
+        await dialog.getByRole('button',{name:'取消',exact:true}).click();
+        await dialog.waitFor({state:'hidden'});
+      }finally{page.off('request',capture);}
+      const unchanged=await openInventory(service,path,'resume-sibling',sibling,200,{id});
+      assert.deepEqual(unchanged.items,original.items);
+    }
+    console.log('Product editors: DNS zone and Kubernetes cluster open/cancel make zero API or Policy calls; denied Save makes one exact Policy call, preserving data.');
+
     // Arco retains a visited pane. A successful grant refreshes role
     // details, but that must not fetch the now-hidden linked-policy list.
     const lazyGroupName='角色按需加载测试组';
