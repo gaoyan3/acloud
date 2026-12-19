@@ -26,6 +26,21 @@ const uri=(tail='',workspace=scope)=>'/api/dns/zones'+tail+'?'+new URLSearchPara
         return {status:r.status,data:await r.json().catch(()=>null)};
       },{url,method,data,intent});
     }
+    async function cancelWithoutRequest(button,title){
+      const requests=[];
+      const track=req=>{
+        const url=new URL(req.url());
+        if(url.pathname.startsWith('/api/'))requests.push(req.method()+' '+url.pathname);
+      };
+      admin.on('request',track);
+      try{
+        await button.click();
+        const dialog=admin.getByRole('dialog',{name:title,exact:true});
+        await dialog.getByRole('button',{name:'取消',exact:true}).click();
+        await dialog.waitFor({state:'hidden'});
+        assert.deepEqual(requests,[],title+'：打开和取消不应请求 API');
+      }finally{admin.off('request',track);}
+    }
     async function login(page,user,pw){
       await page.goto(home);
       await page.getByTestId('login-username').fill(user);
@@ -66,6 +81,7 @@ const uri=(tail='',workspace=scope)=>'/api/dns/zones'+tail+'?'+new URLSearchPara
     const available=await req(admin,'/api/dns/profile?'+new URLSearchParams({scope}));
     assert.equal(available.status,200,JSON.stringify(available));
     assert.equal(available.data.current?.id,scope,JSON.stringify(available));
+    await cancelWithoutRequest(admin.getByTestId('dns-zone-add'),'添加域名');
     await admin.getByTestId('dns-zone-add').click();
     await admin.getByTestId('dns-zone-name').fill('Demo.Internal.');
     await admin.getByTestId('dns-zone-description').fill('内网演示，仅写数据库');
@@ -81,12 +97,18 @@ const uri=(tail='',workspace=scope)=>'/api/dns/zones'+tail+'?'+new URLSearchPara
     const zonePath=uri('/'+zone.id);
     assert.equal((await req(admin,zonePath,'PATCH',{description:'已编辑说明',version:1})).status,200);
     assert.equal((await req(admin,zonePath,'PATCH',{description:'不能覆盖',version:1})).status,409);
+    await cancelWithoutRequest(admin.getByRole('button',{name:'编辑域名 demo.internal',exact:true}),'编辑域名');
+    await cancelWithoutRequest(admin.getByRole('button',{name:'删除域名 demo.internal',exact:true}),'删除域名');
     await admin.getByRole('button',{name:'查看记录 demo.internal',exact:true}).click();
+    await cancelWithoutRequest(admin.getByTestId('dns-record-add'),'添加记录');
     await admin.getByTestId('dns-record-add').click();
     await admin.getByTestId('dns-record-name').fill('api');
     await admin.getByTestId('dns-record-value').fill('192.0.2.25');
     await admin.getByTestId('dns-record-save').click();
     await admin.getByRole('button',{name:'编辑记录 api',exact:true}).waitFor();
+    await cancelWithoutRequest(admin.getByRole('button',{name:'编辑记录 api',exact:true}),'编辑记录');
+    await cancelWithoutRequest(admin.getByRole('button',{name:'删除记录 api',exact:true}),'删除记录');
+    console.log('DNS dialog budget: six create/edit/delete dialogs, zero API requests on open/cancel');
     const records='/'+zone.id+'/records';
     const a=(await req(admin,uri(records))).data.items[0];
     assert.equal(a.value,'192.0.2.25');
@@ -250,7 +272,16 @@ const uri=(tail='',workspace=scope)=>'/api/dns/zones'+tail+'?'+new URLSearchPara
     assert.equal(await reader.getByTestId('dns-zone-add').isEnabled(),true);
     assert.equal(await reader.getByRole('button',{name:'编辑域名 '+name,exact:true}).isEnabled(),true);
     const deniedCreate=await req(reader,uri(),'POST',{name:'dns-unauthorized.internal',description:'此记录不应存在'});
-    const deniedEdit=await req(reader,uri('/'+target.id),'PATCH',{description:'此修改不应生效',version:2});
+    await reader.getByRole('button',{name:'编辑域名 '+name,exact:true}).click();
+    const forbiddenEdit=reader.getByRole('dialog',{name:'编辑域名',exact:true});
+    await forbiddenEdit.getByTestId('dns-zone-description').fill('此修改不应生效');
+    const readOnlySave=reader.waitForResponse(r=>r.request().method()==='PATCH'&&new URL(r.url()).pathname==='/api/dns/zones/'+target.id);
+    await forbiddenEdit.getByTestId('dns-zone-save').click();
+    const editDenied=await readOnlySave;
+    await forbiddenEdit.getByRole('alert').first().waitFor();
+    const deniedEdit={status:editDenied.status(),data:await editDenied.json()};
+    await forbiddenEdit.getByRole('button',{name:'取消',exact:true}).click();
+    await forbiddenEdit.waitFor({state:'hidden'});
     assert.deepEqual([deniedCreate.status,deniedEdit.status],[403,403]);
     const check=await req(reader,uri());
     assert.equal(check.status,200);
@@ -260,7 +291,7 @@ const uri=(tail='',workspace=scope)=>'/api/dns/zones'+tail+'?'+new URLSearchPara
     await reader.evaluate(({deniedCreate,deniedEdit})=>{
       const box=document.createElement('aside');
       box.style.cssText='position:fixed;bottom:28px;right:28px;z-index:2147483647;max-width:510px;background:#fff;border:1px solid #d6dee9;border-left:5px solid #d04c45;border-radius:12px;box-shadow:0 8px 34px #22304026;color:#172740;padding:18px 22px;font:15px/1.7 system-ui';
-      const title=document.createElement('strong');title.textContent='测试注释：直接请求 DNS 后端的真实响应';box.append(title);
+      const title=document.createElement('strong');title.textContent='测试注释：DNS 后端的真实响应';box.append(title);
       for(const [name,result] of [['添加域名 · POST',deniedCreate],['修改备注 · PATCH',deniedEdit]]){
         const row=document.createElement('div');
         row.textContent=name+' → HTTP '+result.status+' · '+result.data.error;
