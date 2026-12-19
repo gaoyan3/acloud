@@ -240,6 +240,62 @@ impl Index {
     }
 }
 
+/// Persist the exact authorized cleanup. Call after inserting the parent
+/// audit event, inside the transaction that removes membership and publishes
+/// the replacement graph. The audit intentionally survives binding deletion.
+#[allow(dead_code)] // Not wired to a public mutation until lifecycle acceptance.
+pub(super) fn persist_member_exit(
+    db: &Db, g: &Graph, subject: &str, rows: &[RemovedBinding<'_>],
+) -> R<()> {
+    if rows.is_empty() {
+        return Ok(());
+    }
+    if revision(db, true)? != g.revision {
+        return Err(conflict());
+    }
+    let next = g.revision.checked_add(1).ok_or_else(conflict)?;
+    for row in rows {
+        let id = format!("{:032x}", row.grant_id);
+        let owner = g.scopes.get(row.scope).and_then(|s| s.public_id.as_deref())
+            .ok_or_else(conflict)?;
+        let (qid, qsubject, qscope, qowner, qrole) =
+            (bin(&id), bin(subject), bin(row.scope), bin(owner), bin(row.role));
+        let stored = db.one(&format!(
+            "SELECT service,resource_type,mode FROM scoped_limited_grant WHERE grant_id={qid}
+            AND subject_kind='user' AND subject_id={qsubject} AND scope_id={qscope}
+            AND owner_id={qowner} AND role_id={qrole} FOR UPDATE"
+        ))?.ok_or_else(conflict)?;
+        if stored.len()!=3 || stored[2]!=b"include" {
+            return Err(conflict());
+        }
+        let ids: Vec<String> = row.resources.iter().map(|n| format!("{n:032x}")).collect();
+        {
+            let mut found = db.rows(&format!(
+                "SELECT resource_id FROM scoped_limited_grant_resource
+                WHERE grant_id={qid} ORDER BY resource_id FOR UPDATE"
+            ))?;
+            for id in &ids {
+                if !found.next()?.is_some_and(|values| values.len()==1 && values[0]==id.as_bytes()) {
+                    return Err(conflict());
+                }
+            }
+            if found.next()?.is_some() {
+                return Err(conflict());
+            }
+        }
+        let resources = bin(serde_json::to_string(&ids).map_err(|_| conflict())?);
+        let service = bin(utf8(&stored[0])?);
+        let resource_type = bin(utf8(&stored[1])?);
+        db.exec(&format!(
+            "INSERT INTO scoped_limited_grant_audit
+            (revision,grant_id,scope_id,owner_id,subject_kind,subject_id,role_id,service,resource_type,mode,removed_resources)
+            VALUES ({next},{qid},{qscope},{qowner},'user',{qsubject},{qrole},{service},{resource_type},'include',CONVERT({resources} USING utf8mb4))"
+        ))?;
+        db.exec(&format!("DELETE FROM scoped_limited_grant WHERE grant_id={qid}"))?;
+    }
+    Ok(())
+}
+
 fn header(g: &Graph, index: &mut Index, row: [String; 9]) -> Result<(), String> {
     let [key, kind, subject, scope, role, owner, service, resource, mode]: [String; 9] = row;
     let principal = (kind, subject);
@@ -1164,6 +1220,77 @@ fn mysql_streaming_scope_roundtrip() -> Result<(), String> {
     db.exec("DELETE FROM scoped_limited_grant_resource")?;
     db.exec("DELETE FROM scoped_limited_grant")?;
     assert!(load(&db, &graph)?.is_empty());
+    Ok(())
+}
+
+// Run only on an empty loopback IAM database on a disposable test server.
+// Keep the production foreign keys and actual InnoDB tables.
+#[cfg(test)]
+#[test]
+#[ignore = "requires freshly initialized, isolated MySQL 8.4 IAM DDL"]
+fn mysql_member_exit_audit_atomic() -> Result<(), String> {
+    if std::env::var("ACLOUD_TEST_ISOLATED_MYSQL").as_deref()!=Ok("1")
+        || std::env::var("POLICY_MYSQL_HOST").as_deref()!=Ok("127.0.0.1")
+        || std::env::var("POLICY_MYSQL_DB").as_deref()!=Ok("acloud-iam")
+        || std::env::var_os("POLICY_MYSQL_SOCKET").is_some() {
+        return Err("use a disposable loopback IAM test database".into());
+    }
+    let db = Db::open(&Config::load()?)?;
+    if db.one("SELECT id FROM scoped_scope LIMIT 1")?.is_some()
+        || db.one("SELECT id FROM scoped_revision LIMIT 1")?.is_some()
+    {
+        return Err("test requires a fresh schema with no prior IAM data".into());
+    }
+    let mut g = tests::fixture();
+    db.committed(|| -> Result<(),String> {
+        db.exec("INSERT INTO scoped_revision VALUES (1,7)")?;
+        db.exec("INSERT INTO scoped_scope VALUES
+        ('system',NULL,'system','system','System'),('a/demo','system','account','demo','Demo'),
+        ('a/demo/prod','a/demo','project','prod','Prod')")?;
+        db.exec("INSERT INTO scoped_role VALUES ('reader','a/demo/prod','Reader',0)")?;
+        db.exec("INSERT INTO scoped_limited_grant VALUES
+        ('00000000000000000000000000000001','user','alice','reader','a/demo/prod','1234567890123456','dns','zone','include')")?;
+        db.exec("INSERT INTO scoped_limited_grant_resource VALUES
+        ('00000000000000000000000000000001','0000000000000000000000000000000a')")?;
+        Ok(())
+    })?;
+    g.limited = load(&db, &g)?;
+    let plan = g.limited.member_exit(&g,"alice","a/demo/prod", MembershipExit::Exact)
+        .map_err(|fault| fault.1.to_string())?;
+    assert_eq!(plan.len(),1);
+    let add_audit = ||db.exec("INSERT INTO scoped_audit (revision,actor,operation,target)
+        VALUES (8,'bob','remove_member','a/demo/prod:alice')");
+    let save = ||persist_member_exit(&db,&g,"alice",&plan).map_err(|fault|fault.1.to_string());
+    let refused = db.committed(|| -> R<()> {
+        add_audit()?;
+        let wrong = RemovedBinding {
+            grant_id: plan[0].grant_id, scope: plan[0].scope, role: plan[0].role, resources: &[11]
+        };
+        persist_member_exit(&db, &g, "alice", &[wrong])
+    });
+    assert!(matches!(refused, Err(Fault(StatusCode::CONFLICT, _))));
+    let rolled_back = db.committed(|| -> Result<(),String> {
+        add_audit()?; save()?;
+        assert!(db.one("SELECT grant_id FROM scoped_limited_grant LIMIT 1")?.is_none());
+        assert!(db.one("SELECT resource_id FROM scoped_limited_grant_resource LIMIT 1")?.is_none());
+        assert!(db.one("SELECT revision FROM scoped_limited_grant_audit LIMIT 1")?.is_some());
+        Err("simulate error before commit".into())
+    });
+    assert_eq!(rolled_back.unwrap_err(), "simulate error before commit");
+    assert!(db.one("SELECT grant_id FROM scoped_limited_grant LIMIT 1")?.is_some());
+    assert!(db.one("SELECT resource_id FROM scoped_limited_grant_resource LIMIT 1")?.is_some());
+    assert!(db.one("SELECT revision FROM scoped_audit LIMIT 1")?.is_none());
+    assert!(db.one("SELECT revision FROM scoped_limited_grant_audit LIMIT 1")?.is_none());
+    db.committed(|| -> Result<(),String> {
+        add_audit()?; save()?;
+        db.exec("UPDATE scoped_revision SET revision=8 WHERE id=1")
+    })?;
+    assert!(db.one("SELECT grant_id FROM scoped_limited_grant LIMIT 1")?.is_none());
+    assert!(db.one("SELECT resource_id FROM scoped_limited_grant_resource LIMIT 1")?.is_none());
+    let row = db.one("SELECT revision,owner_id,JSON_UNQUOTE(JSON_EXTRACT(removed_resources,'$[0]'))
+        FROM scoped_limited_grant_audit WHERE subject_id='alice'")?.ok_or("missing audit")?;
+    assert_eq!(row, [b"8".to_vec(), b"1234567890123456".to_vec(), b"0000000000000000000000000000000a".to_vec()]);
+    assert_eq!(revision(&db,false)?, 8);
     Ok(())
 }
 

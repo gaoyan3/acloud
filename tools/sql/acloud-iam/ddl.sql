@@ -111,6 +111,22 @@ CREATE TABLE IF NOT EXISTS scoped_audit (
  operation VARCHAR(48) CHARACTER SET ascii NOT NULL, target VARCHAR(600) CHARACTER SET ascii NOT NULL,
  created_at TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6)
 ) ENGINE=InnoDB;
+CREATE TABLE IF NOT EXISTS scoped_limited_grant_audit (
+ revision BIGINT UNSIGNED NOT NULL,
+ grant_id CHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+ scope_id VARCHAR(140) CHARACTER SET ascii NOT NULL,
+ owner_id VARCHAR(18) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+ subject_kind ENUM('user','group') NOT NULL,
+ subject_id VARCHAR(200) CHARACTER SET ascii NOT NULL,
+ role_id VARCHAR(200) CHARACTER SET ascii NOT NULL,
+ service VARCHAR(48) CHARACTER SET ascii NOT NULL,
+ resource_type VARCHAR(48) CHARACTER SET ascii NOT NULL,
+ mode ENUM('include') NOT NULL,
+ removed_resources JSON NOT NULL,
+ PRIMARY KEY (revision,grant_id),
+ KEY limited_grant_audit_scope (scope_id,revision,grant_id),
+ FOREIGN KEY (revision) REFERENCES scoped_audit(revision)
+) ENGINE=InnoDB;
 CREATE TABLE IF NOT EXISTS scoped_role_policy_audit (
  revision BIGINT UNSIGNED PRIMARY KEY,
  scope_id VARCHAR(140) CHARACTER SET ascii NOT NULL,
