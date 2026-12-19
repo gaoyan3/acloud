@@ -205,3 +205,12 @@ python3 tests/product-policy-rollover-local.py --bin-dir target/release --out /t
 ```
 
 授权记录每页只判定 `iam:ListGrantAudit`；角色策略变更记录将 `iam:GetRole` 和 `iam:ListRolePolicyAudit` 合在一次 Policy 请求中，不逐条鉴权。选中角色时，同一个请求还保留全角色显式拒绝检查。用同一会话和旧游标验证拒绝即时生效、不返回记录；恢复权限后继续翻页。测试也核对 Policy 停止时无数据、重启后恢复，以及实际判定使用当前版本与指纹。可用 `--policies 512` 快速回归。
+
+
+### 角色授权选项与确认时的策略版本回归
+
+```sh
+python3 tests/product-policy-rollover-local.py --bin-dir target/release --out /tmp/acloud-fixed-role-freshness --fixed-role-freshness --policies 120000
+```
+
+使用同一会话和旧游标测试从角色添加用户或用户组，覆盖选中角色和未选角色。一个项目撤销列表权限后，旧游标立即被拒绝；旧版本提交返回冲突。只拒绝写入时，候选仍能翻页，但实际提交不能写入任一项目。测试核对当前版本和指纹、Policy 不可用时无数据和无写入，以及恢复后一次确认写入准确的目标和主体。另在 Chromium 验证旧版本提交会清空选项并要求用户重新选择，不会自动重试。可用 `--policies 512` 快速回归。

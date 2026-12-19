@@ -1492,6 +1492,159 @@ def check_iam_audit_freshness(c,iam,scope,peer,user,identity,pw,login,change,tra
                       "policy_requests_per_page":1,"same_session":True,"old_cursor":True},sort_keys=True))
 
 
+def check_fixed_role_freshness(c,db,iam,scope,peer,user,identity,pw,login,change,traced,unavailable,policies):
+    account="a/default"
+    target={"kind":"projects","ids":sorted([scope,peer])}
+    change({"kind":"add_member","scope":account,"username":user})
+    recipients={"user":[],"group":[]}
+    for i in range(3):
+        name=f"chooser-recipient-{i}"
+        member=change({"kind":"user","username":name,"name":name,
+                       "password":secrets.token_urlsafe(24)},account_api=True)["id"]
+        change({"kind":"add_member","scope":account,"username":name})
+        group=change({"kind":"group","scope":account,"code":name,"name":name})["id"]
+        recipients["user"].append(member)
+        recipients["group"].append(group)
+    role=change({"kind":"role","scope":account,"name":"Chooser rollover role",
+                 "policies":[],"reusable":True})["id"]
+    actions={"user":"iam:ListUsers","group":"iam:ListGrantOptions"}
+    allow={"Effect":"Allow","Action":[*actions.values(),"iam:ListRoleSubjects","iam:GrantRole","iam:GetGroup"],
+           "Resource":"*"}
+
+    def make_actor_role(name, statement):
+        doc=json.dumps({"Version":"2012-10-17","Statement":[statement]})
+        policy=change({"kind":"policy","scope":account,"name":name,"document_json":doc})["id"]
+        actor_role=change({"kind":"role","scope":account,"name":name,"policies":[policy]})["id"]
+        d=change({"kind":"grant","scope":account,"role":actor_role,"subject_kind":"user","subject":identity})
+        return policy,actor_role,d["revision"]
+
+    _,authorizer,_=make_actor_role("Chooser rollover operator",allow)
+    label="Chooser rollover late Deny"
+    blocking,_,initial=make_actor_role(label,{"Effect":"Allow","Action":"iam:GetProject","Resource":"*"})
+    [(number,)]=db["iam"].root(
+        f"SELECT public_id FROM `acloud-iam`.scoped_workspace_number WHERE scope_id='{peer}';")
+    cookie=login(user,pw)
+    active={"account":account,"role":authorizer}
+
+    def set_deny(*denied):
+        document=[{"Effect":"Allow","Action":"iam:GetProject","Resource":"*"}]
+        if denied:
+            document.append({"Effect":"Deny","Action":list(denied),"Resource":"*",
+                             "Condition":{"StringEquals":{"acloud:workspaceproject":number}}})
+        return change({"kind":"edit_policy","policy":blocking,"name":label,"description":"",
+                       "document_json":json.dumps({"Version":"2012-10-17","Statement":document})},
+                      wait=False)["revision"]
+
+    def read(kind,selected,revision,status=200,cursor=None):
+        body={"account":account,"target":target,"limit":1,"query":"chooser-recipient-","cursor":cursor}
+        if selected:
+            body["active_role"]=active
+        if kind=="group":
+            path="/api/scoped/grant-options-page"
+            body.update(kind="group",fixed_role=role,for_group=True)
+        else:
+            path="/api/scoped/grant-user-options-page"
+            body["role"]=role
+        start=len(traced)
+        data,_=c.expect(c.request(iam,path,method="POST",cookie=cookie,payload=body),{status},
+                        f"{kind} chooser at current revision")
+        [call]=traced[start:]
+        if status==503:
+            assert call[0]==502 and call[3:]==(revision,None,False),call
+        else:
+            expected=2*(2 if selected else 1)
+            assert call[0]==200 and sorted(call[1])==sorted(
+                [actions[kind],"iam:ListRoleSubjects"]*expected) and call[3:]==(revision,revision,True),call
+            assert call[2].count("explicit_deny")==int(status==403),call
+        if status!=200:
+            assert set(data)=={"error"},data
+        else:
+            assert data["revision"]==revision,data
+        return data
+
+    def confirm(kind,subject,selected,revision,status,*,checked_revision=None):
+        body={"expected_revision":revision,"change":{"kind":"grant_targets","account":account,
+              "target":target,"subject_kind":kind,"subject":subject,"role":role}}
+        if selected:
+            body["active_role"]=active
+        offset=len(traced)
+        data,_=c.expect(c.request(iam,"/api/scoped/changes",method="POST",cookie=cookie,payload=body),{status},
+                        f"{kind} confirmation at current revision")
+        calls=traced[offset:]
+        if status==409:
+            assert not calls,calls
+        elif status==503:
+            assert len(calls)==1 and calls[0][0]==502 and calls[0][3:]==(revision,None,False),calls
+            assert "iam:GrantRole" in calls[0][1],calls
+        else:
+            assert calls and all(call[0]==200 and call[3:]==(checked_revision,checked_revision,True)
+                                 for call in calls),calls
+            assert any("iam:GrantRole" in call[1] for call in calls),calls
+            if status==403:
+                assert any("explicit_deny" in call[2] for call in calls),calls
+        if status!=201:
+            assert set(data)=={"error"},data
+        return data
+
+    def rows():
+        role_hex=role.encode().hex()
+        raw=db["iam"].root(f"SELECT subject_kind,subject_id,scope_id FROM `acloud-iam`.scoped_grant WHERE role_id=0x{role_hex};")
+        return set(raw)
+
+    def no_committed_grants(revision):
+        assert rows()==set()
+        [(stored,)]=db["iam"].root("SELECT revision FROM `acloud-iam`.scoped_revision WHERE id=1;")
+        assert int(stored)==revision,(stored,revision)
+
+    opened={}
+    for kind in recipients:
+        for selected in (False,True):
+            first=read(kind,selected,initial)
+            second=read(kind,selected,initial,cursor=first["next_cursor"])
+            assert first["next_cursor"] and second["next_cursor"],(first,second)
+            ids=[first["items"][0]["id"],second["items"][0]["id"]]
+            assert len(set(ids))==2 and set(ids)<set(recipients[kind]),ids
+            opened[kind,selected]=(ids[0],first["next_cursor"],ids[1])
+    no_committed_grants(initial)
+
+    # Do not wait for Policy to catch up: these are real requests from the
+    # already-open chooser against its original cookie and continuation.
+    denied=set_deny(*actions.values(),"iam:GrantRole")
+    for (kind,selected),(subject,cursor,_) in opened.items():
+        read(kind,selected,denied,403,cursor)
+        confirm(kind,subject,selected,initial,409)
+    no_committed_grants(denied)
+
+    # List rights and grant rights are independent. Reopening the list at
+    # the current revision cannot turn a write-only Deny into an Allow.
+    write_denied=set_deny("iam:GrantRole")
+    for (kind,selected),(subject,cursor,second) in opened.items():
+        assert [row["id"] for row in read(kind,selected,write_denied,cursor=cursor)["items"]]==[second]
+        confirm(kind,subject,selected,write_denied,403,checked_revision=write_denied)
+    no_committed_grants(write_denied)
+
+    with unavailable("policy"):
+        for (kind,selected),(subject,cursor,_) in opened.items():
+            read(kind,selected,write_denied,503,cursor)
+            confirm(kind,subject,selected,write_denied,503)
+    no_committed_grants(write_denied)
+
+    current=set_deny()
+    committed=set()
+    for kind in recipients:
+        subject,_,_=opened[kind,True]
+        first=read(kind,True,current)
+        assert [row["id"] for row in first["items"]]==[subject]
+        current=confirm(kind,subject,True,current,201,checked_revision=current)["revision"]
+        committed.update((kind,subject,project) for project in target["ids"])
+        assert rows()==committed
+        assert all(row["id"]!=subject for row in read(kind,True,current)["items"])
+    print(json.dumps({"fixed_role_freshness":True,"policies":policies,"same_session":True,
+                      "old_cursor":True,"stale_confirmation_rejected":True,
+                      "write_only_deny_keeps_candidates":True,"committed_bindings":len(committed)},
+                     sort_keys=True))
+
+
 def run(args):
     password = secrets.token_urlsafe(24)
     c, f = console, fixture
@@ -1550,6 +1703,9 @@ def run(args):
                 "dns":(dns,"/api/dns/zones","dns:ListZones","system/dns-reader","dns-mutation"),
                 "kube":(kube,"/api/kubernetes/clusters","kubernetes:ListClusters","system/kubernetes-reader","cluster-mutation"),
             }
+            if args.fixed_role_freshness:
+                check_fixed_role_freshness(c,db,iam,scope,peer,user,identity,pw,login,change,traced,unavailable,args.policies)
+                return
             if args.iam_audit_freshness:
                 check_iam_audit_freshness(c,iam,scope,peer,user,identity,pw,login,change,traced,unavailable,args.policies)
                 return
@@ -1775,6 +1931,8 @@ def main():
     parser.add_argument("--out", type=Path, required=True, help="new output directory for local evidence")
     parser.add_argument("--policies", type=int, default=512, choices=(512, 120000))
     scenario=parser.add_mutually_exclusive_group()
+    scenario.add_argument("--fixed-role-freshness", action="store_true",
+                          help="verify old chooser cursors and confirmations across committed Policy changes")
     scenario.add_argument("--iam-audit-freshness", action="store_true",
                           help="verify grant and role-policy audit continuations at the current Policy revision")
     scenario.add_argument("--entry-freshness", action="store_true",

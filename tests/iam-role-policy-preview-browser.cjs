@@ -939,6 +939,22 @@ const mockRole={id:'preview-fixture-role',owner:account.id,owner_kind:'account',
         assert.equal(await option(memberA).count(),0);
         assert.equal(await option(memberC).count(),0);
         await option(memberB).click();
+        // Another operator update advances the revision while this dialog
+        // still holds the earlier choice. A stale confirmation must not retry.
+        await write({kind:'role',scope:account.id,name:'Open chooser revision fixture',policies:[]});
+        const confirm=grant.getByRole('button',{name:'确认授权',exact:true});
+        const stale=page.waitForResponse(r=>new URL(r.url()).pathname==='/api/scoped/changes');
+        await confirm.click();
+        const staleReply=await stale;
+        assert.equal(staleReply.status(),409,await staleReply.text());
+        assert.ok(staleReply.request().postDataJSON().expected_revision<rev);
+        await grant.getByText('授权关系或可选范围已变化，请重新确认后保存。',{exact:true}).waitFor();
+        assert.equal(await confirm.isDisabled(),true);
+        assert.deepEqual(await names(await lookup(selected)),new Set([memberB]));
+        await grant.getByTestId('grant-target-user').click();
+        await grant.getByTestId('grant-target-user').locator('input').fill('ÅNGSTRÖM');
+        await option(memberB).click();
+        console.log('Open fixed-role picker: stale confirmation is rejected, clears selection and requires explicit reselection.');
         const saving=page.waitForResponse(r=>new URL(r.url()).pathname==='/api/scoped/changes');
         await grant.getByRole('button',{name:'确认授权',exact:true}).click();
         const result=await saving;
