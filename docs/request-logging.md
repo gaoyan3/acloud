@@ -39,3 +39,19 @@ Rust 的耗时覆盖进入处理到响应生成，不包含客户端收完响应
 ACloud 后端输出 `event: "startup"`：应用配置、MySQL 连接和表检查、权限快照、监听等阶段分别记录。后端阶段用 `begin`、`ok`、`failed` 表示进度；`listener: listening` 只表示端口已绑定，不等于依赖已经就绪。Policy 新节点等待第一份快照时记录 `waiting_for_sync`，成功后记录 `active` 和版本。各 Web 进程记录配置、静态入口与监听阶段。MySQL 和 Caddy 使用自身启动日志。
 
 Account 的 `dependency_health` 只在数据库检查状态变化时记录：`mysql_connect` 失败表示未连上，`mysql_schema` 失败表示连上但所需表或权限检查失败。IAM 登录收到 Account 连接错误、超时或非预期 HTTP 状态时，记录 `dependency_request_failed` 的类别和状态码；不打印账号密码、Token、URL、SQL 或错误响应体。正常的密码校验拒绝不是依赖故障。
+
+
+### Pod 已就绪，但登录或读取返回 503
+
+健康检查只确认各进程的本地就绪状态，不保证整条授权链路可用。IAM、Account、DNS 和 Kubernetes 的健康端点可以同时返回 200，
+而受保护接口因 Policy 不可用返回 503。Policy 的 `GET /ready` 返回 200 时只表示**该副本已加载某一版快照**，`revision` 是它当前的版本；
+不保证它已追到 IAM 刚提交的版本。它不返回快照指纹，也不是业务访问验证。
+
+按照下列顺序排查，不用先清库或删 Policy 的 PVC：
+
+1. **先区分登录依赖和策略同步。** IAM 登录日志若有 `dependency_request_failed`，先检查 IAM Pod 到 Account Service 的连通性，以及 Account 的数据库连接和表检查日志。Account Pod 自己返回 200，不能证明 IAM 到它的网络路径可达。同步失败则看 Policy 的 `policy_sync`：`connect_failed` 或 `timeout` 指向连通性；`headers/upstream_http_error` 且状态码 401 时，核对 IAM 和 Policy 引用的同步 Secret 是否一致，不打印其值。
+2. **再看版本是否追上。** 对照各 Policy 副本近期的 `policy_snapshot_install` 以及判定汇总中的 `requested_revision` 和现用版本。落后的边缘节点不使用旧版 Allow。若版本相同仍返回 503，继续查不一致原因，例如快照指纹不同；不要以“版本号相同”判断已可放量。
+3. **用正常的只读请求做确认。** 使用标准登录的已授权用户，在明确的账号或项目范围读一页已知数据，验证业务状态和日志版本。记录“拒绝”和“不可用”的区别：已登录但无权通常是 403；当前策略无法确认时不返回受保护记录，可看到 503。不要把内部 Policy 凭据带进浏览器或公开命令记录。
+
+以上区别由本地双副本及四服务联调回归覆盖：滞后副本的 `/ready` 仍返回 200，但拒绝评估尚未加载的版本；
+Policy 停机期间其余服务的本地健康正常，业务不放行，同一会话在恢复后可继续。

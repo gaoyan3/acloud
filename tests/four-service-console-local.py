@@ -1288,6 +1288,10 @@ def workflows(ports, unavailable, nodes, password, *, policy_log, audit_policy_t
     read_group_profile(401, cookie=None)
     read_group_profile(200)
     with unavailable("policy"):
+        # Pod-local health is not an end-to-end authorization promise.
+        for port,path in ((iam,"/api/health"),(account,"/api/account/health"),
+                          (dns,"/api/dns/health"),(kube,"/api/kubernetes/health")):
+            expect(request(port,path),{200},"local health during Policy outage")
         read_group_profile(503)
         _, headers = expect(request(iam, "/api/login", method="POST", cookie=preserved_session,
                                     payload={"username": reader_name, "password": reader_password}),
@@ -1973,6 +1977,7 @@ def workflows(ports, unavailable, nodes, password, *, policy_log, audit_policy_t
             "membership_without_implicit_roles": "account/project joins denied resource reads; explicit grant and revoke verified",
             "default_account_owned_role": "editable, grants to user and group, scoped and revocable",
             "policy_revision_barrier": "passed", "account_and_policy_outages_fail_closed": True,
+        "local_health_does_not_imply_policy_available": True,
             "workspace_removal": "occupied denied; empty removed; DNS outage denied then recovered"}
 
 
