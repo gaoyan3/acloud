@@ -189,3 +189,71 @@ pub(super) fn read(s:&App,actor:&str,q:Query)->R<Value>{
     let next_cursor=if more{events.last().map(|(rev,role,_)|URL_SAFE_NO_PAD.encode(json!([key,rev,role]).to_string()))}else{None};
     Ok(json!({"revision":g.revision,"items":events.into_iter().map(|(_,_,row)|row).collect::<Vec<_>>(),"next_cursor":next_cursor}))
 }
+
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct RestrictedQuery {
+    scope: String,
+    active_role: Option<ActiveRole>,
+    limit: usize,
+    cursor: Option<String>,
+}
+
+/// Historical binding summaries, not permission to see underlying resources.
+/// Scope and public generation stay exact even after a project is recreated.
+pub(super) fn read_restricted(s: &App, actor: &str, q: RestrictedQuery) -> R<Value> {
+    if !(1..=100).contains(&q.limit) {
+        return Err(bad("每页数量必须为 1 到 100"));
+    }
+    let g = s.live.load_full();
+    let owner = scope_number(&g, &q.scope)?;
+    default_roles::require(&g, actor, &q.scope, "iam:ListGrantAudit", None, q.active_role.as_ref())?;
+    let role = q.active_role.as_ref().map(|r| (&r.account,&r.role));
+    let key = crate::scoped_policy::fingerprint(
+        json!(["restricted-grant-summary", actor, q.scope, owner, role]).to_string().as_bytes()
+    );
+    let before = q.cursor.as_deref().map(|raw| audit_cursor(raw, &key)).transpose()?;
+    let mut filter = format!("r.scope_id={} AND r.owner_id={}", bin(&q.scope), bin(owner));
+    if let Some((revision, id)) = before {
+        let id = id.filter(|id| id.len()==32 &&
+            id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+            .ok_or_else(|| bad("无效的受限授权记录游标"))?;
+        filter.push_str(&format!(
+            " AND (r.revision<{revision} OR (r.revision={revision} AND r.grant_id<{}))", bin(id)
+        ));
+    }
+    let db = Db::open(&s.db)?;
+    let (found, mut events) = db.read_only(|| {
+        let found = revision(&db,false)?;
+        let mut events = Vec::new();
+        if found!=g.revision { return Ok((found,events)); }
+        each(&db, &format!(
+            "SELECT r.revision,r.grant_id,a.actor,a.operation,r.subject_kind,r.subject_id,r.role_id,
+                    r.service,r.resource_type,r.mode,JSON_LENGTH(r.removed_resources),
+                    DATE_FORMAT(a.created_at,'%Y-%m-%dT%H:%i:%s.%fZ')
+             FROM scoped_limited_grant_audit r JOIN scoped_audit a ON a.revision=r.revision
+             WHERE {filter} ORDER BY r.revision DESC,r.grant_id DESC LIMIT {}",q.limit+1
+        ), |r| {
+            let [rev,id,actor,operation,kind,subject,role,service,ty,mode,count,created_at]:[String;12]
+                = r.try_into().map_err(|_|"restricted grant audit row shape")?;
+            let rev = rev.parse::<u64>().map_err(|_|"invalid audit revision")?;
+            let count = count.parse::<u64>().map_err(|_|"invalid audited resource count")?;
+            events.push((rev,id,json!({
+                "revision":rev,"scope":q.scope,"actor":actor,"operation":operation,
+                "subject_kind":kind,"subject":subject,"role":role,"service":service,
+                "resource_type":ty,"mode":mode,"resource_count":count,"created_at":created_at,
+            })));
+            Ok(())
+        })?;
+        Ok((found,events))
+    })?;
+    if found!=g.revision || s.live.load().revision!=g.revision { return Err(conflict()); }
+    let more = events.len()>q.limit;
+    if more { events.pop(); }
+    let next_cursor = if more {
+        events.last().map(|(rev,id,_)| URL_SAFE_NO_PAD.encode(json!([key,rev,id]).to_string()))
+    } else { None };
+    Ok(json!({"revision":g.revision,"items":events.into_iter().map(|(_,_,row)|row).collect::<Vec<_>>(),
+        "next_cursor":next_cursor}))
+}

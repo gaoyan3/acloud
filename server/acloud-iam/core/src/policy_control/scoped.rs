@@ -2325,6 +2325,13 @@ async fn core(s:&Arc<App>,req:Request)->R<Response>{
             .map_err(|_|Fault(StatusCode::SERVICE_UNAVAILABLE,"角色策略变更记录暂不可用"))??;
         return Ok(Json(data).into_response());
     }
+    if method==Method::POST&&path=="/api/scoped/restricted-grant-audit-page"{
+        let q:grant_audit::RestrictedQuery=body(req).await?;
+        let s=s.clone();
+        let value=blocking_with_policy_entry(move||grant_audit::read_restricted(&s,&actor,q)).await
+            .map_err(|_|Fault(StatusCode::SERVICE_UNAVAILABLE,"授权记录暂不可用"))??;
+        return Ok(Json(value).into_response());
+    }
     if method==Method::POST&&path=="/api/scoped/grant-audit-page"{
         let q=body(req).await?;
         let s=s.clone();
@@ -2536,6 +2543,7 @@ fn scoped_log_route(path: &str) -> Route {
         "/api/scoped/workspace-members-page",
         "/api/scoped/grants-page",
         "/api/scoped/grant-audit-page",
+        "/api/scoped/restricted-grant-audit-page",
         "/api/scoped/role-policy-audit-page",
         "/api/scoped/group-item",
         "/api/scoped/groups-page",

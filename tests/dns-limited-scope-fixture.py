@@ -176,3 +176,21 @@ def verify(iam, dns, password, service_token, sql):
     rev, ids, op = sql.fetchone()
     assert (rev, json.loads(ids), op) == (account_result["revision"], [ZONE["b"]], "remove_account_access")
     print("Account exit: member and project-scoped direct grant revoked together; group grant preserved.", flush=True)
+
+    audit_url = iam + "/api/scoped/restricted-grant-audit-page"
+    def summary(cookie=admin, expected=200, **overrides):
+        return request(audit_url,expected,cookie,"POST",{"scope":PROJECT,"limit":1,**overrides})[0]
+    first = summary()
+    assert first["items"][0]["revision"] == account_result["revision"] and first["items"][0]["resource_count"] == 1
+    second = summary(cursor=first["next_cursor"])
+    third = summary(cursor=second["next_cursor"])
+    assert second["items"][0]["revision"] == third["items"][0]["revision"] == result["revision"]
+    assert {second["items"][0]["resource_count"],third["items"][0]["resource_count"]} == {1,2}
+    assert third["next_cursor"] is None
+    for reply in (first,second,third):
+        assert all(z not in json.dumps(reply) for z in ZONE.values()), reply
+        assert "removed_resources" not in reply["items"][0]
+    summary(cookie=offboarder, expected=403)
+    assert summary(scope=ACCOUNT)["items"] == []
+    summary(scope=ACCOUNT, cursor=first["next_cursor"], expected=400)
+    print("Restricted grant audit: exact scope, cursor ties, Policy gate and resource ID redaction passed.", flush=True)
