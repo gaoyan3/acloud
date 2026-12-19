@@ -139,6 +139,8 @@ flowchart TB
 
 ### 6.2 服务账号与 STS
 
+[工作负载身份盘点与隔离验收](iam-workload-identity.md)区分了现有服务凭据、已验证的 Policy 信任规则和尚未开放的 STS。
+
 将新版服务账号绑定到明确的账号、项目与负责人，复用角色、数据范围、禁用和审计机制。先盘点旧版机器身份、凭证和调用方，逐项核对迁移前后判定，再切换流量。
 
 建议提供 `GetCallerIdentity`、`AssumeRole` 和 `AssumeRoleWithWebIdentity`。信任关系决定谁能承担角色，授权策略限制承担角色后能执行的操作。
