@@ -466,11 +466,11 @@ const host=service=>{
       await openInventory(service,listPath,'resume-sibling',sibling,200,{id:inventoryFixtures.get(service)[1]});
     }
     console.log('Denied product inventory: DNS and Kubernetes keep the requested project pinned; explicit sibling navigation succeeds.');
-    const productWriteDeny=await adminChange({kind:'policy',scope:sibling,name:'产品目录禁止修改',
+    const productWriteDeny=await adminChange({kind:'policy',scope:sibling,name:'产品目录禁止写入',
       document_json:JSON.stringify({Version:'2012-10-17',Statement:[
-        {Effect:'Deny',Action:['dns:UpdateZone','kubernetes:UpdateCluster'],Resource:'*'},
+        {Effect:'Deny',Action:['dns:UpdateZone','dns:DeleteZone','kubernetes:UpdateCluster','kubernetes:DeleteCluster'],Resource:'*'},
       ]})});
-    const productWriteRole=await adminChange({kind:'role',scope:sibling,name:'产品目录禁止修改',policies:[productWriteDeny]});
+    const productWriteRole=await adminChange({kind:'role',scope:sibling,name:'产品目录禁止写入',policies:[productWriteDeny]});
     await adminChange({kind:'grant',scope:sibling,subject_kind:'user',subject:'gaoyan',role:productWriteRole});
     for(const [service,path,action,name,button,dialogName] of [
       ['dns','/api/dns/zones','dns:UpdateZone','sibling-scope.test','编辑域名','编辑域名'],
@@ -524,6 +524,55 @@ const host=service=>{
       assert.deepEqual(unchanged.items,original.items);
     }
     console.log('Product editors: DNS zone and Kubernetes cluster open/cancel make zero API or Policy calls; denied Save makes one exact Policy call, preserving data.');
+
+    for(const [service,path,action,name,button,confirm] of [
+      ['dns','/api/dns/zones','dns:DeleteZone','sibling-scope.test','删除域名','确认删除'],
+      ['kubernetes','/api/kubernetes/clusters','kubernetes:DeleteCluster','sibling scope cluster','移除','确定'],
+    ]){
+      const id=inventoryFixtures.get(service)[1];
+      const original=await openInventory(service,path,'resume-sibling',sibling,200,{id});
+      const open=page.getByRole('button',{name:button+' '+name,exact:true});
+      const dialog=service==='dns'?page.getByRole('dialog',{name:'删除域名',exact:true}):
+        page.locator('.arco-popconfirm').filter({hasText:'从目录移除此集群？不会删除真实 Kubernetes 集群。'});
+      const submit=dialog.getByRole('button',{name:confirm,exact:true});
+      const productAPI=[];
+      const capture=req=>{
+        const u=new URL(req.url());
+        if(u.origin===host(service)&&u.pathname.startsWith('/api/'))productAPI.push(req.method()+' '+u.pathname);
+      };
+      page.on('request',capture);
+      try{
+        const beforeOpen=fs.statSync(policyBudget).size;
+        await open.click();
+        await submit.waitFor();
+        await dialog.getByRole('button',{name:'取消',exact:true}).click();
+        await dialog.waitFor({state:'hidden'});
+        await open.click();
+        await submit.waitFor();
+        assert.deepEqual(productAPI,[],service+' delete confirmation open and cancel');
+        assert.deepEqual(readChecks(beforeOpen),[],service+' delete preflight');
+        const expectedPath=path+'/'+encodeURIComponent(id);
+        const deleted=page.waitForResponse(r=>{
+          const u=new URL(r.url());
+          return u.origin===host(service)&&u.pathname===expectedPath&&r.request().method()==='DELETE';
+        });
+        const beforeWrite=fs.statSync(policyBudget).size;
+        await submit.click();
+        const denied=await deleted;
+        assert.equal(denied.status(),403,service);
+        await (service==='dns'?dialog.locator('.arco-alert'):page.locator('.arco-alert-error')).waitFor();
+        assert.equal(new URL(denied.url()).searchParams.get('scope'),sibling);
+        assert.deepEqual(productAPI,['DELETE '+expectedPath]);
+        const checks=readChecks(beforeWrite);
+        assert.equal(checks.length,1,JSON.stringify({service,checks}));
+        assert.ok(checks[0].version_matches,JSON.stringify({service,checks}));
+        const expectedActions=service==='dns'?[action,action]:['kubernetes:ListClusters',action];
+        assert.deepEqual(checks[0].actions.slice().sort(),expectedActions.slice().sort());
+      }finally{page.off('request',capture);}
+      const unchanged=await openInventory(service,path,'resume-sibling',sibling,200,{id});
+      assert.deepEqual(unchanged.items,original.items);
+    }
+    console.log('Product deletes: DNS zone and Kubernetes directory open/cancel make zero API or Policy calls; denied confirmation makes one exact Policy call, preserving data.');
 
     // Arco retains a visited pane. A successful grant refreshes role
     // details, but that must not fetch the now-hidden linked-policy list.
