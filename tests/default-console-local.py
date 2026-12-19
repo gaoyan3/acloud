@@ -217,6 +217,13 @@ with tempfile.TemporaryDirectory(prefix="acloud-products-") as d,contextlib.Exit
         dns_project_picker_sets=os.environ.get("ACLOUD_TEST_DNS_PROJECT_PICKER_SETS")
         dns_account_picker_sets=os.environ.get("ACLOUD_TEST_DNS_ACCOUNT_PICKER_SETS")
         dns_default_sets=os.environ.get("ACLOUD_TEST_DNS_DEFAULT_SETS")
+        document_store_review=os.environ.get("ACLOUD_TEST_DOCUMENT_STORE_REVIEW")=="1"
+        if document_store_review:
+            import runpy
+            assert not seeded and os.environ.get("ACLOUD_TEST_DNS_LIMITED_SCOPE")!="1"
+            document_fixture=runpy.run_path(str(repo/"tests/document-store-review-fixture.py"))
+            with connect_root(database=test_db,ssl_disabled=True,autocommit=True) as db,db.cursor() as cur:
+                document_fixture["seed"](cur)
         dns_limited_scope=os.environ.get("ACLOUD_TEST_DNS_LIMITED_SCOPE")=="1"
         if dns_limited_scope:
             import runpy
@@ -599,6 +606,9 @@ with tempfile.TemporaryDirectory(prefix="acloud-products-") as d,contextlib.Exit
             assert wait(policy_ready)
             check(200)
             print("Account detail member sets: 200 before, 503 during, 200 after real Policy restart",flush=True)
+            sys.exit(0)
+        if document_store_review:
+            document_fixture["verify"](tmp,api,api_port,pw,keys,spawn,port,wait)
             sys.exit(0)
         if dns_limited_scope:
             with connect_root(database=test_db,ssl_disabled=True,autocommit=True) as db,db.cursor() as cur:

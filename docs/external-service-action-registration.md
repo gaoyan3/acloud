@@ -172,4 +172,11 @@ python3 tests/external-action-candidate-policy.py target/debug/acloud-iam-policy
 选一个隔离测试服务，只开放一条 project 范围路由，覆盖注册并不授予权限、重复发布幂等、错误命名空间、
 未授权 host/upstream、未知 Action、跨账号项目、明确拒绝、Policy 不可用、回滚和后端直连阻断。
 第二个服务复用同一个发布流程，应只增加自己的登记与服务清单，无需向 IAM 源码增加路由。
+
+本地回归：独立文档库进程通过已登记的 `docs:Get` 与普通 IAM 绑定测试跨项目同 ID、可信归属、选定角色、显式拒绝、退组和精确版本；失去评审边缘时不返回内容。它仅接临时的 SQLite 评审边缘，不发布生产路由，不提供生产身份接入、受限绑定或通用 SDK 验收。
+
+```sh
+ACLOUD_TEST_DOCUMENT_STORE_REVIEW=1 ACLOUD_TEST_MYSQL_IMAGE=mysql:8.4 \
+  python3 tests/default-console-local.py target/debug/acloud-iam-api /tmp/acloud-document-store-review
+```
 其中数据行过滤另做端到端验收，不包含在第一条接口接入的验收结论中。
