@@ -3,12 +3,14 @@ import {Alert,Button,Checkbox,Input,Menu,Table,Tabs} from '@arco-design/web-reac
 import {EscapeDropdown as Dropdown,EscapePopover as Popover} from '@acloud/console-shell';
 import {IconEdit,IconLeft,IconMore,IconRefresh,IconSearch,IconSettings} from '@arco-design/web-react/icon';
 import {api,errorText} from './api.mjs';
+import {RestrictedGrantPage} from './RestrictedGrantPage.jsx';
 import {GrantPage} from './GrantPage.jsx';
 import {IAM_LIST_PAGE_SIZE,IamListPager,IamListText,IamTableTextAction} from './IamList.jsx';
 import './GroupMembersPage.css';
 
-function readTab(){
+function readTab(restrictedHere){
   const params=new URLSearchParams(location.search);
+  if(restrictedHere&&params.get('detail_tab')==='restricted')return 'restricted';
   return params.get('detail_tab')==='roles'||params.get('action')==='manage_roles'?'roles':'members';
 }
 const optional={name:'显示名称',description:'备注',added_at:'添加时间'};
@@ -19,9 +21,10 @@ const toDate=value=>{
 };
 
 export function GroupMembersPage({scope,group,activeRole,scopeName,backLabel,backHref,follow,roleHref,userHref,
-  refresh,onEdit,onDelete,onAddMember,onRemoveMember,onRemoveMembers,onAddPermission,onRevokePermission,byScope}){
+  refresh,onEdit,onDelete,onAddMember,onRemoveMember,onRemoveMembers,onAddPermission,onRevokePermission,byScope,scopeKind}){
   const headingId=useId();
-  const [input,setInput]=useState(''),[tab,setTab]=useState(readTab);
+  const restrictedHere=scopeKind==='project';
+  const [input,setInput]=useState(''),[tab,setTab]=useState(()=>readTab(restrictedHere));
   const [paging,setPaging]=useState({query:'',limit:IAM_LIST_PAGE_SIZE,trail:[null]});
   const [result,setResult]=useState(null),[retry,setRetry]=useState(0);
   const [profile,setProfile]=useState(null);
@@ -34,8 +37,9 @@ export function GroupMembersPage({scope,group,activeRole,scopeName,backLabel,bac
   const key=JSON.stringify([contextKey,query,limit,after,retry]);
   const current=result?.key===key?result:null;
   const page=current?.data;
-  const groupData=tab==='roles'?(profile?.key===contextKey?profile.data:null)
-    :(result?.contextKey===contextKey?result.data:null);
+  const roleProfile=profile?.key===contextKey?profile.data:null;
+  const memberProfile=result?.contextKey===contextKey?result.data:null;
+  const groupData=tab==='roles'?roleProfile:tab==='restricted'?(roleProfile??memberProfile):memberProfile;
   const meta=groupData?.group;
   const rows=page?.items??[];
   const picked=rows.filter(row=>selected.includes(row.id));
@@ -43,12 +47,12 @@ export function GroupMembersPage({scope,group,activeRole,scopeName,backLabel,bac
   useEffect(()=>setSelected([]),[key,tab]);
   useEffect(()=>{
     const restore=()=>{
-      const next=readTab();
-      if(next!==tab){setResult(null);setProfile(null);setTab(next);}
+      const next=readTab(restrictedHere);
+      if(next!==tab){if(next!=='restricted'){setResult(null);setProfile(null);}setTab(next);}
     };
     window.addEventListener('popstate',restore);
     return()=>window.removeEventListener('popstate',restore);
-  },[tab]);
+  },[tab,restrictedHere]);
 
   useEffect(()=>{
     const timer=setTimeout(()=>{
@@ -100,9 +104,10 @@ export function GroupMembersPage({scope,group,activeRole,scopeName,backLabel,bac
   ];
   function changeTab(next){
     if(next===tab)return;
-    setResult(null);setProfile(null);setTab(next);
+    if(next!=='restricted'){setResult(null);setProfile(null);}
+    setTab(next);
     const url=new URL(location.href);
-    if(next==='roles')url.searchParams.set('detail_tab','roles');else url.searchParams.delete('detail_tab');
+    if(next==='roles'||next==='restricted')url.searchParams.set('detail_tab',next);else url.searchParams.delete('detail_tab');
     history.replaceState(history.state,'',url);
   }
   const edit=(label)=><Button size="mini" type="text" icon={<IconEdit/>}
@@ -166,6 +171,10 @@ export function GroupMembersPage({scope,group,activeRole,scopeName,backLabel,bac
           groupPermissions={{canAdd:Boolean(onAddPermission),onAdd:name=>onAddPermission(meta??{id:group,owner:scope,name})}}
           onRevoke={onRevokePermission}/>}
       </Tabs.TabPane>
+      {restrictedHere&&<Tabs.TabPane key="restricted" title="受限授权">
+        {tab==='restricted'&&<RestrictedGrantPage scope={scope} scopeName={scopeName}
+          activeRole={activeRole} filter={{kind:'group',id:group}} refresh={refresh}/>}
+      </Tabs.TabPane>}
     </Tabs>
   </section>;
 }

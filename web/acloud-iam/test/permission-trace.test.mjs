@@ -52,3 +52,12 @@ test('detail links and return preserve the authorized display tab without arbitr
   assert.equal(back.origin,url.origin);
   assert.equal(readPermissionView(new URL('https://example.test?view=//evil.invalid')),'permissions');
 });
+
+test('direct restricted tab is a stable user-detail view, not an authorization selector',()=>{
+  const location=new URL('https://example.test/iam/users/permissions?view=restricted');
+  const href=new URL(permissionFilterHref('a/dev/docs','person','a/dev/r1',{},location),location);
+  assert.equal(readPermissionView(href),'restricted');
+  assert.equal(readWorkspace(href).scope,'a/dev/docs');
+  assert.equal(readWorkspace(href).role,'a/dev/r1');
+  assert.equal(href.searchParams.get('user'),'person');
+});

@@ -6,6 +6,7 @@ import {IconSearch} from '@arco-design/web-react/icon';
 import {api,errorText} from './api.mjs';
 import {grantScopes,permissionFilterHref,permissionTraceHref,readPermissionFilters,readPermissionView} from './permission-trace.mjs';
 import {IAM_LIST_PAGE_SIZE,IamListPager,IamListText,IamListToolbar,IamTableTextAction} from './IamList.jsx';
+import {RestrictedGrantPage} from './RestrictedGrantPage.jsx';
 import {ScopeCaption} from './OperationPage.jsx';
 import {RemoteOptions,UserGrantDialog,groupOwnerLabel} from './GrantScopeForm.jsx';
 import './PermissionSummary.css';
@@ -194,8 +195,11 @@ function RemoveUserRelation({relation,user,person,submit,reload,close}){
   </Modal>;
 }
 
-export function PermissionSummary({user,scope,scopeName,scopeKind,role,account,backHref,follow,grantContext,userHint}){
-  const [activeView,setActiveView]=useState(readPermissionView);
+export function PermissionSummary({user,scope,scopeName,scopeKind,role,account,backHref,follow,grantContext,userHint,refresh}){
+  const restrictedHere=scopeKind==='project';
+  const validView=value=>value==='restricted'&&!restrictedHere?'permissions':value;
+  const [view,setActiveView]=useState(()=>validView(readPermissionView()));
+  const activeView=validView(view);
   const [filters,setFilters]=useState(readPermissionFilters);
   const [groupDraft,setGroupDraft]=useState('');
   const [grantOpen,setGrantOpen]=useState(false);
@@ -213,14 +217,14 @@ export function PermissionSummary({user,scope,scopeName,scopeKind,role,account,b
   const settled=groupsTab?groupDraft===groupQuery:filters.q===grantQuery;
   const roles=useDetailPage({...base,collection:'roles',...(allProjects?{all_projects:true}:{}),query:grantQuery,limit:roleLimit,
       ...(filters.source?{source:filters.source}:{}),...(filters.grant_scope?{grant_scope:filters.grant_scope}:{})},
-    Boolean(scope&&!groupsTab));
+    Boolean(scope&&activeView==='permissions'));
   const groups=useDetailPage({...base,collection:'groups',...(allProjects?{all_projects:true}:{}),query:groupQuery,limit:groupLimit},Boolean(scope&&groupsTab));
-  const page=groupsTab?groups:roles;
+  const page=activeView==='restricted'?null:groupsTab?groups:roles;
   useEffect(()=>{
-    if(page.data?.user)setIdentity({context,user:page.data.user});
-    else if(page.error)setIdentity(null);
-  },[context,page.data?.user,page.error]);
-  const person=page.data?.user??(identity?.context===context?identity.user:null)??userHint;
+    if(page?.data?.user)setIdentity({context,user:page.data.user});
+    else if(page?.error)setIdentity(null);
+  },[context,page?.data?.user,page?.error]);
+  const person=page?.data?.user??(identity?.context===context?identity.user:null)??userHint;
 
   function openView(view){
     if(view===activeView)return;
@@ -232,10 +236,10 @@ export function PermissionSummary({user,scope,scopeName,scopeKind,role,account,b
     history.replaceState(history.state,'',permissionFilterHref(scope,user,role,next,new URL(location.href),activeView));
   }
   useEffect(()=>{
-    function restore(){setFilters(readPermissionFilters());setActiveView(readPermissionView());}
+    function restore(){setFilters(readPermissionFilters());setActiveView(validView(readPermissionView()));}
     window.addEventListener('popstate',restore);
     return()=>window.removeEventListener('popstate',restore);
-  },[]);
+  },[restrictedHere]);
   function trace(tab,id,name,resourceView){
     return id?<IamTableTextAction onClick={follow}
       href={permissionTraceHref({scope,user,role,tab,id,filters,view:activeView,resourceView})}>{name}</IamTableTextAction>:name;
@@ -324,6 +328,11 @@ export function PermissionSummary({user,scope,scopeName,scopeKind,role,account,b
             </>}
           </div>
         </Tabs.TabPane>
+        {restrictedHere&&<Tabs.TabPane key="restricted" title="直接受限授权">
+          {activeView==='restricted'&&<RestrictedGrantPage scope={scope} scopeName={scopeName}
+            activeRole={base.active_role} filter={{kind:'user',id:user}} refresh={refresh}
+            description="只显示授予此用户的直接绑定，不包含从用户组继承的受限授权。"/>}
+        </Tabs.TabPane>}
       </Tabs>
     </div>}
     {groupOpen&&manageHere&&person?.id&&<AddUserGroup context={grantContext} person={person} scopeKind={scopeKind}

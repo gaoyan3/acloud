@@ -4,7 +4,7 @@ import {IAM_LIST_PAGE_SIZE,IamListPager,IamListText,IamListToolbar} from './IamL
 import {api,errorText} from './api.mjs';
 
 // The server owns all visibility decisions and returns only redacted binding summaries.
-export function RestrictedGrantPage({scope,scopeName,activeRole,filter,refresh}){
+export function RestrictedGrantPage({scope,scopeName,activeRole,filter,refresh,description='这里只显示已配置的绑定，不代表实际访问许可。'}){
   const [limit,setLimit]=useState(IAM_LIST_PAGE_SIZE);
   const [trail,setTrail]=useState([null]);
   const [retry,setRetry]=useState(0);
@@ -34,7 +34,7 @@ export function RestrictedGrantPage({scope,scopeName,activeRole,filter,refresh})
     <IamListToolbar refresh={reload} refreshLabel="刷新受限授权">
       <IamListText value={'当前项目：'+(scopeName||scope)}/>
     </IamListToolbar>
-    <p>这里只显示已配置的绑定，不代表实际访问许可。</p>
+    <p>{description}</p>
     {current?.error?<Alert type={current.status===409?'warning':'error'} content={current.error}
       action={current.status===409?<Button size="small" onClick={reload}>返回第一页</Button>:null}/>:
       <Table className="iam-list-table" tableLayoutFixed size="small" border={false}

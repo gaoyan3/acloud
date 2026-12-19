@@ -8,6 +8,7 @@ import {PolicyJson} from './PolicyJson.jsx';
 import {formatPolicyJson} from './policy-json-tokens.mjs';
 import {LinkedPolicyTable} from './LinkedPolicyTable.jsx';
 import {ResourceName} from './ResourceName.jsx';
+import {RestrictedGrantPage} from './RestrictedGrantPage.jsx';
 import {RolePolicyHistory} from './RolePolicyHistory.jsx';
 import {groupOwnerLabel} from './GrantScopeForm.jsx';
 import './CatalogueDetail.css';
@@ -110,7 +111,7 @@ function CatalogueRelations({workspace,kind,item,relation,refresh,enabled,action
   </section>;
 }
 
-function CatalogueDetailTabs({workspace,kind,item,showOwner,refresh,policyHref,onPolicyClick,initialPage,actions,onPolicyDetach,onSubjectRevoke,relationActions,localTab,setTab,historyOpen,onHistoryOpen}){
+function CatalogueDetailTabs({workspace,kind,item,showOwner,refresh,policyHref,onPolicyClick,initialPage,actions,onPolicyDetach,onSubjectRevoke,relationActions,localTab,setTab,historyOpen,onHistoryOpen,projectScopeName}){
   const role=kind==='role';
   const main=role?'policies':'document';
   const historyTab="policy_history";
@@ -135,6 +136,10 @@ function CatalogueDetailTabs({workspace,kind,item,showOwner,refresh,policyHref,o
           refresh={refresh} enabled={tab===relation} actions={tab===relation?relationActions?.(relation):null}
           onRevoke={role&&tab===relation?onSubjectRevoke:null}/>
       </Tabs.TabPane>)}
+    {role&&projectScopeName&&item.view===workspace.scope&&<Tabs.TabPane key="restricted" title="受限授权">
+      {tab==='restricted'&&<RestrictedGrantPage scope={workspace.scope} scopeName={projectScopeName}
+        activeRole={workspace.active_role} filter={{kind:'role',id:item.id}} refresh={refresh}/>}
+    </Tabs.TabPane>}
     {role&&onHistoryOpen&&<Tabs.TabPane key={historyTab} title="策略变更记录">
       {tab===historyTab&&<RolePolicyHistory scope={item.owner} role={item.id}
         activeRole={workspace.active_role} refresh={refresh}/>}
@@ -152,7 +157,7 @@ function DetailScope({item,kind,showOwner}){
   </dl>;
 }
 
-export function PagedPolicyDetail({workspace,kind,id,view,showOwner,refresh,showName=false,policyHref,onPolicyClick,initialPage,onRoleAction,onPolicyDetach,onSubjectGrant,onSubjectRevoke,onMetadata,onDelete,historyOpen,onHistoryOpen}){
+export function PagedPolicyDetail({workspace,kind,id,view,showOwner,refresh,showName=false,policyHref,onPolicyClick,initialPage,onRoleAction,onPolicyDetach,onSubjectGrant,onSubjectRevoke,onMetadata,onDelete,historyOpen,onHistoryOpen,projectScopeName}){
   const [localTab,setTab]=useState(kind==='role'?'policies':'document');
   const {item,revision,error}=useItem(workspace,kind,id,view,refresh);
   const roleActions=kind==='role'&&item&&(onMetadata||onRoleAction)?<>
@@ -183,7 +188,8 @@ export function PagedPolicyDetail({workspace,kind,id,view,showOwner,refresh,show
           onClick={()=>onSubjectGrant(relation==='groups'?'group':'user',item)}>
           {relation==='groups'?'授权用户组':'授权用户'}
         </Button>:undefined}
-        localTab={localTab} setTab={setTab} historyOpen={historyOpen} onHistoryOpen={onHistoryOpen}/>
+        localTab={localTab} setTab={setTab} historyOpen={historyOpen} onHistoryOpen={onHistoryOpen}
+        projectScopeName={projectScopeName}/>
     </>}
   </div>;
 }

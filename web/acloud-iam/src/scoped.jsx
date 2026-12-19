@@ -533,7 +533,7 @@ export function ScopedConsole({session,logout}) {
         <PermissionSummary key={JSON.stringify([contextKey,permissionUser])} user={permissionUser}
           scope={scope} scopeKind={selected?.kind} scopeName={ownerText(selected,byScope)||scope} role={role} account={account?.id}
           grantContext={account?{account,scope,scopes,activeRole,submit}:null}
-          backHref={href(scope,'members',role)} follow={follow} userHint={currentUserHint?.id===permissionUser?currentUserHint:null}/>
+          backHref={href(scope,'members',role)} follow={follow} refresh={refresh} userHint={currentUserHint?.id===permissionUser?currentUserHint:null}/>
         :entitlementPage&&scope?<><IamListHeading title={title} description={hint}>
           <AccessCheck key={contextKey} activeRole={activeRole} scope={scope} submit={submit}/>
         </IamListHeading>
@@ -560,7 +560,7 @@ export function ScopedConsole({session,logout}) {
             onView={viewUser} onMutate={submit}/>}
         </>
         :groupDetail?(!validGroupScope?<Alert type="warning" content="请选择当前账号下的用户组。"/>:<GroupMembersPage key={JSON.stringify([contextKey,editingGroupScope,operation.id])}
-          scope={editingGroupScope} group={operation.id} activeRole={activeRole}
+          scope={editingGroupScope} group={operation.id} activeRole={activeRole} scopeKind={editingGroupScope===scope?selected?.kind:undefined}
           scopeName={ownerText(selected,byScope)} backLabel={traceBack?'返回用户权限':projectBack?'返回项目详情':'返回用户组列表'}
           backHref={groupDetailBack} follow={follow} refresh={refresh}
           onEdit={editGroup}
@@ -589,6 +589,7 @@ export function ScopedConsole({session,logout}) {
           backHref={catalogueBack} follow={follow}>
           <PagedPolicyDetail workspace={catalogueWorkspace} kind={catalogueKind} id={operation.id}
             view={operation.view??null} showOwner={showOwner} refresh={refresh} showName
+            projectScopeName={selected?.kind==='project'?(ownerText(selected,byScope)||scope):null}
             onRoleAction={(kind,entry,revision)=>openQuickRole(kind,entry,revision,catalogueBack)}
             onPolicyDetach={(entry,policy,revision)=>openQuickRole('detach',entry,revision,null,policy)}
             onSubjectRevoke={(subjectKind,entry,subject,revision)=>setQuickRole({kind:'revoke',role:entry,subject,subjectKind,revision,

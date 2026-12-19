@@ -2,7 +2,7 @@ import {operationHref,userPermissionHref} from './workspace.mjs';
 
 const sources=new Set(['user','group']);
 const fields=['source','grant_scope','q'];
-const views=new Set(['permissions','groups']);
+const views=new Set(['permissions','groups','restricted']);
 export function readPermissionView(url=new URL(location.href)){
   const key=url.searchParams.get('view');
   return views.has(key)?key:'permissions';
