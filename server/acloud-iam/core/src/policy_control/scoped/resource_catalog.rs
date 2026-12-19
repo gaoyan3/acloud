@@ -129,6 +129,34 @@ pub(super) fn page(g: &Graph, actions: &Actions, actor: &str, q: Query) -> R<Val
         .map(|_| format!("{}.{}", digest, start + items.len()));
     Ok(json!({"revision":g.revision,"items":items,"next":next}))
 }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ItemQuery {
+    scope: String,
+    id: String,
+    active_role: Option<ActiveRole>,
+}
+
+pub(super) fn item(g: &Graph, actor: &str, q: ItemQuery) -> R<Value> {
+    if q.id.is_empty() || q.id.len() > 600 {
+        return Err(bad("无效的资源名"));
+    }
+    let resource = g.resources.get(&q.id)
+        .filter(|r| r.owner == q.scope)
+        .ok_or_else(not_found)?;
+    // GetResource is a workspace-scoped IAM action; the product ARN
+    // identifies the exact entry, not an iam:GetResource Policy resource type.
+    default_roles::require(
+        g, actor, &resource.owner, "iam:GetResource", None, q.active_role.as_ref(),
+    ).map_err(|error| match error.0 {
+        StatusCode::FORBIDDEN | StatusCode::NOT_FOUND => not_found(),
+        _ => error,
+    })?;
+    Ok(json!({"revision":g.revision,"item":{
+        "id":resource.id,"scope":resource.owner,"resource_type":resource.resource_type,
+        "name":resource.name,
+    }}))
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -160,7 +188,7 @@ mod tests {
             );
         }
         for (id, permissions) in [
-            ("operator", json!(["iam:ListResources", "iam:ListActions"])),
+            ("operator", json!(["iam:ListResources", "iam:ListActions", "iam:GetResource"])),
             ("reader", json!("iam:ListResources")),
         ] {
             let entry = Entry {
@@ -234,6 +262,27 @@ mod tests {
         assert_eq!(absent["items"], json!([]));
         assert!(page(&g, &a, "admin", Query { resource_type: Some("obj*".into()), ..q() }).is_err());
         assert!(page(&g, &a, "admin", Query { kind: "actions".into(), ..q() }).is_err());
+    }
+    #[test]
+    fn details_recheck_exact_resource_scope_and_do_not_leak_to_list_only_users() {
+        let (mut g, _) = fixture();
+        let q = |scope: &str, suffix: &str| ItemQuery {
+            scope: scope.into(), id: format!("arn:acloud:docs:::bucket/{suffix}"),
+            active_role: None,
+        };
+        assert_eq!(item(&g, "admin", q(S, "aa")).unwrap()["item"]["name"], "aa");
+        assert_eq!(item(&g, "admin", q("a/work/prod", "ab")).unwrap()["item"]["scope"], "a/work/prod");
+        for denied in [item(&g, "alice", q(S, "aa")), item(&g, "admin", q(S, "ab")),
+                       item(&g, "admin", q(S, "not-registered"))] {
+            assert!(matches!(denied, Err(Fault(StatusCode::NOT_FOUND, _))));
+        }
+        let selected = ItemQuery {
+            active_role: Some(ActiveRole { account: S.into(), role: "missing".into() }),
+            ..q(S, "aa")
+        };
+        assert!(matches!(item(&g, "admin", selected), Err(Fault(StatusCode::NOT_FOUND, _))));
+        g.grants.remove(&("user".into(), "admin".into()));
+        assert!(matches!(item(&g, "admin", q(S, "aa")), Err(Fault(StatusCode::NOT_FOUND, _))));
     }
     #[test]
     fn separate_permissions_and_bounds() {

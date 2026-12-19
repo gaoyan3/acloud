@@ -1,7 +1,7 @@
 import React,{useEffect,useState} from 'react';
 import {Alert,Button,Input} from '@arco-design/web-react';
 import {api,errorText} from './api.mjs';
-import {catalogQuery,registration} from './resource-catalog.mjs';
+import {catalogQuery,registration,resourceDetailQuery} from './resource-catalog.mjs';
 
 function Register({scope,revision,submit,pick,back}){
   const [fields,setFields]=useState({id:'',name:'',resource_type:''});
@@ -30,6 +30,32 @@ function Register({scope,revision,submit,pick,back}){
   </form>;
 }
 
+function ResourceDetail({scope,account,role,id,pick,back}){
+  const [state,setState]=useState({});
+  useEffect(()=>{
+    const controller=new AbortController();
+    const body=resourceDetailQuery(scope,role?{account,role}:null,id);
+    api('/scoped/catalog-resource',{method:'POST',body:JSON.stringify(body),signal:controller.signal})
+      .then(data=>{if(!controller.signal.aborted)setState({item:data.item});})
+      .catch(e=>{if(!controller.signal.aborted)setState({error:errorText(e)});});
+    return ()=>controller.abort();
+  },[scope,account,role,id]);
+  const {item,error}=state;
+  return <section className="iam-access-check" aria-label="资源详情">
+    <div className="iam-check-actions">
+      <Button onClick={back}>返回资源目录</Button>
+      {item&&<Button type="primary" onClick={()=>pick('resource',item.id)}>检查此资源权限</Button>}
+    </div>
+    {error?<Alert type="error" content={error}/>:!item?<p>正在加载…</p>:
+      <div className="iam-check-result">
+        <h3>{item.name}</h3>
+        <p>资源类型　{item.resource_type}</p>
+        <p>归属范围　<code>{item.scope}</code></p>
+        <p>资源 ARN　<code>{item.id}</code></p>
+      </div>}
+  </section>;
+}
+
 export function ResourceCatalog({kind,scope,activeRole,submit,pick,back}){
   const resources=kind==='resources';
   const [input,setInput]=useState('');
@@ -37,6 +63,7 @@ export function ResourceCatalog({kind,scope,activeRole,submit,pick,back}){
   const [query,setQuery]=useState({prefix:'',type:'',history:[]});
   const [state,setState]=useState({});
   const [register,setRegister]=useState(false);
+  const [detailId,setDetailId]=useState(null);
   const {account,role}=activeRole??{};
   useEffect(()=>{
     const controller=new AbortController();
@@ -53,6 +80,8 @@ export function ResourceCatalog({kind,scope,activeRole,submit,pick,back}){
     setQuery({prefix,type,history});
   }
   const {data,error}=state;
+  if(resources&&detailId)return <ResourceDetail key={JSON.stringify([scope,account,role,detailId])}
+    scope={scope} account={account} role={role} id={detailId} pick={pick} back={()=>setDetailId(null)}/>;
   if(register)return <Register scope={scope} revision={data.revision} submit={submit} pick={pick}
     back={()=>{setRegister(false);load([]);}}/>;
   return <section className="iam-access-check">
@@ -77,7 +106,8 @@ export function ResourceCatalog({kind,scope,activeRole,submit,pick,back}){
       {!data.items.length&&<p>没有匹配项</p>}
       {data.items.map(item=><article key={item.id} className="iam-check-result">
         <div><Button size="small" onClick={()=>pick(resources?'resource':'action',item.id)}>选用</Button>{' '}
-          {resources&&<strong>{item.name} · {item.resource_type}</strong>}</div>
+          {resources&&<><strong>{item.name} · {item.resource_type}</strong>{' '}
+          <Button size="small" type="text" onClick={()=>setDetailId(item.id)}>详情</Button></>}</div>
         <code>{item.id}</code>
         {!resources&&Object.entries(item.resource_types??{}).map(([type,pattern])=>
           <div key={type}>{type}{item.required_types?.includes(type)?'（必需）':''} · <code>{String(pattern)}</code></div>)}

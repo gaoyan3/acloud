@@ -2351,6 +2351,13 @@ async fn core(s:&Arc<App>,req:Request)->R<Response>{
             .map_err(|_|Fault(StatusCode::SERVICE_UNAVAILABLE,"用户权限暂不可用"))??;
         return Ok(Json(value).into_response());
     }
+    if method==Method::POST&&path=="/api/scoped/catalog-resource"{
+        let q:resource_catalog::ItemQuery=body(req).await?;
+        let g=s.live.load_full();
+        let result=blocking_with_policy_entry(move||resource_catalog::item(&g,&actor,q)).await
+            .map_err(|_|Fault(StatusCode::SERVICE_UNAVAILABLE,POLICY_UNAVAILABLE))??;
+        return Ok(Json(result).into_response());
+    }
     if method==Method::POST&&path=="/api/scoped/catalog"{
         let q:resource_catalog::Query=body(req).await?;
         let g=s.live.load_full();
@@ -2504,6 +2511,7 @@ fn scoped_log_route(path: &str) -> Route {
         "/api/scoped/check",
         "/api/scoped/explain",
         "/api/scoped/catalog",
+        "/api/scoped/catalog-resource",
         "/api/scoped/account-admin/changes",
         "/api/scoped/kubernetes/register",
         "/api/scoped/role-policy-preview",

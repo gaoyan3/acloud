@@ -3,6 +3,10 @@ export function catalogQuery(scope,activeRole,kind,prefix,cursor,resourceType=""
   return {scope,kind,prefix:prefix.trim(),limit:20,...(type?{resource_type:type}:{}),...(cursor?{cursor}:{}),...(activeRole?{active_role:activeRole}:{})};
 }
 
+export function resourceDetailQuery(scope,activeRole,id){
+  return {scope,id,...(activeRole?{active_role:activeRole}:{})};
+}
+
 export function registration(scope,fields){
   const id=fields.id.trim(),name=fields.name.trim(),resource_type=fields.resource_type.trim();
   if(!/^arn:[!-~]+$/.test(id)||id.length>600||/[?*]/.test(id)||id.startsWith('arn:acloud:iam:'))

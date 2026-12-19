@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {catalogQuery,registration} from '../src/resource-catalog.mjs';
+import {catalogQuery,registration,resourceDetailQuery} from '../src/resource-catalog.mjs';
 
 test('目录沿用工作区和选定角色，首页不发送旧游标',()=>{
   const role={account:'a/x',role:'auditor'};
@@ -20,4 +20,12 @@ test('resource type is scoped to resource queries and retained with a cursor',()
   assert.deepEqual(catalogQuery('a/x/p',null,'resources',' arn:acloud:docs: ','v.20',' object '),
     {scope:'a/x/p',kind:'resources',prefix:'arn:acloud:docs:',limit:20,resource_type:'object',cursor:'v.20'});
   assert.equal(catalogQuery('a/x/p',null,'actions','',null,'object').resource_type,undefined);
+});
+
+test('resource details keep the exact owner context and selected role',()=>{
+  const role={account:'a/x',role:'reader'};
+  assert.deepEqual(resourceDetailQuery('a/x/p',role,'arn:acloud:docs:::bucket/item'),
+    {scope:'a/x/p',active_role:role,id:'arn:acloud:docs:::bucket/item'});
+  assert.deepEqual(resourceDetailQuery('a/x',null,'arn:acloud:docs:::bucket/item'),
+    {scope:'a/x',id:'arn:acloud:docs:::bucket/item'});
 });
