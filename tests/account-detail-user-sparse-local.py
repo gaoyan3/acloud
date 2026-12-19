@@ -7,7 +7,7 @@ from pathlib import Path
 import runpy
 import secrets
 from statistics import median
-from time import perf_counter
+from time import perf_counter, sleep
 
 helpers=runpy.run_path(str(Path(__file__).with_name("product-policy-rollover-local.py")))
 c,f=helpers["console"],helpers["fixture"]
@@ -42,7 +42,7 @@ def run(args):
             sql("scoped_member",(f"('{u}','{projects[i//2]}')" for i,u in enumerate(people))))
         with c.serve(args.bin_dir.resolve(),db,creds,args.out.resolve(),fixture_password=password,
                      policy_proxy=lambda upstream:c.trace_policy_http(upstream,traces,version_proof=True,
-                         listen_backlog=32 if args.concurrent_updates else None)) as (ports,unavailable):
+                         listen_backlog=32 if args.concurrent_updates or args.mixed_load else None)) as (ports,unavailable):
             iam,account,pdp=(ports[k] for k in ("iam","account","policy"))
             def login(user):
                 _,header=c.expect(c.request(iam,"/api/login",method="POST",
@@ -114,6 +114,41 @@ def run(args):
                 if args.max_requests is not None:assert max(calls)<=args.max_requests,calls
                 if args.local_variants:assert min(calls)>3,calls
                 results.append({"limit":count,"requests":max(calls),"p50_ms":round(median(ms),3)})
+            if args.mixed_load:
+                rate=48
+                count=144
+                def probe(term,ids):
+                    result,_=c.expect(c.request(account,ROUTE,method="POST",cookie=cookie,intent="account-admin",
+                        payload={"account":ACCOUNT,"tab":"users","query":term,"limit":15}),{200},"mixed Account user page")
+                    assert result["revision"]==revision
+                    assert [row["id"] for row in result["items"]]==ids
+                def batch(mixed):
+                    start=perf_counter()+.15
+                    offset=len(traces)
+                    def timed(idx,term,ids,shift):
+                        planned=start+idx/rate+shift
+                        sleep(max(0,planned-perf_counter()))
+                        probe(term,ids)
+                        return (perf_counter()-planned)*1000
+                    def summarize(times):
+                        times=sorted(task.result() for task in times)
+                        return {"p50_ms":round(median(times),3),"p95_ms":round(times[(len(times)*95+99)//100-1],3)}
+                    with ThreadPoolExecutor(max_workers=6) as long,ThreadPoolExecutor(max_workers=6) as short:
+                        sparse=[long.submit(timed,i,NEEDLE,expected[:15],0) for i in range(count)] if mixed else []
+                        direct=[short.submit(timed,i,actor,[uid],.005) for i in range(count)]
+                        direct_ms=summarize(direct)
+                        sparse_ms=summarize(sparse) if sparse else None
+                    wire=traces[offset:]
+                    admission={"iam:GetAccount","iam:ViewAccountConsole","iam:ListUsers"}
+                    assert sum(set(acts)==admission for _,acts,*_ in wire)==count*(2 if mixed else 1)
+                    assert all(code==200 and asked==used==revision and exact and set(acts) in (admission,{"iam:ListUsers"})
+                               for code,acts,_,asked,used,exact in wire),wire
+                    if not mixed:assert len(wire)==count,wire
+                    if mixed and args.max_requests is not None:
+                        assert len(wire)<=count*(1+args.max_requests),wire
+                    return {"direct":direct_ms,"sparse":sparse_ms,"policy_requests":len(wire)}
+                for _ in range(8):probe(actor,[uid])
+                results.append({"rate_per_path":rate,"pages_per_path":count,"independent":batch(False),"mixed":batch(True)})
             assert old
             denied={160,166}
             remaining=allowed-denied
@@ -166,5 +201,6 @@ if __name__=="__main__":
     p.add_argument("--max-requests",type=int)
     p.add_argument("--policies",type=int,choices=(512,120000),help="seed a synthetic Policy snapshot")
     p.add_argument("--concurrent-updates",action="store_true",help="verify immediate same-session bursts after four changes")
+    p.add_argument("--mixed-load",action="store_true",help="compare direct member list delay with and without concurrent sparse reads")
     p.add_argument("--local-variants",action="store_true",help="exercise the bounded proof fallback")
     run(p.parse_args())
