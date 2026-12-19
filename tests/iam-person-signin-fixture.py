@@ -1,7 +1,12 @@
 """Global sign-in suspension versus tenant-only access suspension."""
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from http.client import HTTPConnection
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
 import runpy
+from threading import Event, Thread
 from urllib.parse import urlencode
 
 KIT = runpy.run_path(str(Path(__file__).with_name("iam-replica-baseline-fixture.py")))
@@ -10,7 +15,57 @@ wait_policy_revision = KIT["wait_policy_revision"]
 DNS = KIT["dns"]
 
 
-def verify(a,b,edge_a,edge_b,account,dns_port,password,evidence):
+@contextmanager
+def verification_gate(listen_port, upstream):
+    """Delay one normal verification request on the isolated local fixture."""
+    pause, entered, resume = Event(), Event(), Event()
+    held_status = []
+
+    class Gate(BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            pass
+
+        def do_POST(self):
+            if self.path != "/internal/account/verify-password":
+                self.send_error(404)
+                return
+            held = pause.is_set()
+            if held:
+                pause.clear()
+                entered.set()
+                if not resume.wait(3):
+                    self.send_error(503)
+                    return
+            conn = HTTPConnection("127.0.0.1", upstream, timeout=2)
+            try:
+                conn.request("POST", self.path,
+                             self.rfile.read(int(self.headers["Content-Length"])),
+                             {"Authorization": self.headers["Authorization"],
+                              "Content-Type": self.headers["Content-Type"]})
+                response = conn.getresponse()
+                body = response.read()
+                if held:
+                    held_status.append(response.status)
+                self.send_response(response.status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            finally:
+                conn.close()
+
+    with ThreadingHTTPServer(("127.0.0.1", listen_port), Gate) as server:
+        worker = Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        try:
+            yield pause, entered, resume, held_status
+        finally:
+            resume.set()
+            server.shutdown()
+            worker.join()
+
+
+def verify(a,b,edge_a,edge_b,account,dns_port,password,evidence,gate):
     def read(port,path,status=200,**kwargs):
         actual,data,headers=request(port,path,**kwargs)
         assert actual==status,(path,actual,status,data)
@@ -73,6 +128,27 @@ def verify(a,b,edge_a,edge_b,account,dns_port,password,evidence):
     iam_change({**suspension,"disabled":False})
     assert read(dns_port,dns_path,cookie=tokens[0])[0]["items"]
 
+    # A normal sign-in whose IAM version changes during Account verification
+    # must be retried. It may neither mint a session nor rotate an old cookie.
+    pause, entered, resume, held_status = gate
+    pause.set()
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pending = pool.submit(request,b,"/api/login",method="POST",cookie=tokens[0],
+                              payload={"username":target,"password":password})
+        try:
+            assert entered.wait(2)
+            revised=read(a,"/api/scoped/changes",201,method="POST",cookie=admin,
+                         payload={"expected_revision":current(),"change":suspension})[0]["revision"]
+            assert session(b,tokens[0])["revision"]==revised
+        finally:
+            resume.set()
+        status,data,headers=pending.result(timeout=5)
+        assert held_status==[200],held_status
+        assert status==503 and "set-cookie" not in headers and "user" not in data,(status,data)
+    assert_signed_in(tokens,True)
+    assert evidence(target)==(False,2,[])
+    iam_change({**suspension,"disabled":False})
+
     disabled={"kind":"set_personal_sign_in","user":target,"disabled":True}
     # Only the account-admin channel may request this identity-wide change.
     iam_change(disabled,403)
@@ -111,4 +187,5 @@ def verify(a,b,edge_a,edge_b,account,dns_port,password,evidence):
         "explicit_deny_status":403,"global_disable_revision":blocked,"restore_revision":restored,
         "invalidated_sessions":2,"unrelated_session_survived":True,"old_login_status":401,
         "restore_keeps_old_sessions_revoked":True,"fresh_login_restored":True,
-        "audit_and_session_deletion_verified":True}
+        "audit_and_session_deletion_verified":True,
+        "in_flight_login_new_revision_status":503,"existing_cookie_preserved":True}

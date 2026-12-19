@@ -712,6 +712,12 @@ with tempfile.TemporaryDirectory(prefix="acloud-products-") as d,contextlib.Exit
                 peer_cmd[-1]=str(alternate_path)
             peer_env={**env,"ACLOUD_SCOPED_POLICY_URL":f"http://127.0.0.1:{peer_edge_port}",
                       "ACLOUD_IAM_SNAPSHOT_CATCHUP":"1" if iam_replica_catchup else "0"}
+            if iam_person_signin:
+                import runpy
+                signin_fixture=runpy.run_path(str(repo/"tests/iam-person-signin-fixture.py"))
+                gate_port=port()
+                verification_gate=stack.enter_context(signin_fixture["verification_gate"](gate_port,account_api_port))
+                peer_env["ACLOUD_ACCOUNT_ORIGIN"]=f"http://127.0.0.1:{gate_port}"
             spawn([*edge_cmd[:2],f"127.0.0.1:{peer_edge_port}",backend,str(tmp/"peer-policy.sqlite")],
                   edge_env,label="scoped-policy-peer")
             def ready_peer():
@@ -758,9 +764,8 @@ with tempfile.TemporaryDirectory(prefix="acloud-products-") as d,contextlib.Exit
                         cur.execute("SELECT revision,operation FROM scoped_audit WHERE target=%s AND operation IN "
                                     "('disable_person_signin','enable_person_signin') ORDER BY revision",(user,))
                         return blocked,count,list(cur.fetchall())
-                import runpy
-                result=runpy.run_path(str(repo/"tests/iam-person-signin-fixture.py"))["verify"](
-                    api_port,peer_port,edge_port,peer_edge_port,account_api_port,dns_http,pw,evidence)
+                result=signin_fixture["verify"](
+                    api_port,peer_port,edge_port,peer_edge_port,account_api_port,dns_http,pw,evidence,verification_gate)
                 (out/"iam-person-signin.json").write_text(json.dumps(result,indent=2)+"\n")
                 print(json.dumps(result),flush=True)
                 sys.exit(0)

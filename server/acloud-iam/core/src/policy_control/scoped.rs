@@ -2164,18 +2164,18 @@ async fn core(s:&Arc<App>,req:Request)->R<Response>{
             let q:Login=body(req).await?;
             if q.password.len()>1024||!slug(&q.username){return Err(Fault(StatusCode::UNAUTHORIZED,"用户名或密码错误"));}
             let _permit=s.passwords.try_acquire().map_err(|_|Fault(StatusCode::TOO_MANY_REQUESTS,"登录尝试太多"))?;
+            // Bind the shared-session issuance fence to the graph *before*
+            // Account verifies the credential. A later graph cannot attest to
+            // a verification that was already in flight when it was published.
+            let verified_graph=s.shared_sessions.as_ref().map(|_|s.live.load_full());
             let verified=s.identity.verify(&q.username,&q.password).await?;
-            let user_id={
-                let g=s.live.load();
-                verified.filter(|id|g.login_ids.get(&q.username)==Some(id)&&g.users.contains_key(id))
-            };
-            let Some(user_id)=user_id else{
+            let graph=verified_graph.unwrap_or_else(||s.live.load_full());
+            let Some(user_id)=verified.filter(|id|graph.login_ids.get(&q.username)==Some(id)&&graph.users.contains_key(id)) else{
                 s.fails.lock().unwrap_or_else(|e|e.into_inner()).1+=1;
                 return Err(Fault(StatusCode::UNAUTHORIZED,"用户名或密码错误"));
             };
             // Authorize identity before replacing the existing cookie. Workspace discovery
             // has a separate collection permission and is never performed during login.
-            let graph=s.live.load_full();
             if graph.signin_blocked.contains(&user_id){
                 return Err(Fault(StatusCode::UNAUTHORIZED,"用户名或密码错误"));
             }

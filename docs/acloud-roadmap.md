@@ -135,7 +135,7 @@ flowchart TB
 
 **个人用户停用（共享会话模式，后端）**：先应用新版 IAM DDL。账号管理的变更接口接受 `set_personal_sign_in`，目标为不可变的个人用户 ID。停用与恢复分别由 `iam:DisablePersonalSignIn`、`iam:EnablePersonalSignIn` 对目标用户 ARN 判定，不按用户名或预置角色判断。停用标记、该用户全部会话删除和变更审计在同一个 IAM 事务内提交；登录签发也核对同一个提交版本。恢复只允许重新登录，不恢复旧会话，也不改成员、角色与策略。停用单一账号仍是另一项操作：只阻断该账号的访问，不退出用户在平台和其他账号的会话。
 
-此能力需要 IAM 各实例统一启用共享会话，不增开受限授权写入口，也不提供新的前端按钮。以 `ACLOUD_TEST_IAM_PERSON_SIGNIN=1` 在隔离夹具复跑。**密码重置尚未开放给用户**：Account 已有默认关闭的内部改密接口。仅在隔离验证应用 Account DDL 和 [可选改密授权](../tools/sql/acloud-account/password-reset-grants.sql)，并开启 `ACLOUD_ACCOUNT_PASSWORD_RESET=1`。改密和操作回执在同一个 Account 事务；回执只有操作 ID、用户 ID、顺序和提交时间，不含密码或哈希。相同操作只能在仍是最新一次变更且请求匹配时返回原回执；更旧的操作不会覆盖较新的密码。用 `ACLOUD_TEST_ACCOUNT_RESET_INTERNAL=1` 验证。IAM 还没有调用这个接口，不应在现网开启；接入时必须先暂停目标登录并吊销旧会话，Account 结果不确定时不能解除暂停。
+此能力需要 IAM 各实例统一启用共享会话，不增开受限授权写入口，也不提供新的前端按钮。以 `ACLOUD_TEST_IAM_PERSON_SIGNIN=1` 在隔离夹具复跑。**密码重置尚未开放给用户**：Account 已有默认关闭的内部改密接口。仅在隔离验证应用 Account DDL 和 [可选改密授权](../tools/sql/acloud-account/password-reset-grants.sql)，并开启 `ACLOUD_ACCOUNT_PASSWORD_RESET=1`。改密和操作回执在同一个 Account 事务；回执只有操作 ID、用户 ID、顺序和提交时间，不含密码或哈希。相同操作只能在仍是最新一次变更且请求匹配时返回原回执；更旧的操作不会覆盖较新的密码。用 `ACLOUD_TEST_ACCOUNT_RESET_INTERNAL=1` 验证。IAM 还没有调用这个接口，不应在现网开启；接入时必须先暂停目标登录并吊销旧会话，Account 结果不确定时不能解除暂停。 共享会话登录在调用 Account 验密前固定 IAM 快照版本，签发事务在主库复核同一版本；期间版本变化时不签发、不覆盖原会话，客户端可重新登录。
 
 ### 6.2 服务账号与 STS
 
