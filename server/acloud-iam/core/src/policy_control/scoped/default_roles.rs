@@ -20,7 +20,7 @@ pub(super) fn registry(registry:&mut Value)->Result<(),String>{
     for action in WORKSPACE_ACTIONS.iter().chain(ACCOUNT_ACTIONS).copied()
         .chain(SELF.iter().copied())
         .chain(["iam:GetResource","iam:ListWorkspace","iam:ListUsers","iam:ListProjects","iam:ListGroups","iam:ListRoles","iam:ListPolicies","iam:ListRoleGrants","iam:ListScopeRoleGrants","iam:ListRoleSubjects","iam:ListGrantAudit","iam:ListRolePolicyAudit","iam:ListPersonalUsers","iam:SimulateUserAccess","iam:ExplainAccess","iam:ListResources","iam:ListActions",
-            "iam:CreateAccount","iam:DeleteAccount","iam:CreateUser","iam:UpdateUser"]){
+            "iam:CreateAccount","iam:DeleteAccount","iam:CreateUser","iam:UpdateUser","iam:DisablePersonalSignIn","iam:EnablePersonalSignIn"]){
         actions.insert(action.into(),json!({"resource_types":{"iam-target":"arn:acloud:iam::*:*"},"required_types":["iam-target"]}));
     }
     Ok(())
@@ -283,6 +283,13 @@ pub(super) fn authorize_change(g:&Graph,actor:&str,change:&Change,active:Option<
             Ok(())
         }
         Change::EditPerson{user:id,..}=>check("system","iam:UpdateUser",user(id)),
+        Change::SetPersonalSignIn{user:id,disabled}=>{
+            // Input is a stable ID, not a username or role alias. A missing
+            // identity must not turn the check into a workspace-wide grant.
+            let arn=g.user_arn(id).filter(|_|g.users.contains_key(id)).ok_or_else(forbidden)?;
+            let action=if *disabled{"iam:DisablePersonalSignIn"}else{"iam:EnablePersonalSignIn"};
+            check("system",action,Some(arn))
+        },
         Change::AddMember{username,scope}=>{
             let arn=g.login_ids.get(username.trim()).and_then(|id|g.user_arn(id));
             check(scope,"iam:SetMember",arn)

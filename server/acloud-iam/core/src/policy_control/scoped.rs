@@ -123,6 +123,7 @@ struct Graph {
     descriptions: BTreeMap<(String,String),String>,
     scopes: BTreeMap<String, Scope>, users: BTreeMap<String, User>,
     login_ids: BTreeMap<String,String>,
+    signin_blocked:BTreeSet<String>,
     account_owners: BTreeMap<String,String>,
     account_catalog_ids: BTreeSet<String>,
     group_codes: BTreeMap<String,String>,
@@ -638,6 +639,12 @@ fn load(db:&Db, head:&Value, remote:&Remote, previous:Option<&Graph>)->Result<Gr
         }
         account_owners.insert(account,user);Ok(())
     })?;
+    let mut signin_blocked=BTreeSet::new();
+    each(db,"SELECT user_id FROM scoped_person_signin_block",|r|{
+        let [user]:[String;1]=r.try_into().map_err(|_|"signin block row shape")?;
+        if !users.contains_key(&user){return Err("unknown blocked identity".into());}
+        signin_blocked.insert(user);Ok(())
+    }).map_err(|_|"personal sign-in schema missing or invalid: apply IAM ddl.sql first".to_owned())?;
     let mut disabled_accounts=BTreeMap::<String,BTreeSet<String>>::new();
     each(db,"SELECT user_id,account_id FROM scoped_account_suspension",|r|{
         let [user,account]:[String;2]=r.try_into().map_err(|_|"suspension row shape")?;
@@ -749,7 +756,7 @@ fn load(db:&Db, head:&Value, remote:&Remote, previous:Option<&Graph>)->Result<Gr
     let catalog_index=catalog_page::Index::build(&scopes,&roles,&policies,&groups);
     let account_catalog_ids=scopes.values().filter(|scope|scope.kind=="account").map(|scope|scope.id.clone()).collect();
     let workspace_member_index=workspace_members::Index::new(&scopes,&members,&disabled_accounts,&users);
-    let mut graph=Graph{limited:Default::default(),resource_index:resource_catalog::index(&resources),catalog_index,revision,descriptions,scopes,users,login_ids,account_owners,account_catalog_ids,group_codes,group_created,groups_by_code,not_resource_allows,workspace_metadata_policies,disabled_accounts,personal_details,members,policies,roles,role_policies,resources,groups,user_groups,members_by_group,group_member_added,grants,project_wildcards,wildcard_order,grant_order,entitlements_index,workspace_member_index,evaluator};
+    let mut graph=Graph{limited:Default::default(),resource_index:resource_catalog::index(&resources),catalog_index,revision,descriptions,scopes,users,login_ids,signin_blocked,account_owners,account_catalog_ids,group_codes,group_created,groups_by_code,not_resource_allows,workspace_metadata_policies,disabled_accounts,personal_details,members,policies,roles,role_policies,resources,groups,user_groups,members_by_group,group_member_added,grants,project_wildcards,wildcard_order,grant_order,entitlements_index,workspace_member_index,evaluator};
     graph.limited=data_scope::load(db,&graph)?;
     Ok(graph)
 }
@@ -835,6 +842,7 @@ enum Change {
     RemoveWorkspace { id:String },
     User { id:Option<String>, username:Option<String>, #[serde(default)] name:String, password:String, #[serde(default)] scope:Option<String>, #[serde(default)] details:PersonDetails },
     EditPerson { user:String, name:String, details:PersonDetails },
+    SetPersonalSignIn { user:String, disabled:bool },
     AddMember { username:String, scope:String },
     RemoveMember { user:String, scope:String },
     SetAccountAccess { account:String, user:String, disabled:bool },
@@ -951,7 +959,7 @@ fn account_users_page(g:&Graph,actor:&str,q:AccountUsersPage)->R<Value>{
 fn account_admin_change(g:&Graph,actor:&str,change:&Change)->R<()>{
     require_account_admin(g,actor)?;
     let target=match change{
-        Change::Account{..}|Change::User{scope:None,..}|Change::EditPerson{..}=>"system",
+        Change::Account{..}|Change::User{scope:None,..}|Change::EditPerson{..}|Change::SetPersonalSignIn{..}=>"system",
         Change::Grant{subject_kind,role,scope,..}|Change::Revoke{subject_kind,role,scope,..}
             if subject_kind=="user"&&scope=="system"&&g.roles.get(role).is_some_and(|r|r.owner=="system")=>"system",
         Change::ReplaceSystemRoleMember{role,..} if g.roles.get(role).is_some_and(|r|r.owner=="system")=>"system",
@@ -1249,6 +1257,15 @@ fn write(
             save_person_details(db,id,&details)?;
             db.exec(&format!("UPDATE scoped_user SET name={} WHERE id={}",bin(name.trim()),bin(id)))?;
             ("edit_person",id.to_owned())
+        }
+        Change::SetPersonalSignIn{user,disabled}=>{
+            allowed(g,actor,"system")?;
+            if app.shared_sessions.is_none(){
+                return Err(Fault(StatusCode::SERVICE_UNAVAILABLE,"全局登录管理需要启用共享会话"));
+            }
+            if !g.users.contains_key(&user){return Err(not_found());}
+            shared_sessions::set_signin(db,&user,disabled)?;
+            (if disabled{"disable_person_signin"}else{"enable_person_signin"},user)
         }
         Change::SetAccountAccess{account,user,disabled}=>{
             let user=account_member(g,actor,&account,&user)?;
@@ -2095,7 +2112,9 @@ async fn core(s:&Arc<App>,req:Request)->R<Response>{
             snapshot_refresh::Refresh::require(s).await?;
             let g=s.live.load();
             if g.revision<=after {return Ok(StatusCode::NO_CONTENT.into_response());}
-            if !g.limited.is_empty(){return Err(Fault(StatusCode::SERVICE_UNAVAILABLE,"旧评审快照无法表示受限授权"));}
+            if !g.limited.is_empty()||!g.signin_blocked.is_empty(){
+                return Err(Fault(StatusCode::SERVICE_UNAVAILABLE,"旧评审快照无法表示受限授权或个人登录状态"));
+            }
             return Ok(Json(g.wire(s.registry.clone())).into_response());
         }
     }
@@ -2112,7 +2131,7 @@ async fn core(s:&Arc<App>,req:Request)->R<Response>{
     let key=token(req.headers());
     let login=method==Method::POST&&path=="/api/login";
     let logout=method==Method::POST&&path=="/api/logout";
-    let (me,observed)=if login||logout{(None,None)}else if let Some(store)=s.shared_sessions.as_ref(){
+    let (mut me,observed)=if login||logout{(None,None)}else if let Some(store)=s.shared_sessions.as_ref(){
         match key{
             Some(key)=>store.lookup(&s.db,key).await?.map_or((None,None),|(user,revision)|(Some(user),Some(revision))),
             None=>(None,None),
@@ -2124,6 +2143,9 @@ async fn core(s:&Arc<App>,req:Request)->R<Response>{
     };
     if me.is_some()||login{
         snapshot_refresh::Refresh::require_observed(s,observed).await?;
+    }
+    if me.as_ref().is_some_and(|id|s.live.load().signin_blocked.contains(id)){
+        me=None;
     }
     match (&method,path.as_str()) {
         (&Method::GET,"/api/session")=>{
@@ -2154,6 +2176,9 @@ async fn core(s:&Arc<App>,req:Request)->R<Response>{
             // Authorize identity before replacing the existing cookie. Workspace discovery
             // has a separate collection permission and is never performed during login.
             let graph=s.live.load_full();
+            if graph.signin_blocked.contains(&user_id){
+                return Err(Fault(StatusCode::UNAUTHORIZED,"用户名或密码错误"));
+            }
             let data=home_session(&graph,&user_id)?;
             let keystr=URL_SAFE_NO_PAD.encode(random::<32>()?);
             let ttl=shared_sessions::TTL;
@@ -2496,7 +2521,7 @@ async fn core(s:&Arc<App>,req:Request)->R<Response>{
     let account_admin=s.dev_console&&path=="/api/scoped/account-admin/changes";
     if method==Method::POST&&(path=="/api/scoped/changes"||account_admin){
         let q:Mutation=body(req).await?;
-        if !account_admin&&matches!(&q.change,Change::ReplaceSystemRoleMember{..}){return Err(forbidden());}
+        if !account_admin&&matches!(&q.change,Change::ReplaceSystemRoleMember{..}|Change::SetPersonalSignIn{..}){return Err(forbidden());}
         if s.dev_console&&matches!(&q.change,Change::User{..}|Change::EditPerson{..})&&!account_admin{
             return Err(Fault(StatusCode::FORBIDDEN,"请在账号管理创建个人用户；IAM 只添加已有用户"));
         }
@@ -2847,7 +2872,7 @@ impl Wire {
         let engine=PolicySnapshot::load(Cursor::new(raw))?;
         Ok(Graph{limited:Default::default(),resource_index:Default::default(),catalog_index:catalog_page::Index::default(),revision:self.revision,scopes:self.scopes,
             users,
-            login_ids:BTreeMap::new(),descriptions:BTreeMap::new(),account_owners:BTreeMap::new(),account_catalog_ids:BTreeSet::new(),group_codes:BTreeMap::new(),group_created:BTreeMap::new(),groups_by_code:BTreeMap::new(),not_resource_allows:BTreeSet::new(),workspace_metadata_policies:BTreeMap::new(),disabled_accounts:BTreeMap::new(),personal_details:BTreeMap::new(),
+            login_ids:BTreeMap::new(),signin_blocked:BTreeSet::new(),descriptions:BTreeMap::new(),account_owners:BTreeMap::new(),account_catalog_ids:BTreeSet::new(),group_codes:BTreeMap::new(),group_created:BTreeMap::new(),groups_by_code:BTreeMap::new(),not_resource_allows:BTreeSet::new(),workspace_metadata_policies:BTreeMap::new(),disabled_accounts:BTreeMap::new(),personal_details:BTreeMap::new(),
             members:self.members,policies:self.policies,roles:self.roles,role_policies:self.role_policies,
             resources:self.resources,groups:self.groups,user_groups:self.user_groups,members_by_group:BTreeMap::new(),group_member_added:BTreeMap::new(),grants,project_wildcards,wildcard_order:BTreeMap::new(),grant_order:BTreeMap::new(),entitlements_index:entitlements::page::Index::default(),workspace_member_index:workspace_members::Index::default(),evaluator:Evaluator::Review(engine)})
     }

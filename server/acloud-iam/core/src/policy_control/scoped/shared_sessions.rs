@@ -3,6 +3,7 @@
 use super::*;
 
 const UNAVAILABLE:Fault=Fault(StatusCode::SERVICE_UNAVAILABLE,"IAM 会话存储暂不可用");
+const DISABLED:Fault=Fault(StatusCode::UNAUTHORIZED,"用户名或密码错误");
 const CAPACITY:Fault=Fault(StatusCode::SERVICE_UNAVAILABLE,"会话容量已满");
 const LIMIT:u64=1000;
 pub(super) const TTL:u32=28800;
@@ -45,7 +46,9 @@ impl Store {
             // authority's committed revision together. DB time owns expiry.
             let row=db.one(&format!("SELECT revision,COALESCE(
                 (SELECT user_id FROM scoped_console_session
-                 WHERE digest={} AND expires_at>UTC_TIMESTAMP(6)),'')
+                 WHERE digest={} AND expires_at>UTC_TIMESTAMP(6)
+                 AND NOT EXISTS (SELECT 1 FROM scoped_person_signin_block b
+                                 WHERE b.user_id=scoped_console_session.user_id)),'')
                 FROM scoped_revision WHERE id=1",bin(key))).map_err(|_|UNAVAILABLE)?
                 .ok_or(UNAVAILABLE)?;
             let [rev,user]:[Vec<u8>;2]=row.try_into().map_err(|_|UNAVAILABLE)?;
@@ -68,6 +71,9 @@ impl Store {
                 let rev=db.one("SELECT revision FROM scoped_revision WHERE id=1 FOR SHARE")?
                     .ok_or_else(||"missing scoped revision".to_owned())?;
                 if number(&rev[0])?!=expected{return Err(IssueError::Store);}
+                if db.one(&format!("SELECT 1 FROM scoped_person_signin_block WHERE user_id={}",bin(&user)))?.is_some(){
+                    return Err(IssueError::Disabled);
+                }
                 db.one("SELECT id FROM scoped_console_session_guard WHERE id=1 FOR UPDATE")?
                     .ok_or_else(||"missing shared session guard".to_owned())?;
                 db.exec("DELETE FROM scoped_console_session WHERE expires_at<=UTC_TIMESTAMP(6)")?;
@@ -81,16 +87,30 @@ impl Store {
                     VALUES({},{},UTC_TIMESTAMP(6)+INTERVAL {} SECOND)",bin(key),bin(&user),TTL))?;
                 Ok(())
             });
-            result.map_err(|e|match e{IssueError::Capacity=>CAPACITY,IssueError::Store=>UNAVAILABLE})
+            result.map_err(|e|match e{IssueError::Capacity=>CAPACITY,IssueError::Disabled=>DISABLED,IssueError::Store=>UNAVAILABLE})
         }).await
     }
 }
 
-enum IssueError { Capacity, Store }
+enum IssueError { Capacity, Disabled, Store }
 impl From<String> for IssueError {
     fn from(_:String)->Self{Self::Store}
 }
 
 fn drop_digest(db:&Db,key:[u8;32])->R<()>{
     db.exec(&format!("DELETE FROM scoped_console_session WHERE digest={}",bin(key))).map_err(|_|UNAVAILABLE)
+}
+
+
+// Called only under the scoped mutation transaction, with scoped_revision
+// locked. The block, all session deletions and the audit commit together.
+pub(super) fn set_signin(db:&Db,user:&str,disabled:bool)->R<()>{
+    let id=bin(user);
+    if disabled{
+        db.exec(&format!("INSERT IGNORE INTO scoped_person_signin_block(user_id) VALUES({id})"))?;
+        db.exec(&format!("DELETE FROM scoped_console_session WHERE user_id={id}"))?;
+    }else{
+        db.exec(&format!("DELETE FROM scoped_person_signin_block WHERE user_id={id}"))?;
+    }
+    Ok(())
 }

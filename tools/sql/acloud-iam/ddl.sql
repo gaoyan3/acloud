@@ -24,6 +24,10 @@ CREATE TABLE IF NOT EXISTS scoped_workspace_number (
 CREATE TABLE IF NOT EXISTS scoped_user (
  id VARCHAR(48) CHARACTER SET ascii PRIMARY KEY, name VARCHAR(128) NOT NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+CREATE TABLE IF NOT EXISTS scoped_person_signin_block (
+ user_id VARCHAR(48) CHARACTER SET ascii PRIMARY KEY,
+ FOREIGN KEY (user_id) REFERENCES scoped_user(id) ON DELETE CASCADE
+) ENGINE=InnoDB;
 CREATE TABLE IF NOT EXISTS scoped_console_session_guard (
  id TINYINT PRIMARY KEY
 ) ENGINE=InnoDB;
@@ -31,7 +35,7 @@ INSERT IGNORE INTO scoped_console_session_guard(id) VALUES(1);
 CREATE TABLE IF NOT EXISTS scoped_console_session (
  digest BINARY(32) PRIMARY KEY, user_id VARCHAR(48) CHARACTER SET ascii NOT NULL,
  expires_at DATETIME(6) NOT NULL,
- KEY scoped_console_session_expiry (expires_at),
+ KEY scoped_console_session_expiry (expires_at), KEY scoped_console_session_user (user_id),
  FOREIGN KEY (user_id) REFERENCES scoped_user(id) ON DELETE CASCADE
 ) ENGINE=InnoDB;
 CREATE TABLE IF NOT EXISTS scoped_member (

@@ -254,7 +254,8 @@ with tempfile.TemporaryDirectory(prefix="acloud-products-") as d,contextlib.Exit
             document_fixture=runpy.run_path(str(repo/"tests/document-store-review-fixture.py"))
             with connect_root(database=test_db,ssl_disabled=True,autocommit=True) as db,db.cursor() as cur:
                 document_fixture["seed"](cur)
-        iam_replica_shared=os.environ.get("ACLOUD_TEST_IAM_SHARED_SESSION")=="1" or iam_readiness or iam_traffic_drain
+        iam_person_signin=os.environ.get("ACLOUD_TEST_IAM_PERSON_SIGNIN")=="1"
+        iam_replica_shared=os.environ.get("ACLOUD_TEST_IAM_SHARED_SESSION")=="1" or iam_readiness or iam_traffic_drain or iam_person_signin
         iam_replica_catchup=os.environ.get("ACLOUD_TEST_IAM_REPLICA_CATCHUP")=="1" or iam_replica_shared
         iam_replica_baseline=os.environ.get("ACLOUD_TEST_IAM_REPLICA_BASELINE")=="1" or iam_replica_catchup
         if iam_replica_baseline:
@@ -704,6 +705,22 @@ with tempfile.TemporaryDirectory(prefix="acloud-products-") as d,contextlib.Exit
                         else:
                             cur.execute("RENAME TABLE scoped_console_session TO test_offline_console_session")
                 shared=dict(verify_digest_only=verify_digest_only,expire=expire,store_available=store_available)
+            if iam_person_signin:
+                def evidence(user):
+                    with connect_root(database=test_db,ssl_disabled=True,autocommit=True) as db,db.cursor() as cur:
+                        cur.execute("SELECT 1 FROM scoped_person_signin_block WHERE user_id=%s",(user,))
+                        blocked=cur.fetchone() is not None
+                        cur.execute("SELECT COUNT(*) FROM scoped_console_session WHERE user_id=%s",(user,))
+                        count,=cur.fetchone()
+                        cur.execute("SELECT revision,operation FROM scoped_audit WHERE target=%s AND operation IN "
+                                    "('disable_person_signin','enable_person_signin') ORDER BY revision",(user,))
+                        return blocked,count,list(cur.fetchall())
+                import runpy
+                result=runpy.run_path(str(repo/"tests/iam-person-signin-fixture.py"))["verify"](
+                    api_port,peer_port,edge_port,peer_edge_port,account_api_port,dns_http,pw,evidence)
+                (out/"iam-person-signin.json").write_text(json.dumps(result,indent=2)+"\n")
+                print(json.dumps(result),flush=True)
+                sys.exit(0)
             if iam_traffic_drain:
                 def stop_policy():
                     edge_child.terminate();edge_child.wait(timeout=8)

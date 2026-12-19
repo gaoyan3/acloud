@@ -21,6 +21,7 @@ pub(super) async fn is_ready(app:&Arc<App>)->bool{
             if revision(&db,false)?!=expected{return Err("snapshot revision mismatch".into());}
             if worker.shared_sessions.is_some(){
                 db.one("SELECT digest,user_id,expires_at FROM scoped_console_session LIMIT 0")?;
+                db.one("SELECT user_id FROM scoped_person_signin_block LIMIT 0")?;
                 db.one("SELECT id FROM scoped_console_session_guard WHERE id=1")
                     ?.ok_or_else(||"session guard unavailable".to_owned())?;
             }

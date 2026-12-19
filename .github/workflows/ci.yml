@@ -314,6 +314,12 @@ jobs:
           ACLOUD_TEST_MYSQL_IMAGE: mysql:8.4
         run: /usr/bin/python3 tests/default-console-local.py target/debug/acloud-iam-api "$RUNNER_TEMP/acloud-iam-traffic-drain"
 
+      - name: Verify global personal sign-in suspension revokes all shared sessions
+        env:
+          ACLOUD_TEST_IAM_PERSON_SIGNIN: '1'
+          ACLOUD_TEST_MYSQL_IMAGE: mysql:8.4
+        run: /usr/bin/python3 tests/default-console-local.py target/debug/acloud-iam-api "$RUNNER_TEMP/acloud-iam-person-signin"
+
       - name: Verify indexed sparse DNS grants with ten thousand zones
         env:
           ACLOUD_TEST_DNS_LIMITED_SCOPE: '1'
