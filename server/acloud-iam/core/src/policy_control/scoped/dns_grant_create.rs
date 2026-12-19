@@ -164,7 +164,7 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "requires freshly initialized, isolated MySQL 8.4 IAM DDL"]
-    async fn mysql_limited_create_is_revision_fenced_and_atomic() -> Result<(),String>{
+    async fn mysql_limited_create_and_revoke_are_revision_fenced_and_atomic() -> Result<(),String>{
         if std::env::var("ACLOUD_TEST_ISOLATED_MYSQL").as_deref()!=Ok("1")
             ||std::env::var("POLICY_MYSQL_HOST").as_deref()!=Ok("127.0.0.1")
             ||std::env::var("POLICY_MYSQL_DB").as_deref()!=Ok("acloud-iam")
@@ -242,6 +242,7 @@ mod tests {
             assert!(db.one(&format!("SELECT 1 FROM {table} LIMIT 1"))?.is_none());
         }
         assert!(db.one("SELECT 1 FROM scoped_audit WHERE revision=10")?.is_none());
+        let mut grants=Vec::new();
         for (rev,kind,subject) in [(9,"user","alice"),(10,"group","dev")]{
             let usable=verified(&g,request(rev,kind,subject)).verify(&g,&dns).await.ok().unwrap();
             let (next,grant,index)=db.committed(||->R<_>{
@@ -257,12 +258,81 @@ mod tests {
             assert_eq!(detail,[b"grant_limited".to_vec(),OWNER.as_bytes().to_vec(),b"2".to_vec(),
                 format!("{:032x}",10).into_bytes()]);
             assert!(index.contains(kind,subject,PROJECT,"reader"));
+            grants.push(grant);
             g.limited=index;
             g.revision=next;
             assert_eq!(prepare(&g,"bob",request(next,kind,subject)).err().unwrap().0,StatusCode::CONFLICT);
         }
         assert_eq!(revision(&db,false)?,11);
         server.abort();
+        let _=server.await; // Revoking needs neither DNS read permission nor a running DNS server.
+        let revoke=|rev,kind:&str,subject:&str,id:&str,selected:&str| dns_grant_revoke::Request {
+            expected_revision:rev, scope:PROJECT.into(), subject_kind:kind.into(), subject:subject.into(),
+            role:"reader".into(), grant_id:id.into(), active_role:Some(ActiveRole {
+                account:"a/demo".into(),role:selected.into(),
+            }),
+        };
+        let user=&grants[0];
+        let group=&grants[1];
+        let cases=[
+            (revoke(10,"user","alice",user,"exit-operator"),StatusCode::CONFLICT),
+            (revoke(11,"user","alice",user,ROLE),StatusCode::FORBIDDEN),
+            (revoke(11,"user","alice",group,"exit-operator"),StatusCode::NOT_FOUND),
+        ];
+        for (request,status) in cases {
+            assert_eq!(db.committed(||request.stage(&db,&g,"bob")).err().unwrap().0,status);
+        }
+        let memberships=g.grants.get_mut(&("user".into(),"bob".into())).unwrap();
+        memberships.push(("exit-deny-revoke".into(),"a/demo".into()));
+        assert_eq!(db.committed(||revoke(11,"user","alice",user,"exit-operator").stage(&db,&g,"bob"))
+            .err().unwrap().0,StatusCode::FORBIDDEN);
+        g.grants.get_mut(&("user".into(),"bob".into())).unwrap()
+            .retain(|(role,_)|role!="exit-deny-revoke");
+        for tamper in [
+            "UPDATE scoped_workspace_number SET public_id='1234567890123459' WHERE scope_id='a/demo/prod'".into(),
+            format!("DELETE FROM scoped_limited_grant_resource WHERE grant_id={} AND resource_id={}",
+                bin(user),bin(&format!("{:032x}",10))),
+        ] {
+            let rejected=db.committed(||->R<_>{
+                db.exec(&tamper)?;
+                revoke(11,"user","alice",user,"exit-operator").stage(&db,&g,"bob")
+            });
+            assert_eq!(rejected.err().unwrap().0,StatusCode::CONFLICT);
+        }
+        let failed=db.committed(||->R<()>{
+            assert_eq!(revoke(11,"user","alice",user,"exit-operator").stage(&db,&g,"bob")?,12);
+            let index=data_scope::load(&db,&g)?;
+            assert!(!index.contains("user","alice",PROJECT,"reader"));
+            assert!(index.contains("group","dev",PROJECT,"reader"));
+            Err(bad("fixture post-revocation failure"))
+        });
+        assert_eq!(failed.err().unwrap().0,StatusCode::BAD_REQUEST);
+        assert_eq!(revision(&db,false)?,11);
+        assert!(db.one("SELECT 1 FROM scoped_audit WHERE revision=12")?.is_none());
+        assert!(db.one("SELECT 1 FROM scoped_limited_grant_audit LIMIT 1")?.is_none());
+        assert!(data_scope::load(&db,&g)?.contains("user","alice",PROJECT,"reader"));
+        for (rev,kind,subject,id) in [(11,"user","alice",user),(12,"group","dev",group)] {
+            let request=revoke(rev,kind,subject,id,"exit-operator");
+            let (next,index)=db.committed(||->R<_>{
+                let next=request.stage(&db,&g,"bob")?;
+                Ok((next,data_scope::load(&db,&g)?))
+            }).map_err(|e|e.1.to_string())?;
+            assert_eq!(next,rev+1);
+            assert!(!index.contains(kind,subject,PROJECT,"reader"));
+            let audit=db.one(&format!("SELECT a.operation,r.subject_kind,r.subject_id,r.owner_id,
+                JSON_LENGTH(r.removed_resources),JSON_UNQUOTE(JSON_EXTRACT(r.removed_resources,'$[0]'))
+                FROM scoped_audit a JOIN scoped_limited_grant_audit r USING (revision)
+                WHERE a.revision={next} AND a.target={}",bin(id)))?.unwrap();
+            assert_eq!(audit,[b"revoke_limited".to_vec(),kind.as_bytes().to_vec(),
+                subject.as_bytes().to_vec(),OWNER.as_bytes().to_vec(),b"2".to_vec(),
+                format!("{:032x}",10).into_bytes()]);
+            assert!(db.one(&format!("SELECT 1 FROM scoped_limited_grant_creation WHERE grant_id={}",bin(id)))?.is_some());
+            assert!(db.one(&format!("SELECT 1 FROM scoped_limited_grant_resource WHERE grant_id={}",bin(id)))?.is_none());
+            g.revision=next;
+            g.limited=index;
+        }
+        assert_eq!(revision(&db,false)?,13);
+        assert!(g.limited.is_empty());
         Ok(())
     }
 }

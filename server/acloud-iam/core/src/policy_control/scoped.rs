@@ -24,6 +24,8 @@ mod grant_page;
 mod grant_audit;
 #[allow(dead_code)] // Restricted creation is not dispatched by any public or internal route.
 mod dns_grant_create;
+#[allow(dead_code)] // Restricted revocation is not routed until lifecycle acceptance.
+mod dns_grant_revoke;
 mod restricted_grant_page;
 mod role_policy_audit;
 mod project_wildcard;

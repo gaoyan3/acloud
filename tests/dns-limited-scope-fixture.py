@@ -111,6 +111,12 @@ def verify(iam, dns, password, service_token, sql):
             "scope":PROJECT,"role":EDITOR,
             "data_scope":{"mode":"include","service":"dns","resource_type":"zone","ids":[ZONE["b"]]},
         }})
+    request(iam+"/api/scoped/changes",400,admin,"POST",{
+        "expected_revision":session["revision"],"change":{
+            "kind":"revoke_limited","subject_kind":"user","subject":ACTOR,
+            "scope":PROJECT,"role":READER,"grant_id":f"{1:032x}",
+        }})
+    assert request(iam+"/api/session",cookie=admin)[0]["revision"] == session["revision"]
     def call(path, *, cookie=actor, status=200, role=None, method="GET", body=None, **params):
         query = {"scope": PROJECT, **params}
         if role:

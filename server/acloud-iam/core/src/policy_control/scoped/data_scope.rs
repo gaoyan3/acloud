@@ -105,6 +105,22 @@ impl Index {
         let start=self.bindings.partition_point(|b|b.scope_key()<key);
         self.bindings[start..].iter().take_while(|b|b.scope_key()==key).any(|b|b.role==role)
     }
+    /// Exact lookup for a management operation; not a data-plane grant expansion.
+    pub(super) fn exact_binding<'a>(
+        &'a self, kind:&str, subject:&str, scope:&str, role:&str, target:TargetKind, grant_id:u128,
+    ) -> Option<RemovedBinding<'a>> {
+        let key=(kind,subject,scope,target,role);
+        let i=self.bindings.binary_search_by(|row| row.order_key().cmp(&key)).ok()?;
+        let row=&self.bindings[i];
+        if row.id!=grant_id {return None;}
+        Some(RemovedBinding {
+            grant_id,
+            scope:&row.scope,
+            role:&row.role,
+            target_kind:target,
+            resources:self.resources.get(&grant_id)?.as_slice(),
+        })
+    }
     pub(super) fn has_subject(&self, kind: &str, subject: &str) -> bool {
         let key = (kind, subject);
         let start = self.bindings.partition_point(|b|b.subject_key()<key);
@@ -291,45 +307,53 @@ pub(super) fn persist_member_exit(
     }
     let next = g.revision.checked_add(1).ok_or_else(conflict)?;
     for row in rows {
-        let id = format!("{:032x}", row.grant_id);
         let owner = g.scopes.get(row.scope).and_then(|s| s.public_id.as_deref())
             .ok_or_else(conflict)?;
-        let (qid, qsubject, qscope, qowner, qrole) =
-            (bin(&id), bin(subject), bin(row.scope), bin(owner), bin(row.role));
-        let stored = db.one(&format!(
-            "SELECT service,resource_type,mode FROM scoped_limited_grant WHERE grant_id={qid}
-            AND subject_kind='user' AND subject_id={qsubject} AND scope_id={qscope}
-            AND owner_id={qowner} AND role_id={qrole} FOR UPDATE"
-        ))?.ok_or_else(conflict)?;
-        let (service,resource_type)=row.target_kind.wire();
-        if stored.len()!=3 || stored[0]!=service.as_bytes() || stored[1]!=resource_type.as_bytes() || stored[2]!=b"include" {
-            return Err(conflict());
-        }
-        let ids: Vec<String> = row.resources.iter().map(|n| format!("{n:032x}")).collect();
-        {
-            let mut found = db.rows(&format!(
-                "SELECT resource_id FROM scoped_limited_grant_resource
-                WHERE grant_id={qid} ORDER BY resource_id FOR UPDATE"
-            ))?;
-            for id in &ids {
-                if !found.next()?.is_some_and(|values| values.len()==1 && values[0]==id.as_bytes()) {
-                    return Err(conflict());
-                }
-            }
-            if found.next()?.is_some() {
+        persist_revocation(db,next,"user",subject,owner,row)?;
+    }
+    Ok(())
+}
+
+/// The caller holds the revision lock and has inserted the parent audit.
+pub(super) fn persist_revocation(
+    db:&Db, next:u64, kind:&str, subject:&str, owner:&str, row:&RemovedBinding<'_>,
+) -> R<()> {
+    let (qid, qsubject, qscope, qowner, qrole) =
+        (bin(&format!("{:032x}",row.grant_id)), bin(subject), bin(row.scope), bin(owner), bin(row.role));
+    let qkind=bin(kind);
+    let stored = db.one(&format!(
+        "SELECT service,resource_type,mode FROM scoped_limited_grant WHERE grant_id={qid}
+        AND subject_kind={qkind} AND subject_id={qsubject} AND scope_id={qscope}
+        AND owner_id={qowner} AND role_id={qrole} FOR UPDATE"
+    ))?.ok_or_else(conflict)?;
+    let (service,resource_type)=row.target_kind.wire();
+    if stored.len()!=3 || stored[0]!=service.as_bytes() || stored[1]!=resource_type.as_bytes() || stored[2]!=b"include" {
+        return Err(conflict());
+    }
+    let ids: Vec<String> = row.resources.iter().map(|n| format!("{n:032x}")).collect();
+    {
+        let mut found = db.rows(&format!(
+            "SELECT resource_id FROM scoped_limited_grant_resource
+            WHERE grant_id={qid} ORDER BY resource_id FOR UPDATE"
+        ))?;
+        for id in &ids {
+            if !found.next()?.is_some_and(|values| values.len()==1 && values[0]==id.as_bytes()) {
                 return Err(conflict());
             }
         }
-        let resources = bin(serde_json::to_string(&ids).map_err(|_| conflict())?);
-        let service = bin(service);
-        let resource_type = bin(resource_type);
-        db.exec(&format!(
-            "INSERT INTO scoped_limited_grant_audit
-            (revision,grant_id,scope_id,owner_id,subject_kind,subject_id,role_id,service,resource_type,mode,removed_resources)
-            VALUES ({next},{qid},{qscope},{qowner},'user',{qsubject},{qrole},{service},{resource_type},'include',CONVERT({resources} USING utf8mb4))"
-        ))?;
-        db.exec(&format!("DELETE FROM scoped_limited_grant WHERE grant_id={qid}"))?;
+        if found.next()?.is_some() {
+            return Err(conflict());
+        }
     }
+    let resources = bin(serde_json::to_string(&ids).map_err(|_| conflict())?);
+    let service = bin(service);
+    let resource_type = bin(resource_type);
+    db.exec(&format!(
+        "INSERT INTO scoped_limited_grant_audit
+        (revision,grant_id,scope_id,owner_id,subject_kind,subject_id,role_id,service,resource_type,mode,removed_resources)
+        VALUES ({next},{qid},{qscope},{qowner},{qkind},{qsubject},{qrole},{service},{resource_type},'include',CONVERT({resources} USING utf8mb4))"
+    ))?;
+    db.exec(&format!("DELETE FROM scoped_limited_grant WHERE grant_id={qid}"))?;
     Ok(())
 }
 
