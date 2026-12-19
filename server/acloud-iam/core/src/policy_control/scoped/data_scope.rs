@@ -489,6 +489,10 @@ pub(super) fn evaluate_target(
 }
 
 #[cfg(test)]
+#[path="restricted_document_http_test.rs"]
+mod restricted_document_http_test;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     const PROJECT: &str = "a/demo/prod";

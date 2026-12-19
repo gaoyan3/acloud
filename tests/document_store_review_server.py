@@ -25,6 +25,10 @@ def serve(port, config):
     revision_file = Path(config["revision_file"])
     review_port = int(config["review_port"])
     check_token = config["review_token"]
+    protocol = config.get("protocol", "ordinary-review")
+    if protocol not in ("ordinary-review", "restricted-doc-fixture-v1"):
+        raise ValueError("unknown fixture protocol")
+    restricted = protocol == "restricted-doc-fixture-v1"
 
     def authorize(identity, row):
         # Request parameters supply only a lookup key. ARN, scope, principal,
@@ -34,9 +38,12 @@ def serve(port, config):
             raise ValueError("invalid fixture revision")
         data = {"user": identity["user"], "active_role": identity.get("active_role"),
                 "action": "docs:Get", "resources": [row["arn"]], "revision_floor": revision}
+        if restricted:
+            data["target"] = {name: row[name] for name in ("scope", "project", "bucket")}
+        path = "/test/restricted-document-check" if restricted else "/v1/scoped/check"
         connection = http.client.HTTPConnection("127.0.0.1", review_port, timeout=2)
         try:
-            connection.request("POST", "/v1/scoped/check", json.dumps(data), {
+            connection.request("POST", path, json.dumps(data), {
                 "Authorization": "Bearer " + check_token, "Content-Type": "application/json",
             })
             response = connection.getresponse()
@@ -61,7 +68,10 @@ def serve(port, config):
             return 503
         if proof.get("decision") in ("explicit_deny", "implicit_deny"):
             return 403
-        return 200 if proof.get("decision") == "allow" and proof.get("scope") == row["scope"] else 503
+        exact = proof.get("scope") == row["scope"]
+        if restricted:
+            exact = exact and all(proof.get(k) == row[k] for k in ("project", "bucket"))
+        return 200 if proof.get("decision") == "allow" and exact else 503
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *_):
@@ -107,11 +117,13 @@ def serve(port, config):
                 self.respond(503, {"error": "authorization unavailable"})
 
     with ThreadingHTTPServer(("127.0.0.1", port), Handler) as server:
+        if port == 0:
+            print(server.server_port, flush=True)
         server.serve_forever()
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 3 or not 1 <= int(sys.argv[1]) <= 65535:
+    if len(sys.argv) != 3 or not 0 <= int(sys.argv[1]) <= 65535:
         sys.exit("usage: document_store_review_server.py PORT TEMP_FIXTURE_CONFIG")
     with Path(sys.argv[2]).open(encoding="utf-8") as source:
         serve(int(sys.argv[1]), json.load(source))

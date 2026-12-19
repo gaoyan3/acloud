@@ -177,6 +177,7 @@ jobs:
           python3 tests/policy-replica-convergence.py target/debug/acloud-iam-policy
           python3 tests/external-action-candidate-policy.py target/debug/acloud-iam-policy
           python3 tests/external-action-impact.py target/debug/acloud-iam-policy
+          cargo test --locked -p acloud-iam-core --features control --lib restricted_document_http_isolated_product -- --ignored
           node --test web/acloud-kubernetes/test/*.test.mjs
       - name: Validate four schemas in a disposable MySQL instance
         run: |
