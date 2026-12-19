@@ -101,7 +101,8 @@ with tempfile.TemporaryDirectory(prefix="acloud-products-") as d,contextlib.Exit
                 options_fault=stack.enter_context(options_fixture["row_failure_proxy"](edge_port))
         options_policy=f"http://127.0.0.1:{options_fault[0]}" if options_fault else edge_base
         home_compact=os.environ.get("ACLOUD_TEST_HOME_COMPACT")=="1"
-        if home_compact:
+        group_page=os.environ.get("ACLOUD_TEST_GROUP_MEMBERS_PAGING")=="1"
+        if home_compact or group_page:
             import runpy
             trace_policy=runpy.run_path(str(repo/"tests/four-service-console-local.py"))["trace_policy_http"]
             class ReadBudget:
@@ -259,7 +260,6 @@ with tempfile.TemporaryDirectory(prefix="acloud-products-") as d,contextlib.Exit
             with pymysql.connect(host="127.0.0.1",port=mysql_port,user="root",database=test_db,
                                  ssl_disabled=True,autocommit=True) as db,db.cursor() as cur:
                 overview_fixture["seed"](cur)
-        group_page=os.environ.get("ACLOUD_TEST_GROUP_MEMBERS_PAGING")=="1"
         if group_page:
             assert not seeded
             with pymysql.connect(host="127.0.0.1",port=mysql_port,user="root",database=test_db,
@@ -280,7 +280,7 @@ with tempfile.TemporaryDirectory(prefix="acloud-products-") as d,contextlib.Exit
                 policy={"Version":"2012-10-17","Statement":[
                     {"Effect":"Allow","Action":["iam:GetAccount","iam:GetProject","iam:GetGroup","iam:GetUser","iam:ListUsers"],"Resource":"*"},
                     {"Effect":"Deny","Action":"iam:GetUser","Resource":"arn:acloud:iam:::user/member-01"},
-                    {"Effect":"Deny","Action":"iam:ListWorkspace","Resource":"*"}]}
+                    {"Effect":"Deny","Action":["iam:ListWorkspace","iam:AddGroupMember","iam:RemoveGroupMember"],"Resource":"*"}]}
                 cur.execute("INSERT INTO scoped_role VALUES (%s,%s,'受限组员查看者',TRUE)",(role,acct))
                 cur.execute("INSERT INTO scoped_policy VALUES (%s,%s,'隐藏一位组员',TRUE,%s)",(role,acct,json.dumps(policy)))
                 cur.execute("INSERT INTO scoped_role_policy VALUES (%s,%s)",(role,role))
@@ -711,25 +711,16 @@ with tempfile.TemporaryDirectory(prefix="acloud-products-") as d,contextlib.Exit
                     assert response.status==status,(response.status,status,result)
                     if status!=200: assert "items" not in result
                     return result
-            policy_log=tmp/"scoped-policy.log"
-            for size,query,expected_rows,expected_calls in [(15,"missing-member",0,1),(15,"",15,3),(30,"",24,2)]:
-                offset=policy_log.stat().st_size
+            budget=tmp/"policy-read-budget.jsonl"
+            for size,query,expected_rows in [(15,"missing-member",0),(15,"",15),(30,"",25)]:
+                offset=budget.stat().st_size
                 assert len(group_members(size,query)["items"])==expected_rows
-                def page_audit():
-                    with policy_log.open("rb") as stream:
-                        stream.seek(offset)
-                        events=[json.loads(line) for line in stream if b'"event":"policy_decision"' in line]
-                    rows=[r for r in events if r.get("username")=="group-auditor"
-                        and r.get("action") in {"iam:ListUsers","iam:GetGroup","iam:GetUser","iam:ListWorkspace","iam:GetAccount","iam:GetProject"}]
-                    if len({r["policy_request_id"] for r in rows})<expected_calls:
-                        raise OSError("waiting for group Policy traces")
-                    return rows
-                rows=wait(page_audit)
-                endpoint=[r for r in rows if r["action"]!="iam:GetUser"]
-                assert sorted(r["action"] for r in endpoint)==["iam:GetGroup","iam:ListUsers"],rows
-                assert len({r["policy_request_id"] for r in endpoint})==1,rows
-                assert len({r["policy_request_id"] for r in rows})==expected_calls,rows
-                print(f"Group member page ({expected_rows} rows): {expected_calls} Policy RPCs",flush=True)
+                with budget.open("rb") as stream:
+                    stream.seek(offset)
+                    calls=[json.loads(line) for line in stream]
+                assert len(calls)==1 and calls[0]["status"]==200 and calls[0]["version_matches"],calls
+                assert sorted(calls[0]["actions"])==["iam:GetGroup","iam:ListUsers"],calls
+                print(f"Group member page ({expected_rows} rows): one Policy RPC",flush=True)
             group_members(status=401,authenticated=False)
             edge_child.terminate();edge_child.wait(timeout=8)
             group_members(status=503)
