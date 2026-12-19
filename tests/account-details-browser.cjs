@@ -2,6 +2,7 @@ const {accountPerson}=require('./account-person-fixture.cjs');
 const assert=require('node:assert/strict');
 const {randomBytes}=require('node:crypto');
 const path=require('node:path');
+const http=require('node:http');
 const fs=require('node:fs');
 const {chromium}=require(process.env.PLAYWRIGHT_MODULE||'playwright-core');
 const home=new URL(process.env.ACLOUD_IAM_TEST);
@@ -219,10 +220,117 @@ const tabs={users:'用户',projects:'项目',groups:'用户组',roles:'角色',p
     await resource.click();
     assert.equal(await owner.getByRole('dialog').count(),0);
     await owner.screenshot({path:path.join(out,'account-iam-visual-list.png'),animations:'disabled'});
-    await owner.getByRole('link',{name:'detail-fixture',exact:true}).click();
-    await owner.waitForURL('**/accounts/detail/users?account=detail-fixture');
-    await owner.getByText(/负责人：.*details-owner/).waitFor();
-    await owner.getByRole('heading',{name:'研发账号',exact:true}).waitFor();
+    const identityRoute='**/api/account/account-identity';
+    const hold=()=>{let release;const ready=new Promise(resolve=>{release=resolve;});return {ready,release};};
+    const hit=hold(),releaseIdentity=hold();
+    const identityReplies=[];
+    async function fixtureIdentity(req){
+      // Fetch through the disposable HTTP gateway. APIRequestContext's
+      // CONNECT tunnel is not supported by this loopback fixture.
+      const u=new URL(req.url()),data=req.postDataBuffer(),sent=await req.allHeaders();
+      assert.equal(u.origin,host('account'));
+      assert.equal(u.pathname,'/api/account/account-identity');
+      assert.equal(req.method(),'POST');
+      const headers=Object.fromEntries(['accept','cookie','origin','content-type','x-acloud-intent']
+        .filter(name=>sent[name]).map(name=>[name,sent[name]]));
+      return new Promise((resolve,reject)=>{
+        const read=http.request({host:'127.0.0.1',port:home.port,path:u.pathname,method:'POST',
+          headers:{...headers,host:u.host,'content-length':data.length}},res=>{
+          const chunks=[];res.on('data',chunk=>chunks.push(chunk));res.on('error',reject);
+          res.on('end',()=>{try{resolve({status:res.statusCode,json:JSON.parse(Buffer.concat(chunks))});}catch(e){reject(e);}});
+        });
+        read.on('error',reject);read.setTimeout(5000,()=>read.destroy(new Error('Identity fixture response timed out')));
+        read.end(data);
+      });
+    }
+    const firstIdentity=async route=>{
+      const response=await fixtureIdentity(route.request());
+      assert.equal(response.status,200);
+      identityReplies.push(response.json);
+      if(identityReplies.length===1){hit.release();await releaseIdentity.ready;}
+      await route.fulfill(response).catch(()=>{}); // Baseline cancels the held browser request.
+    };
+    await owner.route(identityRoute,firstIdentity);
+    const identityRequests=[];
+    const captureIdentity=req=>{if(req.url().endsWith('/api/account/account-identity'))identityRequests.push(req.postDataJSON());};
+    owner.on('request',captureIdentity);
+    try{
+      const usersPage=owner.waitForResponse(r=>r.url().endsWith('/api'+post));
+      await owner.getByRole('link',{name:'detail-fixture',exact:true}).click();
+      await owner.waitForURL('**/accounts/detail/users?account=detail-fixture');
+      const [,firstPageResponse]=await Promise.all([hit.ready,usersPage]);
+      const firstPage=await firstPageResponse.json();
+      assert.equal(firstPage.revision,identityReplies[0].revision);
+      // The header name proves the faster list has updated React state
+      // while the genuine same-revision identity response is still held.
+      await owner.getByRole('heading',{name:'研发账号',exact:true}).waitFor();
+      await owner.getByRole('region',{name:'用户列表'}).getByRole('row').filter({hasText:'details-overlap'}).waitFor();
+      releaseIdentity.release();
+      await owner.getByText(/负责人：.*details-owner/).waitFor();
+      assert.deepEqual(identityRequests,[{account}], 'same-revision header should not be requested twice');
+    }finally{
+      releaseIdentity.release();
+      owner.off('request',captureIdentity);
+      await owner.unroute(identityRoute,firstIdentity);
+    }
+    console.log('Account first paint: real same-revision list before identity renders the owner with one identity HTTP request.');
+
+    // Hold a real old identity response while a genuine new revision is
+    // installed and returned by the tab. Only the follow-up can show owner.
+    const staleRead=hold(),freshRead=hold(),allowTabRead=hold(),allowStale=hold(),allowFresh=hold();
+    const serial=[];
+    const staleIdentity=async route=>{
+      const response=await fixtureIdentity(route.request());
+      assert.equal(response.status,200);
+      serial.push(response.json.revision);
+      const first=serial.length===1;
+      (first?staleRead:freshRead).release();
+      await (first?allowStale:allowFresh).ready;
+      await route.fulfill(response);
+    };
+    const delayedTab=async route=>{await allowTabRead.ready;await route.continue();};
+    await owner.route(identityRoute,staleIdentity);
+    await owner.route('**/api'+post,delayedTab);
+    try{
+      const nextUsers=owner.waitForResponse(r=>r.url().endsWith('/api'+post));
+      await owner.reload();
+      await staleRead.ready;
+      await policy(other,'独立账号版本推进');
+      allowTabRead.release();
+      const nextPage=await (await nextUsers).json();
+      assert.equal(nextPage.revision,revision);
+      assert.ok(nextPage.revision>serial[0]);
+      await owner.getByRole('region',{name:'用户列表'}).getByRole('row').filter({hasText:'details-overlap'}).waitFor();
+      assert.equal(serial.length,1,'the older in-flight read must settle before a follow-up');
+      allowStale.release();
+      await freshRead.ready;
+      assert.equal(await owner.getByText(/负责人：.*details-owner/).count(),0);
+      allowFresh.release();
+      await owner.getByText(/负责人：.*details-owner/).waitFor();
+      assert.deepEqual(serial,[serial[0],nextPage.revision]);
+    }finally{
+      allowTabRead.release();allowStale.release();allowFresh.release();
+      await owner.unroute('**/api'+post,delayedTab);
+      await owner.unroute(identityRoute,staleIdentity);
+    }
+    console.log('Account first paint: an older identity is not rendered and is followed by one current-revision read.');
+    if(process.env.ACLOUD_TEST_ACCOUNT_HEADER_ONLY==='1'){
+      const accountArn=(await api(owner,post,{...q,tab:'users'})).account.arn;
+      const id=await policy(account,'拒绝成员列表但保留账号头部',[
+        {Effect:'Deny',Action:'iam:ListUsers',Resource:accountArn},
+      ]);
+      const reader=await create({kind:'role',scope:account,name:'仅拒绝账号成员列表',policies:[id]});
+      await create({kind:'grant',scope:account,subject_kind:'user',subject:'details-owner',role:reader});
+      const blockedList=owner.waitForResponse(r=>r.url().endsWith('/api'+post));
+      await owner.reload();
+      assert.equal((await blockedList).status(),403);
+      await owner.getByText(/负责人：.*details-owner/).waitFor();
+      await owner.getByRole('region',{name:'用户列表'}).locator('.ac-account-detail-error').waitFor();
+      assert.equal(await owner.getByRole('region',{name:'用户列表'}).getByText('details-overlap',{exact:true}).count(),0);
+      assert.deepEqual(errors,[]);
+      console.log('Account first paint: account identity remains independently authorized when the member collection is denied.');
+      return;
+    }
     for(const [tab,label] of Object.entries(tabs)){
       await owner.getByRole('tab',{name:label,exact:true}).click();
       await owner.waitForURL('**/accounts/detail/'+tab+'?account=detail-fixture');

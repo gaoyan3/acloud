@@ -427,7 +427,7 @@ with tempfile.TemporaryDirectory(prefix="acloud-products-") as d,contextlib.Exit
             assert wait(static_ready)==200
         domains=os.environ.get("ACLOUD_TEST_PRODUCT_DOMAINS")=="1"
         # Test identities are provisioned through the Account backend.
-        account_dist=repo/"web/acloud-account/dist"
+        account_dist=Path(os.environ.get("ACLOUD_TEST_ACCOUNT_DIST",repo/"web/acloud-account/dist")).resolve()
         assert (account_dist/"index.html").exists()
         spawn(["node",str(repo/"web/packages/static-server.mjs")],{**os.environ,
             "ACLOUD_PRODUCT_PREFIX":"/account/","ACLOUD_PRODUCT_DIST":str(account_dist),

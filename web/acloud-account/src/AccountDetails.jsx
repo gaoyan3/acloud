@@ -1,4 +1,4 @@
-import React,{useEffect,useState} from 'react';
+import React,{useEffect,useRef,useState} from 'react';
 import {Alert,Button,Empty,Input,Table,Tabs,Tag} from '@arco-design/web-react';
 import '@arco-design/web-react/es/Tabs/style/css.js';
 import '@arco-design/web-react/es/Tag/style/css.js';
@@ -65,20 +65,32 @@ export function AccountDetails({accountPath,detail,navigate}){
   const currentTab=tabInfo?.slug===slug?tabInfo:null;
   const revision=currentTab?.revision;
   const [identity,setIdentity]=useState(null);
-  const currentIdentity=identity?.slug===slug&&(!revision||identity.revision>=revision)?identity:null;
+  const pending=useRef(null);
+  const saved=identity?.slug===slug?identity:null;
+  const currentIdentity=saved&&(!revision||saved.revision>=revision)?saved:null;
   const owner=currentIdentity?.account?.owner;
+
+  // A tab's first response establishes a revision floor. Don't cancel an
+  // exact account read already in flight: it may satisfy that floor.
+  useEffect(()=>()=>{pending.current?.abort();pending.current=null;},[slug]);
   useEffect(()=>{
-    if(!slug||currentIdentity)return;
+    if(!slug||pending.current||saved&&(currentIdentity||(saved.attempted??0)>=(revision??0)))return;
     const controller=new AbortController();
+    pending.current=controller;
+    const finish=(data)=>{
+      if(controller.signal.aborted)return;
+      pending.current=null;
+      setIdentity({slug,account:data?.account??null,revision:data?.revision,attempted:revision});
+    };
     api('/account/account-identity',{method:'POST',headers:{
       'Content-Type':'application/json','X-ACloud-Intent':'account-admin',
-    },body:JSON.stringify({account:'a/'+slug}),signal:controller.signal}).then(data=>{
-      if(!controller.signal.aborted)setIdentity({slug,account:data.account,revision:data.revision});
-    }).catch(()=>{
-      if(!controller.signal.aborted)setIdentity({slug,account:null,revision});
-    });
-    return()=>controller.abort();
-  },[slug,revision]);
+    },body:JSON.stringify({account:'a/'+slug}),signal:controller.signal})
+      .then(finish).catch(()=>finish(null));
+  },[slug,revision,saved,currentIdentity]);
+  const rememberTab=React.useCallback(info=>setTabInfo(previous=>({
+    ...info,revision:previous?.slug===info.slug
+      ?Math.max(previous.revision??0,info.revision??0)||undefined:info.revision,
+  })),[]);
   const header=currentIdentity?.account??currentTab?.account;
   return <div className="ac-account-detail">
     <a className="ac-account-detail-back" href={accountPath}>← 返回账号列表</a>
@@ -90,7 +102,7 @@ export function AccountDetails({accountPath,detail,navigate}){
     {!slug?<Alert type="error" content="账号链接无效，请返回列表选择账号。"/>:
       <Tabs className="ac-account-detail-tabs" activeTab={tab} onChange={next=>navigate(accountDetailsHref(accountPath,slug,next))} lazyload destroyOnHide>
         {Object.entries(tabs).map(([key,name])=><Tabs.TabPane key={key} title={name}>
-          {tab===key&&<DetailTab slug={slug} tab={key} onAccount={setTabInfo}/>}
+          {tab===key&&<DetailTab slug={slug} tab={key} onAccount={rememberTab}/>}
         </Tabs.TabPane>)}
       </Tabs>}
   </div>;
