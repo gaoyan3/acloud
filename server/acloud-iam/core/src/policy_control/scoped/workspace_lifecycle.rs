@@ -1,12 +1,13 @@
 //! The IAM revision lock serializes workspace removal attempts. Products seal
 //! their local workspace generation under the very same locks as ordinary
 //! writes. This is resumable coordination, not a distributed SQL transaction.
-use super::{bin, random, utf8, Config, Db, Fault, Graph, R};
+use super::{bad, bin, forbidden, random, utf8, Config, Db, Fault, Graph, R};
 use axum::http::StatusCode;
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
 const DNS_PATH: &str = "/internal/dns/workspace-lifecycle";
+const DNS_TARGETS_PATH: &str = "/internal/dns/grant-targets";
 const KUBE_PATH: &str = "/internal/kubernetes/workspace-lifecycle";
 
 fn unavailable() -> Fault {
@@ -62,6 +63,32 @@ struct Command<'a> {
     operation_id: &'a str,
     scopes: &'a [Generation],
 }
+#[derive(Serialize)]
+struct DnsTargets<'a> {
+    #[serde(flatten)]
+    generation: &'a Generation,
+    ids: &'a [String],
+}
+
+fn dns_targets_unavailable() -> Fault {
+    Fault(StatusCode::SERVICE_UNAVAILABLE, "暂时无法确认 DNS 域名归属")
+}
+
+fn validate_dns_ids(ids: &[String]) -> R<()> {
+    if !(1..=128).contains(&ids.len()) {
+        return Err(bad("DNS 授权范围参数无效"));
+    }
+    let mut distinct = std::collections::HashSet::with_capacity(ids.len());
+    if !ids.iter().all(|id| {
+        id.len() == 32
+            && id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            && distinct.insert(id)
+    }) {
+        return Err(bad("DNS 授权范围参数无效"));
+    }
+    Ok(())
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Reply {
@@ -202,24 +229,36 @@ impl Lifecycle {
             .json(request)
             .send()
             .await;
-        let Ok(mut response) = response else {
-            return Ack::Unknown;
-        };
-        let code = response.status().as_u16();
-        let mut body = Vec::with_capacity(64);
-        loop {
-            match response.chunk().await {
-                Ok(Some(chunk)) if body.len().saturating_add(chunk.len()) <= 512 => {
-                    body.extend_from_slice(&chunk);
-                }
-                Ok(None) => break,
-                _ => return Ack::Unknown,
-            }
+        match read_product_reply(response).await {
+            Some((code, reply)) => acknowledgement(request.operation, code.as_u16(), &reply.status),
+            None => Ack::Unknown,
         }
-        match serde_json::from_slice::<Reply>(&body) {
-            Ok(reply) => acknowledgement(request.operation, code, &reply.status),
-            Err(_) => Ack::Unknown,
-        }
+    }
+
+    /// After the caller authorizes the operator, verify the project's pinned
+    /// ownership outside all IAM write locks. Not a write authorization.
+    /// A future writer must recheck the revision, authorization and generation.
+    #[allow(dead_code)] // Deliberately not exposed until the grant lifecycle is complete.
+    pub(super) async fn verify_dns_targets(&self, graph: &Graph, scope: &str, ids: &[String]) -> R<()> {
+        validate_dns_ids(ids)?;
+        let project = graph.scopes.get(scope).filter(|entry| entry.kind == "project")
+            .ok_or_else(forbidden)?;
+        let owner = project.public_id.as_ref().filter(|owner| {
+            matches!(owner.len(), 16 | 18)
+                && !owner.starts_with('0')
+                && owner.bytes().all(|byte| byte.is_ascii_digit())
+        }).ok_or_else(dns_targets_unavailable)?;
+        let generation = Generation { scope: scope.into(), owner: owner.clone() };
+        self.verify_dns_generation(&generation, ids).await
+    }
+
+    async fn verify_dns_generation(&self, generation: &Generation, ids: &[String]) -> R<()> {
+        let url = self.dns.url.join(DNS_TARGETS_PATH).map_err(|_| dns_targets_unavailable())?;
+        let response = self.client.post(url)
+            .bearer_auth(&self.dns.token)
+            .json(&DnsTargets { generation, ids })
+            .send().await;
+        ownership_reply(response).await
     }
 
     // Call only from IAM spawn_blocking while holding the business connection's
@@ -312,6 +351,35 @@ impl Lifecycle {
     }
 }
 
+async fn read_product_reply(
+    response: Result<reqwest::Response, reqwest::Error>,
+) -> Option<(StatusCode, Reply)> {
+    let mut response = response.ok()?;
+    let code = response.status();
+    let mut body = Vec::with_capacity(64);
+    loop {
+        match response.chunk().await {
+            Ok(Some(chunk)) if body.len().saturating_add(chunk.len()) <= 512 => {
+                body.extend_from_slice(&chunk);
+            }
+            Ok(None) => break,
+            _ => return None,
+        }
+    }
+    serde_json::from_slice(&body).ok().map(|reply| (code, reply))
+}
+
+async fn ownership_reply(response: Result<reqwest::Response, reqwest::Error>) -> R<()> {
+    if response.as_ref().is_ok_and(|response| response.status() == StatusCode::NOT_FOUND) {
+        // Do not distinguish a missing domain from another project's domain.
+        return Err(forbidden());
+    }
+    match read_product_reply(response).await {
+        Some((StatusCode::OK, reply)) if reply.status == "verified" => Ok(()),
+        _ => Err(dns_targets_unavailable()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -401,6 +469,68 @@ mod tests {
         dns_server.abort();
         kube_server.abort();
         assert_eq!(result, (Ack::Occupied, Ack::Sealed));
+    }
+
+    #[test]
+    fn verifies_only_bounded_unique_canonical_zone_ids() {
+        let id = |n| format!("{n:032x}");
+        assert!(validate_dns_ids(&(0..128).map(id).collect::<Vec<_>>()).is_ok());
+        for ids in [vec![], vec![id(1), id(1)], vec!["A".repeat(32)], (0..129).map(id).collect()] {
+            assert_eq!(validate_dns_ids(&ids).err().unwrap().0, StatusCode::BAD_REQUEST);
+        }
+    }
+
+    #[tokio::test]
+    async fn dns_target_proof_requires_an_exact_authenticated_success() {
+        use axum::{http::HeaderMap, routing::post, Json, Router};
+        use serde_json::{json, Value};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = reqwest::Url::parse(&format!(
+            "http://{}{DNS_PATH}", listener.local_addr().unwrap()
+        )).unwrap();
+        let app = Router::new().route(
+            DNS_TARGETS_PATH,
+            post(|headers: HeaderMap, Json(command): Json<Value>| async move {
+                assert_eq!(headers["authorization"], "Bearer test-dns-credential");
+                assert_eq!(command["scope"], "a/demo/prod");
+                assert_eq!(command["ids"], json!(["0123456789abcdef0123456789abcdef"]));
+                match command["owner"].as_str().unwrap() {
+                    "1234567890123456" => (StatusCode::OK, Json(json!({"status":"verified"}))),
+                    "1234567890123457" => (StatusCode::NOT_FOUND, Json(json!({"error":"not found"}))),
+                    "1234567890123458" => (StatusCode::UNAUTHORIZED, Json(json!({"status":"verified"}))),
+                    "1234567890123459" => (StatusCode::OK, Json(json!({"status":"verified","partial":true}))),
+                    _ => (StatusCode::OK, Json(json!({"status":" ".repeat(513)}))),
+                }
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let lifecycle = Lifecycle {
+            client: reqwest::Client::builder().no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(Duration::from_secs(2)).build().unwrap(),
+            dns: Product { url: url.clone(), token: "test-dns-credential".into() },
+            kube: Product { url, token: "unused-kube-credential".into() },
+        };
+        for (owner, status) in [
+            ("1234567890123456", None),
+            ("1234567890123457", Some(StatusCode::FORBIDDEN)),
+            ("1234567890123458", Some(StatusCode::SERVICE_UNAVAILABLE)),
+            ("1234567890123459", Some(StatusCode::SERVICE_UNAVAILABLE)),
+            ("1234567890123460", Some(StatusCode::SERVICE_UNAVAILABLE)),
+        ] {
+            let generation = Generation { scope: "a/demo/prod".into(), owner: owner.into() };
+            let actual = lifecycle.verify_dns_generation(
+                &generation, &["0123456789abcdef0123456789abcdef".into()]
+            ).await.err().map(|fault| fault.0);
+            assert_eq!(actual, status);
+        }
+        server.abort();
+        let _ = server.await;
+        let generation = Generation { scope: "a/demo/prod".into(), owner: "1234567890123456".into() };
+        let actual = lifecycle.verify_dns_generation(
+            &generation, &["0123456789abcdef0123456789abcdef".into()]
+        ).await.err().map(|fault| fault.0);
+        assert_eq!(actual, Some(StatusCode::SERVICE_UNAVAILABLE));
     }
 
     #[test]
