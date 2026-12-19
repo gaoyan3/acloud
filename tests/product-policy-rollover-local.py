@@ -1548,7 +1548,11 @@ def check_fixed_role_freshness(c,db,iam,scope,peer,user,identity,pw,login,change
         start=len(traced)
         data,_=c.expect(c.request(iam,path,method="POST",cookie=cookie,payload=body),{status},
                         f"{kind} chooser at current revision")
-        [call]=traced[start:]
+        calls=traced[start:]
+        if status==401:
+            assert not calls and set(data)=={"error"},(calls,data)
+            return data
+        [call]=calls
         if status==503:
             assert call[0]==502 and call[3:]==(revision,None,False),call
         else:
@@ -1575,7 +1579,7 @@ def check_fixed_role_freshness(c,db,iam,scope,peer,user,identity,pw,login,change
         data,_=c.expect(c.request(iam,"/api/scoped/changes",method="POST",cookie=cookie,payload=body),{status},
                         f"{kind} confirmation at current revision")
         calls=traced[offset:]
-        if status==409:
+        if status in (401,409):
             assert not calls,calls
         elif status==503:
             assert len(calls)==1 and calls[0][0]==502 and calls[0][3:]==(revision,None,False),calls
@@ -1635,6 +1639,15 @@ def check_fixed_role_freshness(c,db,iam,scope,peer,user,identity,pw,login,change
 
     current=set_deny()
     committed=set()
+    confirmed={}
+    role_hex=role.encode().hex()
+
+    def audit_rows(revision=None):
+        version="" if revision is None else f" AND revision={revision}"
+        return db["iam"].root("SELECT revision,subject_kind,subject_id,scope_id "
+                              "FROM `acloud-iam`.scoped_role_grant_audit "
+                             f"WHERE operation='grant' AND role_id=0x{role_hex}{version};")
+
     for kind in recipients:
         subject,_,_=opened[kind,True]
         first=read(kind,True,current)
@@ -1659,17 +1672,50 @@ def check_fixed_role_freshness(c,db,iam,scope,peer,user,identity,pw,login,change
         assert set(calls[0][1])=={"iam:GrantRole"},calls
         if kind=="group":
             assert set(calls[1][1])=={"iam:GetGroup"},calls
+        confirmed[kind]=(subject,current)
         current=winner[1]["revision"]
         committed.update((kind,subject,project) for project in target["ids"])
         assert rows()==committed
-        role_hex=role.encode().hex()
-        audit=db["iam"].root("SELECT subject_kind,subject_id,scope_id FROM `acloud-iam`.scoped_role_grant_audit "
-                            f"WHERE revision={current} AND operation='grant' AND role_id=0x{role_hex};")
-        assert len(audit)==2 and set(audit)=={(kind,subject,project) for project in target["ids"]},audit
+        audit=audit_rows(current)
+        assert len(audit)==2 and set(audit)=={(str(current),kind,subject,project)
+                                             for project in target["ids"]},audit
         assert all(row["id"]!=subject for row in read(kind,True,current)["items"])
+
+    # Stop IAM after MySQL commits, retaining Policy and the old browser
+    # cookie. Sessions are process-local: first hard-fail the old cookie,
+    # then check that normal login cannot resurrect a stale confirmation.
+    revoked=set_deny("iam:GrantRole")
+    stored_audit=sorted(audit_rows())
+    assert len(stored_audit)==len(committed),stored_audit
+    with unavailable("iam"):
+        assert rows()==committed
+
+    old_cookie=cookie
+    for kind,(subject,original_revision) in confirmed.items():
+        read(kind,True,revoked,401)
+        confirm(kind,subject,True,original_revision,401)
+    cookie=login(user,pw)
+    assert cookie!=old_cookie
+
+    for kind,(subject,original_revision) in confirmed.items():
+        confirm(kind,subject,True,original_revision,409)
+        expected=set(recipients[kind])-{subject}
+        for selected in (False,True):
+            first=read(kind,selected,revoked)
+            cursor=first["next_cursor"]
+            assert cursor,first
+            second=read(kind,selected,revoked,cursor=cursor)
+            assert not second["next_cursor"],second
+            assert {row["id"] for data in (first,second) for row in data["items"]}==expected
+            fresh=first["items"][0]["id"]
+            confirm(kind,fresh,selected,revoked,403,checked_revision=revoked)
+
+    [(durable,)]=db["iam"].root("SELECT revision FROM `acloud-iam`.scoped_revision WHERE id=1;")
+    assert int(durable)==revoked and rows()==committed and sorted(audit_rows())==stored_audit
     print(json.dumps({"fixed_role_freshness":True,"policies":policies,"same_session":True,
                       "old_cursor":True,"stale_confirmation_rejected":True,
                       "write_only_deny_keeps_candidates":True,"concurrent_confirmation_single_commit":True,
+                      "iam_restart_rejects_old_confirmation":True,"iam_restart_requires_login":True,
                       "committed_bindings":len(committed)},
                      sort_keys=True))
 
