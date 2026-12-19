@@ -7,6 +7,7 @@ import runpy
 import secrets
 import shutil
 import subprocess
+import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 fixture = runpy.run_path(str(ROOT / "tests/four-service-isolation-local.py"))
@@ -17,7 +18,11 @@ def main():
     args.add_argument("--mysql-image")
     args.add_argument("--mysqld", default=os.environ.get("ACLOUD_REVIEW_MYSQLD") or shutil.which("mysqld"))
     args.add_argument("--mysql", default=os.environ.get("ACLOUD_REVIEW_MYSQL") or shutil.which("mysql"))
+    target = Path(os.environ.get("CARGO_TARGET_DIR") or ROOT / "target")
+    args.add_argument("--policy", type=Path, default=target / "debug" / "acloud-iam-policy")
     options = args.parse_args()
+    if not options.policy.is_file():
+        args.error("build acloud-iam-policy first or pass its binary with --policy")
     if options.mysql_image:
         servers = fixture["docker_servers"](options.mysql_image)
     else:
@@ -35,9 +40,12 @@ def main():
         env.update(ACLOUD_TEST_ISOLATED_MYSQL="1", POLICY_MYSQL_HOST="127.0.0.1",
                    POLICY_MYSQL_PORT=str(node.port), POLICY_MYSQL_DB="acloud-iam",
                    POLICY_MYSQL_USER="grant-fixture", POLICY_MYSQL_PASSWORD=password)
-        subprocess.run(["cargo","test","--locked","-p","acloud-iam-core","--features","control",
-                        "--lib","mysql_dns_limited_lifecycle_is_revision_fenced_and_atomic","--","--ignored"],
-                       cwd=ROOT,env=env,check=True,timeout=300)
+        with tempfile.TemporaryDirectory(prefix="acloud-grant-policy-") as scratch:
+            env.update(ACLOUD_TEST_GRANT_POLICY_BINARY=str(options.policy.resolve()),
+                       ACLOUD_TEST_GRANT_POLICY_CACHE=str(Path(scratch) / "policy.sqlite"))
+            subprocess.run(["cargo","test","--locked","-p","acloud-iam-core","--features","control",
+                            "--lib","mysql_dns_limited_lifecycle_is_revision_fenced_and_atomic","--","--ignored"],
+                           cwd=ROOT,env=env,check=True,timeout=300)
 
 
 if __name__ == "__main__":

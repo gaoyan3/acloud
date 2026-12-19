@@ -133,6 +133,42 @@ impl Expansion {
     }
 }
 
+/// Apply prepared writes through the same publication ordering as ordinary IAM
+/// mutations. Only the transaction closure constructs a new Graph; publish it
+/// after MySQL confirms the commit. This function is not an HTTP entry point.
+fn commit_and_publish(
+    s:&App,stage:impl FnOnce(&Db,&Graph)->R<(u64,String)>,
+)->R<(u64,String)>{
+    let _lock=s.publisher.lock().map_err(|_|Fault(StatusCode::SERVICE_UNAVAILABLE,"更新暂不可用"))?;
+    let g=s.live.load_full();
+    let db=Db::open(&s.db)?;
+    let (next,result)=db.committed(||->R<_>{
+        let result=stage(&db,&g)?;
+        if result.0==g.revision{return Ok((None,result));}
+        let graph=load(&db,&s.registry,&s.remote,Some(&g))
+            .map_err(|_|bad("无法编译作用域或策略；整次写入已回滚"))?;
+        if graph.revision!=result.0{return Err(conflict());}
+        Ok((Some(graph),result))
+    })?;
+    if let Some(next)=next{
+        let rev=next.revision;
+        s.live.store(Arc::new(next));
+        s.published.send_replace(rev);
+    }
+    Ok(result)
+}
+
+impl Verified {
+    pub(super) fn publish(self,s:&App)->R<(u64,String)>{
+        commit_and_publish(s,|db,g|self.stage(db,g))
+    }
+}
+impl Expansion {
+    pub(super) fn publish(self,s:&App)->R<(u64,String)>{
+        commit_and_publish(s,|db,g|self.stage(db,g))
+    }
+}
+
 fn stage_change(pending:Pending,db:&Db,g:&Graph)->R<(u64,String)>{
     let q=&pending.request;
     pending.check_snapshot(g)?;
@@ -211,6 +247,10 @@ fn write_resources(db:&Db,grant:&str,ids:&[String])->R<()>{
 }
 
 #[cfg(test)]
+#[path="dns_grant_session_test.rs"]
+mod session_test;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     const PROJECT:&str="a/demo/prod";
@@ -223,7 +263,7 @@ mod tests {
             active_role:Some(ActiveRole{account:"a/demo".into(),role:ROLE.into()})}
     }
 
-    async fn dns_fixture()->(workspace_lifecycle::Lifecycle,tokio::task::JoinHandle<std::io::Result<()>>){
+    pub(super) async fn dns_fixture()->(workspace_lifecycle::Lifecycle,tokio::task::JoinHandle<std::io::Result<()>>){
         let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url=listener.local_addr().unwrap();
         let token=format!("{:032x}",u128::from_be_bytes(random::<16>().unwrap()));
@@ -267,8 +307,8 @@ mod tests {
         server.abort();
     }
 
-    #[tokio::test]
-    #[ignore = "requires freshly initialized, isolated MySQL 8.4 IAM DDL"]
+    #[tokio::test(flavor="multi_thread",worker_threads=4)]
+    #[ignore = "requires freshly initialized, isolated MySQL 8.4 IAM DDL and Policy binary"]
     async fn mysql_dns_limited_lifecycle_is_revision_fenced_and_atomic() -> Result<(),String>{
         if std::env::var("ACLOUD_TEST_ISOLATED_MYSQL").as_deref()!=Ok("1")
             ||std::env::var("POLICY_MYSQL_HOST").as_deref()!=Ok("127.0.0.1")
@@ -604,6 +644,6 @@ mod tests {
             assert!(!g.limited.contains(kind,subject,PROJECT,"reader"));
         }
         assert_eq!(revision(&db,false)?,21);
-        Ok(())
+        session_test::verify(&db).await
     }
 }

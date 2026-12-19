@@ -187,7 +187,10 @@ enum Projection {
 impl Remote {
     pub fn from_env(key:String)->Result<Self,String>{
         let source=std::env::var("ACLOUD_SCOPED_POLICY_URL").map_err(|_|"ACLOUD_SCOPED_POLICY_URL is required")?;
-        let url=origin(&source)?.join("/v1/scoped/evaluate").map_err(|e|e.to_string())?;
+        Self::from_origin(&source,key)
+    }
+    pub(crate) fn from_origin(source:&str,key:String)->Result<Self,String>{
+        let url=origin(source)?.join("/v1/scoped/evaluate").map_err(|e|e.to_string())?;
         Ok(Self{http:client(Duration::from_secs(3))?,url,key})
     }
     pub fn decide(&self,revision:u64,hash:&str,requests:Vec<Value>, log:DecisionLogContext<'_>)->Result<Vec<Decision>,RemoteError>{

@@ -36,6 +36,13 @@ fn unavailable() -> Fault {
 }
 
 impl IdentityClient {
+    #[cfg(test)]
+    pub(super) fn inactive_fixture()->Self{
+        Self{origin:reqwest::Url::parse("http://127.0.0.1:1").unwrap(),
+            http:reqwest::Client::builder().no_proxy().build().unwrap(),
+            token:"fixture-only-no-identity-writes".into()}
+    }
+
     pub(super) fn from_env() -> Result<Self, String> {
         let origin=reqwest::Url::parse(&std::env::var("ACLOUD_ACCOUNT_ORIGIN")
             .map_err(|_|"ACLOUD_ACCOUNT_ORIGIN is required")?)
