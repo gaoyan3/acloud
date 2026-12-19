@@ -103,6 +103,7 @@ with tempfile.TemporaryDirectory(prefix="acloud-products-") as d,contextlib.Exit
         env=product_env({**os.environ,"POLICY_MYSQL_HOST":"127.0.0.1","POLICY_MYSQL_PORT":str(mysql_port)},passwords,"iam")
         env.pop("POLICY_MYSQL_SOCKET",None)
         iam_readiness=os.environ.get("ACLOUD_TEST_IAM_READINESS")=="1"
+        iam_traffic_drain=os.environ.get("ACLOUD_TEST_IAM_TRAFFIC_DRAIN")=="1"
         readiness_fixture=None
         if iam_readiness:
             import runpy
@@ -253,7 +254,7 @@ with tempfile.TemporaryDirectory(prefix="acloud-products-") as d,contextlib.Exit
             document_fixture=runpy.run_path(str(repo/"tests/document-store-review-fixture.py"))
             with connect_root(database=test_db,ssl_disabled=True,autocommit=True) as db,db.cursor() as cur:
                 document_fixture["seed"](cur)
-        iam_replica_shared=os.environ.get("ACLOUD_TEST_IAM_SHARED_SESSION")=="1" or iam_readiness
+        iam_replica_shared=os.environ.get("ACLOUD_TEST_IAM_SHARED_SESSION")=="1" or iam_readiness or iam_traffic_drain
         iam_replica_catchup=os.environ.get("ACLOUD_TEST_IAM_REPLICA_CATCHUP")=="1" or iam_replica_shared
         iam_replica_baseline=os.environ.get("ACLOUD_TEST_IAM_REPLICA_BASELINE")=="1" or iam_replica_catchup
         if iam_replica_baseline:
@@ -703,6 +704,20 @@ with tempfile.TemporaryDirectory(prefix="acloud-products-") as d,contextlib.Exit
                         else:
                             cur.execute("RENAME TABLE scoped_console_session TO test_offline_console_session")
                 shared=dict(verify_digest_only=verify_digest_only,expire=expire,store_available=store_available)
+            if iam_traffic_drain:
+                def stop_policy():
+                    edge_child.terminate();edge_child.wait(timeout=8)
+                def start_cold_policy():
+                    cold=tmp/"cold-traffic-policy.sqlite"
+                    assert not cold.exists()
+                    spawn([*edge_cmd[:-1],str(cold)],edge_env,label="scoped-policy-traffic-cold")
+                import runpy
+                result=runpy.run_path(str(repo/"tests/iam-traffic-drain-fixture.py"))["verify"](
+                    api_port,peer_port,edge_port,peer_edge_port,pw,keys["ACLOUD_SCOPED_SYNC_TOKEN"],
+                    stop_policy,start_cold_policy)
+                (out/"iam-traffic-drain.json").write_text(json.dumps(result,indent=2)+"\n")
+                print(json.dumps(result),flush=True)
+                sys.exit(0)
             if iam_readiness:
                 readiness_fixture["wait_policy_revision"](peer_edge_port,
                     readiness_fixture["request"](edge_port,"/ready")[1]["revision"])
