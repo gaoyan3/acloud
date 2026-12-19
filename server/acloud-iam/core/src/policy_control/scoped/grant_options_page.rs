@@ -97,8 +97,11 @@ pub(super) fn fixed_role_targets<'a>(
     let role=g.roles.get(role_id).filter(|r|scopes.iter().all(|scope|g.can_reference(r,scope))).ok_or_else(forbidden)?;
     let arn=g.entry_arn(IamKind::Role,role).ok_or_else(forbidden)?;
     const WIDTH:usize=2;
+    // One ARN for each of the two checks, at most two role bases per target.
+    // Sixty-four targets fit in 256 checks; read_batch still enforces the byte bound.
+    const TARGETS_PER_BATCH:usize=64;
     let mut readable=BTreeSet::new();
-    for chunk in scopes.chunks(32){
+    for chunk in scopes.chunks(TARGETS_PER_BATCH){
         let mut checks=Vec::with_capacity(chunk.len()*WIDTH);
         for &scope in chunk{
             if let Some(role)=active{g.selected_at(actor,role,scope)?;}

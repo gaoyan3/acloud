@@ -79,7 +79,8 @@ def run(args):
                     wire = relay.trace[offset:]
                     bases = 2 if active else 1
                     single_basis_group=kind=="roles" and not active and not args.group_batch_baseline
-                    width=64 if kind=="ordinary" or single_basis_group else 32
+                    fixed_role_picker=kind in {"groups","users"} and not (args.fixed_role_baseline or args.baseline)
+                    width=64 if kind=="ordinary" or single_basis_group or fixed_role_picker else 32
                     chunks=(len(scope)+width-1)//width
                     sequential=(args.baseline or (args.ordinary_baseline and kind=="ordinary")) and not (kind=="ordinary" and len(scope)==1)
                     counts = Counter(a for request in wire for a in request[1])
@@ -102,6 +103,18 @@ def run(args):
                         assert [item["id"] for item in data["items"]]==expected[1:] and not data["next_cursor"]
                     data = page("users",subset,active,trace=True)
                     assert [item["username"] for item in data["items"]]==([] if width==35 else ["admin"])
+
+            # At 64 targets with a selected role, both checks and both bases
+            # fill the wire envelope. A later project still requires its checks.
+            for width in (50,64,65,66):
+                subset=projects[:width]
+                for active in (None,selected):
+                    data=page("groups",subset,active,trace=True)
+                    assert [item["id"] for item in data["items"]]==sorted(groups[1:])
+                    first=page("groups",subset,active,limit=1,trace=True)
+                    assert first["next_cursor"] and first["items"]==data["items"][:1]
+                    assert page("groups",subset,active,cursor=first["next_cursor"],trace=True)["items"]==data["items"][1:]
+                    assert page("users",subset,active,trace=True)["items"]==[]
 
             for width in (1,35,64,66):
                 for active in (None,selected):
@@ -148,9 +161,18 @@ def run(args):
                           Condition={"StringEquals":{"acloud:workspaceproject":numbers[-1]}}))
             page("ordinary",projects,selected,expected_status=403)
             assert [row["id"] for row in page("ordinary",projects[:-1],selected,trace=True)["items"]]==sorted(roles)
+            for active in (None,selected):
+                assert set(page("groups",projects,active,expected_status=403))=={"error"}
+                assert [item["id"] for item in page("groups",projects[:-1],active,trace=True)["items"]]==sorted(groups[1:])
+            edit(document("Deny","iam:ListUsers",Resource="*",
+                          Condition={"StringEquals":{"acloud:workspaceproject":numbers[-1]}}))
+            for active in (None,selected):
+                assert set(page("users",projects,active,expected_status=403))=={"error"}
+                assert page("users",projects[:-1],active,trace=True)["items"]==[]
             edit(document("Deny","iam:ListRoleSubjects",Resource="*"))
-            assert sorted(item["id"] for item in page("groups",projects[:35],selected)["items"])==sorted(groups)
-            assert [item["username"] for item in page("users",projects[:35],selected)["items"]]==["admin"]
+            for active in (None,selected):
+                assert [item["id"] for item in page("groups",projects[:64],active,trace=True)["items"]]==sorted(groups)
+                assert [item["username"] for item in page("users",projects[:64],active,trace=True)["items"]]==["admin"]
             edit(document("Deny","iam:GrantRole",Resource="*"))
             page("roles",projects[:35],selected,trace=True)
             # Normal access still works when alias complement-proof fallback is needed.
@@ -159,9 +181,12 @@ def run(args):
                 assert [item["id"] for item in page("roles",projects[:35],active)["items"]]==sorted(roles[1:])
             with unavailable("policy"):
                 for active in (None,selected):
-                    assert set(page("roles",projects[:50],active,expected_status=503))=={"error"}
+                    for kind in ("roles","groups","users"):
+                        assert set(page(kind,projects[:50],active,expected_status=503))=={"error"}
             for active in (None,selected):
                 assert [item["id"] for item in page("roles",projects[:50],active)["items"]]==sorted(roles[1:])
+                assert [item["id"] for item in page("groups",projects[:64],active,trace=True)["items"]]==sorted(groups[1:])
+                assert page("users",projects[:64],active,trace=True)["items"]==[]
     print(json.dumps(stats))
 
 
@@ -172,4 +197,5 @@ if __name__=="__main__":
     p.add_argument("--baseline",action="store_true")
     p.add_argument("--ordinary-baseline",action="store_true")
     p.add_argument("--group-batch-baseline",action="store_true",help="expect the old unselected group target chunk size")
+    p.add_argument("--fixed-role-baseline",action="store_true",help="expect the old fixed-role user and group target chunk size")
     run(p.parse_args())
