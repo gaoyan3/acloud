@@ -155,7 +155,7 @@ struct Graph {
 tokio::task_local! { static POLICY_ENTRY_SERVICE: &'static str; }
 
 fn policy_entry_service(path:&str)->&'static str {
-    if path.starts_with("/api/scoped/account-admin/")||path==password_reset::INTERNAL_ROUTE {"acloud-account-server"}
+    if path.starts_with("/api/scoped/account-admin/")||matches!(path,password_reset::INTERNAL_ROUTE|password_reset::STATUS_ROUTE) {"acloud-account-server"}
     else if path.starts_with("/api/scoped/dns/") {"acloud-dns-server"}
     else if path.starts_with("/api/scoped/kubernetes/")||path.starts_with("/api/kubernetes/")
         {"acloud-kubernetes-server"}
@@ -1659,7 +1659,7 @@ struct App {
     remote:Remote, published:tokio::sync::watch::Sender<u64>, role_policy_audit:bool, group_role_batch:bool,
     auth:Mutex<HashMap<[u8;32],Session>>, fails:Mutex<(Instant,usize)>,
     passwords:tokio::sync::Semaphore, snapshot_refresh:Option<snapshot_refresh::Refresh>,
-    shared_sessions:Option<shared_sessions::Store>, password_reset:Option<tokio::sync::Semaphore>, readiness_slots:Arc<tokio::sync::Semaphore>,
+    shared_sessions:Option<shared_sessions::Store>, password_reset:Option<password_reset::Service>, readiness_slots:Arc<tokio::sync::Semaphore>,
 }
 fn digest(s:&str)->[u8;32]{Sha256::digest(s.as_bytes()).into()}
 const COOKIE:&str="acloud_scope_review";
@@ -2133,6 +2133,10 @@ async fn core(s:&Arc<App>,req:Request)->R<Response>{
     if path==password_reset::INTERNAL_ROUTE {
         if method!=Method::POST{return Err(not_found());}
         return password_reset::handle_internal(s,req).await;
+    }
+    if path==password_reset::STATUS_ROUTE{
+        if method!=Method::POST{return Err(not_found());}
+        return password_reset::handle_status(s,req).await;
     }
     let secure=browser_request(s,req.headers(),method==Method::POST)?;
     if req.uri().query().is_some(){return Err(bad("此接口不接受查询参数"));}
@@ -2656,6 +2660,7 @@ fn scoped_log_route(path: &str) -> Route {
         "/api/scoped/catalog",
         "/api/scoped/catalog-resource",
         password_reset::INTERNAL_ROUTE,
+        password_reset::STATUS_ROUTE,
         "/api/scoped/account-admin/changes",
         "/api/scoped/kubernetes/register",
         "/api/scoped/role-policy-preview",

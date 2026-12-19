@@ -13,6 +13,7 @@ request = KIT["request"]
 wait_policy_revision = KIT["wait_policy_revision"]
 DNS = KIT["dns"]
 IAM_RESET = "/internal/iam/account-admin/reset-password"
+STATUS = "/internal/iam/account-admin/reset-password-status"
 ACCOUNT_RESET = "/internal/account/reset-password"
 
 
@@ -65,6 +66,7 @@ def seed_denied_operator(cur):
     document = {"Version": "2012-10-17", "Statement": [
         {"Effect": "Allow", "Action": ["iam:ViewAccountConsole", "iam:ResetPersonalPassword"], "Resource": "*"},
         {"Effect": "Deny", "Action": "iam:ResetPersonalPassword", "Resource": "arn:acloud:iam:::user/" + DNS["ACTOR"]},
+        {"Effect": "Allow", "Action": "iam:ViewPersonalPasswordReset", "Resource": "arn:acloud:iam:::user/" + DNS["ACTOR"]},
     ]}
     cur.execute("INSERT INTO scoped_role VALUES(%s,'system','Reset denied fixture',0)", (role,))
     cur.execute("INSERT INTO scoped_policy VALUES(%s,'system','Reset denied fixture',0,%s)",
@@ -110,6 +112,17 @@ def verify(a, b, edge_a, edge_b, account, pw, token, relay, read_state, restart_
                 "expected_revision": current() if revision is None else revision}
         if extra:
             body.update(extra)
+        return internal_post(port, IAM_RESET, expected, body, actor, credential)
+
+    def lookup(expected=200, *, port=a, actor=owner, credential=token, subject=target, op=None, extra=None):
+        body = {"user": subject}
+        if op is not None:
+            body["operation_id"] = op
+        if extra:
+            body.update(extra)
+        return internal_post(port, STATUS, expected, body, actor, credential)
+
+    def internal_post(port, path, expected, body, actor, credential):
         headers = {"Content-Type": "application/json"}
         if actor is not None:
             headers["Cookie"] = actor
@@ -117,7 +130,7 @@ def verify(a, b, edge_a, edge_b, account, pw, token, relay, read_state, restart_
             headers["Authorization"] = "Bearer " + credential
         conn = HTTPConnection("127.0.0.1", port, timeout=12)
         try:
-            conn.request("POST", IAM_RESET, body=json.dumps(body), headers=headers)
+            conn.request("POST", path, body=json.dumps(body), headers=headers)
             response = conn.getresponse()
             data = json.loads(response.read())
             assert response.status == expected, (response.status, expected)
@@ -144,6 +157,18 @@ def verify(a, b, edge_a, edge_b, account, pw, token, relay, read_state, restart_
                    payload={})[0] == 404
     assert read_state(target, operation) == (None, 2, [], 0)
     assert resets == []
+    lookup(404, port=b)
+    lookup(401, credential=None)
+    lookup(401, actor=None)
+    lookup(403, actor=other)
+    lookup(403, actor=denied, subject=unrelated)
+    lookup(403, extra={"active_role": {"account": DNS["ACCOUNT"], "role": DNS["READER"]}})
+    lookup(400, extra={"password": "not-accepted"})
+    lookup(400, op="malformed")
+    assert lookup(actor=denied) == {"state": "none", "revision": before}
+    assert request(account, "/api/account/reset-password-status", method="POST", cookie=owner,
+                   intent="account-admin", payload={})[0] == 404
+    assert resets == [] and read_state(target, operation) == (None, 2, [], 0)
 
     # The real Account commits; the transport closes before IAM can read
     # any success response. IAM must keep the durable hold.
@@ -160,6 +185,15 @@ def verify(a, b, edge_a, edge_b, account, pw, token, relay, read_state, restart_
 
     restart_a()
     revision_ready(current())
+    pending = {"state": "iam_pending", "revision": started,
+               "operation_id": operation, "started_revision": started}
+    assert lookup(actor=denied) == pending  # independently authorized read, no reset permission
+    assert lookup(op=operation) == pending
+    assert lookup(op=operation, subject=unrelated) == {"state": "none", "revision": started}
+    assert lookup(op=token_hex(16)) == {"state": "none", "revision": started}
+    lookup(401, actor=tokens[0])
+    assert resets == [201] and read_state(target, operation) == ((started, None, True), 0,
+                                                                 ["begin_person_password_reset"], 1)
     reset(409, candidate=wrong)
     assert resets == [201, 409]
     assert read_state(target, operation)[0] == (started, None, True)
@@ -169,6 +203,11 @@ def verify(a, b, edge_a, edge_b, account, pw, token, relay, read_state, restart_
     result = reset(200)
     finished = result["revision"]
     assert result == {"state": "completed", "revision": finished, "operation_id": operation}
+    assert resets == [201, 409, 200]
+    revision_ready(finished)
+    assert lookup(actor=denied, op=operation) == {"state": "iam_completed", "revision": finished,
+        "operation_id": operation, "started_revision": started, "completed_revision": finished}
+    assert lookup() == {"state": "none", "revision": finished}
     assert resets == [201, 409, 200]
     assert read_state(target, operation) == ((started, finished, False), 0,
                                               ["begin_person_password_reset", "finish_person_password_reset"], 1)
@@ -186,4 +225,6 @@ def verify(a, b, edge_a, edge_b, account, pw, token, relay, read_state, restart_
             "default_off_status": 404, "public_account_status": 404, "public_iam_status": 404,
             "lost_reply_status": 503, "hold_persisted_after_restart": True,
             "wrong_retry_status": 409, "account_receipts": 1, "old_sessions_remain_revoked": True,
-            "fresh_login_with_updated_credential": True, "completed_replay_no_account_request": True}
+            "fresh_login_with_updated_credential": True, "completed_replay_no_account_request": True,
+            "status_recovers_lost_operation_id": True, "read_policy_distinct_from_write": True,
+            "status_hides_other_subject_operation": True, "status_read_preserves_state": True}

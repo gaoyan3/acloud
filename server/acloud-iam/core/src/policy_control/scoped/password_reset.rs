@@ -3,15 +3,22 @@
 use super::*;
 
 const ACTION: &str = "iam:ResetPersonalPassword";
+pub(super) const VIEW_ACTION:&str="iam:ViewPersonalPasswordReset";
 
 pub(super) const INTERNAL_ROUTE:&str="/internal/iam/account-admin/reset-password";
+pub(super) const STATUS_ROUTE:&str="/internal/iam/account-admin/reset-password-status";
+
+pub(super) struct Service {
+    write_slots:tokio::sync::Semaphore,
+    read_slots:tokio::sync::Semaphore,
+}
 const BUSY:Fault=Fault(StatusCode::TOO_MANY_REQUESTS,"密码重置请求过多");
 const UNAVAILABLE:Fault=Fault(StatusCode::SERVICE_UNAVAILABLE,"密码重置暂不可用；请用同一操作 ID 核对或重试");
 
-pub(super) fn from_env(dev_console:bool,shared_sessions:bool)->Result<Option<tokio::sync::Semaphore>,String>{
+pub(super) fn from_env(dev_console:bool,shared_sessions:bool)->Result<Option<Service>,String>{
     match std::env::var("ACLOUD_IAM_PASSWORD_RESET_INTERNAL").as_deref(){
         Ok("0")|Err(std::env::VarError::NotPresent)=>Ok(None),
-        Ok("1") if dev_console&&shared_sessions=>Ok(Some(tokio::sync::Semaphore::new(2))),
+        Ok("1") if dev_console&&shared_sessions=>Ok(Some(Service{write_slots:tokio::sync::Semaphore::new(2),read_slots:tokio::sync::Semaphore::new(2)})),
         Ok("1")=>Err("ACLOUD_IAM_PASSWORD_RESET_INTERNAL requires the product console and shared sessions".into()),
         _=>Err("ACLOUD_IAM_PASSWORD_RESET_INTERNAL must be 0 or 1".into()),
     }
@@ -37,15 +44,22 @@ impl Command {
     }
 }
 
-pub(super) async fn handle_internal(app:&Arc<App>,req:super::Request)->R<Response>{
-    let service=app.password_reset.as_ref().ok_or_else(not_found)?;
+fn authenticated_cookie(app:&App,req:&super::Request)->R<[u8;32]> {
     app.identity.require_service(req.headers())?;
     if req.uri().query().is_some(){return Err(bad("此接口不接受查询参数"));}
-    let denied=||Fault(StatusCode::UNAUTHORIZED,"请先登录");
-    let key=token(req.headers()).ok_or_else(denied)?;
+    token(req.headers()).ok_or(Fault(StatusCode::UNAUTHORIZED,"请先登录"))
+}
+
+async fn authenticated_session(app:&App,key:[u8;32])->R<(String,u64)>{
     let store=app.shared_sessions.as_ref().ok_or(UNAVAILABLE)?;
-    let (actor,revision)=store.lookup(&app.db,key).await?.ok_or_else(denied)?;
-    let _permit=service.try_acquire().map_err(|_|BUSY)?;
+    store.lookup(&app.db,key).await?.ok_or(Fault(StatusCode::UNAUTHORIZED,"请先登录"))
+}
+
+pub(super) async fn handle_internal(app:&Arc<App>,req:super::Request)->R<Response>{
+    let service=app.password_reset.as_ref().ok_or_else(not_found)?;
+    let key=authenticated_cookie(app,&req)?;
+    let (actor,revision)=authenticated_session(app,key).await?;
+    let _permit=service.write_slots.try_acquire().map_err(|_|BUSY)?;
     let command:Command=body(req).await?;
     if !command.valid(){return Err(bad("无效的改密请求"));}
     snapshot_refresh::Refresh::require_observed(app,Some(revision)).await?;
@@ -78,6 +92,78 @@ pub(super) async fn handle_internal(app:&Arc<App>,req:super::Request)->R<Respons
 }
 
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StatusQuery{
+    user:String,
+    operation_id:Option<String>,
+    active_role:Option<ActiveRole>,
+}
+
+pub(super) async fn handle_status(app:&Arc<App>,req:super::Request)->R<Response>{
+    let service=app.password_reset.as_ref().ok_or_else(not_found)?;
+    let key=authenticated_cookie(app,&req)?;
+    let (actor,observed)=authenticated_session(app,key).await?;
+    let _permit=service.read_slots.try_acquire().map_err(|_|BUSY)?;
+    let q:StatusQuery=body(req).await?;
+    if !slug(&q.user)||q.operation_id.as_deref().is_some_and(|id|!valid_operation(id)){
+        return Err(bad("无效的改密状态查询"));
+    }
+    snapshot_refresh::Refresh::require_observed(app,Some(observed)).await?;
+    let app=app.clone();
+    let result=blocking_with_policy_entry(move||read_status(&app,&actor,key,q)).await.map_err(|_|UNAVAILABLE)??;
+    Ok(Json(result).into_response())
+}
+
+fn read_status(app:&App,actor:&str,key:[u8;32],q:StatusQuery)->R<Value>{
+    let g=app.live.load_full();
+    let db=Db::open_session(&app.db,2,true)?;
+    let read=||->R<Value>{
+        if revision(&db,false)?!=g.revision{return Err(conflict());}
+        if g.signin_blocked.contains(actor)||db.one(&format!("SELECT 1 FROM scoped_console_session
+            WHERE digest={} AND user_id={} AND expires_at>UTC_TIMESTAMP(6)",bin(key),bin(actor)))?.is_none(){
+            return Err(forbidden());
+        }
+        let target=g.user_arn(&q.user).filter(|_|g.users.contains_key(&q.user)).ok_or_else(forbidden)?;
+        default_roles::require(&g,actor,"system","iam:ViewAccountConsole",None,q.active_role.as_ref())?;
+        default_roles::require(&g,actor,"system",VIEW_ACTION,Some(target),q.active_role.as_ref())?;
+        let user=bin(&q.user);
+        let filter=match q.operation_id.as_deref(){
+            Some(id)=>format!("o.operation_id={} AND o.user_id={user}",bin(id)),
+            None=>format!("h.user_id={user}"),
+        };
+        let row=db.one(&format!("SELECT o.operation_id,o.started_revision,
+            COALESCE(CAST(o.completed_revision AS CHAR),''),h.operation_id IS NOT NULL
+            FROM scoped_person_reset_operation o LEFT JOIN scoped_person_reset_hold h
+                ON h.operation_id=o.operation_id AND h.user_id=o.user_id
+            WHERE {filter} LIMIT 1"))?;
+        let Some(row)=row else{return Ok(json!({"state":"none","revision":g.revision}));};
+        let operation=utf8(&row[0])?;
+        let started=number(&row[1])?;
+        let held=number(&row[3])?==1;
+        if started>g.revision{return Err(UNAVAILABLE);}
+        if row[2].is_empty()&&held{
+            Ok(json!({"state":"iam_pending","revision":g.revision,"operation_id":operation,"started_revision":started}))
+        }else if !row[2].is_empty()&&!held{
+            let completed=number(&row[2])?;
+            if completed<=started||completed>g.revision{return Err(UNAVAILABLE);}
+            Ok(json!({"state":"iam_completed","revision":g.revision,"operation_id":operation,
+                "started_revision":started,"completed_revision":completed}))
+        }else{
+            Err(UNAVAILABLE)
+        }
+    };
+    let result=db.read_only(||Ok(read()))??;
+    // The graph and SQL rows are from one revision; don't return it following
+    // an intervening commit, including one that revokes the reader's Policy.
+    if revision(&db,false)?!=g.revision{return Err(conflict());}
+    Ok(result)
+}
+
+fn valid_operation(operation:&str)->bool{
+    operation.len()==32 && operation.bytes().all(|b|b.is_ascii_digit()||matches!(b,b'a'..=b'f'))
+}
+
 pub(super) struct Request<'a> {
     pub(super) expected_revision: u64,
     pub(super) user: &'a str,
@@ -87,9 +173,7 @@ pub(super) struct Request<'a> {
 
 impl Request<'_> {
     fn valid(&self) -> bool {
-        slug(self.user)
-            && self.operation_id.len() == 32
-            && self.operation_id.bytes().all(|b| b.is_ascii_digit() || matches!(b,b'a'..=b'f'))
+        slug(self.user)&&valid_operation(self.operation_id)
     }
 }
 
