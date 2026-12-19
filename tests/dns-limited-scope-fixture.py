@@ -56,13 +56,15 @@ def seed(iam, dns):
                     [(RECORD[label], zone) for label, zone in ZONE.items()])
 
 
-def verify(iam, dns, password):
-    def request(url, expected=200, cookie=None, method="GET", body=None, intent=None):
+def verify(iam, dns, password, service_token):
+    def request(url, expected=200, cookie=None, method="GET", body=None, intent=None, bearer=None):
         headers = {"Content-Type": "application/json"}
         if cookie:
             headers["Cookie"] = cookie
         if intent:
             headers["X-ACloud-Intent"] = intent
+        if bearer:
+            headers["Authorization"] = "Bearer " + bearer
         req = Request(url, method=method, headers=headers, data=None if body is None else json.dumps(body).encode())
         try:
             with urlopen(req, timeout=10) as res:
@@ -89,6 +91,20 @@ def verify(iam, dns, password):
         return "zones/"+ZONE[label]+"/records"
     def labels(data):
         return [row["name"] for row in data["items"]]
+
+    ownership = dns + "/internal/dns/grant-targets"
+    requested = {"scope": PROJECT, "owner": OWNER, "ids": [ZONE["b"], ZONE["a"]]}
+    request(ownership, expected=401, cookie=actor, method="POST", body=requested)
+    def verify_targets(body, expected=200):
+        payload, _ = request(ownership, expected, method="POST", body=body, bearer=service_token)
+        return payload
+    assert verify_targets(requested) == {"status": "verified"}
+    unknown = verify_targets({**requested, "ids": [ZONE["a"], "f"*32]}, 404)
+    assert unknown == verify_targets({**requested, "scope": ACCOUNT+"/default"}, 404)
+    assert unknown == verify_targets({**requested, "owner": "7845000000000009"}, 404)
+    for ids in ([], [ZONE["a"], ZONE["a"]], [f"{i:032x}" for i in range(129)]):
+        verify_targets({**requested, "ids": ids}, 400)
+    print("DNS ownership verification: trusted service, one exact project generation and all IDs; invalid or partial batches fail closed.", flush=True)
 
     assert call("profile")["current"]["id"] == PROJECT
     assert labels(call("zones")) == [label+".scope.test" for label in "abc"]

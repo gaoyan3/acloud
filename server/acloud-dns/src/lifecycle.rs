@@ -43,7 +43,7 @@ pub(crate) fn owner_id(owner:&str)->bool {
         && owner.bytes().all(|b|b.is_ascii_digit())
 }
 
-fn scope_key(scope:&str,owner:&str)->bool {
+pub(crate) fn scope_key(scope:&str,owner:&str)->bool {
     let slug=|s:&str| !s.is_empty() && s.len()<=48
         && s.bytes().all(|b|b.is_ascii_lowercase()||b.is_ascii_digit()||b==b'-'||b==b'_');
     let mut parts=scope.split('/');
@@ -78,7 +78,7 @@ pub(crate) fn load_token(key:&str)->Result<String,String>{
         .ok_or_else(||format!("invalid or missing {key}"))
 }
 
-fn authorized(headers:&HeaderMap, token:&str)->bool{
+pub(crate) fn authorized(headers:&HeaderMap, token:&str)->bool{
     let mut credentials=headers.get_all(header::AUTHORIZATION).iter();
     let received=credentials.next().and_then(|s|s.to_str().ok()).and_then(|s|s.strip_prefix("Bearer "));
     credentials.next().is_none()

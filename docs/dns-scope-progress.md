@@ -65,6 +65,10 @@ ACLOUD_TEST_DNS_LIMITED_SCOPE=1 \
   python3 tests/default-console-local.py target/debug/acloud-iam-api /tmp/acloud-dns-limited-scope
 ```
 
+## DNS 资源归属复核
+
+DNS 提供仅供 IAM 服务调用的只读批量复核。一批最多 128 个不重复的域名 ID，必须都属于同一个项目及其公开编号。缺失、跨项目和编号不匹配统一返回 404，不返回部分结果或域名信息。IAM 后续仍须独立检查操作者权限，在写锁外调用 DNS，然后在事务中核对版本和项目编号。此接口不是授权写入口，也不代替操作者的策略判断。
+
 ## 尚未开放的能力
 
 1. 接入授权详情和用户权限回显，区分直接、组和全量授权来源。

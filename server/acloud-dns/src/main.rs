@@ -1,5 +1,6 @@
 //! Management-only DNS catalog. No DNS listener or provider integration.
 use acloud_iam_core::http_access::{access, AccessLog, Route};
+mod grant_targets;
 mod lifecycle;
 mod records;
 #[cfg(test)]
@@ -482,7 +483,8 @@ fn dns_log_route(path: &str) -> Route {
         "/api/dns/profile",
         "/api/dns/scopes",
         "/api/dns/zones",
-        lifecycle::PATH
+        lifecycle::PATH,
+        grant_targets::PATH,
     ];
     routes.iter().find(|&&route| path == route).map_or(Route::unmatched(), |route| Route::named(route))
 }
@@ -521,6 +523,7 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
     let app=Router::new()
         .route("/api/dns/health",get(||async{reply(StatusCode::OK,json!({"status":"ok","mode":"database-only"}))}))
         .route(lifecycle::PATH,axum::routing::post(lifecycle::handle))
+        .route(grant_targets::PATH,axum::routing::post(grant_targets::handle))
         .route("/api/dns/profile",get(profile))
         .route("/api/dns/scopes",get(scope_options))
         .route("/api/dns/zones",get(list_zones).post(zones))
