@@ -60,7 +60,11 @@ impl<'a> Check<'a> {
     }
 
     pub(super) fn target(view: &'a str, action: &'static str, arn: Option<String>) -> Self {
-        Self { view, binding: None, all_roles_only: false, action, resource_type: "iam-target", arns: [arn, None] }
+        Self::resource(view, action, "iam-target", arn)
+    }
+
+    pub(super) fn resource(view: &'a str, action: &'static str, resource_type: &'static str, arn: Option<String>) -> Self {
+        Self { view, binding: None, all_roles_only: false, action, resource_type, arns: [arn, None] }
     }
 
     pub(super) fn entry(g: &Graph, view: &'a str, kind: IamKind, e: &Entry) -> Self {

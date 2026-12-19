@@ -35,6 +35,32 @@ fn visible(g:&Graph, actor:&str, active:Option<&ActiveRole>, scope:&Scope)->R<Op
     }
 }
 
+// Profile needs only one exact DNS navigation check and one independent IAM
+// metadata check. Evaluate both at the pinned revision without authorizing
+// the subsequent zone list, and ignore metadata unless navigation passes.
+fn profile_visible(g:&Graph,actor:&str,active:Option<&ActiveRole>,scope:&Scope)->R<Option<bool>>{
+    let kind=match scope.kind.as_str(){
+        "account"=>IamKind::Account,
+        "project"=>IamKind::Project,
+        _=>return Ok(None),
+    };
+    let Some(resource)=dns_resource(g,actor,scope,active)else{return Ok(None);};
+    // Keep the legacy Policy availability check for the empty attachment
+    // case, which the shared read batch normally resolves locally.
+    if !g.registry_action("dns:ListZones")||g.resolve(actor,&resource,None).is_empty(){
+        return visible(g,actor,active,scope);
+    }
+    let nav=read_batch::Check::resource(&scope.id,"dns:ListZones","dns-scope",Some(resource.id));
+    let metadata=read_batch::Check::one(&scope.id,kind,g.scope_arn(scope));
+    let results=read_batch::parent_collection_visibility(g,actor,active,&[&nav,&metadata])?;
+    match results.as_slice(){
+        [Decision::Allow,Decision::Allow]=>Ok(Some(true)),
+        [Decision::Allow,Decision::ExplicitDeny|Decision::ImplicitDeny]=>Ok(Some(false)),
+        [Decision::ExplicitDeny|Decision::ImplicitDeny,_]=>Ok(None),
+        _=>Err(Fault(StatusCode::SERVICE_UNAVAILABLE,"Policy 未能完成 DNS 范围鉴权")),
+    }
+}
+
 fn candidates<'a>(g:&'a Graph, account:Option<&'a str>, after:&'a str)->Box<dyn Iterator<Item=&'a Scope>+'a>{
     if let Some(id)=account{
         let account=g.scopes.get(id).filter(|s|s.id.as_str()>after);
@@ -159,7 +185,7 @@ pub(super) fn read(g:&Graph,actor:&str,scope:Option<&str>,role:Option<String>,re
     match request{
         Request::Profile=>{
             let current=match scope.and_then(|id|g.scopes.get(id)){
-                Some(item)=>match visible(g,actor,active,item)?{
+                Some(item)=>match profile_visible(g,actor,active,item)?{
                     Some(metadata)=>Some((item,metadata)),
                     // IAM "all projects" is represented by the account ID.
                     // Suggest only a project in it already allowed by this

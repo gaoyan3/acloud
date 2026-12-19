@@ -1046,7 +1046,12 @@ def workflows(ports, unavailable, nodes, password, *, policy_log, audit_policy_t
     for selection in ({}, selected_dns):
         has_selected_dns_role = bool(selection)
         profile_path = "/api/dns/profile?" + urlencode({"scope":project, **selection})
+        start=len(audit_policy_traces)
         profile, _ = expect(request(dns, profile_path, cookie=reader), {200}, "DNS metadata respects selected role")
+        calls=audit_policy_traces[start:]
+        fixture.need(len(calls)==1 and calls[0][0]==200 and
+                     set(calls[0][1])=={"dns:ListZones","iam:GetProject"},
+                     "DNS exact profile must batch navigation and IAM metadata without conflating permissions")
         choices, _ = expect(request(dns,"/api/dns/scopes?" + urlencode({"kind":"projects","scope":project,**selection}),
                                     cookie=reader), {200}, "DNS picker metadata respects selected role")
         choices_project = next(row for row in choices["items"] if row["id"]==project)
@@ -1293,6 +1298,9 @@ def workflows(ports, unavailable, nodes, password, *, policy_log, audit_policy_t
                           (dns,"/api/dns/health"),(kube,"/api/kubernetes/health")):
             expect(request(port,path),{200},"local health during Policy outage")
         read_group_profile(503)
+        unavailable_profile,_=expect(request(dns,"/api/dns/profile?"+urlencode({"scope":project,**selected_dns}),cookie=reader),
+                                     {502,503,504},"DNS exact profile must fail closed")
+        fixture.need("current" not in unavailable_profile, "DNS profile exposed a workspace without Policy")
         _, headers = expect(request(iam, "/api/login", method="POST", cookie=preserved_session,
                                     payload={"username": reader_name, "password": reader_password}),
                             {503}, "Policy outage prevents session replacement")
