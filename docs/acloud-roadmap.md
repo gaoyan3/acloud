@@ -162,7 +162,7 @@ flowchart TB
 
 ## 8. 高可用、容量与发布
 
-当前仓库的 [IAM Server 清单](../deploy/k3s/server/acloud-iam-server.yaml)使用单副本与 Recreate，[Policy 清单](../deploy/k3s/server/acloud-iam-policy.yaml)也为单副本。已有 [Policy 收敛测试](../tests/policy-replica-convergence.py)，还需覆盖多台 API 与多台 Policy 同时运行的情况。
+当前仓库的 [IAM Server 清单](../deploy/k3s/server/acloud-iam-server.yaml)使用单副本与 Recreate，[Policy 清单](../deploy/k3s/server/acloud-iam-policy.yaml)也为单副本。已有 [Policy 收敛测试](../tests/policy-replica-convergence.py) 和下面的双 IAM / 双 Policy 隔离基线，尚未达到多副本发布条件。
 
 ### 8.1 故障验收
 
@@ -176,7 +176,17 @@ flowchart TB
 | 升级与回滚 | 验证新旧协议组合，按兼容性安排顺序，避免受限授权扩大 |
 | 数据库恢复 | 演练备份恢复、版本核对和撤权记录校验，记录实际恢复耗时 |
 
-先验证共享会话、控制面版本追赶和就绪条件，再扩副本。根据实测瓶颈决定是否引入账号分片、增量同步、压缩与编译复用。保留全量恢复路径。
+**双实例隔离基线（不是高可用验收）**：两个 IAM 进程共享一个测试 MySQL，两个 Policy 进程各用独立 SQLite，均从 IAM A 同步。A 登录的 Cookie 到 B 显示未登录；两边各自登录后都能读取相同的受限绑定。A 撤掉一条用户组关系后，两个 Policy 都从版本 5 到 6。确认两者已更新后，A 的原会话看不到被撤销的组和独有域名；B 的进程健康仍为 200，但该受限绑定查询返回 503、不带数据。重启 B 后加载版本 6，需要重新登录，此后只返回剩余授权。该基线不证明其他接口或混合写入安全，也不证明共享会话、无中断恢复或自动追赶。
+
+复跑：`ACLOUD_TEST_IAM_REPLICA_BASELINE=1 python3 tests/default-console-local.py target/debug/acloud-iam-api <输出目录>`，沿用本地四服务测试的构建和隔离 MySQL 参数。输出 `iam-replica-baseline.json`。CI 使用相同夹具。
+
+**扩副本前的顺序**：
+
+1. 以同一个 MySQL 主库的已提交版本为准，实现控制面快照追赶；在只读一致性事务装载新图，仅原子发布不倒退的快照。对落后、超时或数据库不可用的权限请求拒绝提供数据，不把进程存活当作就绪。
+2. 使用共享会话状态维持切换前后的登录。继续使用随机不透明 Cookie；服务端只保存摘要、用户和到期时间，不把角色或策略绑定在会话中。退出和撤销应按存储中已提交的状态判定，不依赖每个实例自己的缓存。先量实测会话存储和版本判定开销，不为展示按钮增加请求。
+3. 对真实两 IAM / 两 Policy 再验收切换、新旧游标、并发撤权、Policy 不匹配以及单实例重启。错误时无数据；恢复后无需重新登录或重新提交旧写请求。满足这些条件前维持单副本和受限写入口关闭。
+
+根据实测瓶颈决定是否引入账号分片、增量同步、压缩与编译复用。保留全量恢复路径。
 
 ### 8.2 建议的首轮验证目标
 
