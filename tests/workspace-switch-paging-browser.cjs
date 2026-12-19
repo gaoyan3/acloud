@@ -131,7 +131,9 @@ const showName=n=>'分页项目 '+String(n).padStart(2,'0');
       const exact=page.waitForResponse(r=>new URL(r.url()).pathname===projects&&
         r.request().postDataJSON()?.query===term&&r.ok());
       await search.fill(term);
-      await exact;
+      const searchResponse=await exact;
+      assert.equal(searchResponse.request().postDataJSON().omit_account_label,true,product);
+      assert((await searchResponse.json()).items.every(item=>item.account_name===null),product);
       await page.getByRole('option',{name:showName(12),exact:true}).waitFor();
       assert.equal(await page.getByText(/^已显示全部 /).count(),0);
       if(product==='iam'){
@@ -215,6 +217,22 @@ const showName=n=>'分页项目 '+String(n).padStart(2,'0');
     const one=await trace(1),ten=await trace(10);
     assert.deepEqual(one,ten);
     console.log(JSON.stringify({project_directory_rows:[1,10],actions:ten.actions,rpc:1,version_matches:true}));
+    const pickerTrace=async(q)=>{
+      const offset=fs.statSync(policyBudget).size;
+      const result=await request(admin,projects,q);
+      const calls=fs.readFileSync(policyBudget).subarray(offset).toString().trim().split('\n')
+        .filter(Boolean).map(JSON.parse);
+      assert(calls.length&&calls.every(call=>call.status===200&&call.version_matches),JSON.stringify(calls));
+      return {result,calls};
+    };
+    const fullPicker=await pickerTrace(pq);
+    const slimPicker=await pickerTrace({...pq,omit_account_label:true});
+    assert(fullPicker.result.items.every(row=>row.account_name==='切换分页账号'));
+    assert.deepEqual(slimPicker.result,{...fullPicker.result,items:fullPicker.result.items.map(row=>({...row,account_name:null}))});
+    assert.equal(slimPicker.calls.length+1,fullPicker.calls.length);
+    assert(fullPicker.calls.some(call=>call.actions.includes('iam:GetAccount')));
+    assert(slimPicker.calls.every(call=>!call.actions.includes('iam:GetAccount')));
+    console.log(JSON.stringify({project_picker_policy_calls:[fullPicker.calls.length,slimPicker.calls.length]}));
     const permissionRole=async(name,action,resource)=>{
       const document_json=JSON.stringify({Version:'2012-10-17',Statement:[{Effect:'Deny',Action:action,Resource:resource}]});
       const policy=await edit({kind:'policy',scope:account,name,document_json});
@@ -234,7 +252,14 @@ const showName=n=>'分页项目 '+String(n).padStart(2,'0');
     const privateLabel={...pq,query:'切换分页账号'};
     const withAccountLabel=await request(admin,projectDirectory,privateLabel);
     assert(withAccountLabel.items.length>0&&withAccountLabel.items.every(row=>row.account_name==='切换分页账号'));
+    const pickerPrivate={...privateLabel,omit_account_label:true};
+    const slimPrivate=await pickerTrace(pickerPrivate);
+    assert(slimPrivate.result.items.length>0&&slimPrivate.result.items.every(row=>row.account_name===null));
+    assert(slimPrivate.calls.some(call=>call.actions.includes('iam:GetAccount')),'private-label search still has a read gate');
     const labelDeny=await permissionRole('禁止账号显示名称','iam:GetAccount','*');
+    assert.deepEqual((await request(admin,projects,pickerPrivate)).items,[]);
+    assert.deepEqual((await request(admin,projects,{...pq,omit_account_label:true})).items,
+      slimPicker.result.items);
     const withoutLabel=await request(admin,projectDirectory,pq);
     assert.deepEqual(withoutLabel.items.map(row=>row.id),listing.items.map(row=>row.id));
     assert(withoutLabel.items.every(row=>row.account_name===null));

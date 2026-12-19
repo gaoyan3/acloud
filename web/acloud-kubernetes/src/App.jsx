@@ -246,7 +246,7 @@ function loadWorkspaceAccounts({signal,...query}){
 
 function loadWorkspaceProjects({account,query,cursor,limit,signal}){
   return getJson('/api/scoped/projects-page',{
-    method:'POST',signal,headers:{'Content-Type':'application/json'},body:JSON.stringify({account,query,cursor,limit}),
+    method:'POST',signal,headers:{'Content-Type':'application/json'},body:JSON.stringify({account,query,cursor,limit,omit_account_label:true}),
   });
 }
 function loadWorkspaceRoles({account,scope,query,cursor,limit,selectedRole,signal}){

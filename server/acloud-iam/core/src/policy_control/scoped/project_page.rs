@@ -10,6 +10,10 @@ pub(super) struct Query{
     limit:usize,
     cursor:Option<String>,
     active_role:Option<ActiveRole>,
+    // Console pickers do not display parent account labels. A search that
+    // matches only the private label still uses its existing read proof.
+    #[serde(default)]
+    omit_account_label:bool,
 }
 type Key=(bool,String);
 #[derive(Clone,Copy)]
@@ -17,7 +21,7 @@ enum Purpose<'a>{WorkspacePicker,Management,GrantOptions,AccountDetails(&'a Scop
 
 pub(super) fn account_page(view:account_detail::AccountProjectView<'_>,query:String,limit:usize,cursor:Option<String>)->R<Value>{
     let (g,actor,scope)=view.parts();
-    page_with_parent(g,actor,Query{account:Some(scope.id.clone()),query,limit,cursor,active_role:None},Purpose::AccountDetails(scope))
+    page_with_parent(g,actor,Query{account:Some(scope.id.clone()),query,limit,cursor,active_role:None,omit_account_label:false},Purpose::AccountDetails(scope))
 }
 
 pub(super) fn page(g:&Graph,actor:&str,q:Query)->R<Value>{
@@ -111,6 +115,7 @@ fn page_with_parent(g:&Graph,actor:&str,q:Query,purpose:Purpose<'_>)->R<Value>{
     if picker&&account.is_none()&&active.is_none(){
         return cross_account_picker(g,actor,&query,q.limit,&context,after.as_ref());
     }
+    let omit_account_label=picker&&account.is_some()&&q.omit_account_label;
     let prefix=account.map(|id|format!("{id}/")).unwrap_or_default();
     let mut items=Vec::with_capacity(q.limit);
     let mut last=None;
@@ -221,7 +226,7 @@ fn page_with_parent(g:&Graph,actor:&str,q:Query,purpose:Purpose<'_>)->R<Value>{
                 items.push(json!({"id":s.id,"slug":s.slug,"name":s.name}));
             }else{
                 let parent=&g.scopes[&s.parent];
-                let label=read_parent(&parent.id)?.then_some(&parent.name);
+                let label=(!omit_account_label&&read_parent(&parent.id)?).then_some(&parent.name);
                 items.push(json!({"id":s.id,"parent":s.parent,"account_name":label,"kind":s.kind,"slug":s.slug,"name":s.name,
                     "description":s.description,"public_id":s.public_id,"arn":arn,"is_default":s.is_default_project()}));
             }

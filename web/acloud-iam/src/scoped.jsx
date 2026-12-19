@@ -247,7 +247,7 @@ const loadWorkspaceAccounts=({signal,...query})=>api('/scoped/workspace-accounts
   method:'POST',signal,body:JSON.stringify(query),
 });
 const loadWorkspaceProjects=({account,query,cursor,limit,signal})=>api('/scoped/projects-page',{
-  method:'POST',signal,body:JSON.stringify({account,query,cursor,limit}),
+  method:'POST',signal,body:JSON.stringify({account,query,cursor,limit,omit_account_label:true}),
 });
 const loadWorkspaceRoles=({account,scope,query,cursor,limit,selectedRole,signal})=>api('/scoped/workspace-roles-page',{
   method:'POST',signal,body:JSON.stringify({account,scope,query,cursor,limit,selected_role:selectedRole}),
