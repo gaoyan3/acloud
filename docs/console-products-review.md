@@ -37,3 +37,7 @@ For IAM entry, identity, own-workspace discovery and system-workspace listing
 remain distinct Policy decisions even when transported together. Denied discovery
 leaves an authenticated user without a selected workspace; denied system
 listing does not hide separately permitted project access.
+
+The signed-out launcher gets the login form state from one request without
+Policy evaluation. It contains no user, workspace or role; direct IAM and
+Kubernetes entry still require authentication.

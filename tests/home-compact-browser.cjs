@@ -39,7 +39,24 @@ const host=service=>{
       assert.equal(r.status,status,JSON.stringify(r.body));
       return r.body;
     }
+    const budgetFile=process.env.ACLOUD_CONSOLE_POLICY_READ_BUDGET;
+    const anonymousCalls=[];
+    const logAnonymous=req=>{
+      const url=new URL(req.url());
+      if(url.origin===origin&&url.pathname.startsWith('/api/'))anonymousCalls.push(req.method()+' '+url.pathname);
+    };
+    const beforeAnonymous=fs.statSync(budgetFile).size;
+    page.on('request',logAnonymous);
+    const prelogin=page.waitForResponse(match(origin,'scoped/workspace-context'));
     await page.goto(origin);
+    const anonymous=await prelogin;
+    assert.equal(anonymous.status(),200);
+    assert.deepEqual(await anonymous.json(),{authenticated:false,mode:'scoped-db',password_login:true});
+    await page.getByTestId('login-username').waitFor();
+    page.off('request',logAnonymous);
+    assert.deepEqual(anonymousCalls,['POST /api/scoped/workspace-context']);
+    assert.equal(fs.statSync(budgetFile).size,beforeAnonymous,'anonymous launcher must not call Policy');
+    console.log('Signed-out launcher: HTTP requests=1, Policy requests=0');
     await page.getByTestId('login-username').fill('gaoyan');
     await page.getByLabel('密码',{exact:true}).fill(process.env.ACLOUD_CONSOLE_BROWSER_PASSWORD);
     const post=page.waitForResponse(match(origin,'login'));

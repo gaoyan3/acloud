@@ -52,7 +52,7 @@ function Login({onLogin,error,available,refresh}){
 }
 function readLauncher(request,signal,sessionProbe=false){
   return api('/scoped/workspace-context',{method:'POST',signal,sessionProbe,
-    body:JSON.stringify({product:'iam',scope:request.scope,role:request.role})});
+    body:JSON.stringify({product:sessionProbe?'home':'iam',scope:request.scope,role:request.role})});
 }
 function launcherWorkspace(entry,request){
   if(!isLauncherSession(entry))
@@ -123,12 +123,13 @@ function App(){
       if(!workspaceError){
         try{
           const entry=await readLauncher(request,ctl.signal,true);
-          const workspace=launcherWorkspace(entry,request);
-          return {session:entry,workspace};
+          if(entry?.authenticated===false&&entry.mode==='scoped-db'&&entry.password_login===true)
+            return {session:entry,workspace:null};
+          return {session:entry,workspace:launcherWorkspace(entry,request)};
         }catch(e){
           if(ctl.signal.aborted)throw e;
-          // Login availability is advertised only by /session. On other
-          // failures it also preserves the identity-only, no-workspace view.
+          // Fall back to the identity-only response when context fails;
+          // never pass a scope or role that did not complete authorization.
           workspaceError=errorText(e);
         }
       }

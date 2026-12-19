@@ -1953,6 +1953,9 @@ pub(super) fn cluster_query(uri:&axum::http::Uri)->R<ClusterQuery>{
 }
 // Home is only a launcher. Keep the existing session permission and cookie
 // contract, but do not expand any workspace, membership or role collection.
+fn signed_out_session()->Value{
+    json!({"authenticated":false,"mode":"scoped-db","password_login":true})
+}
 fn home_session(view:&Graph,actor:&str)->R<Value>{
     default_roles::require_self(view,actor,"iam:GetOwnSession")?;
     home_session_payload(view,actor)
@@ -2029,7 +2032,7 @@ async fn core(s:&Arc<App>,req:Request)->R<Response>{
             let g=s.live.load();
             let data=if let Some(id)=me.filter(|id|g.users.contains_key(id)){
                 home_session(&g,&id)?
-            }else{json!({"authenticated":false,"mode":"scoped-db","password_login":true})};
+            }else{signed_out_session()};
             return Ok(Json(data).into_response());
         }
         (&Method::POST,"/api/login")=>{
@@ -2065,6 +2068,20 @@ async fn core(s:&Arc<App>,req:Request)->R<Response>{
             return Ok((StatusCode::NO_CONTENT,[(header::SET_COOKIE,cookie("",0,secure))]).into_response());
         }
         _=>()
+    }
+    if method==Method::POST&&path=="/api/scoped/workspace-context"{
+        let q:workspace_context::Query=body(req).await?;
+        let g=s.live.load_full();
+        let actor=match me.filter(|id|g.users.contains_key(id)){
+            Some(id)=>id,
+            // The launcher also presents the login form. The anonymous
+            // response has no identity/workspace and never runs Policy.
+            None if q.for_home()=>return Ok(Json(signed_out_session()).into_response()),
+            None=>return Err(Fault(StatusCode::UNAUTHORIZED,"请先登录")),
+        };
+        let value=blocking_with_policy_entry(move||workspace_context::read(&g,&actor,q)).await
+            .map_err(|_|Fault(StatusCode::SERVICE_UNAVAILABLE,"工作区暂不可用"))??;
+        return Ok(Json(value).into_response());
     }
     let actor=me.ok_or(Fault(StatusCode::UNAUTHORIZED,"请先登录"))?;
     if s.dev_console&&method==Method::POST&&path=="/api/scoped/dns/authorize"{
@@ -2198,13 +2215,6 @@ async fn core(s:&Arc<App>,req:Request)->R<Response>{
         let g=s.live.load_full();
         let value=blocking_with_policy_entry(move||workspace_choices::page(&g,&actor,q)).await
             .map_err(|_|Fault(StatusCode::SERVICE_UNAVAILABLE,"工作区选项暂不可用"))??;
-        return Ok(Json(value).into_response());
-    }
-    if method==Method::POST&&path=="/api/scoped/workspace-context"{
-        let q=body(req).await?;
-        let g=s.live.load_full();
-        let value=blocking_with_policy_entry(move||workspace_context::read(&g,&actor,q)).await
-            .map_err(|_|Fault(StatusCode::SERVICE_UNAVAILABLE,"工作区暂不可用"))??;
         return Ok(Json(value).into_response());
     }
     if method==Method::POST&&path=="/api/scoped/workspace-roles-page"{

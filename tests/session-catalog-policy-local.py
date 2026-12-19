@@ -23,6 +23,18 @@ def verify(ports, unavailable, pw, relay):
         return request(iam, login, method="POST", cookie=cookie,
                        payload={"username": username, "password": pw})
 
+    start=len(relay.trace)
+    context="/api/scoped/workspace-context"
+    for product in ("home","iam","kubernetes"):
+        signed_out,_=expect(request(iam,context,method="POST",
+                                    payload={"product":product,"scope":"system"}),{200 if product=="home" else 401},
+                            "anonymous product entry")
+        if product=="home":
+            assert signed_out=={"authenticated":False,"mode":"scoped-db","password_login":True}, signed_out
+        else:
+            assert set(signed_out)=={"error"},signed_out
+    assert len(relay.trace)==start
+
     admin = expect(login_response("admin"), {200}, "admin login")[1]["set-cookie"].split(";", 1)[0]
     revision = expect(request(iam, session, cookie=admin), {200}, "initial revision")[0]["revision"]
 

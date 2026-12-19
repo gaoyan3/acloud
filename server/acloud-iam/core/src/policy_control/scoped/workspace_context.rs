@@ -11,7 +11,11 @@ pub(super) struct Query {
 
 #[derive(Deserialize)]
 #[serde(rename_all="snake_case")]
-enum Product { Iam, Kubernetes }
+enum Product { Home, Iam, Kubernetes }
+
+impl Query {
+    pub(super) fn for_home(&self)->bool{matches!(self.product,Product::Home)}
+}
 
 pub(super) fn read_scope(g:&Graph, actor:&str, scope:&Scope)->R<bool>{
     let kind=match scope.kind.as_str(){
@@ -220,7 +224,7 @@ fn explicit_project(g:&Graph,actor:&str,project:&Scope)->R<(bool,bool)>{
 pub(super) fn read(g:&Graph,actor:&str,q:Query)->R<Value>{
     if q.scope.as_ref().is_some_and(|s|s.is_empty()||s.len()>256)
         ||q.role.as_ref().is_some_and(|s|s.is_empty()||s.len()>512){return Err(bad("无效的工作区或角色"));}
-    let (allowed,system_available)=default_roles::workspace_session(g,actor,matches!(q.product,Product::Iam))?;
+    let (allowed,system_available)=default_roles::workspace_session(g,actor,matches!(q.product,Product::Home|Product::Iam))?;
     let mut out=home_session_payload(g,actor)?;
     out["session_view"]=json!("workspace-v1");
     let mut explicit_parent_read=None;
