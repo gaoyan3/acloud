@@ -29,7 +29,6 @@ mod dns_grant_revoke;
 mod restricted_grant_page;
 mod snapshot_refresh;
 mod shared_sessions;
-#[allow(dead_code)] // Credential reset is not dispatched until Account receipt handling is validated.
 mod password_reset;
 mod readiness;
 mod role_policy_audit;
@@ -156,7 +155,7 @@ struct Graph {
 tokio::task_local! { static POLICY_ENTRY_SERVICE: &'static str; }
 
 fn policy_entry_service(path:&str)->&'static str {
-    if path.starts_with("/api/scoped/account-admin/") {"acloud-account-server"}
+    if path.starts_with("/api/scoped/account-admin/")||path==password_reset::INTERNAL_ROUTE {"acloud-account-server"}
     else if path.starts_with("/api/scoped/dns/") {"acloud-dns-server"}
     else if path.starts_with("/api/scoped/kubernetes/")||path.starts_with("/api/kubernetes/")
         {"acloud-kubernetes-server"}
@@ -1660,7 +1659,7 @@ struct App {
     remote:Remote, published:tokio::sync::watch::Sender<u64>, role_policy_audit:bool, group_role_batch:bool,
     auth:Mutex<HashMap<[u8;32],Session>>, fails:Mutex<(Instant,usize)>,
     passwords:tokio::sync::Semaphore, snapshot_refresh:Option<snapshot_refresh::Refresh>,
-    shared_sessions:Option<shared_sessions::Store>, readiness_slots:Arc<tokio::sync::Semaphore>,
+    shared_sessions:Option<shared_sessions::Store>, password_reset:Option<tokio::sync::Semaphore>, readiness_slots:Arc<tokio::sync::Semaphore>,
 }
 fn digest(s:&str)->[u8;32]{Sha256::digest(s.as_bytes()).into()}
 const COOKIE:&str="acloud_scope_review";
@@ -2130,6 +2129,10 @@ async fn core(s:&Arc<App>,req:Request)->R<Response>{
             let status=if ready{StatusCode::OK}else{StatusCode::SERVICE_UNAVAILABLE};
             return Ok((status,Json(json!({"status":if ready{"ready"}else{"not_ready"}}))).into_response());
         }
+    }
+    if path==password_reset::INTERNAL_ROUTE {
+        if method!=Method::POST{return Err(not_found());}
+        return password_reset::handle_internal(s,req).await;
     }
     let secure=browser_request(s,req.headers(),method==Method::POST)?;
     if req.uri().query().is_some(){return Err(bad("此接口不接受查询参数"));}
@@ -2652,6 +2655,7 @@ fn scoped_log_route(path: &str) -> Route {
         "/api/scoped/explain",
         "/api/scoped/catalog",
         "/api/scoped/catalog-resource",
+        password_reset::INTERNAL_ROUTE,
         "/api/scoped/account-admin/changes",
         "/api/scoped/kubernetes/register",
         "/api/scoped/role-policy-preview",
@@ -2690,6 +2694,7 @@ fn serve_at(addr:SocketAddr,registry:&str,origin:String,host:String,dev_console:
     let snapshot_refresh=snapshot_refresh::Refresh::from_env()?;
     startup.phase("mysql_schema");
     let shared_sessions=shared_sessions::Store::from_env(snapshot_refresh.is_some(),&db)?;
+    let password_reset=password_reset::from_env(dev_console,shared_sessions.is_some())?;
     let (view,role_policy_audit,group_role_batch)=db.read_only(||{
         verify_schema(&db)?;
         let role_policy_audit=role_policy_audit::available(&db)?;
@@ -2703,7 +2708,7 @@ fn serve_at(addr:SocketAddr,registry:&str,origin:String,host:String,dev_console:
     drop(db);
     let (published,_)=tokio::sync::watch::channel(view.revision);
     let s=Arc::new(App{db:config,actions:resource_catalog::actions(&registry),registry,live:ArcSwap::from_pointee(view),publisher:Mutex::new(()),origin,host,dev_console,sync_token,identity,lifecycle,dns_iam_token,kube_iam_token,remote,published,role_policy_audit,group_role_batch,
-        auth:Mutex::new(HashMap::new()),fails:Mutex::new((Instant::now(),0)),passwords:tokio::sync::Semaphore::new(4),snapshot_refresh,shared_sessions,
+        auth:Mutex::new(HashMap::new()),fails:Mutex::new((Instant::now(),0)),passwords:tokio::sync::Semaphore::new(4),snapshot_refresh,shared_sessions,password_reset,
         readiness_slots:Arc::new(tokio::sync::Semaphore::new(2))});
     startup.phase("runtime");
     tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build().map_err(|e|e.to_string())?.block_on(async {

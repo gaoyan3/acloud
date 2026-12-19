@@ -219,11 +219,13 @@ with tempfile.TemporaryDirectory(prefix="acloud-products-") as d,contextlib.Exit
         account_search_window=os.environ.get("ACLOUD_TEST_ACCOUNT_SEARCH_WINDOW")=="1" or project_parent_window
         account_entry_proof=os.environ.get("ACLOUD_TEST_ACCOUNT_ENTRY_PROOF")=="1" or account_search_window
         account_reset_internal=os.environ.get("ACLOUD_TEST_ACCOUNT_RESET_INTERNAL")=="1"
-        if account_reset_internal:
+        iam_reset_flow=os.environ.get("ACLOUD_TEST_IAM_RESET_FLOW")=="1"
+        if account_reset_internal or iam_reset_flow:
             assert not seeded
             with connect_root(database=test_db,ssl_disabled=True,autocommit=True) as db,db.cursor() as cur:
-                for user in ("account-reset-target","account-reset-other"):
-                    add_identity_fixture(cur,user,user)
+                if account_reset_internal:
+                    for user in ("account-reset-target","account-reset-other"):
+                        add_identity_fixture(cur,user,user)
                 for statement in (repo/"tools/sql/acloud-account/password-reset-grants.sql").read_text().split(";"):
                     if statement.strip():
                         cur.execute(statement)
@@ -263,8 +265,14 @@ with tempfile.TemporaryDirectory(prefix="acloud-products-") as d,contextlib.Exit
             document_fixture=runpy.run_path(str(repo/"tests/document-store-review-fixture.py"))
             with connect_root(database=test_db,ssl_disabled=True,autocommit=True) as db,db.cursor() as cur:
                 document_fixture["seed"](cur)
+        if iam_reset_flow:
+            import runpy
+            reset_flow_fixture=runpy.run_path(str(repo/"tests/iam-password-reset-flow-fixture.py"))
+            relay_port=port()
+            reset_relay=stack.enter_context(reset_flow_fixture["account_relay"](relay_port,account_api_port))
+            env.update(ACLOUD_IAM_PASSWORD_RESET_INTERNAL="1",ACLOUD_ACCOUNT_ORIGIN=f"http://127.0.0.1:{relay_port}")
         iam_person_signin=os.environ.get("ACLOUD_TEST_IAM_PERSON_SIGNIN")=="1"
-        iam_replica_shared=os.environ.get("ACLOUD_TEST_IAM_SHARED_SESSION")=="1" or iam_readiness or iam_traffic_drain or iam_person_signin
+        iam_replica_shared=os.environ.get("ACLOUD_TEST_IAM_SHARED_SESSION")=="1" or iam_readiness or iam_traffic_drain or iam_person_signin or iam_reset_flow
         iam_replica_catchup=os.environ.get("ACLOUD_TEST_IAM_REPLICA_CATCHUP")=="1" or iam_replica_shared
         iam_replica_baseline=os.environ.get("ACLOUD_TEST_IAM_REPLICA_BASELINE")=="1" or iam_replica_catchup
         if iam_replica_baseline:
@@ -278,6 +286,8 @@ with tempfile.TemporaryDirectory(prefix="acloud-products-") as d,contextlib.Exit
             with connect_root(database=test_db,ssl_disabled=True,autocommit=True) as db,db.cursor() as cur, \
                  connect_root(database="acloud-dns",ssl_disabled=True,autocommit=True) as dns_db,dns_db.cursor() as dns_cur:
                 limited_scope_fixture["seed"](cur,dns_cur)
+                if iam_reset_flow:
+                    reset_flow_fixture["seed_denied_operator"](cur)
                 if dns_capacity:
                     dns_capacity_fixture=runpy.run_path(str(repo/"tests/dns-limited-capacity-fixture.py"))
                     dns_capacity_fixture["seed"](cur,dns_cur,dns_capacity,mixed=dns_mixed)
@@ -511,7 +521,7 @@ with tempfile.TemporaryDirectory(prefix="acloud-products-") as d,contextlib.Exit
             "ACLOUD_PRODUCT_PREFIX":"/account/","ACLOUD_PRODUCT_DIST":str(account_dist),
             "ACLOUD_PRODUCT_PORT":str(account_static_port)},label="account-static")
         account_api_env=product_env(env,passwords,"account")
-        if account_reset_internal:
+        if account_reset_internal or iam_reset_flow:
             account_api_env["ACLOUD_ACCOUNT_PASSWORD_RESET"]="1"
         account_cmd=[str(api),"account-console",f"127.0.0.1:{account_api_port}",backend]
         account_child=spawn(account_cmd,account_api_env,label="account-api")
@@ -712,6 +722,8 @@ with tempfile.TemporaryDirectory(prefix="acloud-products-") as d,contextlib.Exit
                 peer_cmd[-1]=str(alternate_path)
             peer_env={**env,"ACLOUD_SCOPED_POLICY_URL":f"http://127.0.0.1:{peer_edge_port}",
                       "ACLOUD_IAM_SNAPSHOT_CATCHUP":"1" if iam_replica_catchup else "0"}
+            if iam_reset_flow:
+                peer_env["ACLOUD_IAM_PASSWORD_RESET_INTERNAL"]="0"
             if iam_person_signin:
                 import runpy
                 signin_fixture=runpy.run_path(str(repo/"tests/iam-person-signin-fixture.py"))
@@ -754,6 +766,37 @@ with tempfile.TemporaryDirectory(prefix="acloud-products-") as d,contextlib.Exit
                         else:
                             cur.execute("RENAME TABLE scoped_console_session TO test_offline_console_session")
                 shared=dict(verify_digest_only=verify_digest_only,expire=expire,store_available=store_available)
+            if iam_reset_flow:
+                def restart_a():
+                    api_child.terminate();api_child.wait(timeout=8)
+                    child=spawn(api_cmd,env,label="iam-reset-restarted")
+                    def ready_a():
+                        with urllib.request.urlopen(backend+"/api/health",timeout=1) as r:
+                            return r.status
+                    assert wait(ready_a)==200 and child.poll() is None
+
+                def read_state(user,operation):
+                    with connect_root(database=test_db,ssl_disabled=True,autocommit=True) as db,db.cursor() as cur:
+                        cur.execute("SELECT o.started_revision,o.completed_revision,h.operation_id IS NOT NULL "
+                                    "FROM scoped_person_reset_operation o LEFT JOIN scoped_person_reset_hold h "
+                                    "ON h.operation_id=o.operation_id AND h.user_id=o.user_id "
+                                    "WHERE o.operation_id=%s AND o.user_id=%s",(operation,user))
+                        row=cur.fetchone()
+                        cur.execute("SELECT COUNT(*) FROM scoped_console_session WHERE user_id=%s",(user,))
+                        sessions,=cur.fetchone()
+                        cur.execute("SELECT operation FROM scoped_audit WHERE target=%s AND operation IN "
+                                    "('begin_person_password_reset','finish_person_password_reset') ORDER BY revision",(user,))
+                        audit=[kind for (kind,) in cur.fetchall()]
+                    with connect_root(database="acloud-account",ssl_disabled=True,autocommit=True) as db,db.cursor() as cur:
+                        cur.execute("SELECT COUNT(*) FROM scoped_password_reset_receipt WHERE user_id=%s",(user,))
+                        receipts,=cur.fetchone()
+                    return row,sessions,audit,receipts
+
+                result=reset_flow_fixture["verify"](api_port,peer_port,edge_port,peer_edge_port,account_api_port,
+                    pw,keys["ACLOUD_ACCOUNT_IAM_TOKEN"],reset_relay,read_state,restart_a)
+                (out/"iam-password-reset-flow.json").write_text(json.dumps(result,indent=2)+"\n")
+                print(json.dumps(result),flush=True)
+                sys.exit(0)
             if iam_person_signin:
                 def evidence(user):
                     with connect_root(database=test_db,ssl_disabled=True,autocommit=True) as db,db.cursor() as cur:

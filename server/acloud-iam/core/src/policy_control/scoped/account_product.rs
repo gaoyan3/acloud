@@ -133,7 +133,10 @@ impl IdentityClient {
         self.call("internal/account/verify-password",&Credentials{username,password},&[StatusCode::OK],true).await
     }
 
-    #[allow(dead_code)] // The administrative IAM reset path remains unrouted.
+    pub(super) fn require_service(&self,headers:&HeaderMap)->R<()>{
+        kube_product::require_service(headers,&self.token)
+    }
+
     pub(super) async fn reset_password(&self,id:&str,operation_id:&str,password:&str)->R<ResetReceipt>{
         let req=PasswordReset{id,operation_id,password};
         let route=self.origin.join("internal/account/reset-password").map_err(|_|unavailable())?;

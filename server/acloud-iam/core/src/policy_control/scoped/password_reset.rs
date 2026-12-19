@@ -1,8 +1,82 @@
-//! Unrouted IAM stages for administrative password reset.
+//! Opt-in internal IAM stages for administrative password reset.
 //! Account updates the credential after begin commits; only its receipt permits completion.
 use super::*;
 
 const ACTION: &str = "iam:ResetPersonalPassword";
+
+pub(super) const INTERNAL_ROUTE:&str="/internal/iam/account-admin/reset-password";
+const BUSY:Fault=Fault(StatusCode::TOO_MANY_REQUESTS,"密码重置请求过多");
+const UNAVAILABLE:Fault=Fault(StatusCode::SERVICE_UNAVAILABLE,"密码重置暂不可用；请用同一操作 ID 核对或重试");
+
+pub(super) fn from_env(dev_console:bool,shared_sessions:bool)->Result<Option<tokio::sync::Semaphore>,String>{
+    match std::env::var("ACLOUD_IAM_PASSWORD_RESET_INTERNAL").as_deref(){
+        Ok("0")|Err(std::env::VarError::NotPresent)=>Ok(None),
+        Ok("1") if dev_console&&shared_sessions=>Ok(Some(tokio::sync::Semaphore::new(2))),
+        Ok("1")=>Err("ACLOUD_IAM_PASSWORD_RESET_INTERNAL requires the product console and shared sessions".into()),
+        _=>Err("ACLOUD_IAM_PASSWORD_RESET_INTERNAL must be 0 or 1".into()),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Command{
+    expected_revision:u64,
+    user:String,
+    operation_id:String,
+    active_role:Option<ActiveRole>,
+    password:String,
+}
+impl Command {
+    fn request(&self)->Request<'_>{
+        Request{expected_revision:self.expected_revision,user:&self.user,
+            operation_id:&self.operation_id,active_role:self.active_role.as_ref()}
+    }
+    fn valid(&self)->bool{
+        self.request().valid()&&self.password.len()<=1024&&!self.password.trim().is_empty()
+            &&self.password.chars().take(12).count()==12
+    }
+}
+
+pub(super) async fn handle_internal(app:&Arc<App>,req:super::Request)->R<Response>{
+    let service=app.password_reset.as_ref().ok_or_else(not_found)?;
+    app.identity.require_service(req.headers())?;
+    if req.uri().query().is_some(){return Err(bad("此接口不接受查询参数"));}
+    let denied=||Fault(StatusCode::UNAUTHORIZED,"请先登录");
+    let key=token(req.headers()).ok_or_else(denied)?;
+    let store=app.shared_sessions.as_ref().ok_or(UNAVAILABLE)?;
+    let (actor,revision)=store.lookup(&app.db,key).await?.ok_or_else(denied)?;
+    let _permit=service.try_acquire().map_err(|_|BUSY)?;
+    let command:Command=body(req).await?;
+    if !command.valid(){return Err(bad("无效的改密请求"));}
+    snapshot_refresh::Refresh::require_observed(app,Some(revision)).await?;
+
+    let mutating_app=app.clone();
+    let (started,command,actor)=blocking_with_policy_entry(move||{
+        let started=begin(&mutating_app,&actor,key,command.request())?;
+        Ok::<_,Fault>((started,command,actor))
+    }).await.map_err(|_|UNAVAILABLE)??;
+    let (state,revision)=if let Begun::Completed(revision)=started{
+        // This status is historical, not confirmation of the newly supplied
+        // credential. In particular, never send it to Account.
+        ("already_completed",revision)
+    }else{
+        // Locks and DB handles from begin have been released. No internal
+        // retry: an uncertain reply leaves the hold in place.
+        let receipt=app.identity.reset_password(&command.user,&command.operation_id,&command.password).await?;
+        drop(command.password);
+        snapshot_refresh::Refresh::require(app).await?;
+        let mutating_app=app.clone();
+        let result=blocking_with_policy_entry(move||complete(&mutating_app,&actor,receipt))
+            .await.map_err(|_|UNAVAILABLE)??;
+        match result{
+            Finished::New(revision)=>("completed",revision),
+            Finished::Already(revision)=>("already_completed",revision),
+        }
+    };
+    Ok(([(header::CACHE_CONTROL,"no-store")],
+        Json(json!({"state":state,"revision":revision,"operation_id":command.operation_id}))).into_response())
+}
+
 
 pub(super) struct Request<'a> {
     pub(super) expected_revision: u64,
