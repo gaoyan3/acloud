@@ -31,8 +31,8 @@ const host=service=>{
         assert.equal(Object.prototype.hasOwnProperty.call(body,collection),false,collection);
       return body;
     }
-    async function json(url,change,status=change===undefined?200:201){
-      const r=await page.evaluate(async ({url,change})=>{
+    async function json(url,change,status=change===undefined?200:201,client=page){
+      const r=await client.evaluate(async ({url,change})=>{
         const res=await fetch(url,change===undefined?{}:{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(change)});
         return {status:res.status,body:await res.json()};
       },{url,change});
@@ -212,6 +212,9 @@ const host=service=>{
       document_json:JSON.stringify({Version:'2012-10-17',Statement:[{Effect:'Allow',Action:'iam:*',Resource:'*'}]})});
     const selectedRole=await create({kind:'role',scope:project,name:'返回授权操作角色',policies:[policy]});
     await create({kind:'grant',scope:project,subject_kind:'user',subject:'gaoyan',role:selectedRole});
+    const replacementName='重新选择后的角色';
+    const replacementRole=await create({kind:'role',scope:project,name:replacementName,policies:[policy]});
+    await create({kind:'grant',scope:project,subject_kind:'user',subject:'gaoyan',role:replacementRole});
     const original=new URL('/roles',iamSite);
     original.searchParams.set('account','compact-test');
     original.searchParams.set('project','resume-project');
@@ -224,7 +227,6 @@ const host=service=>{
     const modal=page.getByRole('dialog',{name:'授权用户组',exact:true});
     const picker=modal.getByTestId('grant-target-group');
     await picker.click();
-    await picker.locator('input').fill(subjectName);
     await page.getByRole('option',{name:new RegExp('^'+subjectName+' · ')}).click();
     const beforeExpiry=new URL(page.url());
     const writeRequests=[];
@@ -236,10 +238,11 @@ const host=service=>{
     // tab or changing the selections in its still-open authorization dialog.
     assert.equal(await page.evaluate(async()=>(
       await fetch('/api/logout',{method:'POST'})).status),204);
-    const denied=page.waitForResponse(match(iamSite,'scoped/changes'));
+    // The expiry handler can replace the document before Chromium emits
+    // the rejected request's response event. Wait on the resulting page.
+    const denied=page.waitForURL(url=>url.origin===origin&&url.searchParams.get('entry_product')==='iam');
     await modal.getByRole('button',{name:'确认授权',exact:true}).click();
-    assert.equal((await denied).status(),401);
-    await page.waitForURL(url=>url.origin===origin&&url.searchParams.get('entry_product')==='iam');
+    await denied;
     const returnPage=new URL(new URL(page.url()).searchParams.get('entry_page'),iamSite);
     assert.equal(returnPage.pathname,beforeExpiry.pathname);
     for(const key of ['account','project','role'])assert.equal(returnPage.searchParams.get(key),beforeExpiry.searchParams.get(key),key);
@@ -258,8 +261,82 @@ const host=service=>{
     const audit=await json('/api/scoped/grant-audit-page',{scope:project,limit:15,
       filter:{field:'role',match_kind:'id',value:targetRole}},200);
     assert.deepEqual(audit.items,[]);
-    page.off('request',trackConfirmation);
     console.log('Real expired grant session: resume the original IAM page and project after login; no replay or grant audit.');
+
+    // A separate signed-in fixture tab revokes the selection while the
+    // original tab is at the login page, leaving another valid role available.
+    const other=await browser.newPage();
+    await other.goto(origin);
+    await other.getByTestId('login-username').fill('gaoyan');
+    await other.getByLabel('密码',{exact:true}).fill(process.env.ACLOUD_CONSOLE_BROWSER_PASSWORD);
+    await other.getByTestId('login-submit').click();
+    await other.getByTestId('home-iam').waitFor();
+
+    await roleDetail.getByRole('tab',{name:'关联用户组',exact:true}).click();
+    await roleDetail.getByRole('button',{name:'授权用户组',exact:true}).click();
+    await picker.click();
+    await page.getByRole('option',{name:new RegExp('^'+subjectName+' · ')}).click();
+    const pinned=new URL(page.url());
+    assert.equal(await page.evaluate(async()=>(
+      await fetch('/api/logout',{method:'POST'})).status),204);
+    // The expiry handler can replace the document before Chromium emits
+    // the rejected request's response event. Wait on the resulting page.
+    const expiredAgain=page.waitForURL(url=>url.origin===origin&&url.searchParams.get('entry_product')==='iam');
+    await modal.getByRole('button',{name:'确认授权',exact:true}).click();
+    await expiredAgain;
+    const revoked=await json('/api/scoped/changes',{expected_revision:fixtureRevision,
+      change:{kind:'revoke',scope:project,subject_kind:'user',subject:'gaoyan',role:selectedRole}},201,other);
+    assert.equal(revoked.revision,fixtureRevision+1);
+
+    const resumedRequests=[];
+    const observeResume=request=>{
+      const url=new URL(request.url());
+      if(url.origin===iamSite&&url.pathname.startsWith('/api/'))resumedRequests.push(url.pathname);
+    };
+    page.on('request',observeResume);
+    await page.getByTestId('login-username').fill('gaoyan');
+    await page.getByLabel('密码',{exact:true}).fill(process.env.ACLOUD_CONSOLE_BROWSER_PASSWORD);
+    const blockedEntry=page.waitForResponse(match(iamSite,'scoped/workspace-context'));
+    await page.getByTestId('login-submit').click();
+    await page.waitForURL(url=>url.origin===iamSite&&url.pathname===pinned.pathname);
+    const refused=await blockedEntry;
+    assert.equal(refused.status(),200);
+    const unavailable=await refused.json();
+    assert.equal(unavailable.role_unavailable,true);
+    assert.equal(unavailable.selected_role,null);
+    assert.equal(unavailable.revision,revoked.revision);
+    await page.getByText('当前工作区或角色不可用，请选择有权访问的范围。',{exact:true}).waitFor();
+    assert.deepEqual([...new URL(page.url()).searchParams].sort(),[...pinned.searchParams].sort());
+    assert.deepEqual(resumedRequests,['/api/scoped/workspace-context'],'invalid selection must not load privileged detail data');
+    assert.equal(await roleDetail.count(),0);
+    assert.equal(await modal.count(),0);
+    assert.equal(writeRequests.length,2);
+    page.off('request',observeResume);
+
+    const switcher=page.getByTestId('role-choice');
+    await switcher.click();
+    await switcher.locator('input').fill(replacementName);
+    const recovered=page.waitForResponse(r=>match(iamSite,'scoped/workspace-context')(r)&&
+      r.request().postDataJSON()?.role===replacementRole);
+    await page.getByRole('option',{name:replacementName,exact:true}).click();
+    await page.waitForURL(url=>url.searchParams.get('role')===replacementRole);
+    const recoveredReply=await recovered;
+    assert.equal(recoveredReply.status(),200);
+    const recoveredData=await recoveredReply.json();
+    assert.equal(recoveredData.selected_role?.id,replacementRole);
+    assert.equal(recoveredData.role_unavailable,false);
+    await page.getByText('当前工作区或角色不可用，请选择有权访问的范围。',{exact:true}).waitFor({state:'hidden'});
+    assert.equal(new URL(page.url()).searchParams.get('project'),'resume-project');
+    assert.equal(await modal.count(),0);
+    assert.equal(writeRequests.length,2,'choosing a valid role does not replay the expired confirmation');
+    const finalAudit=await json('/api/scoped/grant-audit-page',{scope:project,limit:15,
+      active_role:{account:owner,role:replacementRole},
+      filter:{field:'role',match_kind:'id',value:targetRole}},200);
+    assert.deepEqual(finalAudit.items,[]);
+    assert.equal((await json('/api/session')).revision,revoked.revision);
+    page.off('request',trackConfirmation);
+    await other.close();
+    console.log('Revoked role on relogin: original scope stays blocked, no automatic fallback or write, explicit role restores access.');
 
     await page.goto(origin);
     await welcome.waitFor();
