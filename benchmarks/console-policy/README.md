@@ -213,4 +213,4 @@ python3 tests/product-policy-rollover-local.py --bin-dir target/release --out /t
 python3 tests/product-policy-rollover-local.py --bin-dir target/release --out /tmp/acloud-fixed-role-freshness --fixed-role-freshness --policies 120000
 ```
 
-使用同一会话和旧游标测试从角色添加用户或用户组，覆盖选中角色和未选角色。一个项目撤销列表权限后，旧游标立即被拒绝；旧版本提交返回冲突。只拒绝写入时，候选仍能翻页，但实际提交不能写入任一项目。测试核对当前版本和指纹、Policy 不可用时无数据和无写入，以及恢复后一次确认写入准确的目标和主体。另在 Chromium 验证旧版本提交会清空选项并要求用户重新选择，不会自动重试。可用 `--policies 512` 快速回归。
+使用同一会话和旧游标测试从角色添加用户或用户组，覆盖选中角色和未选角色。一个项目撤销列表权限后，旧游标立即被拒绝；旧版本提交返回冲突。只拒绝写入时，候选仍能翻页，但实际提交不能写入任一项目。测试核对当前版本和指纹、Policy 不可用时无数据和无写入，以及恢复后一次确认写入准确的目标和主体。相同版本并发确认用户或用户组授权时，只提交一次，并且每个项目只记录一条审计；旧版本请求不会再次鉴权。Chromium 双标签页也验证失败的一侧会清空选项并要求用户重新选择，不会自动重试。可用 `--policies 512` 快速回归。

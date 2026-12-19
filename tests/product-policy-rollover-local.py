@@ -1562,11 +1562,15 @@ def check_fixed_role_freshness(c,db,iam,scope,peer,user,identity,pw,login,change
             assert data["revision"]==revision,data
         return data
 
-    def confirm(kind,subject,selected,revision,status,*,checked_revision=None):
+    def confirmation(kind,subject,selected,revision):
         body={"expected_revision":revision,"change":{"kind":"grant_targets","account":account,
               "target":target,"subject_kind":kind,"subject":subject,"role":role}}
         if selected:
             body["active_role"]=active
+        return body
+
+    def confirm(kind,subject,selected,revision,status,*,checked_revision=None):
+        body=confirmation(kind,subject,selected,revision)
         offset=len(traced)
         data,_=c.expect(c.request(iam,"/api/scoped/changes",method="POST",cookie=cookie,payload=body),{status},
                         f"{kind} confirmation at current revision")
@@ -1635,13 +1639,38 @@ def check_fixed_role_freshness(c,db,iam,scope,peer,user,identity,pw,login,change
         subject,_,_=opened[kind,True]
         first=read(kind,True,current)
         assert [row["id"] for row in first["items"]]==[subject]
-        current=confirm(kind,subject,True,current,201,checked_revision=current)["revision"]
+        # Two real clients share the same valid choice and version. They
+        # release the confirmation together, with no retry or relogin.
+        start=Barrier(2)
+        def send_confirmation():
+            start.wait(timeout=6)
+            return c.request(iam,"/api/scoped/changes",method="POST",cookie=cookie,
+                             payload=confirmation(kind,subject,True,current))
+
+        offset=len(traced)
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            attempts=[executor.submit(send_confirmation) for _ in range(2)]
+            winner,loser=sorted((task.result() for task in attempts),key=lambda response:response[0])
+        assert winner[0]==201 and loser[0]==409 and set(loser[1])=={"error"},(winner,loser)
+        assert winner[1]["revision"]==current+1,winner
+        calls=traced[offset:]
+        assert len(calls)==(2 if kind=="group" else 1),calls
+        assert all(call[0]==200 and call[3:]==(current,current,True) for call in calls),calls
+        assert set(calls[0][1])=={"iam:GrantRole"},calls
+        if kind=="group":
+            assert set(calls[1][1])=={"iam:GetGroup"},calls
+        current=winner[1]["revision"]
         committed.update((kind,subject,project) for project in target["ids"])
         assert rows()==committed
+        role_hex=role.encode().hex()
+        audit=db["iam"].root("SELECT subject_kind,subject_id,scope_id FROM `acloud-iam`.scoped_role_grant_audit "
+                            f"WHERE revision={current} AND operation='grant' AND role_id=0x{role_hex};")
+        assert len(audit)==2 and set(audit)=={(kind,subject,project) for project in target["ids"]},audit
         assert all(row["id"]!=subject for row in read(kind,True,current)["items"])
     print(json.dumps({"fixed_role_freshness":True,"policies":policies,"same_session":True,
                       "old_cursor":True,"stale_confirmation_rejected":True,
-                      "write_only_deny_keeps_candidates":True,"committed_bindings":len(committed)},
+                      "write_only_deny_keeps_candidates":True,"concurrent_confirmation_single_commit":True,
+                      "committed_bindings":len(committed)},
                      sort_keys=True))
 
 

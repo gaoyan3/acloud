@@ -28,7 +28,8 @@ const mockRole={id:'preview-fixture-role',owner:account.id,owner_kind:'account',
       origin='http://127.0.0.1:'+server.address().port;
     }
     browser=await chromium.launch({executablePath:process.env.CHROMIUM_EXECUTABLE,args:['--no-sandbox','--disable-dev-shm-usage']});
-    const page=await browser.newPage({viewport:{width:1380,height:900}});
+    const context=await browser.newContext({viewport:{width:1380,height:900}});
+    const page=await context.newPage();
     page.setDefaultTimeout(12000);
     const post=(uri,data)=>page.request.post(origin+'/api'+uri,{data,headers:{Origin:origin}});
     let revision=307,role=mockRole.id,policies=policyFixture;
@@ -982,35 +983,73 @@ const mockRole={id:'preview-fixture-role',owner:account.id,owner_kind:'account',
         assert.ok(groupCursor);
         assert.equal((await groupLookup(onlyA,{fixed_role:null,cursor:groupCursor})).status(),400);
         assert.equal((await groupLookup({kind:'projects',ids:[projectA,'a/outside/project']})).status(),403);
-        await roleDetail.getByRole('tab',{name:'关联用户组',exact:true}).click();
-        await roleDetail.getByRole('button',{name:'授权用户组',exact:true}).click();
-        const groupGrant=page.getByRole('dialog',{name:'授权用户组',exact:true});
-        await groupGrant.getByTestId('grant-target-mode').click();
-        await page.getByRole('option',{name:'指定项目',exact:true}).click();
-        for(const label of ['候选范围甲','候选范围乙']){
-          const projects=groupGrant.getByTestId('grant-target-projects');
-          await projects.click();
-          await projects.locator('input').fill(label);
-          await page.getByRole('option',{name:new RegExp('^'+label+' · ')}).click();
-          await page.keyboard.press('Escape');
+        async function chooseGroup(targetPage,detail){
+          await detail.getByRole('tab',{name:'关联用户组',exact:true}).click();
+          await detail.getByRole('button',{name:'授权用户组',exact:true}).click();
+          const dialog=targetPage.getByRole('dialog',{name:'授权用户组',exact:true});
+          await dialog.getByTestId('grant-target-mode').click();
+          await targetPage.getByRole('option',{name:'指定项目',exact:true}).click();
+          for(const label of ['候选范围甲','候选范围乙']){
+            const projects=dialog.getByTestId('grant-target-projects');
+            await projects.click();
+            await projects.locator('input').fill(label);
+            await targetPage.getByRole('option',{name:new RegExp('^'+label+' · ')}).click();
+            await targetPage.keyboard.press('Escape');
+          }
+          const picker=dialog.getByTestId('grant-target-group');
+          await picker.click();
+          await picker.locator('input').fill('候选用户组');
+          const usable=targetPage.getByRole('option',{name:groupNameB+' · 账号级 · default',exact:true});
+          await usable.waitFor();
+          assert.equal(await targetPage.getByRole('option',{name:new RegExp('^'+groupNameA+' · ')}).count(),0);
+          assert.equal(await targetPage.getByRole('option',{name:new RegExp('^'+groupNameC+' · ')}).count(),0);
+          await usable.click();
+          return dialog;
         }
-        const groupPicker=groupGrant.getByTestId('grant-target-group');
-        await groupPicker.click();
-        await groupPicker.locator('input').fill('候选用户组');
-        const usable=page.getByRole('option',{name:groupNameB+' · 账号级 · default',exact:true});
-        await usable.waitFor();
-        assert.equal(await page.getByRole('option',{name:new RegExp('^'+groupNameA+' · ')}).count(),0);
-        assert.equal(await page.getByRole('option',{name:new RegExp('^'+groupNameC+' · ')}).count(),0);
-        await usable.click();
-        const savingGroup=page.waitForResponse(r=>new URL(r.url()).pathname==='/api/scoped/changes');
-        await groupGrant.getByRole('button',{name:'确认授权',exact:true}).click();
-        const groupResult=await savingGroup;
-        assert.equal(groupResult.status(),201,await groupResult.text());
-        assert.deepEqual(groupResult.request().postDataJSON().change,{kind:'grant_targets',account:account.id,
-          target:selected,subject_kind:'group',subject:groupB,role:pickerRole});
-        await groupGrant.waitFor({state:'hidden'});
+        const groupGrant=await chooseGroup(page,roleDetail);
+        const secondTab=await page.context().newPage();
+        await secondTab.goto(page.url());
+        const secondGrant=await chooseGroup(secondTab,secondTab.getByTestId('role-policy-details'));
+        const endpoint='**/api/scoped/changes';
+        let release,attempts=0;
+        const both=new Promise(resolve=>{release=resolve;});
+        const stage=async route=>{
+          if(++attempts===2)release();
+          await both;
+          await route.continue();
+        };
+        await page.context().route(endpoint,stage);
+        const tabs=[page,secondTab],dialogs=[groupGrant,secondGrant];
+        const confirmButtons=dialogs.map(dialog=>dialog.getByRole('button',{name:'确认授权',exact:true}));
+        const responses=tabs.map(tab=>tab.waitForResponse(r=>new URL(r.url()).pathname==='/api/scoped/changes'));
+        await Promise.all(confirmButtons.map(button=>button.click()));
+        const results=await Promise.all(responses);
+        assert.deepEqual(results.map(r=>r.status()).sort(),[201,409]);
+        const winning=results.findIndex(r=>r.status()===201), losing=1-winning;
+        for(const response of results){
+          assert.deepEqual(response.request().postDataJSON().change,{kind:'grant_targets',account:account.id,
+            target:selected,subject_kind:'group',subject:groupB,role:pickerRole});
+          assert.equal(response.request().postDataJSON().expected_revision,rev);
+        }
+        await dialogs[winning].waitFor({state:'hidden'});
+        await dialogs[losing].getByText('授权关系或可选范围已变化，请重新确认后保存。',{exact:true}).waitFor();
+        assert.equal(await confirmButtons[losing].isDisabled(),true);
         assert.deepEqual(await groupIds(await groupLookup(selected)),new Set());
-        rev=(await groupResult.json()).revision;
+        const committed=(await results[winning].json()).revision;
+        assert.equal(committed,rev+1);
+        for(const scope of selected.ids){
+          const audit=await post('/scoped/grant-audit-page',{scope,limit:30,
+            filter:{field:'subject',match_kind:'id',value:groupB},operation:'grant'});
+          assert.equal(audit.status(),200,await audit.text());
+          const rows=(await audit.json()).items;
+          assert.deepEqual(rows.map(row=>[row.revision,row.subject,row.role,row.scope]),[[committed,groupB,pickerRole,scope]]);
+        }
+        assert.equal(attempts,2,'the losing tab must not automatically retry');
+        await page.context().unroute(endpoint,stage);
+        if(losing===0)await groupGrant.getByRole('button',{name:'取消',exact:true}).click();
+        await secondTab.close();
+        rev=committed;
+        console.log('Two tabs confirm group grant: one commit, one conflict, one audit per project, no automatic retry.');
         const policy=(scope,name,Statement)=>write({kind:'policy',scope,name,
           document_json:JSON.stringify({Version:'2012-10-17',Statement})});
         const sessionPolicy=await policy('system','Scoped user picker test session',[{
