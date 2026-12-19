@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {catalogQuery,registration,resourceDetailQuery} from '../src/resource-catalog.mjs';
+import {catalogQuery,registration,resourceDetailQuery,catalogWorkspace,catalogWorkspaceLabel} from '../src/resource-catalog.mjs';
 
 test('目录沿用工作区和选定角色，首页不发送旧游标',()=>{
   const role={account:'a/x',role:'auditor'};
@@ -28,4 +28,17 @@ test('resource details keep the exact owner context and selected role',()=>{
     {scope:'a/x/p',active_role:role,id:'arn:acloud:docs:::bucket/item'});
   assert.deepEqual(resourceDetailQuery('a/x',null,'arn:acloud:docs:::bucket/item'),
     {scope:'a/x',id:'arn:acloud:docs:::bucket/item'});
+});
+
+test('browse-only catalog scope cannot move role context or resource registration',()=>{
+  const row={kind:'project',id:'a/other/prod',name:'prod',parent_name:'other'};
+  assert.deepEqual(catalogWorkspace('resources','a/work',null,row),
+    {scope:row.id,browse:true,register:false});
+  assert.deepEqual(catalogWorkspace('resources','a/work',null,null),
+    {scope:'a/work',browse:true,register:true});
+  assert.deepEqual(catalogWorkspace('resources','a/work',{account:'a/work',role:'r'},row),
+    {scope:'a/work',browse:false,register:true});
+  assert.deepEqual(catalogWorkspace('actions','a/work',null,row),
+    {scope:'a/work',browse:false,register:false});
+  assert.equal(catalogWorkspaceLabel(row),'项目 · other / prod');
 });

@@ -1,7 +1,8 @@
 import React,{useEffect,useState} from 'react';
 import {Alert,Button,Input} from '@arco-design/web-react';
 import {api,errorText} from './api.mjs';
-import {catalogQuery,registration,resourceDetailQuery} from './resource-catalog.mjs';
+import {RemoteOptions} from './GrantScopeForm.jsx';
+import {catalogQuery,catalogWorkspace,catalogWorkspaceLabel,registration,resourceDetailQuery} from './resource-catalog.mjs';
 
 function Register({scope,revision,submit,pick,back}){
   const [fields,setFields]=useState({id:'',name:'',resource_type:''});
@@ -56,7 +57,17 @@ function ResourceDetail({scope,account,role,id,pick,back}){
   </section>;
 }
 
-export function ResourceCatalog({kind,scope,activeRole,submit,pick,back}){
+export function ResourceCatalog({kind,scope:currentScope,activeRole,submit,pick,back}){
+  const [selected,setSelected]=useState(null);
+  const {scope,browse,register}=catalogWorkspace(kind,currentScope,activeRole,selected);
+  return <CatalogPage key={JSON.stringify([scope,kind,activeRole])} {...{kind,scope,activeRole,submit,pick,back}}
+    canRegister={register} scopeControl={browse?<RemoteOptions loadOnOpen clearSearchOnPick
+      endpoint="/scoped/workspace-choices-page" params={{}} label="查找账号或项目"
+      placeholder="当前工作区 · 搜索账号或项目" selected={selected} pick={setSelected}
+      format={catalogWorkspaceLabel} include={item=>item.kind==='account'||item.kind==='project'}/>:null}/>;
+}
+
+function CatalogPage({kind,scope,activeRole,submit,pick,back,canRegister,scopeControl}){
   const resources=kind==='resources';
   const [input,setInput]=useState('');
   const [typeInput,setTypeInput]=useState('');
@@ -87,8 +98,9 @@ export function ResourceCatalog({kind,scope,activeRole,submit,pick,back}){
   return <section className="iam-access-check">
     <div className="iam-check-actions">
       <Button onClick={back}>返回权限检查</Button>
-      {resources&&data&&<Button type="primary" onClick={()=>setRegister(true)}>登记资源</Button>}
+      {canRegister&&data&&<Button type="primary" onClick={()=>setRegister(true)}>登记资源</Button>}
     </div>
+    {scopeControl}
     <p>{resources?'当前工作区的已登记资源 · '+scope:'平台已注册的操作和资源模板，实际权限以检查结果为准。'}</p>
     <form className="iam-check-actions" onSubmit={e=>{e.preventDefault();load([],input.trim(),typeInput.trim());}}>
       <Input aria-label="目录前缀" placeholder={resources?'ARN 前缀，如 arn:acloud:docs:':'操作前缀，如 docs:'}

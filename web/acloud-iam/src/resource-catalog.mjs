@@ -7,6 +7,19 @@ export function resourceDetailQuery(scope,activeRole,id){
   return {scope,id,...(activeRole?{active_role:activeRole}:{})};
 }
 
+export function catalogWorkspace(kind,currentScope,activeRole,selected){
+  const browse=kind==='resources'&&!activeRole;
+  const valid=selected?.kind==='account'||selected?.kind==='project';
+  const scope=browse&&valid&&selected.id?selected.id:currentScope;
+  return {scope,browse,register:kind==='resources'&&scope===currentScope};
+}
+
+export function catalogWorkspaceLabel(workspace){
+  const kind=workspace.kind==='project'?'项目':'账号';
+  const name=workspace.name||workspace.id;
+  return [kind,workspace.parent_name?workspace.parent_name+' / '+name:name].join(' · ');
+}
+
 export function registration(scope,fields){
   const id=fields.id.trim(),name=fields.name.trim(),resource_type=fields.resource_type.trim();
   if(!/^arn:[!-~]+$/.test(id)||id.length>600||/[?*]/.test(id)||id.startsWith('arn:acloud:iam:'))
