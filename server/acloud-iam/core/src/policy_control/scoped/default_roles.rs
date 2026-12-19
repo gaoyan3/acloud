@@ -372,24 +372,38 @@ pub(super) fn authorize_change(g:&Graph,actor:&str,change:&Change,active:Option<
             let scopes=group_grant_scopes(g,actor,account,target,roles)?;
             let group=g.groups.get(id).filter(|e|g.access(actor,&e.owner)
                 &&scopes.iter().all(|scope|g.contains(&e.owner,scope))).ok_or_else(forbidden)?;
+            let mut checks=Vec::with_capacity(scopes.len()*(roles.len()+1));
             for scope in &scopes{
                 if let Some(active)=active{g.selected_at(actor,active,scope)?;}
-                if !g.iam_entry_refs_read_checked(actor,scope,active,IamKind::Group,group)?{return Err(forbidden());}
+                checks.push(read_batch::Check::entry(g,scope,IamKind::Group,group));
             }
-            let roles=roles.iter().map(|id|{
-                let entry=role(id)?;
-                for scope in &scopes{
-                    if !g.can_reference(entry,scope){return Err(forbidden());}
+            let prefix=checks.len();
+            let writes=||->R<Vec<_>>{
+                let mut writes=Vec::with_capacity(roles.len()*scopes.len());
+                for id in roles{
+                    let entry=role(id)?;
+                    for scope in &scopes{
+                        if !g.can_reference(entry,scope){return Err(forbidden());}
+                        writes.push(binding_check(g,actor,scope,entry,false,false,active)?);
+                    }
                 }
-                Ok(entry)
-            }).collect::<R<Vec<_>>>()?;
-            let mut checks=Vec::with_capacity(roles.len()*scopes.len());
-            for entry in roles{
-                for scope in &scopes{
-                    checks.extend(binding_checks(g,actor,scope,entry,false,false,active)?);
+                Ok(writes)
+            };
+            match writes(){
+                Ok(writes)=>checks.extend(writes),
+                Err(fault)=>{
+                    // Do not reveal a bad role reference before authorizing
+                    // the group read in all of the submitted target scopes.
+                    require_exact_write_checks(g,actor,active,&checks[..prefix])?;
+                    return Err(fault);
                 }
             }
-            require_binding(g,actor,&checks,active)
+            // Keep every target scope and concrete role in the plan. The read
+            // prefix also preserves the separate alias and NotResource proof.
+            for chunk in checks.chunks(128){
+                require_exact_write_checks(g,actor,active,chunk)?;
+            }
+            Ok(())
         }
         Change::Resource{scope,..}=>check(scope,"iam:RegisterResource",None),
         Change::MoveResource{id,scope}=>{
