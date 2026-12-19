@@ -30,8 +30,15 @@ with fixture.servers(mysqld=os.environ["ACLOUD_REVIEW_MYSQLD"],mysql=os.environ[
             if measured and expected==201:
                 trace=relay.trace[offset:]
                 assert all(item[0]==revision and item[2]==200 for item in trace),trace
-                expected_actions=[{"edit":"Update","delete":"Delete"}[change["kind"].split("_")[0]]+change["kind"].split("_")[1].capitalize(), "Get"+change["kind"].split("_")[1].capitalize()]
-                assert len(trace)==1 and Counter(trace[0][1])=={"iam:"+a:(2 if role else 1) for a in expected_actions}, trace
+                actions = {
+                    "edit_role": ["UpdateRole", "GetRole"], "delete_role": ["DeleteRole", "GetRole"],
+                    "edit_policy": ["UpdatePolicy", "GetPolicy"], "delete_policy": ["DeletePolicy", "GetPolicy"],
+                    "edit_group": ["UpdateGroup"] * 2, "delete_group": ["DeleteGroup", "GetGroup"] * 2,
+                    "group_member": ["AddGroupMember"] * 2,
+                    "remove_group_member": ["RemoveGroupMember", "GetGroup"] * 2,
+                }[change["kind"]]
+                expected_actions=Counter("iam:"+a for a in actions * (2 if role else 1))
+                assert len(trace)==1 and Counter(trace[0][1])==expected_actions, trace
                 measurements.append({"operation":change["kind"],"selected":bool(role),"policy_rpcs":len(trace),
                     "actions":[item[1] for item in trace],"elapsed_ms":round(elapsed_ms,3)})
             if expected==201:
@@ -91,4 +98,38 @@ with fixture.servers(mysqld=os.environ["ACLOUD_REVIEW_MYSQLD"],mysql=os.environ[
             change({"kind":"role_policy_delta","role":guard_role,"attach":[],"detach":[guard]})
             change({"kind":"delete_role","role":guard_role})
             change({"kind":"delete_policy","policy":guard})
+        for index,role in enumerate((None,selected)):
+            id=change({"kind":"group","scope":scope,"id":f"old-group-key-{index}","name":"group fixture"})["id"]
+            change({"kind":"edit_group","group":id,"code":f"group-key-{index}","name":"group fixture"})
+            change({"kind":"edit_group","group":id,"name":"edited group fixture"},role,True)
+            change({"kind":"group_member","group":id,"user":"admin"},role,True)
+            change({"kind":"remove_group_member","group":id,"user":"admin"},role,True)
+            change({"kind":"delete_group","group":id},role,True)
+
+        id=change({"kind":"group","scope":scope,"id":"guarded-group-id","name":"group guard fixture"})["id"]
+        change({"kind":"edit_group","group":id,"code":"guarded-group-code","name":"group guard fixture"})
+        group,_=c.expect(c.request(iam,"/api/scoped/groups-page",method="POST",cookie=cookie,payload={
+            "scope":scope,"query":"guarded-group-code","limit":15}),{200},"group ARN")
+        canonical=next(row["arn"] for row in group["items"] if row["id"]==id)
+        legacy=canonical.rsplit("/",1)[0]+"/guarded-group-id"
+        guard=change({"kind":"policy","scope":scope,"name":"group guard","document_json":json.dumps(doc)})["id"]
+        guard_role=change({"kind":"role","scope":scope,"name":"group guard role","policies":[guard]})["id"]
+        binding={"kind":"grant","scope":scope,"role":guard_role,"subject_kind":"user","subject":"admin"}
+        change(binding)
+        change({"kind":"group_member","group":id,"user":"admin"})
+        for resource in (canonical,legacy):
+            for action in ("RemoveGroupMember","GetGroup"):
+                deny={"Version":"2012-10-17","Statement":[{"Effect":"Deny","Action":"iam:"+action,"Resource":resource}]}
+                change({"kind":"edit_policy","policy":guard,"name":"group guard","description":"","document_json":json.dumps(deny)})
+                def state():
+                    return [nodes["iam"].root(statement) for statement in (
+                        "SELECT revision FROM `acloud-iam`.scoped_revision;",
+                        f"SELECT COUNT(*) FROM `acloud-iam`.scoped_group_member WHERE group_id='{id}';",
+                        f"SELECT COUNT(*) FROM `acloud-iam`.scoped_audit WHERE target LIKE '%{id}%';")]
+                saved=state()
+                change({"kind":"remove_group_member","group":id,"user":"admin"},selected,expected=403)
+                assert state()==saved
+        change(dict(binding,kind="revoke"))
+        change({"kind":"remove_group_member","group":id,"user":"admin"},selected)
+        change({"kind":"delete_group","group":id},selected)
 print(json.dumps(measurements,ensure_ascii=False,sort_keys=True))

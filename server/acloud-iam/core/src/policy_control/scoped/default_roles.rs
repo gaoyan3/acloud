@@ -141,6 +141,20 @@ fn require_binding(g:&Graph,actor:&str,checks:&[read_batch::Check<'_>],active:Op
     Ok(())
 }
 
+fn require_exact_write_checks(g:&Graph,actor:&str,active:Option<&ActiveRole>,
+    checks:&[read_batch::Check<'_>])->R<()>{
+    let refs=checks.iter().collect::<Vec<_>>();
+    let decisions=read_batch::parent_collection_visibility(g,actor,active,&refs)?;
+    if decisions.len()!=checks.len(){
+        return Err(Fault(StatusCode::SERVICE_UNAVAILABLE,"Policy 判定不完整"));
+    }
+    // Preserve write-first refusal when a remaining check is unknown.
+    for verdict in decisions{
+        if !check_outcome(&[verdict])?{return Err(forbidden());}
+    }
+    Ok(())
+}
+
 // The target is already resolved from the pinned graph: evaluating the
 // exact read and write in one request does not disclose it to the caller.
 fn authorize_metadata_change(g:&Graph,actor:&str,entry:&Entry,kind:IamKind,action:&'static str,
@@ -149,19 +163,10 @@ fn authorize_metadata_change(g:&Graph,actor:&str,entry:&Entry,kind:IamKind,actio
     if !g.access(actor,scope){return Err(forbidden());}
     if let Some(active)=active{g.selected_at(actor,active,scope)?;}
     let arn=g.entry_arn(kind,entry).ok_or_else(forbidden)?;
-    let checks=[
+    require_exact_write_checks(g,actor,active,&[
         read_batch::Check::target(scope,action,Some(arn)),
         read_batch::Check::entry(g,scope,kind,entry),
-    ];
-    let decisions=read_batch::parent_collection_visibility(g,actor,active,&[&checks[0],&checks[1]])?;
-    let [mutation,read]=decisions.as_slice() else{
-        return Err(Fault(StatusCode::SERVICE_UNAVAILABLE,"Policy 判定不完整"));
-    };
-    // Preserve write-first refusal when remaining read authorization is unknown.
-    for verdict in [mutation,read]{
-        if !check_outcome(std::slice::from_ref(verdict))?{return Err(forbidden());}
-    }
-    Ok(())
+    ])
 }
 
 fn authorize_policy_links(g:&Graph,actor:&str,scope:&str,before:&BTreeSet<String>,requested:&[String],active:Option<&ActiveRole>)->R<()>{
@@ -296,13 +301,24 @@ pub(super) fn authorize_change(g:&Graph,actor:&str,change:&Change,active:Option<
                 Change::RemoveGroupMember{..}|Change::RemoveGroupMembers{..}=>"iam:RemoveGroupMember",
                 _=>"iam:AddGroupMember",
             };
-            check(&target.owner,action,g.entry_arn(IamKind::Group,target))?;
-            if let Some(alias)=g.group_codes.get(id).and_then(|_|g.entry_arn_leaf(IamKind::Group,target,None)){
-                check(&target.owner,action,Some(alias))?;
+            let scope=&target.owner;
+            let workspace=g.scopes.get(scope).ok_or_else(not_found)?;
+            if !g.access(actor,scope){return Err(forbidden());}
+            if let Some(active)=active{g.selected_at(actor,active,scope)?;}
+            let arn=g.entry_arn(IamKind::Group,target).or_else(||g.scope_arn(workspace))
+                .or_else(||(scope=="system").then(||"arn:acloud:iam:::workspace/system".into()))
+                .ok_or_else(forbidden)?;
+            let legacy=g.group_codes.get(id).and_then(|_|g.entry_arn_leaf(IamKind::Group,target,None))
+                .filter(|alias|alias!=&arn);
+            let mut checks=vec![read_batch::Check::target(scope,action,Some(arn))];
+            // Each distinct spelling is a required write check. Do not treat
+            // the two spellings as alternative ways to authorize a mutation.
+            if let Some(alias)=legacy{checks.push(read_batch::Check::target(scope,action,Some(alias)));}
+            if matches!(change,Change::DeleteGroup{..}|Change::RemoveGroupMember{..}|Change::RemoveGroupMembers{..}){
+                // Reads retain the independent alias and NotResource rules.
+                checks.push(read_batch::Check::entry(g,scope,IamKind::Group,target));
             }
-            if matches!(change,Change::DeleteGroup{..}|Change::RemoveGroupMember{..}|Change::RemoveGroupMembers{..})
-                &&!g.iam_entry_refs_read_checked(actor,&target.owner,active,IamKind::Group,target)?{return Err(forbidden());}
-            Ok(())
+            require_exact_write_checks(g,actor,active,&checks)
         }
         Change::Grant{role:id,scope,..}|Change::Revoke{role:id,scope,..}=>{
             let revoke=matches!(change,Change::Revoke{..});
