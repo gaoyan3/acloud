@@ -574,6 +574,85 @@ const host=service=>{
     }
     console.log('Product deletes: DNS zone and Kubernetes directory open/cancel make zero API or Policy calls; denied confirmation makes one exact Policy call, preserving data.');
 
+    const dnsSite=host('dns');
+    const recordList='/api/dns/zones/'+encodeURIComponent(inventoryFixtures.get('dns')[1])+'/records';
+    await openInventory('dns','/api/dns/zones','resume-sibling',sibling,200,{id:inventoryFixtures.get('dns')[1]});
+    const recordDraft={name:'lazy-check',type:'A',value:'192.0.2.67',ttl:300};
+    const createdRecord=await page.evaluate(async ({path,scope,body})=>{
+      const reply=await fetch(path+'?'+new URLSearchParams({scope}),{method:'POST',
+        headers:{'Content-Type':'application/json','X-ACloud-Intent':'dns-mutation'},body:JSON.stringify(body)});
+      return {status:reply.status,data:await reply.json()};
+    },{path:recordList,scope:sibling,body:recordDraft});
+    assert.equal(createdRecord.status,201,JSON.stringify(createdRecord));
+    assert.ok(createdRecord.data.id);
+    const recordPath=recordList+'/'+encodeURIComponent(createdRecord.data.id);
+    async function readRecordPage(button){
+      const pending=page.waitForResponse(r=>match(dnsSite,recordList.slice(5))(r)&&r.request().method()==='GET');
+      await button.click();
+      const response=await pending;
+      assert.equal(response.status(),200);
+      assert.equal(new URL(response.url()).searchParams.get('scope'),sibling);
+      const items=(await response.json()).items;
+      assert.equal(items.length,1);
+      const {arn,...fields}=items[0];
+      assert.ok(arn.endsWith('/zone/'+inventoryFixtures.get('dns')[1]+'/record/'+createdRecord.data.id));
+      assert.deepEqual(fields,createdRecord.data);
+      await page.getByText(recordDraft.value,{exact:true}).waitFor();
+      return items[0];
+    }
+    const originalRecord=await readRecordPage(page.getByRole('button',{name:'查看记录 sibling-scope.test',exact:true}));
+    const recordDeny=await adminChange({kind:'policy',scope:sibling,name:'禁止已打开的解析记录写入',
+      document_json:JSON.stringify({Version:'2012-10-17',Statement:[{Effect:'Deny',
+        Action:['dns:UpdateRecord','dns:DeleteRecord'],
+        Resource:originalRecord.arn}]})});
+    const recordDenyRole=await adminChange({kind:'role',scope:sibling,name:'禁止已打开的解析记录写入',policies:[recordDeny]});
+    const dnsRequests=[];
+    const captureDns=req=>{
+      const url=new URL(req.url());
+      if(url.origin===dnsSite&&url.pathname.startsWith('/api/'))dnsRequests.push(req.method()+' '+url.pathname);
+    };
+    page.on('request',captureDns);
+    try{
+      for(const [label,method,action,submitId] of [
+        ['编辑记录','PATCH','dns:UpdateRecord','dns-record-save'],
+        ['删除记录','DELETE','dns:DeleteRecord','dns-delete-confirm'],
+      ]){
+        const open=page.getByRole('button',{name:label+' '+recordDraft.name,exact:true});
+        const dialog=page.getByRole('dialog',{name:label,exact:true});
+        const cancel=dialog.getByRole('button',{name:'取消',exact:true});
+        const submit=dialog.getByTestId(submitId);
+        const beforeOpen=fs.statSync(policyBudget).size;
+        await open.click();
+        await submit.waitFor();
+        await cancel.click();
+        await dialog.waitFor({state:'hidden'});
+        await open.click();
+        await submit.waitFor();
+        if(method==='PATCH')await dialog.getByTestId('dns-record-value').fill('192.0.2.68');
+        assert.deepEqual(dnsRequests,[],label);
+        assert.deepEqual(readChecks(beforeOpen),[],label+' preflight');
+        // Change only write authority after the browser has the row and
+        // already has an editor open. The old view must not authorize Save.
+        if(method==='PATCH')await adminChange({kind:'grant',scope:sibling,subject_kind:'user',subject:'gaoyan',role:recordDenyRole});
+        const beforeCommit=fs.statSync(policyBudget).size;
+        const pending=page.waitForResponse(r=>match(dnsSite,recordPath.slice(5))(r)&&r.request().method()===method);
+        await submit.click();
+        const denied=await pending;
+        assert.equal(denied.status(),403,method);
+        assert.equal(new URL(denied.url()).searchParams.get('scope'),sibling);
+        await dialog.locator('.arco-alert-error').waitFor();
+        assert.deepEqual(dnsRequests.splice(0),[method+' '+recordPath]);
+        const checks=readChecks(beforeCommit);
+        assert.equal(checks.length,1,JSON.stringify({action,checks}));
+        assert.ok(checks[0].version_matches,JSON.stringify({action,checks}));
+        assert.deepEqual(checks[0].actions,[action,action,action]);
+        await cancel.click();
+        await dialog.waitFor({state:'hidden'});
+      }
+    }finally{page.off('request',captureDns);}
+    assert.deepEqual(await readRecordPage(page.getByRole('button',{name:'刷新',exact:true})),originalRecord);
+    console.log('DNS records: open/cancel make zero API or Policy calls; a write Deny added while editing blocks Save and Delete in one exact Policy call each, with unchanged rows.');
+
     // Arco retains a visited pane. A successful grant refreshes role
     // details, but that must not fetch the now-hidden linked-policy list.
     const lazyGroupName='角色按需加载测试组';
