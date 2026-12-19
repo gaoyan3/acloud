@@ -13,6 +13,7 @@ use serde_json::json;
 use std::sync::Arc;
 
 pub(crate) const PATH: &str = "/internal/dns/grant-targets";
+pub(crate) const NAMES_PATH: &str = "/internal/dns/grant-target-names";
 const MAX_ZONES: usize = 128;
 
 #[derive(Deserialize)]
@@ -55,7 +56,7 @@ fn project_zones_exist(db: &Db, targets: &Targets) -> R<bool> {
     Ok(records.next()?.is_none())
 }
 
-pub(crate) async fn handle(State(app): State<Arc<App>>, req: Request) -> R<Response> {
+async fn authenticated_targets(app:&App,req:Request)->R<Targets>{
     if !crate::lifecycle::authorized(req.headers(), &app.lifecycle_token) {
         return Err(Fault(StatusCode::UNAUTHORIZED, "需要 IAM 服务凭据"));
     }
@@ -65,12 +66,36 @@ pub(crate) async fn handle(State(app): State<Arc<App>>, req: Request) -> R<Respo
         return Err(bad("需要 application/json"));
     }
     let bytes = to_bytes(req.into_body(), 8192).await.map_err(|_| bad("请求体无效"))?;
-    let targets = parse(&bytes)?;
+    parse(&bytes)
+}
+
+pub(crate) async fn handle(State(app): State<Arc<App>>, req: Request) -> R<Response> {
+    let targets=authenticated_targets(&app,req).await?;
     if !in_dns_transaction(&app, move |db| project_zones_exist(db, &targets)).await? {
         // Do not reveal which ID does not exist or belongs elsewhere.
         return Err(missing());
     }
     Ok(reply(StatusCode::OK, json!({"status":"verified"})))
+}
+
+/// Internal metadata read for IDs already filtered by IAM Policy. Query
+/// against exact scope generation; missing and moved rows are both omitted.
+pub(crate) async fn names(State(app):State<Arc<App>>,req:Request)->R<Response>{
+    let targets=authenticated_targets(&app,req).await?;
+    let items=in_dns_transaction(&app,move|db|{
+        let ids=targets.ids.iter().map(|id|bin(id)).collect::<Vec<_>>().join(",");
+        let mut rows=db.rows(&format!(
+            "SELECT id,name FROM acloud_dns_zone WHERE scope={} AND owner_id={} AND id IN ({ids}) ORDER BY id",
+            bin(&targets.scope),bin(&targets.owner)))?;
+        let mut items=Vec::new();
+        while let Some(row)=rows.next()?{
+            let [id,name]:[Vec<u8>;2]=row.try_into().map_err(|_|"invalid DNS metadata row".to_owned())?;
+            items.push(json!({"id":acloud_iam_core::mysql_storage::utf8(&id)?,
+                             "name":acloud_iam_core::mysql_storage::utf8(&name)?}));
+        }
+        Ok(items)
+    }).await?;
+    Ok(reply(StatusCode::OK,json!({"items":items})))
 }
 
 #[cfg(test)]

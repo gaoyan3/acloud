@@ -8,6 +8,7 @@ use std::time::Duration;
 
 const DNS_PATH: &str = "/internal/dns/workspace-lifecycle";
 const DNS_TARGETS_PATH: &str = "/internal/dns/grant-targets";
+const DNS_TARGET_NAMES_PATH:&str="/internal/dns/grant-target-names";
 const KUBE_PATH: &str = "/internal/kubernetes/workspace-lifecycle";
 
 fn unavailable() -> Fault {
@@ -69,6 +70,16 @@ struct DnsTargets<'a> {
     generation: &'a Generation,
     ids: &'a [String],
 }
+
+#[derive(Deserialize,Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct DnsName {
+    id:String,
+    name:String,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DnsNames { items:Vec<DnsName> }
 
 fn dns_targets_unavailable() -> Fault {
     Fault(StatusCode::SERVICE_UNAVAILABLE, "暂时无法确认 DNS 域名归属")
@@ -273,6 +284,28 @@ impl Lifecycle {
         ownership_reply(response).await
     }
 
+    /// Read names only after the caller has narrowed IDs by the requester's
+    /// ListZones Policy. Missing and cross-project IDs remain indistinguishable.
+    pub(super) async fn dns_names(&self,scope:&str,owner:&str,ids:&[String])->R<Vec<DnsName>>{
+        if ids.is_empty(){return Ok(Vec::new());}
+        validate_dns_ids(ids)?;
+        let generation=Generation{scope:scope.into(),owner:owner.into()};
+        let url=self.dns.url.join(DNS_TARGET_NAMES_PATH).map_err(|_|dns_targets_unavailable())?;
+        let reply=self.client.post(url).bearer_auth(&self.dns.token)
+            .json(&DnsTargets{generation:&generation,ids}).send().await;
+        let (code,raw)=read_product_body(reply,64*1024).await.ok_or_else(dns_targets_unavailable)?;
+        if code!=StatusCode::OK{return Err(dns_targets_unavailable());}
+        let names:DnsNames=serde_json::from_slice(&raw).map_err(|_|dns_targets_unavailable())?;
+        let expected=ids.iter().map(String::as_str).collect::<std::collections::HashSet<_>>();
+        let mut seen=std::collections::HashSet::new();
+        if names.items.iter().any(|entry|!expected.contains(entry.id.as_str())
+            ||!seen.insert(entry.id.as_str())||entry.name.is_empty()||entry.name.len()>253
+            ||!entry.name.bytes().all(|b|b.is_ascii_graphic())){
+            return Err(dns_targets_unavailable());
+        }
+        Ok(names.items)
+    }
+
     // Call only from IAM spawn_blocking while holding the business connection's
     // revision row lock. Product lifecycle APIs never call IAM back.
     fn both(&self, operation: Operation, attempt: &Attempt) -> R<(Ack, Ack)> {
@@ -366,19 +399,24 @@ impl Lifecycle {
 async fn read_product_reply(
     response: Result<reqwest::Response, reqwest::Error>,
 ) -> Option<(StatusCode, Reply)> {
-    let mut response = response.ok()?;
-    let code = response.status();
-    let mut body = Vec::with_capacity(64);
+    let (code,body)=read_product_body(response,512).await?;
+    serde_json::from_slice(&body).ok().map(|reply|(code,reply))
+}
+
+async fn read_product_body(
+    response:Result<reqwest::Response,reqwest::Error>,limit:usize,
+)->Option<(StatusCode,Vec<u8>)>{
+    let mut response=response.ok()?;
+    let code=response.status();
+    let mut body=Vec::with_capacity(64);
     loop {
         match response.chunk().await {
-            Ok(Some(chunk)) if body.len().saturating_add(chunk.len()) <= 512 => {
-                body.extend_from_slice(&chunk);
-            }
-            Ok(None) => break,
-            _ => return None,
+            Ok(Some(chunk)) if body.len().saturating_add(chunk.len())<=limit=>body.extend_from_slice(&chunk),
+            Ok(None)=>break,
+            _=>return None,
         }
     }
-    serde_json::from_slice(&body).ok().map(|reply| (code, reply))
+    Some((code,body))
 }
 
 async fn ownership_reply(response: Result<reqwest::Response, reqwest::Error>) -> R<()> {

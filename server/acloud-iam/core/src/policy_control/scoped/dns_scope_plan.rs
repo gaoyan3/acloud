@@ -298,6 +298,19 @@ pub(super) fn require_grant_target_visibility(
     }
 }
 
+/// Return only the previously configured IDs that the operator can list.
+/// Never use this filter as a write/ownership proof.
+pub(super) fn visible_grant_targets(
+    g:&Graph,actor:&str,scope:&Scope,selection:Option<&ActiveRole>,ids:Vec<String>,
+)->R<Vec<String>>{
+    super::workspace_lifecycle::validate_dns_ids(&ids)?;
+    match collection_plan(g,actor,scope,selection,"dns:ListZones",None,true){
+        Ok(plan)=>Ok(ids.into_iter().filter(|id|plan.includes_zone(id)).collect()),
+        Err(Fault(StatusCode::FORBIDDEN,_))=>Ok(Vec::new()),
+        Err(error)=>Err(error),
+    }
+}
+
 pub(super) fn plan(
     g: &Graph,
     actor: &str,

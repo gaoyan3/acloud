@@ -109,16 +109,21 @@ impl Index {
     pub(super) fn exact_binding<'a>(
         &'a self, kind:&str, subject:&str, scope:&str, role:&str, target:TargetKind, grant_id:u128,
     ) -> Option<RemovedBinding<'a>> {
+        self.configured_binding(kind,subject,scope,role,target)
+            .filter(|row|row.grant_id==grant_id)
+    }
+    pub(super) fn configured_binding<'a>(
+        &'a self, kind:&str, subject:&str, scope:&str, role:&str, target:TargetKind,
+    ) -> Option<RemovedBinding<'a>> {
         let key=(kind,subject,scope,target,role);
-        let i=self.bindings.binary_search_by(|row| row.order_key().cmp(&key)).ok()?;
+        let i=self.bindings.binary_search_by(|row|row.order_key().cmp(&key)).ok()?;
         let row=&self.bindings[i];
-        if row.id!=grant_id {return None;}
         Some(RemovedBinding {
-            grant_id,
+            grant_id:row.id,
             scope:&row.scope,
             role:&row.role,
             target_kind:target,
-            resources:self.resources.get(&grant_id)?.as_slice(),
+            resources:self.resources.get(&row.id)?.as_slice(),
         })
     }
     pub(super) fn has_subject(&self, kind: &str, subject: &str) -> bool {

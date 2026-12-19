@@ -2342,6 +2342,11 @@ async fn core(s:&Arc<App>,req:Request)->R<Response>{
             .map_err(|_|Fault(StatusCode::SERVICE_UNAVAILABLE,"受限授权绑定暂不可用"))??;
         return Ok(Json(value).into_response());
     }
+    if method==Method::POST&&path=="/api/scoped/restricted-grant-detail"{
+        let q:restricted_grant_page::Detail=body(req).await?;
+        let value=restricted_grant_page::detail(s,actor,q).await?;
+        return Ok(Json(value).into_response());
+    }
     if method==Method::POST&&path=="/api/scoped/restricted-grant-audit-page"{
         let q:grant_audit::RestrictedQuery=body(req).await?;
         let s=s.clone();
@@ -2561,6 +2566,8 @@ fn scoped_log_route(path: &str) -> Route {
         "/api/scoped/grants-page",
         "/api/scoped/grant-audit-page",
         "/api/scoped/restricted-grant-audit-page",
+        "/api/scoped/restricted-grants-page",
+        "/api/scoped/restricted-grant-detail",
         "/api/scoped/role-policy-audit-page",
         "/api/scoped/group-item",
         "/api/scoped/groups-page",

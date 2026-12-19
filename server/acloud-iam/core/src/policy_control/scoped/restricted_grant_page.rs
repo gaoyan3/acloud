@@ -129,3 +129,51 @@ fn decode_cursor(raw:&str,key:&str,revision:u64)->R<String>{
     if revision!=rev{return Err(conflict());}
     Ok(id)
 }
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Detail {
+    scope:String,
+    subject_kind:String,
+    subject:String,
+    role:String,
+    expected_revision:u64,
+    active_role:Option<ActiveRole>,
+}
+
+pub(super) async fn detail(s:&Arc<App>,actor:String,q:Detail)->R<Value>{
+    let g=s.live.load_full();
+    let worker=s.clone();
+    let snapshot=g.clone();
+    let (revision,scope,owner,total,visible)=blocking_with_policy_entry(move||->R<_>{
+        let g=&snapshot;
+        let project=g.scopes.get(&q.scope).filter(|scope|scope.kind=="project").ok_or_else(forbidden)?;
+        let active=q.active_role.as_ref();
+        match q.subject_kind.as_str(){
+            "user"=>grant_page::authorize_restricted(g,&actor,project,active,Some(&q.subject),None)?,
+            "group"=>grant_page::authorize_restricted(g,&actor,project,active,None,Some(&q.subject))?,
+            _=>return Err(bad("无效的受限授权主体")),
+        }
+        if q.expected_revision!=g.revision{return Err(conflict());}
+        let owner=project.public_id.as_ref().ok_or_else(forbidden)?;
+        let row=g.limited.configured_binding(&q.subject_kind,&q.subject,&q.scope,&q.role,data_scope::TargetKind::DnsZone)
+            .ok_or_else(not_found)?;
+        let configured=row.resources.iter().map(|id|format!("{id:032x}")).collect::<Vec<_>>();
+        let count=configured.len();
+        let visible=dns_scope_plan::visible_grant_targets(g,&actor,project,active,configured)?;
+        ensure_current(&worker,g.revision)?;
+        Ok((g.revision,q.scope,owner.to_owned(),count,visible))
+    }).await.map_err(|_|Fault(StatusCode::SERVICE_UNAVAILABLE,"受限授权明细暂不可用"))??;
+    let entries=s.lifecycle.dns_names(&scope,&owner,&visible).await?;
+    let worker=s.clone();
+    tokio::task::spawn_blocking(move||ensure_current(&worker,revision)).await
+        .map_err(|_|Fault(StatusCode::SERVICE_UNAVAILABLE,"受限授权明细暂不可用"))??;
+    Ok(json!({"revision":revision,"scope":scope,"resource_count":total,
+        "unavailable_count":total.checked_sub(entries.len()).ok_or_else(conflict)?,"items":entries}))
+}
+
+fn ensure_current(s:&App,expected:u64)->R<()>{
+    let db=Db::open(&s.db)?;
+    if revision(&db,false)?!=expected||s.live.load().revision!=expected{return Err(conflict());}
+    Ok(())
+}

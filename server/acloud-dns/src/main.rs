@@ -485,6 +485,7 @@ fn dns_log_route(path: &str) -> Route {
         "/api/dns/zones",
         lifecycle::PATH,
         grant_targets::PATH,
+        grant_targets::NAMES_PATH,
     ];
     routes.iter().find(|&&route| path == route).map_or(Route::unmatched(), |route| Route::named(route))
 }
@@ -524,6 +525,7 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
         .route("/api/dns/health",get(||async{reply(StatusCode::OK,json!({"status":"ok","mode":"database-only"}))}))
         .route(lifecycle::PATH,axum::routing::post(lifecycle::handle))
         .route(grant_targets::PATH,axum::routing::post(grant_targets::handle))
+        .route(grant_targets::NAMES_PATH,axum::routing::post(grant_targets::names))
         .route("/api/dns/profile",get(profile))
         .route("/api/dns/scopes",get(scope_options))
         .route("/api/dns/zones",get(list_zones).post(zones))

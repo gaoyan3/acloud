@@ -20,6 +20,7 @@ SECOND_GROUP = PROJECT + "/auditors"
 READER = PROJECT + "/reader"
 EDITOR = PROJECT + "/editor"
 BINDING_READER = PROJECT + "/binding-reader"
+DNS_DETAIL_READER = PROJECT + "/dns-detail-reader"
 ROLE_READER = PROJECT + "/role-reader"
 BINDING_DENY = PROJECT + "/binding-deny"
 GROUP_VIEWER = PROJECT + "/group-binding-viewer"
@@ -47,10 +48,13 @@ def seed(iam, dns):
                           (BINDING_READER, ["iam:ListRoleGrants","iam:ListScopeRoleGrants","iam:GetProject","iam:GetUser","iam:GetGroup"]),
                           (GROUP_VIEWER, ["iam:ListRoleGrants","iam:ListScopeRoleGrants","iam:GetProject","iam:GetUser","iam:ListGroups","iam:ViewMemberPermissions"]),
                           (ROLE_READER, ["iam:ListRoleSubjects"]),
+                          (DNS_DETAIL_READER, ["iam:ListRoleGrants","iam:ListScopeRoleGrants","iam:GetProject","iam:GetUser","dns:ListZones"]),
                           (BINDING_DENY, ["iam:ListRoleGrants","iam:ListRoleSubjects"])):
-        policy = json.dumps({"Version": "2012-10-17", "Statement": [
-            {"Effect": "Deny" if role==BINDING_DENY else "Allow", "Action": actions, "Resource": "*"},
-        ]})
+        statements=[{"Effect": "Deny" if role==BINDING_DENY else "Allow", "Action": actions, "Resource": "*"}]
+        if role==DNS_DETAIL_READER:
+            statements.append({"Effect":"Deny","Action":"dns:ListZones",
+                "Resource":f"arn:acloud:dns::784500000001:scope/project/{OWNER}/zone/{ZONE['b']}"})
+        policy = json.dumps({"Version":"2012-10-17","Statement":statements})
         iam.execute("INSERT INTO scoped_role VALUES (%s,%s,%s,FALSE)", (role, PROJECT, role))
         iam.execute("INSERT INTO scoped_policy VALUES (%s,%s,%s,FALSE,%s)", (role, PROJECT, role, policy))
         iam.execute("INSERT INTO scoped_role_policy VALUES (%s,%s)", (role, role))
@@ -73,6 +77,7 @@ def seed(iam, dns):
     iam.executemany("INSERT INTO scoped_grant VALUES ('user',%s,%s,%s)",
                     [(user, role, PROJECT) for user in (VIEWER,DENIED_VIEWER)
                      for role in (BINDING_READER, ROLE_READER,GROUP_VIEWER)] + [(DENIED_VIEWER,BINDING_DENY,PROJECT)])
+    iam.execute("INSERT INTO scoped_grant VALUES ('user',%s,%s,%s)",(VIEWER,DNS_DETAIL_READER,PROJECT))
     dns.executemany("INSERT INTO acloud_dns_zone VALUES (%s,%s,%s,%s,'',1)",
                     [(zone, label+".scope.test", PROJECT, OWNER) for label, zone in ZONE.items()])
     dns.executemany("INSERT INTO acloud_dns_record VALUES (%s,%s,'api','A','192.0.2.31',300,0,1)",
@@ -146,6 +151,13 @@ def verify(iam, dns, password, service_token, sql):
     assert unknown == verify_targets({**requested, "owner": "7845000000000009"}, 404)
     for ids in ([], [ZONE["a"], ZONE["a"]], [f"{i:032x}" for i in range(129)]):
         verify_targets({**requested, "ids": ids}, 400)
+    name_lookup=dns+"/internal/dns/grant-target-names"
+    request(name_lookup,401,actor,"POST",requested)
+    payload,_=request(name_lookup,200,method="POST",body={**requested,"ids":[ZONE["a"],"f"*32]},bearer=service_token)
+    assert payload=={"items":[{"id":ZONE["a"],"name":"a.scope.test"}]}
+    for props in ({"owner":"7845000000000009"},{"scope":ACCOUNT+"/default"}):
+        payload,_=request(name_lookup,200,method="POST",body={**requested,**props},bearer=service_token)
+        assert payload=={"items":[]}
     print("DNS ownership verification: trusted service, one exact project generation and all IDs; invalid or partial batches fail closed.", flush=True)
 
     bindings_url = iam + "/api/scoped/restricted-grants-page"
@@ -185,6 +197,30 @@ def verify(iam, dns, password, service_token, sql):
         assert set(row)=={"scope","subject_kind","subject","role","service","resource_type","mode","resource_count"}
         assert row["scope"]==PROJECT and row["mode"]=="include"
     assert all(z not in json.dumps(configured) for z in ZONE.values())
+    details_url=iam+"/api/scoped/restricted-grant-detail"
+    detail_body={"scope":PROJECT,"expected_revision":first_bindings["revision"],
+        "subject_kind":"user","subject":ACTOR,"role":READER}
+    def details(cookie=admin,expected=200,**overrides):
+        return request(details_url,expected,cookie,"POST",{**detail_body,**overrides})[0]
+    full_detail=details()
+    assert full_detail["resource_count"]==2 and full_detail["unavailable_count"]==0
+    assert full_detail["items"]==[{"id":ZONE[x],"name":x+".scope.test"} for x in "ab"]
+    group_detail=details(subject_kind="group",subject=GROUP)
+    assert group_detail["items"]==[{"id":ZONE["c"],"name":"c.scope.test"}]
+    selected_dns_detail={"account":ACCOUNT,"role":DNS_DETAIL_READER}
+    partial_detail=details(viewer,active_role=selected_dns_detail)
+    assert partial_detail["resource_count"]==2 and partial_detail["unavailable_count"]==1
+    assert partial_detail["items"]==[{"id":ZONE["a"],"name":"a.scope.test"}]
+    no_names=details(viewer,active_role=selected_binding_role)
+    assert no_names["items"]==[] and no_names["resource_count"]==no_names["unavailable_count"]==2
+    for detail in (partial_detail,no_names):
+        assert ZONE["b"] not in json.dumps(detail) and "b.scope.test" not in json.dumps(detail)
+    details(denied_viewer,403,active_role=selected_binding_role)
+    details(actor,403)
+    details(expected=403,scope=ACCOUNT)
+    details(expected=404,role="does-not-own-this-binding")
+    details(expected=409,expected_revision=first_bindings["revision"]-1)
+    print("Restricted grant detail: exact project generation and revision; IAM list access does not disclose DNS names; explicit DNS denial redacts ID and name.",flush=True)
     print("Current restricted bindings: project and generation, user/group/role filters, pagination, selected role, explicit denial and redaction passed.",flush=True)
 
     inherited = {"kind":"inherited_user","id":ACTOR}
