@@ -132,7 +132,7 @@ fn require_binding(g:&Graph,actor:&str,checks:&[read_batch::Check<'_>],active:Op
     if checks.is_empty(){return Err(forbidden());}
     for chunk in checks.chunks(128){
         let refs=chunk.iter().collect::<Vec<_>>();
-        let decisions=read_batch::visibility(g,actor,active,&refs)?;
+        let decisions=read_batch::parent_collection_visibility(g,actor,active,&refs)?;
         if decisions.len()!=refs.len(){
             return Err(Fault(StatusCode::SERVICE_UNAVAILABLE,"Policy 判定不完整"));
         }
