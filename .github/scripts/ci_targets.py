@@ -68,7 +68,7 @@ def plan(paths, force=False):
 
 def browser_smoke(paths, force=False):
     """Run IAM browser regressions on their code, harness, or workflow dependencies."""
-    prefixes = ("web/acloud-iam/", "web/acloud-dns/", "web/acloud-account/", "web/acloud-kubernetes/", "web/packages/", "server/acloud-iam/",
+    prefixes = ("web/acloud-home/", "web/acloud-iam/", "web/acloud-dns/", "web/acloud-account/", "web/acloud-kubernetes/", "web/packages/", "server/acloud-iam/",
                 "server/acloud-dns/", "tools/", "tests/iam-browser/")
     files = {"Cargo.toml", "Cargo.lock", "rust-toolchain", "rust-toolchain.toml",
              ".github/workflows/ci.yml", ".github/scripts/ci_targets.py",
@@ -76,9 +76,12 @@ def browser_smoke(paths, force=False):
              "deploy/k3s/server/acloud-iam-server.yaml",
              "tests/iam-browser-smoke.py", "tests/dns-self-roles-browser.cjs", "tests/account-system-roles-browser.cjs", "tests/iam-wildcard-role-local.py",
              "tests/workspace-canonical-entry-browser.cjs", "tests/four-service-console-local.py",
-             "tests/four-service-isolation-local.py", "tests/test_four_mysql_harness.py"}
+             "tests/four-service-isolation-local.py", "tests/test_four_mysql_harness.py",
+             "tests/default-console-local.py", "tests/account-details-browser.cjs",
+             "tests/account-person-fixture.cjs", "tests/console_split_fixture.py", "tests/httproute_fixture.py"}
     return force or any(
         p in files
+        or p.startswith("deploy/k3s/httproute/")
         or (p.startswith("tests/iam-") and p.endswith("-browser.cjs") and p.count("/")==1)
         or (p.startswith(prefixes + (".cargo/",)) and not p.lower().endswith(".md"))
         for p in paths

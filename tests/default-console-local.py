@@ -49,25 +49,37 @@ with tempfile.TemporaryDirectory(prefix="acloud-products-") as d,contextlib.Exit
                 except subprocess.TimeoutExpired: child.kill();child.wait()
         stack.callback(stop)
         return child
-    mysql_port,api_port,iam_port,iam_static_port,kube_static_port,kube_api_port,account_static_port,account_api_port=[port() for _ in range(8)]
-    datadir=tmp/"mysql";datadir.mkdir()
-    mysql_exe=os.environ.get("ACLOUD_REVIEW_MYSQLD") or shutil.which("mysqld")
-    if not mysql_exe: raise RuntimeError("set ACLOUD_REVIEW_MYSQLD")
-    m=[mysql_exe,"--no-defaults",f"--datadir={datadir}"]
-    for suffix,flag in (("BASE","basedir"),("MESSAGES","lc-messages-dir")):
-        if os.environ.get("ACLOUD_REVIEW_MYSQL_"+suffix):
-            m.append("--"+flag+"="+os.environ["ACLOUD_REVIEW_MYSQL_"+suffix])
-    m_env=dict(os.environ)
-    if os.environ.get("ACLOUD_REVIEW_MYSQL_LIBS"):m_env["LD_LIBRARY_PATH"]=os.environ["ACLOUD_REVIEW_MYSQL_LIBS"]
-    data=subprocess.run(m+["--initialize-insecure"],env=m_env,stdout=subprocess.DEVNULL,stderr=subprocess.PIPE)
-    if data.returncode:raise RuntimeError(data.stderr.decode())
-    spawn(m+["--bind-address=127.0.0.1",f"--port={mysql_port}","--socket=","--secure-file-priv=NULL",
-        "--mysqlx=OFF",f"--pid-file={tmp/'mysql.pid'}"],m_env,label="mysql")
+    api_port,iam_port,iam_static_port,kube_static_port,kube_api_port,account_static_port,account_api_port=[port() for _ in range(7)]
+    if mysql_image := os.environ.get("ACLOUD_TEST_MYSQL_IMAGE"):
+        from importlib.util import module_from_spec, spec_from_file_location
+        spec=spec_from_file_location("browser_database",repo/"tests/four-service-isolation-local.py")
+        database=module_from_spec(spec)
+        spec.loader.exec_module(database)
+        node=stack.enter_context(database.docker_servers(mysql_image))["iam"]
+        mysql_port,root_password=node.port,node.password
+    else:
+        mysql_port,root_password=port(),""
+        datadir=tmp/"mysql";datadir.mkdir()
+        mysql_exe=os.environ.get("ACLOUD_REVIEW_MYSQLD") or shutil.which("mysqld")
+        if not mysql_exe: raise RuntimeError("set ACLOUD_REVIEW_MYSQLD")
+        m=[mysql_exe,"--no-defaults",f"--datadir={datadir}"]
+        for suffix,flag in (("BASE","basedir"),("MESSAGES","lc-messages-dir")):
+            if os.environ.get("ACLOUD_REVIEW_MYSQL_"+suffix):
+                m.append("--"+flag+"="+os.environ["ACLOUD_REVIEW_MYSQL_"+suffix])
+        m_env=dict(os.environ)
+        if os.environ.get("ACLOUD_REVIEW_MYSQL_LIBS"):m_env["LD_LIBRARY_PATH"]=os.environ["ACLOUD_REVIEW_MYSQL_LIBS"]
+        data=subprocess.run(m+["--initialize-insecure"],env=m_env,stdout=subprocess.DEVNULL,stderr=subprocess.PIPE)
+        if data.returncode:raise RuntimeError(data.stderr.decode())
+        spawn(m+["--bind-address=127.0.0.1",f"--port={mysql_port}","--socket=","--secure-file-priv=NULL",
+            "--mysqlx=OFF",f"--pid-file={tmp/'mysql.pid'}"],m_env,label="mysql")
+    def connect_root(**kwargs):
+        return pymysql.connect(host="127.0.0.1",port=mysql_port,user="root",password=root_password,**kwargs)
+
     try:
         seeded=os.environ.get("ACLOUD_TEST_ACCESS_BOOTSTRAP")=="1"
         test_db="acloud-iam"
         pw=secrets.token_urlsafe(24)
-        with wait(lambda:pymysql.connect(host="127.0.0.1",port=mysql_port,user="root",ssl_disabled=True,autocommit=True)) as db,db.cursor() as sql:
+        with wait(lambda:connect_root(ssl_disabled=True,autocommit=True)) as db,db.cursor() as sql:
             passwords=setup(sql,"admin" if seeded else "gaoyan",pw,bootstrap=seeded)
             # The ordinary projection never has the Account credential column.
             sql.execute("SHOW COLUMNS FROM scoped_user")
@@ -122,7 +134,7 @@ with tempfile.TemporaryDirectory(prefix="acloud-products-") as d,contextlib.Exit
         compact_scale=int(os.environ.get("ACLOUD_TEST_WORKSPACE_CONTEXT_SCALE","0"))
         if compact_scale:
             assert not seeded and 20<=compact_scale<=10000
-            with pymysql.connect(host="127.0.0.1",port=mysql_port,user="root",database=test_db,
+            with connect_root(database=test_db,
                                  ssl_disabled=True,autocommit=True) as db,db.cursor() as cur:
                 ids=[f"compact-{i:05}" for i in range(compact_scale)]
                 cur.executemany("INSERT INTO scoped_scope VALUES (%s,'system','account',%s,%s)",
@@ -155,13 +167,13 @@ with tempfile.TemporaryDirectory(prefix="acloud-products-") as d,contextlib.Exit
         if project_batch:
             import runpy
             project_fixture=runpy.run_path(str(repo/"tests/cross-project-policy-fixture.py"))
-            with pymysql.connect(host="127.0.0.1",port=mysql_port,user="root",database=test_db,
+            with connect_root(database=test_db,
                                  ssl_disabled=True,autocommit=True) as db,db.cursor() as cur:
                 project_fixture["seed"](cur)
         resource_crud=os.environ.get("ACLOUD_TEST_IAM_RESOURCE_CRUD")=="1"
         if resource_crud:
             assert not seeded
-            with pymysql.connect(host="127.0.0.1",port=mysql_port,user="root",database=test_db,
+            with connect_root(database=test_db,
                                  ssl_disabled=True,autocommit=True) as db,db.cursor() as cur:
                 account="a/crud-dns-guard"
                 project=account+"/dns-used"
@@ -179,7 +191,7 @@ with tempfile.TemporaryDirectory(prefix="acloud-products-") as d,contextlib.Exit
             import runpy
             fixture_name="account-search-window-fixture.py" if account_search_window else "account-entry-proof-fixture.py"
             entry_fixture=runpy.run_path(str(repo/"tests"/fixture_name))
-            with pymysql.connect(host="127.0.0.1",port=mysql_port,user="root",database=test_db,
+            with connect_root(database=test_db,
                                  ssl_disabled=True,autocommit=True) as db,db.cursor() as cur:
                 entry_fixture["seed"](cur,**({"project_management":True} if project_parent_window else {}))
         project_only_workspace=os.environ.get("ACLOUD_TEST_PROJECT_ONLY_WORKSPACE")=="1"
@@ -187,14 +199,14 @@ with tempfile.TemporaryDirectory(prefix="acloud-products-") as d,contextlib.Exit
         if project_only_workspace or workspace_navigation:
             import runpy
             project_only_fixture=runpy.run_path(str(repo/"tests/project-only-workspace-fixture.py"))
-            with pymysql.connect(host="127.0.0.1",port=mysql_port,user="root",database=test_db,
+            with connect_root(database=test_db,
                                  ssl_disabled=True,autocommit=True) as db,db.cursor() as cur:
                 project_only_fixture["seed"](cur)
         catalog_relations_batch=os.environ.get("ACLOUD_TEST_CATALOG_RELATIONS_BATCH")=="1"
         if catalog_relations_batch:
             import runpy
             relations_fixture=runpy.run_path(str(repo/"tests/catalog-relations-batch-fixture.py"))
-            with pymysql.connect(host="127.0.0.1",port=mysql_port,user="root",database=test_db,
+            with connect_root(database=test_db,
                                  ssl_disabled=True,autocommit=True) as db,db.cursor() as cur:
                 relations_fixture["seed"](cur)
         grant_scope_batch=os.environ.get("ACLOUD_TEST_GRANT_SCOPE_BATCH")=="1"
@@ -208,13 +220,13 @@ with tempfile.TemporaryDirectory(prefix="acloud-products-") as d,contextlib.Exit
         if dns_window_scale:
             import runpy
             dns_window_fixture=runpy.run_path(str(repo/"tests/dns-picker-window-stress-fixture.py"))
-            with pymysql.connect(host="127.0.0.1",port=mysql_port,user="root",database=test_db,
+            with connect_root(database=test_db,
                                  ssl_disabled=True,autocommit=True) as db,db.cursor() as cur:
                 dns_window_fixture["seed"](cur,dns_window_scale)
         if dns_account_picker_sets or dns_default_sets:
             import runpy
             dns_account_fixture=runpy.run_path(str(repo/"tests/dns-account-picker-sets-fixture.py"))
-            with pymysql.connect(host="127.0.0.1",port=mysql_port,user="root",database=test_db,
+            with connect_root(database=test_db,
                                  ssl_disabled=True,autocommit=True) as db,db.cursor() as cur:
                 dns_account_fixture["seed"](cur)
                 if dns_default_sets:
@@ -223,7 +235,7 @@ with tempfile.TemporaryDirectory(prefix="acloud-products-") as d,contextlib.Exit
         if grant_scope_batch or user_inspection_sets or account_detail_user_sets or workspace_restore_sets or dns_project_picker_sets:
             import runpy
             grant_scope_fixture=runpy.run_path(str(repo/"tests/grant-scope-batch-fixture.py"))
-            with pymysql.connect(host="127.0.0.1",port=mysql_port,user="root",database=test_db,
+            with connect_root(database=test_db,
                                  ssl_disabled=True,autocommit=True) as db,db.cursor() as cur:
                 grant_scope_fixture["seed"](cur)
                 if dns_project_picker_sets:
@@ -242,11 +254,11 @@ with tempfile.TemporaryDirectory(prefix="acloud-products-") as d,contextlib.Exit
         if entitlement_scope_batch:
             import runpy
             entitlement_scope_fixture=runpy.run_path(str(repo/"tests/entitlement-scope-fixture.py"))
-            with pymysql.connect(host="127.0.0.1",port=mysql_port,user="root",database=test_db,
+            with connect_root(database=test_db,
                                  ssl_disabled=True,autocommit=True) as db,db.cursor() as cur:
                 entitlement_scope_fixture["seed"](cur)
         if options_batch:
-            with pymysql.connect(host="127.0.0.1",port=mysql_port,user="root",database=test_db,
+            with connect_root(database=test_db,
                                  ssl_disabled=True,autocommit=True) as db,db.cursor() as cur:
                 options_fixture["seed"](cur)
         overview_roles=os.environ.get("ACLOUD_TEST_OVERVIEW_ROLES")=="1"
@@ -257,12 +269,12 @@ with tempfile.TemporaryDirectory(prefix="acloud-products-") as d,contextlib.Exit
             fixture_name=("overview-policies-batch-fixture.py" if overview_policies else
                           "overview-roles-batch-fixture.py" if overview_roles else "overview-batch-fixture.py")
             overview_fixture=runpy.run_path(str(repo/"tests"/fixture_name))
-            with pymysql.connect(host="127.0.0.1",port=mysql_port,user="root",database=test_db,
+            with connect_root(database=test_db,
                                  ssl_disabled=True,autocommit=True) as db,db.cursor() as cur:
                 overview_fixture["seed"](cur)
         if group_page:
             assert not seeded
-            with pymysql.connect(host="127.0.0.1",port=mysql_port,user="root",database=test_db,
+            with connect_root(database=test_db,
                                  ssl_disabled=True,autocommit=True) as db,db.cursor() as cur:
                 acct="a/group-paging"
                 scope=acct+"/default"
@@ -298,7 +310,7 @@ with tempfile.TemporaryDirectory(prefix="acloud-products-") as d,contextlib.Exit
         user_roles_batch=os.environ.get("ACLOUD_TEST_USER_ROLES_BATCH")=="1"
         if user_detail_check or user_roles_batch:
             assert not seeded
-            with pymysql.connect(host="127.0.0.1",port=mysql_port,user="root",database=test_db,
+            with connect_root(database=test_db,
                                  ssl_disabled=True,autocommit=True) as db,db.cursor() as cur:
                 acct,scope="a/detail-paging","a/detail-paging/default"
                 cur.execute("INSERT INTO scoped_scope VALUES (%s,'system','account','detail-paging','详情分页账号'),(%s,%s,'project','default','详情分页项目')",(acct,scope,acct))
@@ -339,7 +351,7 @@ with tempfile.TemporaryDirectory(prefix="acloud-products-") as d,contextlib.Exit
         direct_grants=os.environ.get("ACLOUD_TEST_DIRECT_GRANTS")=="1"
         if direct_grants:
             assert not seeded
-            with pymysql.connect(host="127.0.0.1",port=mysql_port,user="root",database=test_db,
+            with connect_root(database=test_db,
                                  ssl_disabled=True,autocommit=True) as db,db.cursor() as cur:
                 account="a/direct-grants"
                 scope=account+"/default"
@@ -393,7 +405,7 @@ with tempfile.TemporaryDirectory(prefix="acloud-products-") as d,contextlib.Exit
         strict_admin=os.environ.get("ACLOUD_TEST_STRICT_ADMIN")=="1"
         if strict_admin:
             assert not seeded
-            with pymysql.connect(host="127.0.0.1",port=mysql_port,user="root",database=test_db,
+            with connect_root(database=test_db,
                                  ssl_disabled=True,autocommit=True) as db,db.cursor() as cur:
                 add_identity_fixture(cur,"admin","普通用户 admin")
                 cur.execute("INSERT INTO scoped_scope VALUES ('a/legacy','system','account','legacy','遗留账号'),('a/legacy/default','a/legacy','project','default','默认项目')")
@@ -491,7 +503,7 @@ with tempfile.TemporaryDirectory(prefix="acloud-products-") as d,contextlib.Exit
                 + ([{"kind":"project","account":"a/platform","code":f"scale-{n:02}","name":f"Scope {n:02}"}
                     for n in range(40)] if os.environ.get("ACLOUD_TEST_KUBERNETES_PAGING")=="1" else [])):
                 inventory_revision=inventory_iam("/api/scoped/changes",{"expected_revision":inventory_revision,"change":change})["revision"]
-            with pymysql.connect(host="127.0.0.1",port=mysql_port,user="root",database=test_db,
+            with connect_root(database=test_db,
                                  ssl_disabled=True,autocommit=True) as db,db.cursor() as cur:
                 cur.execute("SELECT scope_id,public_id FROM scoped_workspace_number")
                 owners=dict(cur.fetchall())
@@ -731,7 +743,7 @@ with tempfile.TemporaryDirectory(prefix="acloud-products-") as d,contextlib.Exit
             group_members()
             print("Group members with real Policy outage: 200 before, 503 without rows during, 200 after restart",flush=True)
         if resource_crud:
-            with pymysql.connect(host="127.0.0.1",port=mysql_port,user="root",database=test_db,
+            with connect_root(database=test_db,
                                  ssl_disabled=True,autocommit=True) as db,db.cursor() as cur:
                 cur.execute("SELECT operation,COUNT(*) FROM scoped_audit WHERE operation IN "
                     "('delete_policy','delete_group','delete_role','remove_group_member','remove_workspace') GROUP BY operation")
@@ -863,7 +875,7 @@ with tempfile.TemporaryDirectory(prefix="acloud-products-") as d,contextlib.Exit
             assert grant_status()==grant_status(audit=True)==200
             print("Grant page and filtered audit Policy outage: 200 before, 503 during, 200 after real Policy restart")
         if strict_admin:
-            with pymysql.connect(host="127.0.0.1",port=mysql_port,user="root",database=test_db,
+            with connect_root(database=test_db,
                                  ssl_disabled=True,autocommit=True) as db,db.cursor() as cur:
                 cur.execute("SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND ((TABLE_NAME='scoped_user' AND COLUMN_NAME='platform_admin') OR (TABLE_NAME='scoped_member' AND COLUMN_NAME='is_admin'))")
                 assert cur.fetchone()==(0,),"fresh schema must not define administrator flags"
@@ -936,7 +948,7 @@ with tempfile.TemporaryDirectory(prefix="acloud-products-") as d,contextlib.Exit
             fence(version,"0"*64,503)
             print("Policy version fence: current snapshot accepted; stale revision and mismatched fingerprint refused")
         if entitlements_check:
-            with pymysql.connect(host="127.0.0.1",port=mysql_port,user="root",database=test_db,ssl_disabled=True) as db,db.cursor() as cur:
+            with connect_root(database=test_db,ssl_disabled=True) as db,db.cursor() as cur:
                 cur.execute("SELECT details FROM scoped_grant_batch_log ORDER BY revision")
                 assert [json.loads(row[0])["scopes"] for row in cur.fetchall()]==[["a/ops/prod","a/ops/qa"],["a/ops"]]
             print("MySQL: batch audit preserves exact scopes and contains no partial writes")
@@ -971,7 +983,7 @@ with tempfile.TemporaryDirectory(prefix="acloud-products-") as d,contextlib.Exit
                     rev,raw=edge.execute("SELECT version,document FROM scoped_review_cache WHERE id=1").fetchone()
                     assert rev==json.loads(raw)["revision"]
                     assert set(json.loads(raw))=={"revision","registry","policies"}
-                with pymysql.connect(host="127.0.0.1",port=mysql_port,user="root",database=test_db,ssl_disabled=True,autocommit=True) as db,db.cursor() as cur:
+                with connect_root(database=test_db,ssl_disabled=True,autocommit=True) as db,db.cursor() as cur:
                     cur.execute("SELECT name,version FROM `acloud-dns`.acloud_dns_zone WHERE name IN ('dns-auth-demo.internal','dns-unauthorized.internal','dns-after-revoke.internal')")
                     assert cur.fetchall()==(("dns-auth-demo.internal",2),)
                 print("MySQL and Policy cache: no denied writes, revisioned policy bundle contains no credentials")
@@ -979,7 +991,7 @@ with tempfile.TemporaryDirectory(prefix="acloud-products-") as d,contextlib.Exit
             assert [(r["type"],r["value"],r["version"]) for r in records]==[("MX","mail.persist.internal.",1)]
             print("DNS: domain and MX record survive backend restart; no resolver involved")
         if product_check:
-            with pymysql.connect(host="127.0.0.1",port=mysql_port,user="root",database=test_db,ssl_disabled=True) as db,db.cursor() as cur:
+            with connect_root(database=test_db,ssl_disabled=True) as db,db.cursor() as cur:
                 cur.execute("SELECT a.account_id,l.username FROM scoped_account_owner a JOIN scoped_user_login l ON l.user_id=a.user_id JOIN scoped_member m ON m.user_id=a.user_id AND m.scope_id=a.account_id")
                 expected_owners={('a/engineering','portal-owner'),('a/delivery','gaoyan')}
                 if os.environ.get("ACLOUD_TEST_ACCOUNT_ALL_PAGING")=="1":
@@ -1018,7 +1030,7 @@ with tempfile.TemporaryDirectory(prefix="acloud-products-") as d,contextlib.Exit
             assert all(len(checks) == 1 for checks in requests.values()), requests
             print(f"Kubernetes: {len(requests)} real mutation requests evaluated only the submitted write action")
         if inventory_check:
-            with pymysql.connect(host="127.0.0.1",port=mysql_port,user="root",database=test_db,ssl_disabled=True) as db,db.cursor() as cur:
+            with connect_root(database=test_db,ssl_disabled=True) as db,db.cursor() as cur:
                 cur.execute("SELECT node_id,unschedulable,version FROM `acloud-kubernetes`.kubernetes_node_inventory WHERE cluster_id='inventory-obsi' ORDER BY node_id")
                 assert cur.fetchall()==(("protected-1",0,0),("worker-1",0,2))
                 cur.execute("SELECT node_id,unschedulable,inventory_version FROM `acloud-kubernetes`.kubernetes_node_scheduling_audit ORDER BY seq")
@@ -1026,7 +1038,7 @@ with tempfile.TemporaryDirectory(prefix="acloud-products-") as d,contextlib.Exit
             print("MySQL: both permitted scheduling changes and no denied writes were persisted")
         if kube_check:
             fixture=json.loads((out/"kubernetes-directory-ids.json").read_text())
-            with pymysql.connect(host="127.0.0.1",port=mysql_port,user="root",database="acloud-kubernetes",ssl_disabled=True) as db,db.cursor() as cur:
+            with connect_root(database="acloud-kubernetes",ssl_disabled=True) as db,db.cursor() as cur:
                 cur.execute("SELECT scope,name,description,version,deleted FROM kubernetes_cluster_directory WHERE arn=%s",
                             ("arn:acloud:kubernetes:::cluster/"+fixture["created"],))
                 row=cur.fetchone()
@@ -1034,7 +1046,7 @@ with tempfile.TemporaryDirectory(prefix="acloud-products-") as d,contextlib.Exit
                 cur.execute("SELECT COUNT(*) FROM kubernetes_cluster_audit")
                 assert cur.fetchone()[0]>=4
         if lifecycle_check:
-            with pymysql.connect(host="127.0.0.1",port=mysql_port,user="root",database=test_db,ssl_disabled=True) as db,db.cursor() as cur:
+            with connect_root(database=test_db,ssl_disabled=True) as db,db.cursor() as cur:
                 cur.execute("SELECT u.id,u.password_hash FROM `acloud-account`.scoped_user u JOIN `acloud-account`.scoped_user_login l ON l.user_id=u.id WHERE l.username='monitor-reader'")
                 user_id,password_hash=cur.fetchone()
                 assert user_id.startswith('u_') and len(user_id)==34 and password_hash.startswith('$argon2id$')
@@ -1063,7 +1075,7 @@ with tempfile.TemporaryDirectory(prefix="acloud-products-") as d,contextlib.Exit
                 assert set(cur.fetchall())=={('edit_policy',policy_id,2),('edit_role',role_id,2)}
             print("MySQL: identity and membership audit, updated workspace metadata and Policy/Role edit audit persisted")
         if ownership_check:
-            with pymysql.connect(host="127.0.0.1",port=mysql_port,user="root",database=test_db,ssl_disabled=True) as db,db.cursor() as cur:
+            with connect_root(database=test_db,ssl_disabled=True) as db,db.cursor() as cur:
                 cur.execute("SELECT owner FROM scoped_resource WHERE id='arn:jaco:docs:::bucket/manual'")
                 assert cur.fetchone()==('a/engineering/monitoring',)
                 for table in ('scoped_policy','scoped_role','scoped_group','scoped_resource'):
@@ -1071,14 +1083,14 @@ with tempfile.TemporaryDirectory(prefix="acloud-products-") as d,contextlib.Exit
                     assert {'system','a/engineering','a/engineering/monitoring'}.issubset({row[0] for row in cur})
             print("MySQL: all four object tables persist the canonical owner")
         if workspace_check:
-            with pymysql.connect(host="127.0.0.1",port=mysql_port,user="root",database=test_db,ssl_disabled=True) as db,db.cursor() as cur:
+            with connect_root(database=test_db,ssl_disabled=True) as db,db.cursor() as cur:
                 cur.execute("SELECT s.name,m.description FROM scoped_scope s JOIN scoped_scope_metadata m ON m.scope_id=s.id WHERE s.id='a/r-and-d/monitoring'")
                 assert cur.fetchone()==("监控与可观测性","集中管理告警规则与监控资源")
                 cur.execute("SELECT operation FROM scoped_audit WHERE target='a/r-and-d/monitoring' ORDER BY revision")
                 assert cur.fetchall()==(('project',),('edit_workspace',))
                 cur.execute("SELECT COUNT(*) FROM scoped_scope WHERE id='a/r-and-d/temporary'")
                 assert cur.fetchone()==(0,)
-            with pymysql.connect(host="127.0.0.1",port=mysql_port,user="root",database=test_db,ssl_disabled=True,autocommit=True) as db,db.cursor() as cur:
+            with connect_root(database=test_db,ssl_disabled=True,autocommit=True) as db,db.cursor() as cur:
                 cur.execute("SELECT public_id FROM scoped_workspace_number WHERE scope_id='a/r-and-d/monitoring'")
                 existing_number=cur.fetchone()[0]
                 assert len(existing_number)==16 and existing_number.isdecimal()

@@ -54,7 +54,7 @@ class Targets(unittest.TestCase):
                      "web/packages/console-shell/index.jsx", "server/acloud-iam/core/src/lib.rs",
                      "tools/sql/10-iam.sql"]:
             self.assertTrue(browser_smoke([path]), path)
-        for path in ["docs/iam.md", "web/acloud-home/src/main.jsx",
+        for path in ["docs/iam.md",
                      "tests/unrelated-browser.cjs", "deploy/k3s/web/acloud-iam-web.yaml"]:
             self.assertFalse(browser_smoke([path]), path)
         self.assertTrue(browser_smoke([], force=True))
@@ -88,6 +88,13 @@ class Targets(unittest.TestCase):
         self.assertTrue(browser_smoke(["web/acloud-account/src/Administrators.jsx"]))
         self.assertTrue(browser_smoke(["tests/account-system-roles-browser.cjs"]))
         self.assertFalse(browser_smoke(["web/acloud-account/README.md"]))
+
+    def test_account_details_regression_inputs_trigger_browser(self):
+        for path in ("web/acloud-home/src/main.jsx", "tests/account-details-browser.cjs",
+                     "tests/account-person-fixture.cjs", "tests/default-console-local.py", "tests/console_split_fixture.py",
+                     "tests/httproute_fixture.py", "deploy/k3s/httproute/acloud-account.yaml"):
+            self.assertTrue(browser_smoke([path]), path)
+        self.assert_images(["tests/account-details-browser.cjs", "tests/default-console-local.py"], [])
 
     def test_real_git_ranges_and_post_build_race(self):
         script = str(Path(__file__).with_name("ci_targets.py").resolve())
