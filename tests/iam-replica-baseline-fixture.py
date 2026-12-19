@@ -3,6 +3,7 @@
 This intentionally pins both Policy publishers to IAM A. It is a regression
 for the current single-writer design, not a multi-writer readiness claim.
 """
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import runpy
 from urllib.parse import urlencode
@@ -13,7 +14,7 @@ request = KIT["request"]
 wait_policy_revision = KIT["wait_policy_revision"]
 
 
-def verify(a, b, policy_a, policy_b, dns_port, password, restart_peer):
+def verify(a, b, policy_a, policy_b, dns_port, password, restart_peer, *, catchup=False, set_db_revision=None):
     def read(port, path, expected=200, **params):
         status, data, headers = request(port, path, **params)
         assert status == expected, (path, status, expected, data)
@@ -25,9 +26,13 @@ def verify(a, b, policy_a, policy_b, dns_port, password, restart_peer):
         assert data["authenticated"] is True
         return headers["set-cookie"].split(";",1)[0], data["revision"]
 
-    def view(port, cookie, expected=200):
-        data, _ = read(port, "/api/scoped/restricted-grants-page", expected, method="POST",cookie=cookie,
+    def request_view(port,cookie):
+        return request(port,"/api/scoped/restricted-grants-page",method="POST",cookie=cookie,
             payload={"scope":dns["PROJECT"],"limit":15,"filter":{"kind":"inherited_user","id":dns["ACTOR"]}})
+
+    def view(port, cookie, expected=200):
+        status,data,_=request_view(port,cookie)
+        assert status==expected,(status,expected,data)
         if expected != 200:
             assert "items" not in data and "next_cursor" not in data
         return data
@@ -70,6 +75,38 @@ def verify(a, b, policy_a, policy_b, dns_port, password, restart_peer):
     current=view(a,admin_a)
     assert current["revision"]==latest and {row["subject"] for row in current["items"]}=={dns["SECOND_GROUP"]}
     assert zone_names(viewer_a)=={"a.scope.test","b.scope.test"}
+    if catchup:
+        assert set_db_revision is not None
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            raced=list(pool.map(lambda _:request_view(b,admin_b),range(8)))
+        assert any(status==200 for status,_,_ in raced)
+        for status,data,_ in raced:
+            if status==200:
+                assert data==current
+            else:
+                assert status==503 and "items" not in data and "next_cursor" not in data,(status,data)
+        assert view(b,admin_b)==current
+        assert read(b,"/api/session",cookie=admin_b)[0]["revision"]==latest
+
+        # Deliberately model an older authority version in this disposable
+        # DB only. Neither failing health proof nor reload may evict v6.
+        try:
+            set_db_revision(before)
+            view(b,admin_b,503)
+            failed,_=read(b,"/api/session",503,cookie=admin_b)
+            assert "user" not in failed and "revision" not in failed
+            assert read(b,"/api/health")[0]=={"status":"ok"}
+        finally:
+            set_db_revision(latest)
+        assert view(b,admin_b)==current
+        read(b,"/api/logout",204,cookie=admin_b,method="POST")
+        view(b,admin_b,401)
+        return {"iam":2,"policy":2,"policy_publishers":1,"before_revision":before,"after_revision":latest,
+            "concurrent_reads":len(raced),"current_reads":sum(status==200 for status,_,_ in raced),
+            "closed_reads":sum(status==503 for status,_,_ in raced),"post_catchup_same_session":True,
+            "older_db_status":503,"healthy_process_under_version_mismatch":True,
+            "post_recovery_same_session":True,"cross_replica_cookie":"signed_out"}
+
     # IAM replicas do not currently reload a peer's MySQL commit. An advanced
     # Policy must not authorize the tested read on B's older local graph.
     assert read(b,"/api/health")[0]=={"status":"ok"}

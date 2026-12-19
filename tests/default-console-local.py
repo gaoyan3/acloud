@@ -241,7 +241,10 @@ with tempfile.TemporaryDirectory(prefix="acloud-products-") as d,contextlib.Exit
             document_fixture=runpy.run_path(str(repo/"tests/document-store-review-fixture.py"))
             with connect_root(database=test_db,ssl_disabled=True,autocommit=True) as db,db.cursor() as cur:
                 document_fixture["seed"](cur)
-        iam_replica_baseline=os.environ.get("ACLOUD_TEST_IAM_REPLICA_BASELINE")=="1"
+        iam_replica_catchup=os.environ.get("ACLOUD_TEST_IAM_REPLICA_CATCHUP")=="1"
+        iam_replica_baseline=os.environ.get("ACLOUD_TEST_IAM_REPLICA_BASELINE")=="1" or iam_replica_catchup
+        if iam_replica_baseline:
+            env["ACLOUD_IAM_SNAPSHOT_CATCHUP"]="0"
         dns_limited_scope=os.environ.get("ACLOUD_TEST_DNS_LIMITED_SCOPE")=="1" or iam_replica_baseline
         if dns_limited_scope:
             import runpy
@@ -642,7 +645,8 @@ with tempfile.TemporaryDirectory(prefix="acloud-products-") as d,contextlib.Exit
         if iam_replica_baseline:
             peer_port,peer_edge_port=port(),port()
             peer_cmd=[*api_cmd[:2],f"127.0.0.1:{peer_port}",*api_cmd[3:]]
-            peer_env={**env,"ACLOUD_SCOPED_POLICY_URL":f"http://127.0.0.1:{peer_edge_port}"}
+            peer_env={**env,"ACLOUD_SCOPED_POLICY_URL":f"http://127.0.0.1:{peer_edge_port}",
+                      "ACLOUD_IAM_SNAPSHOT_CATCHUP":"1" if iam_replica_catchup else "0"}
             spawn([*edge_cmd[:2],f"127.0.0.1:{peer_edge_port}",backend,str(tmp/"peer-policy.sqlite")],
                   edge_env,label="scoped-policy-peer")
             def ready_peer():
@@ -656,10 +660,20 @@ with tempfile.TemporaryDirectory(prefix="acloud-products-") as d,contextlib.Exit
             def restart_peer():
                 peer.terminate();peer.wait(timeout=8)
                 start_peer("iam-api-peer-restarted")
+            def set_db_revision(revision):
+                with connect_root(database=test_db,ssl_disabled=True,autocommit=True) as db,db.cursor() as cur:
+                    cur.execute("UPDATE scoped_revision SET revision=%s WHERE id=1",(revision,))
             import runpy
             result=runpy.run_path(str(repo/"tests/iam-replica-baseline-fixture.py"))["verify"](
-                api_port,peer_port,edge_port,peer_edge_port,dns_http,pw,restart_peer)
-            (out/"iam-replica-baseline.json").write_text(json.dumps(result,indent=2)+"\n")
+                api_port,peer_port,edge_port,peer_edge_port,dns_http,pw,restart_peer,
+                catchup=iam_replica_catchup,set_db_revision=set_db_revision)
+            if iam_replica_catchup:
+                log=[json.loads(line) for line in (tmp/"iam-api-peer.log").read_text().splitlines() if '"iam_snapshot_catchup"' in line]
+                assert [(row["previous_revision"],row["revision"]) for row in log]==[
+                    (result["before_revision"],result["after_revision"])],log
+                result["snapshot_publications"]=len(log)
+            name="iam-replica-catchup" if iam_replica_catchup else "iam-replica-baseline"
+            (out/(name+".json")).write_text(json.dumps(result,indent=2)+"\n")
             print(json.dumps(result),flush=True)
             sys.exit(0)
         if dns_limited_scope:

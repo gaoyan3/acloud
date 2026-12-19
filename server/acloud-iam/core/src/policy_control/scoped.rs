@@ -27,6 +27,7 @@ mod dns_grant_create;
 #[allow(dead_code)] // Restricted revocation is not routed until lifecycle acceptance.
 mod dns_grant_revoke;
 mod restricted_grant_page;
+mod snapshot_refresh;
 mod role_policy_audit;
 mod project_wildcard;
 mod project_page;
@@ -1634,7 +1635,7 @@ struct App {
     dns_iam_token:String, kube_iam_token:String,
     remote:Remote, published:tokio::sync::watch::Sender<u64>, role_policy_audit:bool, group_role_batch:bool,
     auth:Mutex<HashMap<[u8;32],Session>>, fails:Mutex<(Instant,usize)>,
-    passwords:tokio::sync::Semaphore,
+    passwords:tokio::sync::Semaphore, snapshot_refresh:Option<snapshot_refresh::Refresh>,
 }
 fn digest(s:&str)->[u8;32]{Sha256::digest(s.as_bytes()).into()}
 const COOKIE:&str="acloud_scope_review";
@@ -2071,6 +2072,7 @@ async fn core(s:&Arc<App>,req:Request)->R<Response>{
             let wait=tokio::time::Instant::now()+Duration::from_secs(18);
             loop{
                 let _=*published.borrow_and_update();
+                snapshot_refresh::Refresh::require(s).await?;
                 let next={
                     let g=s.live.load();
                     if g.revision<after{return Err(Fault(StatusCode::CONFLICT,"Policy 权威版本倒退"));}
@@ -2087,6 +2089,7 @@ async fn core(s:&Arc<App>,req:Request)->R<Response>{
         if let Some(after)=path.strip_prefix("/internal/scoped/snapshot/").and_then(|s| s.parse::<u64>().ok()) {
             let secret=s.sync_token.as_deref().filter(|t|t.len()>=32).ok_or_else(not_found)?;
             if !crate::authentic(req.headers(),secret){return Err(Fault(StatusCode::UNAUTHORIZED,"缺少同步凭据"));}
+            snapshot_refresh::Refresh::require(s).await?;
             let g=s.live.load();
             if g.revision<=after {return Ok(StatusCode::NO_CONTENT.into_response());}
             if !g.limited.is_empty(){return Err(Fault(StatusCode::SERVICE_UNAVAILABLE,"旧评审快照无法表示受限授权"));}
@@ -2104,6 +2107,10 @@ async fn core(s:&Arc<App>,req:Request)->R<Response>{
         auth.retain(|_,v|v.expires>Instant::now());
         key.and_then(|k|auth.get(&k).map(|v|v.user.clone()))
     };
+    // Logout never grants access and must remain usable during a DB outage.
+    if (me.is_some()||(method==Method::POST&&path=="/api/login"))&&!(method==Method::POST&&path=="/api/logout"){
+        snapshot_refresh::Refresh::require(s).await?;
+    }
     match (&method,path.as_str()) {
         (&Method::GET,"/api/session")=>{
             let g=s.live.load();
@@ -2623,6 +2630,7 @@ fn serve_at(addr:SocketAddr,registry:&str,origin:String,host:String,dev_console:
         return Err("IAM product, Policy check and sync credentials must differ".into());
     }
     let remote=Remote::from_env(check)?;
+    let snapshot_refresh=snapshot_refresh::Refresh::from_env()?;
     startup.phase("mysql_schema");
     let (view,role_policy_audit,group_role_batch)=db.read_only(||{
         verify_schema(&db)?;
@@ -2637,7 +2645,7 @@ fn serve_at(addr:SocketAddr,registry:&str,origin:String,host:String,dev_console:
     drop(db);
     let (published,_)=tokio::sync::watch::channel(view.revision);
     let s=Arc::new(App{db:config,actions:resource_catalog::actions(&registry),registry,live:ArcSwap::from_pointee(view),publisher:Mutex::new(()),origin,host,dev_console,sync_token,identity,lifecycle,dns_iam_token,kube_iam_token,remote,published,role_policy_audit,group_role_batch,
-        auth:Mutex::new(HashMap::new()),fails:Mutex::new((Instant::now(),0)),passwords:tokio::sync::Semaphore::new(4)});
+        auth:Mutex::new(HashMap::new()),fails:Mutex::new((Instant::now(),0)),passwords:tokio::sync::Semaphore::new(4),snapshot_refresh});
     startup.phase("runtime");
     tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build().map_err(|e|e.to_string())?.block_on(async {
         startup.phase("listener");

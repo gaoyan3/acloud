@@ -221,7 +221,7 @@ pub(super) async fn verify(db:&Db)->Result<(),String>{
         identity:account_product::IdentityClient::inactive_fixture(),lifecycle:dns,
         dns_iam_token:service,kube_iam_token:secret(),remote,published,role_policy_audit:false,
         group_role_batch:false,auth:Mutex::new(auth),fails:Mutex::new((Instant::now(),0)),
-        passwords:tokio::sync::Semaphore::new(4)});
+        passwords:tokio::sync::Semaphore::new(4),snapshot_refresh:None});
     let router=Router::new().fallback(handler).with_state(app.clone());
     let server=tokio::spawn(async move{axum::serve(iam,router).await});
     let peer=tokio::net::TcpListener::bind("127.0.0.1:0").await.map_err(|e|e.to_string())?;
