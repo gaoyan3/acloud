@@ -192,6 +192,75 @@ const host=service=>{
         assert.equal(await page.getByLabel('密码',{exact:true}).count(),0,service);
       }finally{page.off('request',observe);}
     }
+    // Reproduce an invalidated session on a real product origin. The
+    // restart regression covers the same 401 with a stopped IAM process.
+    const iamSite=host('iam');
+    await page.goto(iamSite+'/roles?account=compact-test&project=&role=');
+    await page.getByRole('heading',{name:'角色',exact:true}).waitFor();
+    let fixtureRevision=(await json('/api/session')).revision;
+    async function create(change){
+      const saved=await json('/api/scoped/changes',{expected_revision:fixtureRevision,change});
+      fixtureRevision=saved.revision;
+      return saved.id;
+    }
+    const owner=accountId, project=owner+'/resume-project';
+    const subjectName='返回授权用户组', targetRoleName='返回授权目标角色';
+    await create({kind:'project',account:owner,code:'resume-project',name:'返回授权项目'});
+    const subject=await create({kind:'group',scope:project,code:'resume-subject',name:subjectName});
+    const targetRole=await create({kind:'role',scope:project,name:targetRoleName,policies:[]});
+    const policy=await create({kind:'policy',scope:project,name:'返回授权操作策略',
+      document_json:JSON.stringify({Version:'2012-10-17',Statement:[{Effect:'Allow',Action:'iam:*',Resource:'*'}]})});
+    const selectedRole=await create({kind:'role',scope:project,name:'返回授权操作角色',policies:[policy]});
+    await create({kind:'grant',scope:project,subject_kind:'user',subject:'gaoyan',role:selectedRole});
+    const original=new URL('/roles',iamSite);
+    original.searchParams.set('account','compact-test');
+    original.searchParams.set('project','resume-project');
+    original.searchParams.set('role',selectedRole);
+    await page.goto(original.href);
+    await page.getByRole('link',{name:targetRoleName,exact:true}).click();
+    const roleDetail=page.getByTestId('role-policy-details');
+    await roleDetail.getByRole('tab',{name:'关联用户组',exact:true}).click();
+    await roleDetail.getByRole('button',{name:'授权用户组',exact:true}).click();
+    const modal=page.getByRole('dialog',{name:'授权用户组',exact:true});
+    const picker=modal.getByTestId('grant-target-group');
+    await picker.click();
+    await picker.locator('input').fill(subjectName);
+    await page.getByRole('option',{name:new RegExp('^'+subjectName+' · ')}).click();
+    const beforeExpiry=new URL(page.url());
+    const writeRequests=[];
+    const trackConfirmation=r=>{
+      if(new URL(r.url()).pathname==='/api/scoped/changes')writeRequests.push(r.postDataJSON());
+    };
+    page.on('request',trackConfirmation);
+    // Real logout invalidates the server-side session without closing the old
+    // tab or changing the selections in its still-open authorization dialog.
+    assert.equal(await page.evaluate(async()=>(
+      await fetch('/api/logout',{method:'POST'})).status),204);
+    const denied=page.waitForResponse(match(iamSite,'scoped/changes'));
+    await modal.getByRole('button',{name:'确认授权',exact:true}).click();
+    assert.equal((await denied).status(),401);
+    await page.waitForURL(url=>url.origin===origin&&url.searchParams.get('entry_product')==='iam');
+    const returnPage=new URL(new URL(page.url()).searchParams.get('entry_page'),iamSite);
+    assert.equal(returnPage.pathname,beforeExpiry.pathname);
+    for(const key of ['account','project','role'])assert.equal(returnPage.searchParams.get(key),beforeExpiry.searchParams.get(key),key);
+    await page.getByTestId('login-username').fill('gaoyan');
+    await page.getByLabel('密码',{exact:true}).fill(process.env.ACLOUD_CONSOLE_BROWSER_PASSWORD);
+    await page.getByTestId('login-submit').click();
+    await page.waitForURL(url=>url.origin===iamSite&&url.pathname===beforeExpiry.pathname);
+    await roleDetail.getByRole('tab',{name:'关联用户组',exact:true}).waitFor();
+    const restored=new URL(page.url());
+    assert.deepEqual([...restored.searchParams].sort(),[...beforeExpiry.searchParams].sort());
+    assert.equal(await modal.count(),0);
+    assert.equal(writeRequests.length,1,'login must not replay the old confirmation');
+    assert.equal(writeRequests[0].expected_revision,fixtureRevision);
+    assert.equal(writeRequests[0].change.subject,subject);
+    assert.equal((await json('/api/session')).revision,fixtureRevision,'the expired confirmation did not mutate grants');
+    const audit=await json('/api/scoped/grant-audit-page',{scope:project,limit:15,
+      filter:{field:'role',match_kind:'id',value:targetRole}},200);
+    assert.deepEqual(audit.items,[]);
+    page.off('request',trackConfirmation);
+    console.log('Real expired grant session: resume the original IAM page and project after login; no replay or grant audit.');
+
     await page.goto(origin);
     await welcome.waitFor();
     await page.getByTestId('person-menu').click();
