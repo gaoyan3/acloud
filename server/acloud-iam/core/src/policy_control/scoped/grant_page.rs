@@ -61,6 +61,28 @@ fn local_collection<'a>(g:&'a Graph,actor:&str,obj:&'a Scope,active:Option<&Acti
     Ok((true,list,others))
 }
 
+fn named_target<'a>(g:&'a Graph,actor:&str,scope:&'a str,user:Option<&str>,group:Option<&str>,
+    all_projects:bool)->R<(Option<(read_batch::Check<'a>,bool)>,Option<&'a str>)>{
+    Ok(if let Some(user)=user{
+        let entry=g.users.get(user).ok_or_else(forbidden)?;
+        let arn=g.user_arn(user).ok_or_else(forbidden)?;
+        (Some((read_batch::Check::one(scope,IamKind::User,Some(arn)),user!=actor)),Some(entry.name.as_str()))
+    }else if let Some(group)=group{
+        let entry=g.groups.get(group).filter(|e|g.access(actor,&e.owner)&&g.contains(&e.owner,scope)
+            &&(!all_projects||e.owner==scope)).ok_or_else(forbidden)?;
+        (Some((read_batch::Check::entry(g,scope,IamKind::Group,entry),true)),Some(entry.name.as_str()))
+    }else{(None,None)})
+}
+
+pub(super) fn authorize_restricted(g:&Graph,actor:&str,scope:&Scope,active:Option<&ActiveRole>,
+    user:Option<&str>,group:Option<&str>)->R<()>{
+    if let Some(role)=active{g.selected_at(actor,role,&scope.id)?;}
+    let (named,_)=named_target(g,actor,&scope.id,user,group,false)?;
+    let (local,list,others)=local_collection(g,actor,scope,active,named)?;
+    if !local||!list||(!others&&user!=Some(actor)){return Err(forbidden());}
+    Ok(())
+}
+
 pub(super) fn page(g:&Graph,actor:&str,q:Query)->R<Value>{
     if !(1..=100).contains(&q.limit)||q.query.len()>256{return Err(bad("分页或搜索参数无效"));}
     let scope=q.scope.as_str();
@@ -78,15 +100,7 @@ pub(super) fn page(g:&Graph,actor:&str,q:Query)->R<Value>{
     // A named target is independently readable before any binding rows or
     // cross-project candidates are considered. Keep the group ARN aliases and
     // require the broader ListScopeRoleGrants decision except for one's own user.
-    let (named,name)=if let Some(user)=q.user.as_deref(){
-        let entry=g.users.get(user).ok_or_else(forbidden)?;
-        let arn=g.user_arn(user).ok_or_else(forbidden)?;
-        (Some((read_batch::Check::one(scope,IamKind::User,Some(arn)),user!=actor)),Some(entry.name.as_str()))
-    }else if let Some(group)=q.group.as_deref(){
-        let entry=g.groups.get(group).filter(|e|g.access(actor,&e.owner)&&g.contains(&e.owner,scope)
-            &&(!q.all_projects||e.owner==scope)).ok_or_else(forbidden)?;
-        (Some((read_batch::Check::entry(g,scope,IamKind::Group,entry),true)),Some(entry.name.as_str()))
-    }else{(None,None)};
+    let (named,name)=named_target(g,actor,scope,q.user.as_deref(),q.group.as_deref(),q.all_projects)?;
     let (local,local_list,local_others)=local_collection(g,actor,obj,active,named)?;
     if exact.is_some()&&!local_list{return Err(forbidden());}
     let exact_user=q.user.as_deref();

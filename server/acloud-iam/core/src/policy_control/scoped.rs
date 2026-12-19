@@ -22,6 +22,7 @@ mod catalog_page;
 mod grant_options_page;
 mod grant_page;
 mod grant_audit;
+mod restricted_grant_page;
 mod role_policy_audit;
 mod project_wildcard;
 mod project_page;
@@ -2324,6 +2325,13 @@ async fn core(s:&Arc<App>,req:Request)->R<Response>{
         let data=blocking_with_policy_entry(move||role_policy_audit::read(&s,&actor,q)).await
             .map_err(|_|Fault(StatusCode::SERVICE_UNAVAILABLE,"角色策略变更记录暂不可用"))??;
         return Ok(Json(data).into_response());
+    }
+    if method==Method::POST&&path=="/api/scoped/restricted-grants-page"{
+        let q=body(req).await?;
+        let s=s.clone();
+        let value=blocking_with_policy_entry(move||restricted_grant_page::page(&s,&actor,q)).await
+            .map_err(|_|Fault(StatusCode::SERVICE_UNAVAILABLE,"受限授权绑定暂不可用"))??;
+        return Ok(Json(value).into_response());
     }
     if method==Method::POST&&path=="/api/scoped/restricted-grant-audit-page"{
         let q:grant_audit::RestrictedQuery=body(req).await?;

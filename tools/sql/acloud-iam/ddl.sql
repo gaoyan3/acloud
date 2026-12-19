@@ -87,6 +87,9 @@ CREATE TABLE IF NOT EXISTS scoped_limited_grant (
  service ENUM('dns') NOT NULL, resource_type ENUM('zone') NOT NULL, mode ENUM('include') NOT NULL,
  UNIQUE KEY limited_binding(subject_kind,subject_id,scope_id,role_id),
  KEY limited_scope(scope_id,subject_id),
+ KEY limited_page(scope_id,owner_id,grant_id),
+ KEY limited_subject_page(scope_id,owner_id,subject_kind,subject_id,grant_id),
+ KEY limited_role_page(scope_id,owner_id,role_id,grant_id),
  FOREIGN KEY (role_id) REFERENCES scoped_role(id), FOREIGN KEY (scope_id) REFERENCES scoped_scope(id)
 ) ENGINE=InnoDB;
 CREATE TABLE IF NOT EXISTS scoped_limited_grant_resource (
