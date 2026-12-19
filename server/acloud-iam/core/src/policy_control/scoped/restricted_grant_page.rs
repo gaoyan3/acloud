@@ -15,6 +15,8 @@ enum Filter {
 pub(super) struct Query {
     scope: String,
     active_role: Option<ActiveRole>,
+    #[serde(default)]
+    overview: bool,
     filter: Option<Filter>,
     limit: usize,
     cursor: Option<String>,
@@ -67,6 +69,7 @@ pub(super) fn page(s: &App, actor: &str, q: Query) -> R<Value> {
     }
     let owner = scope.public_id.as_deref().ok_or_else(forbidden)?;
     let active = q.active_role.as_ref();
+    if q.overview && q.filter.is_some() { return Err(bad("授权全览不支持主体筛选")); }
     match q.filter.as_ref() {
         Some(Filter::Role(id)) => {
             let role = g.roles.get(id).filter(|entry| g.can_reference(entry,&scope.id))
@@ -75,12 +78,13 @@ pub(super) fn page(s: &App, actor: &str, q: Query) -> R<Value> {
             default_roles::require(&g,actor,&scope.id,"iam:ListRoleSubjects",Some(arn),active)?;
         }
         Some(Filter::InheritedUser(id)) => grant_page::authorize_inherited_restricted(&g,actor,scope,active,id)?,
-        Some(Filter::User(id)) => grant_page::authorize_restricted(&g,actor,scope,active,Some(id),None)?,
-        Some(Filter::Group(id)) => grant_page::authorize_restricted(&g,actor,scope,active,None,Some(id))?,
-        None => grant_page::authorize_restricted(&g,actor,scope,active,None,None)?,
+        Some(Filter::User(id)) => grant_page::authorize_restricted(&g,actor,scope,active,Some(id),None,false)?,
+        Some(Filter::Group(id)) => grant_page::authorize_restricted(&g,actor,scope,active,None,Some(id),false)?,
+        None => grant_page::authorize_restricted(&g,actor,scope,active,None,None,q.overview)?,
     }
+    // Keep direct-binding and overview continuations distinct.
     let key = crate::scoped_policy::fingerprint(json!([
-        "restricted-bindings",actor,&q.scope,owner,active.map(|r|[&r.account,&r.role]),q.filter,
+        if q.overview {"restricted-overview"} else {"restricted-bindings"},actor,&q.scope,owner,active.map(|r|[&r.account,&r.role]),q.filter,
     ]).to_string().as_bytes());
     let after = q.cursor.as_deref().map(|raw|decode_cursor(raw,&key,g.revision)).transpose()?;
     let mut condition = format!("b.scope_id=CONVERT({} USING ascii) AND BINARY b.scope_id={} AND b.owner_id={}",
@@ -139,6 +143,8 @@ pub(super) struct Detail {
     role:String,
     expected_revision:u64,
     active_role:Option<ActiveRole>,
+    #[serde(default)]
+    overview:bool,
 }
 
 pub(super) async fn detail(s:&Arc<App>,actor:String,q:Detail)->R<Value>{
@@ -150,8 +156,8 @@ pub(super) async fn detail(s:&Arc<App>,actor:String,q:Detail)->R<Value>{
         let project=g.scopes.get(&q.scope).filter(|scope|scope.kind=="project").ok_or_else(forbidden)?;
         let active=q.active_role.as_ref();
         match q.subject_kind.as_str(){
-            "user"=>grant_page::authorize_restricted(g,&actor,project,active,Some(&q.subject),None)?,
-            "group"=>grant_page::authorize_restricted(g,&actor,project,active,None,Some(&q.subject))?,
+            "user"=>grant_page::authorize_restricted(g,&actor,project,active,Some(&q.subject),None,q.overview)?,
+            "group"=>grant_page::authorize_restricted(g,&actor,project,active,None,Some(&q.subject),q.overview)?,
             _=>return Err(bad("无效的受限授权主体")),
         }
         if q.expected_revision!=g.revision{return Err(conflict());}

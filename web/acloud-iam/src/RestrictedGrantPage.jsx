@@ -43,14 +43,14 @@ function RestrictedGrantDrawer({request,scope,revision,onClose,onRefresh}){
 
 // The list never requests DNS metadata. Detail is tied to the current page
 // snapshot and selection; the backend owns all resource visibility decisions.
-export function RestrictedGrantPage({scope,scopeName,activeRole,filter,refresh,description='这里只显示已配置的绑定，不代表实际访问许可。'}){
+export function RestrictedGrantPage({scope,scopeName,activeRole,filter,refresh,overview=false,description='这里只显示已配置的绑定，不代表实际访问许可。'}){
   const [limit,setLimit]=useState(IAM_LIST_PAGE_SIZE);
   const [trail,setTrail]=useState([null]);
   const [retry,setRetry]=useState(0);
   const [reply,setReply]=useState(null);
   const [selection,setSelection]=useState(null);
   const request=JSON.stringify({scope,active_role:activeRole??null,filter:filter??null,
-    limit,cursor:trail.at(-1)});
+    limit,cursor:trail.at(-1),overview:overview||undefined});
   const key=JSON.stringify([request,refresh,retry]);
   const current=reply?.key===key?reply:null;
   const items=current?.page?.items??[];
@@ -68,7 +68,7 @@ export function RestrictedGrantPage({scope,scopeName,activeRole,filter,refresh,d
     const revision=current?.page?.revision;
     if(!Number.isSafeInteger(revision))return;
     setSelection({key:detailKey,revision,request:JSON.stringify({scope,
-      active_role:activeRole??null,expected_revision:revision,
+      active_role:activeRole??null,expected_revision:revision,overview:overview||undefined,
       subject_kind:row.subject_kind,subject:row.subject,role:row.role})});
   }
 

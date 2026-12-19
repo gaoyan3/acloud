@@ -78,11 +78,13 @@ fn named_target<'a>(g:&'a Graph,actor:&str,scope:&'a str,user:Option<&str>,group
 }
 
 pub(super) fn authorize_restricted(g:&Graph,actor:&str,scope:&Scope,active:Option<&ActiveRole>,
-    user:Option<&str>,group:Option<&str>)->R<()>{
+    user:Option<&str>,group:Option<&str>,overview:bool)->R<()>{
     if let Some(role)=active{g.selected_at(actor,role,&scope.id)?;}
     let (named,_)=named_target(g,actor,&scope.id,user,group,false)?;
-    let (local,list,others)=local_collection(g,actor,scope,active,named,&[])?;
-    if !local||!list||(!others&&user!=Some(actor)){return Err(forbidden());}
+    let overview_check=[read_batch::Check::workspace(g,scope,"iam:ViewEntitlements")];
+    let (local,list,others)=local_collection(g,actor,scope,active,named,
+        if overview{&overview_check}else{&[]})?;
+    if !local||!list||(!others&&(overview||user!=Some(actor))){return Err(forbidden());}
     Ok(())
 }
 

@@ -5,6 +5,7 @@ import {Alert,Empty,Table,Tabs,Tag} from '@arco-design/web-react';
 import {EscapeModal as Modal} from '@acloud/console-shell';
 import {api,errorText} from './api.mjs';
 import {RemoteOptions} from './GrantScopeForm.jsx';
+import {RestrictedGrantPage} from './RestrictedGrantPage.jsx';
 import './Entitlements.css';
 
 const TABS=[['grants','授权明细'],['roles','角色与策略'],['policies','策略引用']];
@@ -33,7 +34,7 @@ function EntryList({row,empty,onMore}) {
   </div>;
 }
 
-function useEntitlementPage(params,refresh,limit) {
+function useEntitlementPage(params,refresh,limit,enabled=true) {
   const filter=JSON.stringify({...params,limit});
   const first=[null];
   const [pager,setPager]=useState(null);
@@ -42,13 +43,14 @@ function useEntitlementPage(params,refresh,limit) {
   const key=JSON.stringify([filter,refresh,cursor]);
   const [state,setState]=useState(null);
   useEffect(()=>{
+    if(!enabled)return;
     const controller=new AbortController();
     api('/scoped/entitlements-page',{method:'POST',body:JSON.stringify({...JSON.parse(filter),cursor}),
       signal:controller.signal})
       .then(data=>{if(!controller.signal.aborted)setState({key,data});})
       .catch(error=>{if(!controller.signal.aborted)setState({key,error});});
     return()=>controller.abort();
-  },[filter,cursor,key]);
+  },[enabled,filter,cursor,key]);
   const current=state?.key===key?state:null;
   return {data:current?.data,error:current?.error,busy:!current,
     number:trail.length,previous:()=>setPager({filter,refresh,trail:trail.slice(0,-1)}),
@@ -78,7 +80,7 @@ function LinkPage({scope,link,activeRole,close}){
   </Modal>;
 }
 
-export function Entitlements({scope,activeRole}) {
+export function Entitlements({scope,scopeKind,scopeName,activeRole}) {
   const [tab,setTab]=useState('grants');
   const [input,setInput]=useState('');
   const [query,setQuery]=useState('');
@@ -91,7 +93,7 @@ export function Entitlements({scope,activeRole}) {
     return()=>clearTimeout(timer);
   },[input]);
   const page=useEntitlementPage({scope,tab,query,filter_scope:filterScope?.id??undefined,
-    active_role:activeRole??undefined},refresh,limit);
+    active_role:activeRole??undefined},refresh,limit,tab!=='restricted');
   const busy=page.busy||input.trim()!==query;
   const rows=busy?[]:(page.data?.items??[]).map(row=>({...row,key:tab==='grants'
     ?JSON.stringify([row.scope.id,row.subject.kind,row.subject.id,row.role.id,Boolean(row.all_projects)]):row.id}));
@@ -110,6 +112,7 @@ export function Entitlements({scope,activeRole}) {
       {title:'角色资源名',width:170,render:(_,row)=><ArnCell arn={row.role.arn}/>},
       {title:'关联策略',width:200,render:(_,row)=>policiesFor(row)},
       {title:'生效范围',width:185,render:(_,row)=><ScopeLabel scope={row.scope} allProjects={row.all_projects}/>},
+      {title:'数据范围',width:105,render:()=> <Tag>全量</Tag>},
     ],
     roles:[
       {title:'角色',width:175,render:(_,row)=><EntryLabel entry={row}/>},
@@ -127,7 +130,7 @@ export function Entitlements({scope,activeRole}) {
   };
   return <section className="iam-entitlements" aria-label="角色与策略授权" data-testid="iam-entitlements">
     <Tabs className="iam-ent-tabs" type="line" activeTab={tab} lazyload destroyOnHide animation={false}
-      onChange={next=>{setTab(next);setFilterScope(null);}}
+      onChange={next=>{setTab(next);setFilterScope(null);setLink(null);}}
       renderTabHeader={(props,Header)=><div role="tablist" aria-label="授权关系视图"><Header {...props}/></div>}>
       {TABS.map(([id,label])=><Tabs.TabPane key={id} title={label}>
         {id===tab&&<>
@@ -140,12 +143,16 @@ export function Entitlements({scope,activeRole}) {
             format={item=>item.parent_name?item.parent_name+' / '+item.name:item.name}/>
         </IamListSearch>
         {page.error&&!busy?<Alert className="iam-list-error" type="error" content={errorText(page.error)}/>:<Table className="iam-list-table" size="small" tableLayoutFixed data={rows} rowKey="key"
-          columns={cols[tab]} border={false} scroll={{x:tab==='grants'?1135:880}} pagination={false} loading={busy}
+          columns={cols[tab]} border={false} scroll={{x:tab==='grants'?1240:880}} pagination={false} loading={busy}
           noDataElement={<Empty description={input.trim()||filterScope?'没有符合条件的记录':'当前范围暂无可见记录'}/>}/>}
         <EntitlementPager page={busy?{...page,busy:true}:page} limit={limit} onLimit={setLimit}/>
         </div>
         </>}
       </Tabs.TabPane>)}
+      {scopeKind==='project'&&<Tabs.TabPane key="restricted" title="受限授权">
+        {tab==='restricted'&&<RestrictedGrantPage scope={scope} scopeName={scopeName}
+          activeRole={activeRole} refresh={refresh} overview/>}
+      </Tabs.TabPane>}
     </Tabs>
     {link&&<LinkPage scope={scope} link={link} activeRole={activeRole} close={()=>setLink(null)}/>}
   </section>;

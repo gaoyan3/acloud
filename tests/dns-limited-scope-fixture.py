@@ -22,6 +22,7 @@ EDITOR = PROJECT + "/editor"
 BINDING_READER = PROJECT + "/binding-reader"
 DNS_DETAIL_READER = PROJECT + "/dns-detail-reader"
 ROLE_READER = PROJECT + "/role-reader"
+OVERVIEW_ONLY = PROJECT + "/overview-only"
 BINDING_DENY = PROJECT + "/binding-deny"
 GROUP_VIEWER = PROJECT + "/group-binding-viewer"
 ZONE = {label: f"{i:032x}" for i, label in enumerate("abcd", 1)}
@@ -48,7 +49,8 @@ def seed(iam, dns):
                           (BINDING_READER, ["iam:ListRoleGrants","iam:ListScopeRoleGrants","iam:GetProject","iam:GetUser","iam:GetGroup"]),
                           (GROUP_VIEWER, ["iam:ListRoleGrants","iam:ListScopeRoleGrants","iam:GetProject","iam:GetUser","iam:ListGroups","iam:ViewMemberPermissions"]),
                           (ROLE_READER, ["iam:ListRoleSubjects"]),
-                          (DNS_DETAIL_READER, ["iam:ListRoleGrants","iam:ListScopeRoleGrants","iam:GetProject","iam:GetUser","dns:ListZones"]),
+                          (OVERVIEW_ONLY, ["iam:ViewEntitlements"]),
+                          (DNS_DETAIL_READER, ["iam:ListRoleGrants","iam:ListScopeRoleGrants","iam:GetProject","iam:GetUser","iam:ViewEntitlements","dns:ListZones"]),
                           (BINDING_DENY, ["iam:ListRoleGrants","iam:ListRoleSubjects"])):
         statements=[{"Effect": "Deny" if role==BINDING_DENY else "Allow", "Action": actions, "Resource": "*"}]
         if role==DNS_DETAIL_READER:
@@ -78,6 +80,7 @@ def seed(iam, dns):
                     [(user, role, PROJECT) for user in (VIEWER,DENIED_VIEWER)
                      for role in (BINDING_READER, ROLE_READER,GROUP_VIEWER)] + [(DENIED_VIEWER,BINDING_DENY,PROJECT)])
     iam.execute("INSERT INTO scoped_grant VALUES ('user',%s,%s,%s)",(VIEWER,DNS_DETAIL_READER,PROJECT))
+    iam.execute("INSERT INTO scoped_grant VALUES ('user',%s,%s,%s)",(VIEWER,OVERVIEW_ONLY,PROJECT))
     dns.executemany("INSERT INTO acloud_dns_zone VALUES (%s,%s,%s,%s,'',1)",
                     [(zone, label+".scope.test", PROJECT, OWNER) for label, zone in ZONE.items()])
     dns.executemany("INSERT INTO acloud_dns_record VALUES (%s,%s,'api','A','192.0.2.31',300,0,1)",
@@ -206,9 +209,22 @@ def verify(iam, dns, password, service_token, sql):
     assert full_detail["resource_count"]==2 and full_detail["unavailable_count"]==0
     assert full_detail["items"]==[{"id":ZONE[x],"name":x+".scope.test"} for x in "ab"]
     group_detail=details(subject_kind="group",subject=GROUP)
+    assert details(overview=True,subject_kind="group",subject=GROUP)==group_detail
     assert group_detail["items"]==[{"id":ZONE["c"],"name":"c.scope.test"}]
     selected_dns_detail={"account":ACCOUNT,"role":DNS_DETAIL_READER}
+    overview_by_role={"cookie":viewer,"active_role":selected_dns_detail,"overview":True}
+    overview_first=bindings(**overview_by_role)
+    overview_second=bindings(**overview_by_role,cursor=overview_first["next_cursor"])
+    assert overview_first["items"]+overview_second["items"]==configured
+    bindings(**overview_by_role,cursor=binding_cursor,expected=400)
+    bindings(**overview_by_role,filter=direct,expected=400)
+    for selected in (selected_binding_role,{"account":ACCOUNT,"role":OVERVIEW_ONLY}):
+        bindings(cookie=viewer,active_role=selected,overview=True,expected=403)
+        details(viewer,403,active_role=selected,overview=True)
+    assert bindings(overview=True,scope=ACCOUNT+"/default")["items"]==[]
+    bindings(overview=True,scope=ACCOUNT,expected=400)
     partial_detail=details(viewer,active_role=selected_dns_detail)
+    assert details(viewer,active_role=selected_dns_detail,overview=True)==partial_detail
     assert partial_detail["resource_count"]==2 and partial_detail["unavailable_count"]==1
     assert partial_detail["items"]==[{"id":ZONE["a"],"name":"a.scope.test"}]
     no_names=details(viewer,active_role=selected_binding_role)

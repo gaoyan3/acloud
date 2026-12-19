@@ -537,7 +537,8 @@ export function ScopedConsole({session,logout}) {
         :entitlementPage&&scope?<><IamListHeading title={title} description={hint}>
           <AccessCheck key={contextKey} activeRole={activeRole} scope={scope} submit={submit}/>
         </IamListHeading>
-          <Entitlements key={contextKey} scope={scope} scopes={scopes} activeRole={activeRole}/>
+          <Entitlements key={contextKey} scope={scope} scopeKind={selected?.kind}
+            scopeName={ownerText(selected,byScope)} activeRole={activeRole}/>
         </>:auditPage&&scope?<><IamListHeading title="授权变更记录" description={hint}/>
           <GrantAuditPage key={contextKey} scope={scope} scopeKind={selected?.kind}
             scopeName={ownerText(selected,byScope)} activeRole={activeRole}/>
