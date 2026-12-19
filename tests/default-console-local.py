@@ -218,6 +218,15 @@ with tempfile.TemporaryDirectory(prefix="acloud-products-") as d,contextlib.Exit
         project_parent_window=os.environ.get("ACLOUD_TEST_PROJECT_PARENT_WINDOW")=="1"
         account_search_window=os.environ.get("ACLOUD_TEST_ACCOUNT_SEARCH_WINDOW")=="1" or project_parent_window
         account_entry_proof=os.environ.get("ACLOUD_TEST_ACCOUNT_ENTRY_PROOF")=="1" or account_search_window
+        account_reset_internal=os.environ.get("ACLOUD_TEST_ACCOUNT_RESET_INTERNAL")=="1"
+        if account_reset_internal:
+            assert not seeded
+            with connect_root(database=test_db,ssl_disabled=True,autocommit=True) as db,db.cursor() as cur:
+                for user in ("account-reset-target","account-reset-other"):
+                    add_identity_fixture(cur,user,user)
+                for statement in (repo/"tools/sql/acloud-account/password-reset-grants.sql").read_text().split(";"):
+                    if statement.strip():
+                        cur.execute(statement)
         if account_entry_proof:
             import runpy
             fixture_name="account-search-window-fixture.py" if account_search_window else "account-entry-proof-fixture.py"
@@ -501,7 +510,11 @@ with tempfile.TemporaryDirectory(prefix="acloud-products-") as d,contextlib.Exit
         spawn(["node",str(repo/"web/packages/static-server.mjs")],{**os.environ,
             "ACLOUD_PRODUCT_PREFIX":"/account/","ACLOUD_PRODUCT_DIST":str(account_dist),
             "ACLOUD_PRODUCT_PORT":str(account_static_port)},label="account-static")
-        spawn([str(api),"account-console",f"127.0.0.1:{account_api_port}",backend],product_env(env,passwords,"account"),label="account-api")
+        account_api_env=product_env(env,passwords,"account")
+        if account_reset_internal:
+            account_api_env["ACLOUD_ACCOUNT_PASSWORD_RESET"]="1"
+        account_cmd=[str(api),"account-console",f"127.0.0.1:{account_api_port}",backend]
+        account_child=spawn(account_cmd,account_api_env,label="account-api")
         account_env={"PORTAL_ACCOUNT_ORIGIN":f"http://127.0.0.1:{account_static_port}",
             "PORTAL_ACCOUNT_BACKEND_URL":f"http://127.0.0.1:{account_api_port}"}
         def account_ready():
@@ -647,6 +660,36 @@ with tempfile.TemporaryDirectory(prefix="acloud-products-") as d,contextlib.Exit
             assert wait(policy_ready)
             check(200)
             print("Account detail member sets: 200 before, 503 during, 200 after real Policy restart",flush=True)
+            sys.exit(0)
+        if account_reset_internal:
+            disabled_port=port()
+            spawn([str(api),"account-console",f"127.0.0.1:{disabled_port}",backend],
+                  {**account_api_env,"ACLOUD_ACCOUNT_PASSWORD_RESET":"0"},label="account-api-reset-disabled")
+            def disabled_ready():
+                with urllib.request.urlopen(f"http://127.0.0.1:{disabled_port}/api/account/health",timeout=1) as response:
+                    return response.status
+            assert wait(disabled_ready)==200
+            def grant_insert(allowed):
+                with connect_root(database="acloud-account",ssl_disabled=True,autocommit=True) as db,db.cursor() as cur:
+                    if allowed:
+                        cur.execute("GRANT INSERT ON `acloud-account`.scoped_password_reset_receipt TO 'acloud-account'@'%'")
+                    else:
+                        cur.execute("REVOKE INSERT ON `acloud-account`.scoped_password_reset_receipt FROM 'acloud-account'@'%'")
+            def receipts():
+                with connect_root(database="acloud-account",ssl_disabled=True,autocommit=True) as db,db.cursor() as cur:
+                    cur.execute("SHOW COLUMNS FROM scoped_password_reset_receipt")
+                    assert {row[0] for row in cur.fetchall()}=={"receipt_order","operation_id","user_id","committed_at"}
+                    cur.execute("SELECT operation_id,user_id FROM scoped_password_reset_receipt ORDER BY receipt_order")
+                    return list(cur.fetchall())
+            def restart_account():
+                account_child.terminate();account_child.wait(timeout=8)
+                child=spawn(account_cmd,account_api_env,label="account-api-reset-restarted")
+                assert wait(account_ready)==200 and child.poll() is None
+            import runpy
+            result=runpy.run_path(str(repo/"tests/account-password-reset-fixture.py"))["verify"](
+                account_api_port,disabled_port,pw,keys["ACLOUD_ACCOUNT_IAM_TOKEN"],grant_insert,receipts,restart_account)
+            (out/"account-password-reset.json").write_text(json.dumps(result,indent=2)+"\n")
+            print(json.dumps(result),flush=True)
             sys.exit(0)
         if document_store_review:
             document_fixture["verify"](tmp,api,api_port,pw,keys,spawn,port,wait)

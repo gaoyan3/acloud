@@ -321,6 +321,77 @@ pub(super) async fn update(State(app): State<Arc<App>>, req: Request) -> Respons
     }).await)
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PasswordReset {
+    id:String,
+    operation_id:String,
+    password:String,
+}
+
+impl PasswordReset {
+    fn valid(&self)->bool{
+        slug(&self.id)&&self.operation_id.len()==32
+            &&self.operation_id.bytes().all(|b|b.is_ascii_digit()||matches!(b,b'a'..=b'f'))
+            &&self.password.len()<=1024&&!self.password.trim().is_empty()
+            &&self.password.chars().take(12).count()==12
+    }
+}
+
+enum ResetResult { Created, Replay, Missing, Conflict }
+
+pub(super) async fn reset_password(State(app):State<Arc<App>>,req:Request)->Response{
+    // This internal step intentionally does not manage IAM sessions. An IAM
+    // orchestrator must hold login and revoke old sessions before invoking it.
+    let input:PasswordReset=match internal_body(&app,req).await{
+        Ok(input)=>input,
+        Err(reply)=>return reply,
+    };
+    if !input.valid(){return error(StatusCode::BAD_REQUEST,"密码重置请求无效");}
+    let Ok(permit)=app.db_work.clone().try_acquire_owned() else{
+        return error(StatusCode::TOO_MANY_REQUESTS,"身份服务暂时繁忙");
+    };
+    let outcome=tokio::task::spawn_blocking(move||->Result<(ResetResult,String,String),String>{
+        let _permit=permit;
+        let db=Db::open_session(&app.db,3,true)?;
+        let user=bin(&input.id);
+        let op=bin(&input.operation_id);
+        let result=db.committed(||->Result<ResetResult,String>{
+            // Serializes credential mutation for this user. A loser racing a
+            // globally duplicate operation ID rolls back on the unique key.
+            let Some(row)=db.one(&format!("SELECT password_hash FROM scoped_user WHERE id={user} FOR UPDATE"))?
+                else{return Ok(ResetResult::Missing);};
+            let current=utf8(&row[0])?;
+            if let Some(receipt)=db.one(&format!(
+                "SELECT user_id FROM scoped_password_reset_receipt WHERE operation_id={op}"))?{
+                if receipt[0]!=input.id.as_bytes(){return Ok(ResetResult::Conflict);}
+                let latest=db.one(&format!("SELECT operation_id FROM scoped_password_reset_receipt
+                    WHERE user_id={user} ORDER BY receipt_order DESC LIMIT 1"))?;
+                return Ok(if latest.is_some_and(|row|row[0]==input.operation_id.as_bytes())
+                    &&password_matches(&input.password,current){
+                    ResetResult::Replay
+                }else{ResetResult::Conflict});
+            }
+            if password_matches(&input.password,current){return Ok(ResetResult::Conflict);}
+            let hash=crate::password_hash::encode(&input.password)?;
+            db.exec(&format!("UPDATE scoped_user SET password_hash={} WHERE id={user}",bin(hash)))?;
+            db.exec(&format!("INSERT INTO scoped_password_reset_receipt(operation_id,user_id,committed_at)
+                VALUES({op},{user},UTC_TIMESTAMP(6))"))?;
+            Ok(ResetResult::Created)
+        })?;
+        Ok((result,input.id,input.operation_id))
+    }).await;
+    match outcome{
+        Ok(Ok((result @ (ResetResult::Created|ResetResult::Replay),id,operation_id)))=>{
+            let status=if matches!(result,ResetResult::Created){StatusCode::CREATED}else{StatusCode::OK};
+            (status,[(header::CACHE_CONTROL,"no-store")],Json(json!({"id":id,"operation_id":operation_id}))).into_response()
+        }
+        Ok(Ok((ResetResult::Missing,_,_)))=>error(StatusCode::NOT_FOUND,"身份不存在"),
+        Ok(Ok((ResetResult::Conflict,_,_)))=>error(StatusCode::CONFLICT,"密码重置操作冲突"),
+        Ok(Err(_))|Err(_)=>unavailable(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -82,7 +82,8 @@ fn account_log_route(path: &str) -> Route {
         "/api/account/changes",
         "/internal/account/verify-password",
         "/internal/account/create-identity",
-        "/internal/account/update-identity"
+        "/internal/account/update-identity",
+        "/internal/account/reset-password"
     ];
     routes.iter().find(|&&route| path == route).map_or(Route::unmatched(), |route| Route::named(route))
 }
@@ -102,8 +103,17 @@ pub(crate) fn serve(addr:&str,iam:&str)->Result<(),String>{
     let db=Config::load()?;
     startup.phase("service_credentials");
     let iam_token=crate::scoped_policy::service_token("ACLOUD_ACCOUNT_IAM_TOKEN")?;
+    let reset=match std::env::var("ACLOUD_ACCOUNT_PASSWORD_RESET").as_deref(){
+        Ok("1")=>true,
+        Ok("0")|Err(std::env::VarError::NotPresent)=>false,
+        _=>return Err("ACLOUD_ACCOUNT_PASSWORD_RESET must be 0 or 1".into()),
+    };
     startup.phase("routes_and_runtime");
-    let app=Router::new().route("/api/account/health",get(credentials::health))
+    let mut router=Router::new();
+    if reset{
+        router=router.route("/internal/account/reset-password",post(credentials::reset_password));
+    }
+    let app=router.route("/api/account/health",get(credentials::health))
         .route("/internal/account/verify-password",post(credentials::verify))
         .route("/internal/account/create-identity",post(credentials::create))
         .route("/internal/account/update-identity",post(credentials::update))

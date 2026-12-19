@@ -21,3 +21,13 @@ CREATE TABLE IF NOT EXISTS scoped_person_details (
  phone VARCHAR(40) NOT NULL,
  FOREIGN KEY (user_id) REFERENCES scoped_user(id) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+-- Account-only receipts; never duplicate credentials in this table.
+CREATE TABLE IF NOT EXISTS scoped_password_reset_receipt (
+ receipt_order BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+ operation_id VARCHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL UNIQUE,
+ user_id VARCHAR(48) CHARACTER SET ascii NOT NULL,
+ committed_at DATETIME(6) NOT NULL,
+ KEY password_reset_receipt_user_sequence (user_id,receipt_order),
+ FOREIGN KEY (user_id) REFERENCES scoped_user(id) ON DELETE CASCADE
+) ENGINE=InnoDB;
