@@ -67,15 +67,39 @@ pub(super) fn require_self(g:&Graph,actor:&str,action:&str)->R<()>{
 
 // A session is mandatory. Discovery is a separate permission: denial
 // leaves a valid session with no selected workspace, not a login failure.
-pub(super) fn workspace_session(g:&Graph,actor:&str)->R<bool>{
+pub(super) fn workspace_session(g:&Graph,actor:&str,include_system:bool)->R<(bool,bool)>{
     let resource=self_resource(g,actor)?;
     let scopes=g.own_session_policies(actor,&resource);
-    let inputs=["iam:GetOwnSession","iam:ListOwnWorkspaces"].into_iter()
+    let mut inputs:Vec<_>=["iam:GetOwnSession","iam:ListOwnWorkspaces"].into_iter()
         .map(|action|attachment_input(g,actor,action,&resource,&scopes)).collect();
+    let system=include_system&&g.access(actor,"system");
+    let mut batched=false;
+    if system{
+        let target=Resource{id:"arn:acloud:iam:::workspace/system".into(),owner:"system".into(),
+            name:String::new(),resource_type:"iam-target".into()};
+        let attachments=g.resolve(actor,&target,None);
+        inputs.push(attachment_input(g,actor,"iam:ListWorkspace",&target,&attachments));
+        batched=read_batch::fits_single_request(&inputs)?;
+        if !batched{inputs.pop();}
+    }
     let decisions=read_batch::run(g,actor,None,'a',inputs)?;
-    let [session,discovery]:[Decision;2]=decisions.try_into().map_err(|_|Fault(StatusCode::SERVICE_UNAVAILABLE,"Policy 未能完成权限判定"))?;
+    let (session,discovery,system_decision)=match &decisions[..]{
+        [session,discovery,system] if batched=>(*session,*discovery,Some(*system)),
+        [session,discovery] if !batched=>(*session,*discovery,None),
+        _=>return Err(Fault(StatusCode::SERVICE_UNAVAILABLE,"Policy 未能完成权限判定")),
+    };
     if !self_allowed(session)?{return Err(forbidden());}
-    self_allowed(discovery)
+    if !self_allowed(discovery)?{return Ok((false,false));}
+    let system_available=match system_decision{
+        Some(result)=>self_allowed(result)?,
+        None if system=>match require(g,actor,"system","iam:ListWorkspace",None,None){
+            Ok(())=>true,
+            Err(Fault(StatusCode::FORBIDDEN|StatusCode::NOT_FOUND,_))=>false,
+            Err(error)=>return Err(error),
+        },
+        None=>false,
+    };
+    Ok((true,system_available))
 }
 
 /// Use the very same scoped action checks for a write and its UI capability.

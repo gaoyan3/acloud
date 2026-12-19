@@ -88,6 +88,12 @@ impl std::io::Write for JsonSize {
     fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
 }
 
+pub(super) fn fits_single_request(inputs:&[Value])->R<bool>{
+    let mut size=JsonSize::default();
+    serde_json::to_writer(&mut size,inputs).map_err(|_|bad("鉴权输入无效"))?;
+    Ok(size.0<=MAX_CHECK_BYTES)
+}
+
 pub(super) fn run(g: &Graph, actor: &str, active: Option<&ActiveRole>, basis: char, inputs: Vec<Value>) -> R<Vec<Decision>> {
     let mut decisions = Vec::with_capacity(inputs.len());
     let mut batch = Vec::new();

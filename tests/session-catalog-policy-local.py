@@ -80,14 +80,57 @@ def verify(ports, unavailable, pw, relay):
     assert role in {item["id"] for item in page["items"]}, page
 
     with unavailable("policy"):
-        for call in (lambda: request(iam, session, cookie=cookie), lambda: login_response(actor, cookie)):
+        for call in (lambda: request(iam, session, cookie=cookie), lambda: login_response(actor, cookie),
+                     lambda: request(iam, "/api/scoped/workspace-context", method="POST", cookie=cookie,
+                                     payload={"product":"iam","scope":project})):
             status, doc, headers = call()
-            assert status == 503 and not collections.intersection(doc), (status, doc)
+            assert status == 503 and not (collections|{"selected","user"}).intersection(doc), (status, doc)
             assert "set-cookie" not in headers, "a failed session request replaced the cookie"
     restored, _ = session_only(lambda: request(iam, session, cookie=cookie), "same session after Policy restart")
     assert restored == before, (restored,before)
+    def system_binding(name,effect,action,resource):
+        doc=json.dumps({"Version":"2012-10-17","Statement":[
+            {"Effect":effect,"Action":action,"Resource":resource}]})
+        policy=change({"kind":"policy","scope":"system","name":name,"document_json":doc})
+        role=change({"kind":"role","scope":"system","name":name,"policies":[policy]})
+        return {"scope":"system","role":role,"subject_kind":"user","subject":actor}
+
+    requested_actions=["iam:GetOwnSession","iam:ListOwnWorkspaces","iam:ListWorkspace"]
+
+    def system_entry(wanted, *, available, selected_scope):
+        mark=len(relay.trace)
+        doc,_=expect(request(iam,"/api/scoped/workspace-context",method="POST",cookie=cookie,
+                             payload={"product":"iam","scope":"system"}),{wanted},"system workspace entry")
+        assert relay.trace[mark:]==[(revision,requested_actions,200,None)], relay.trace[mark:]
+        if wanted==200:
+            assert doc.get("system_available",False)==available, doc
+            assert (doc.get("selected") or {}).get("id")==selected_scope, doc
+            assert doc.get("scope_unavailable",False)==(selected_scope is None), doc
+        else:
+            assert not {"selected","system_available","user"}.intersection(doc), doc
+        return doc
+
+    allow_system=system_binding("Session system workspace","Allow","iam:ListWorkspace",
+                                "arn:acloud:iam:::workspace/system")
+    change(dict(allow_system,kind="grant"))
+    system_entry(200,available=True,selected_scope="system")
+    for action,resource in (
+        ("iam:ListWorkspace","arn:acloud:iam:::workspace/system"),
+        ("iam:ListOwnWorkspaces","arn:acloud:iam:::user/*"),
+        ("iam:GetOwnSession","arn:acloud:iam:::user/*"),
+    ):
+        deny=system_binding("Session deny "+action.replace("iam:",""),"Deny",action,resource)
+        change(dict(deny,kind="grant"))
+        system_entry(403 if action=="iam:GetOwnSession" else 200,available=False,selected_scope=None)
+        if action=="iam:ListWorkspace":
+            explicit,_=expect(request(iam,"/api/scoped/workspace-context",method="POST",cookie=cookie,
+                                      payload={"product":"iam","scope":project}),{200},"system denial is not project denial")
+            assert explicit["selected"]["id"]==project and not explicit.get("system_available"), explicit
+        change(dict(deny,kind="revoke"))
+    system_entry(200,available=True,selected_scope="system")
     return {"login_checks":1,"session_checks":1,"action":"iam:GetOwnSession",
-            "separate_workspace_and_roles":True,"policy_outage":503,"same_session_recovered":True}
+            "separate_workspace_and_roles":True,"policy_outage":503,"same_session_recovered":True,
+            "system_workspace_rpc":1,"system_workspace_distinct_denies":3}
 
 
 def main():

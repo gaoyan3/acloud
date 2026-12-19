@@ -32,3 +32,8 @@ The test reports browser API calls and actual Policy HTTP calls separately,
 including collection requests that do not emit individual decision log rows.
 For each product it verifies same-cookie navigation, one entry request and one
 initial list request, with no write action checks and the exact Policy version.
+
+For IAM entry, identity, own-workspace discovery and system-workspace listing
+remain distinct Policy decisions even when transported together. Denied discovery
+leaves an authenticated user without a selected workspace; denied system
+listing does not hide separately permitted project access.
