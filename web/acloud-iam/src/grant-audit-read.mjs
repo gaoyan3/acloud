@@ -17,8 +17,8 @@ function waitForPublication(signal) {
 
 // This endpoint is a read. Its 409 means IAM changed revisions during the
 // query; the server reauthorizes the exact same scope and role on the retry.
-export async function readGrantAuditPage(body, signal) {
-  const read = () => api('/scoped/grant-audit-page', {method: 'POST', body, signal});
+async function readAuditPage(endpoint, body, signal) {
+  const read = () => api(endpoint, {method: 'POST', body, signal});
   try {
     return await read();
   } catch (error) {
@@ -27,4 +27,12 @@ export async function readGrantAuditPage(body, signal) {
     signal?.throwIfAborted();
     return read();
   }
+}
+
+export function readGrantAuditPage(body, signal) {
+  return readAuditPage('/scoped/grant-audit-page', body, signal);
+}
+
+export function readRestrictedGrantAuditPage(body, signal) {
+  return readAuditPage('/scoped/restricted-grant-audit-page', body, signal);
 }

@@ -1,14 +1,28 @@
 import React,{useEffect,useState} from 'react';
-import {Alert,Button,Table,Tag} from '@arco-design/web-react';
+import {Alert,Button,Table,Tabs,Tag} from '@arco-design/web-react';
 import {EscapeSelect as Select} from '@acloud/console-shell';
 import {IAM_LIST_PAGE_SIZE,IamListPager,IamListSearch,IamListText,IamTableTextAction} from './IamList.jsx';
 import {errorText} from './api.mjs';
+import {RestrictedGrantAuditPage} from './RestrictedGrantAuditPage.jsx';
 import {readGrantAuditPage} from './grant-audit-read.mjs';
 import {grantAuditScopeLabel} from './grant-audit-scope.mjs';
 
 const fieldNames={role:'角色',subject:'授权主体',actor:'操作者'};
 
-export function GrantAuditPage({scope,scopeKind,scopeName,activeRole}){
+export function GrantAuditPage(props){
+  const [tab,setTab]=useState('ordinary');
+  return <Tabs className="iam-catalogue-detail-tabs" type="line" activeTab={tab}
+    onChange={setTab} lazyload destroyOnHide animation={false}>
+    <Tabs.TabPane key="ordinary" title="授权记录">
+      {tab==='ordinary'&&<OrdinaryGrantAuditPage {...props}/>}
+    </Tabs.TabPane>
+    <Tabs.TabPane key="restricted" title="受限授权撤权">
+      {tab==='restricted'&&<RestrictedGrantAuditPage {...props}/>}
+    </Tabs.TabPane>
+  </Tabs>;
+}
+
+function OrdinaryGrantAuditPage({scope,scopeKind,scopeName,activeRole}){
   const [operation,setOperation]=useState('');
   const [field,setField]=useState('role');
   const [draft,setDraft]=useState('');

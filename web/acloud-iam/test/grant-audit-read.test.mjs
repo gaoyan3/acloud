@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import {once} from 'node:events';
 import {createServer} from 'node:http';
 import test from 'node:test';
-import {readGrantAuditPage} from '../src/grant-audit-read.mjs';
+import {readGrantAuditPage,readRestrictedGrantAuditPage} from '../src/grant-audit-read.mjs';
 
 const body = JSON.stringify({
   scope: 'a/example/project', active_role: {account: 'a/example', role: 'a/example/auditor'},
@@ -74,5 +74,18 @@ test('a normal page only sends one request', async t => {
   await withResponses(t, [200], async requests => {
     assert.deepEqual(await readGrantAuditPage(body), {items: [], next_cursor: null});
     assert.equal(requests.length, 1);
+  });
+});
+
+test('restricted audit retries its own endpoint and never falls back after denial', async t => {
+  const request = JSON.stringify({
+    scope: 'a/example/project', active_role: {account: 'a/example', role: 'a/example/auditor'},
+    cursor: 'opaque-cursor', limit: 30,
+  });
+  await withResponses(t, [409, 403], async requests => {
+    await assert.rejects(readRestrictedGrantAuditPage(request), {status: 403});
+    assert.deepEqual(requests, Array.from({length: 2}, () => [
+      'POST', '/api/scoped/restricted-grant-audit-page', request,
+    ]));
   });
 });

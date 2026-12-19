@@ -7,6 +7,7 @@ const dist=process.env.ACLOUD_AUDIT_TEST_DIST;
 const account={kind:'account',id:'a/default',name:'default'};
 const project={kind:'project',id:'a/default/default',name:'默认项目',parent:account.id};
 const endpoint='/api/scoped/grant-audit-page';
+const restrictedEndpoint='/api/scoped/restricted-grant-audit-page';
 const activeRole='a/default/account-admin';
 const roleName='Audit fixture role';
 const subjectName='Audit fixture group';
@@ -40,6 +41,14 @@ const initialRow={revision:307,operation:'grant',actor_username:'admin',subject_
       await page.route('**/api/scoped/workspace-context',route=>route.fulfill({json:{
         revision:307,session_view:'workspace-v1',user:{id:'fixture-user',username:'admin'},account,selected:project,
         role_account:account.id,selected_role:route.request().postDataJSON().role?{id:activeRole,name:'账号管理员'}:null}}));
+      await page.route('**'+restrictedEndpoint,route=>{
+        const {scope,cursor}=route.request().postDataJSON();
+        if(scope!==project.id||cursor==='deny-page')return route.fulfill({status:403,json:{error:'denied'}});
+        const items=[{revision:308,operation:'remove_member',actor:'operator-id',
+          subject_kind:'user',subject:'first-user-id',role:'reader-id',service:'dns',
+          resource_type:'zone',mode:'selected',resource_count:2,created_at:initialRow.created_at,scope}];
+        return route.fulfill({json:{revision:308,items,next_cursor:'deny-page'}});
+      });
       await page.route('**'+endpoint,route=>{
         const {scope,filter,operation}=route.request().postDataJSON();
         const keys=filter?.field==='actor'?['actor_username']:
@@ -100,6 +109,32 @@ const initialRow={revision:307,operation:'grant',actor_username:'admin',subject_
     assert.equal(await auditLink.getAttribute('aria-current'),'page');
     assert.equal(page.url(),bookmark);
     const region=page.getByRole('region',{name:'授权变更记录',exact:true});
+    {
+      await region.getByRole('row').filter({hasText:roleName}).waitFor();
+      assert.equal(requested.filter(v=>v===restrictedEndpoint).length,0,'default view must not prefetch restricted history');
+      const start=requested.length;
+      const first=page.waitForResponse(r=>new URL(r.url()).pathname===restrictedEndpoint);
+      await page.getByRole('tab',{name:'受限授权撤权',exact:true}).click();
+      const outcome=await first;
+      assert.deepEqual(outcome.request().postDataJSON(),
+        {scope:project.id,active_role:{account:account.id,role:activeRole},limit:30,cursor:null});
+      assert.equal(outcome.status(),200,await outcome.text());
+      const restricted=page.getByRole('region',{name:'受限授权撤权记录',exact:true});
+      await restricted.getByText(/本页 [0-9]+ 条/).waitFor();
+      assert.deepEqual(requested.slice(start).filter(v=>[endpoint,restrictedEndpoint].includes(v)),[restrictedEndpoint]);
+      if(dist){
+        await restricted.getByText('dns / zone · 2 项',{exact:true}).waitFor();
+        const next=page.waitForResponse(r=>new URL(r.url()).pathname===restrictedEndpoint&&r.request().postDataJSON().cursor==='deny-page');
+        await restricted.getByRole('button',{name:'下一页',exact:true}).click();
+        assert.equal((await next).status(),403);
+        await restricted.getByText('当前角色没有查看此范围授权记录的权限。',{exact:true}).waitFor();
+        assert.equal(await restricted.getByText('first-user-id',{exact:false}).count(),0,'must clear prior rows after denial');
+      }
+      const backStart=requested.length;
+      await page.getByRole('tab',{name:'授权记录',exact:true}).click();
+      await region.getByRole('row').filter({hasText:roleName}).waitFor();
+      assert.deepEqual(requested.slice(backStart).filter(v=>[endpoint,restrictedEndpoint].includes(v)),[endpoint]);
+    }
     const search=region.getByRole('textbox',{name:'搜索授权变更记录'});
     const waitAudit=filter=>page.waitForResponse(r=>new URL(r.url()).pathname===endpoint&&
       JSON.stringify(r.request().postDataJSON().filter)===JSON.stringify(filter));
