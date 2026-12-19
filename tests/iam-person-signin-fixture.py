@@ -65,7 +65,7 @@ def verification_gate(listen_port, upstream):
             worker.join()
 
 
-def verify(a,b,edge_a,edge_b,account,dns_port,password,evidence,gate):
+def verify(a,b,edge_a,edge_b,account,dns_port,password,evidence,gate,stage_reset_fixture,restart_peer):
     def read(port,path,status=200,**kwargs):
         actual,data,headers=request(port,path,**kwargs)
         assert actual==status,(path,actual,status,data)
@@ -183,9 +183,37 @@ def verify(a,b,edge_a,edge_b,account,dns_port,password,evidence,gate):
     fresh=login(b,target)
     assert_signed_in([fresh,unrelated],True)
     assert read(dns_port,dns_path,cookie=fresh)[0]["items"]
+    operation="1"*32
+    held_revision=stage_reset_fixture(target,operation,True)
+    assert current()==held_revision
+    converge(held_revision)
+    assert evidence(target)[1]==1
+    assert_signed_in([fresh],False)
+    assert_signed_in([unrelated],True)
+    restart_peer()
+    login(a,target,401)
+    login(b,target,401)
+
+    # Administrator-driven enable changes only the manual block, not the
+    # outstanding reset. Conversely, ending a reset never lifts a manual block.
+    account_change(disabled)
+    account_change({**disabled,"disabled":False})
+    login(b,target,401)
+    account_change(disabled)
+    completed_revision=stage_reset_fixture(target,operation,False)
+    assert current()==completed_revision
+    converge(completed_revision)
+    login(a,target,401)
+    assert evidence(target)[:2]==(True,0)
+    account_change({**disabled,"disabled":False})
+    assert_signed_in([*tokens,fresh],False)
+    assert_signed_in([login(b,target),unrelated],True)
+
     return {"replicas":2,"tenant_suspend_preserves_login":True,"direct_iam_mutation_status":403,
         "explicit_deny_status":403,"global_disable_revision":blocked,"restore_revision":restored,
         "invalidated_sessions":2,"unrelated_session_survived":True,"old_login_status":401,
         "restore_keeps_old_sessions_revoked":True,"fresh_login_restored":True,
         "audit_and_session_deletion_verified":True,
-        "in_flight_login_new_revision_status":503,"existing_cookie_preserved":True}
+        "in_flight_login_new_revision_status":503,"existing_cookie_preserved":True,
+        "reset_hold_blocks_existing_session_row":True,"reset_hold_survives_restart":True,
+        "manual_signin_change_independent_of_reset_hold":True}

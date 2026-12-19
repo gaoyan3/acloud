@@ -28,6 +28,22 @@ CREATE TABLE IF NOT EXISTS scoped_person_signin_block (
  user_id VARCHAR(48) CHARACTER SET ascii PRIMARY KEY,
  FOREIGN KEY (user_id) REFERENCES scoped_user(id) ON DELETE CASCADE
 ) ENGINE=InnoDB;
+-- The unfinished reset hold is separate from an administrator's sign-in block.
+-- Do not expire holds: an uncertain Account write can have already committed.
+CREATE TABLE IF NOT EXISTS scoped_person_reset_operation (
+ operation_id VARCHAR(32) CHARACTER SET ascii COLLATE ascii_bin PRIMARY KEY,
+ user_id VARCHAR(48) CHARACTER SET ascii NOT NULL,
+ started_revision BIGINT UNSIGNED NOT NULL,
+ completed_revision BIGINT UNSIGNED NULL,
+ UNIQUE KEY reset_operation_owner (operation_id,user_id),
+ CONSTRAINT ck_reset_operation_order CHECK (completed_revision IS NULL OR completed_revision > started_revision),
+ FOREIGN KEY (user_id) REFERENCES scoped_user(id) ON DELETE CASCADE
+) ENGINE=InnoDB;
+CREATE TABLE IF NOT EXISTS scoped_person_reset_hold (
+ user_id VARCHAR(48) CHARACTER SET ascii PRIMARY KEY,
+ operation_id VARCHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+ FOREIGN KEY (operation_id,user_id) REFERENCES scoped_person_reset_operation(operation_id,user_id) ON DELETE CASCADE
+) ENGINE=InnoDB;
 CREATE TABLE IF NOT EXISTS scoped_console_session_guard (
  id TINYINT PRIMARY KEY
 ) ENGINE=InnoDB;

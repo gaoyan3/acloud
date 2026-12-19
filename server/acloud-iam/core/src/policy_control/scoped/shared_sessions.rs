@@ -48,7 +48,9 @@ impl Store {
                 (SELECT user_id FROM scoped_console_session
                  WHERE digest={} AND expires_at>UTC_TIMESTAMP(6)
                  AND NOT EXISTS (SELECT 1 FROM scoped_person_signin_block b
-                                 WHERE b.user_id=scoped_console_session.user_id)),'')
+                                 WHERE b.user_id=scoped_console_session.user_id)
+                 AND NOT EXISTS (SELECT 1 FROM scoped_person_reset_hold h
+                                 WHERE h.user_id=scoped_console_session.user_id)),'')
                 FROM scoped_revision WHERE id=1",bin(key))).map_err(|_|UNAVAILABLE)?
                 .ok_or(UNAVAILABLE)?;
             let [rev,user]:[Vec<u8>;2]=row.try_into().map_err(|_|UNAVAILABLE)?;
@@ -71,7 +73,10 @@ impl Store {
                 let rev=db.one("SELECT revision FROM scoped_revision WHERE id=1 FOR SHARE")?
                     .ok_or_else(||"missing scoped revision".to_owned())?;
                 if number(&rev[0])?!=expected{return Err(IssueError::Store);}
-                if db.one(&format!("SELECT 1 FROM scoped_person_signin_block WHERE user_id={}",bin(&user)))?.is_some(){
+                let id=bin(&user);
+                if db.one(&format!("SELECT 1 WHERE
+                    EXISTS(SELECT 1 FROM scoped_person_signin_block WHERE user_id={id})
+                    OR EXISTS(SELECT 1 FROM scoped_person_reset_hold WHERE user_id={id})"))?.is_some(){
                     return Err(IssueError::Disabled);
                 }
                 db.one("SELECT id FROM scoped_console_session_guard WHERE id=1 FOR UPDATE")?

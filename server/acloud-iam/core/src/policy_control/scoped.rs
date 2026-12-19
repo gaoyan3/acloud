@@ -640,11 +640,14 @@ fn load(db:&Db, head:&Value, remote:&Remote, previous:Option<&Graph>)->Result<Gr
         account_owners.insert(account,user);Ok(())
     })?;
     let mut signin_blocked=BTreeSet::new();
-    each(db,"SELECT user_id FROM scoped_person_signin_block",|r|{
+    // Manual sign-in blocks and unfinished password resets both deny login.
+    // Keep their storage independent so enabling login cannot end a reset.
+    each(db,"SELECT user_id FROM scoped_person_signin_block
+        UNION ALL SELECT user_id FROM scoped_person_reset_hold",|r|{
         let [user]:[String;1]=r.try_into().map_err(|_|"signin block row shape")?;
         if !users.contains_key(&user){return Err("unknown blocked identity".into());}
         signin_blocked.insert(user);Ok(())
-    }).map_err(|_|"personal sign-in schema missing or invalid: apply IAM ddl.sql first".to_owned())?;
+    }).map_err(|_|"sign-in block or reset hold schema missing or invalid: apply IAM ddl.sql first".to_owned())?;
     let mut disabled_accounts=BTreeMap::<String,BTreeSet<String>>::new();
     each(db,"SELECT user_id,account_id FROM scoped_account_suspension",|r|{
         let [user,account]:[String;2]=r.try_into().map_err(|_|"suspension row shape")?;

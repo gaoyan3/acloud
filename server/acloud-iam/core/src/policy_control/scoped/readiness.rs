@@ -19,6 +19,7 @@ pub(super) async fn is_ready(app:&Arc<App>)->bool{
         let db=Db::open_session(&worker.db,2,true).map_err(|_|NOT_READY)?;
         db.read_only(||{
             if revision(&db,false)?!=expected{return Err("snapshot revision mismatch".into());}
+            db.one("SELECT user_id,operation_id FROM scoped_person_reset_hold LIMIT 0")?;
             if worker.shared_sessions.is_some(){
                 db.one("SELECT digest,user_id,expires_at FROM scoped_console_session LIMIT 0")?;
                 db.one("SELECT user_id FROM scoped_person_signin_block LIMIT 0")?;

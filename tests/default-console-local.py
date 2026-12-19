@@ -764,8 +764,32 @@ with tempfile.TemporaryDirectory(prefix="acloud-products-") as d,contextlib.Exit
                         cur.execute("SELECT revision,operation FROM scoped_audit WHERE target=%s AND operation IN "
                                     "('disable_person_signin','enable_person_signin') ORDER BY revision",(user,))
                         return blocked,count,list(cur.fetchall())
+                def stage_reset_fixture(user, operation, pending):
+                    # Install synthetic IAM-only state; no feature route calls Account.
+                    with connect_root(database=test_db,ssl_disabled=True,autocommit=False) as db,db.cursor() as cur:
+                        cur.execute("SELECT revision FROM scoped_revision WHERE id=1 FOR UPDATE")
+                        old,=cur.fetchone()
+                        new=old+1
+                        if pending:
+                            cur.execute("INSERT INTO scoped_person_reset_operation"
+                                        "(operation_id,user_id,started_revision) VALUES(%s,%s,%s)",
+                                        (operation,user,new))
+                            cur.execute("INSERT INTO scoped_person_reset_hold(user_id,operation_id) VALUES(%s,%s)",
+                                        (user,operation))
+                            # Leave the fixture's session row to exercise the hold's lookup guard.
+                        else:
+                            cur.execute("DELETE FROM scoped_console_session WHERE user_id=%s",(user,))
+                            assert cur.execute("UPDATE scoped_person_reset_operation SET completed_revision=%s "
+                                               "WHERE operation_id=%s AND user_id=%s AND completed_revision IS NULL",
+                                               (new,operation,user))==1
+                            assert cur.execute("DELETE FROM scoped_person_reset_hold WHERE user_id=%s AND operation_id=%s",
+                                               (user,operation))==1
+                        cur.execute("UPDATE scoped_revision SET revision=%s WHERE id=1",(new,))
+                        db.commit()
+                        return new
                 result=signin_fixture["verify"](
-                    api_port,peer_port,edge_port,peer_edge_port,account_api_port,dns_http,pw,evidence,verification_gate)
+                    api_port,peer_port,edge_port,peer_edge_port,account_api_port,dns_http,pw,evidence,verification_gate,
+                    stage_reset_fixture,restart_peer)
                 (out/"iam-person-signin.json").write_text(json.dumps(result,indent=2)+"\n")
                 print(json.dumps(result),flush=True)
                 sys.exit(0)
