@@ -5,6 +5,8 @@ for the current single-writer design, not a multi-writer readiness claim.
 """
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Barrier
+from time import monotonic
 import runpy
 from urllib.parse import urlencode
 
@@ -77,14 +79,16 @@ def verify(a, b, policy_a, policy_b, dns_port, password, restart_peer, *, catchu
     assert zone_names(viewer_a)=={"a.scope.test","b.scope.test"}
     if catchup:
         assert set_db_revision is not None
+        together=Barrier(8,timeout=5)
+        def concurrent_read(_):
+            together.wait()
+            return request_view(b,admin_b)
+        started=monotonic()
         with ThreadPoolExecutor(max_workers=8) as pool:
-            raced=list(pool.map(lambda _:request_view(b,admin_b),range(8)))
-        assert any(status==200 for status,_,_ in raced)
+            raced=list(pool.map(concurrent_read,range(8)))
+        burst_ms=round((monotonic()-started)*1000,1)
         for status,data,_ in raced:
-            if status==200:
-                assert data==current
-            else:
-                assert status==503 and "items" not in data and "next_cursor" not in data,(status,data)
+            assert status==200 and data==current,(status,data)
         assert view(b,admin_b)==current
         assert read(b,"/api/session",cookie=admin_b)[0]["revision"]==latest
 
@@ -102,7 +106,7 @@ def verify(a, b, policy_a, policy_b, dns_port, password, restart_peer, *, catchu
         read(b,"/api/logout",204,cookie=admin_b,method="POST")
         view(b,admin_b,401)
         return {"iam":2,"policy":2,"policy_publishers":1,"before_revision":before,"after_revision":latest,
-            "concurrent_reads":len(raced),"current_reads":sum(status==200 for status,_,_ in raced),
+            "concurrent_reads":len(raced),"burst_ms":burst_ms,"current_reads":sum(status==200 for status,_,_ in raced),
             "closed_reads":sum(status==503 for status,_,_ in raced),"post_catchup_same_session":True,
             "older_db_status":503,"healthy_process_under_version_mismatch":True,
             "post_recovery_same_session":True,"cross_replica_cookie":"signed_out"}
