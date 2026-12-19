@@ -18,12 +18,14 @@ export class ApiError extends Error {
   }
 }
 export const errorText = (e) => e?.message || '请求失败，请稍后再试。';
-export function isHomeSession(value) {
+function isSessionView(value,view) {
   return value?.authenticated === true && value.mode === 'scoped-db' &&
     typeof value.user?.id === 'string' && value.user.id.length > 0 &&
-    value.session_view === 'home-v1';
+    value.session_view === view;
 }
-export async function api(path, { method = 'GET', body, signal } = {}) {
+export const isHomeSession=value=>isSessionView(value,'home-v1');
+export const isLauncherSession=value=>isSessionView(value,'workspace-v1');
+export async function api(path, { method = 'GET', body, signal, sessionProbe = false } = {}) {
   const publication = method === 'POST' && /^\/(?:accounts\/[a-z0-9_-]+\/)?changes$/.test(path);
   let response;
   try {
@@ -45,7 +47,7 @@ export async function api(path, { method = 'GET', body, signal } = {}) {
     const uncertain = publication && (response.ok || response.status >= 500);
     throw new ApiError(response.status, uncertain ? '提交结果未知，请用相同的操作编号重试。' : '页面后端返回了无法识别的数据。', uncertain);
   }
-  if (response.status === 401 && path !== '/login' && path !== '/session')
+  if (response.status === 401 && !sessionProbe && path !== '/login' && path !== '/session')
     window.dispatchEvent(new Event('portal-session-expired'));
   if (!response.ok)
     throw new ApiError(response.status, typeof data?.error === 'string' ? data.error : '请求未成功。',

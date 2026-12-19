@@ -78,16 +78,21 @@ const host=service=>{
     const policyLog=process.env.ACLOUD_CONSOLE_POLICY_LOG;
     const offset=fs.statSync(policyLog).size;
     page.on('request',track);
-    const get=page.waitForResponse(match(origin,'session'));
+    const contextResponse=page.waitForResponse(match(origin,'scoped/workspace-context'));
     await page.goto(origin);
-    const light=await expectHomeResponse(await get);
+    const entry=await contextResponse;
+    assert.equal(entry.status(),200);
+    const light=await entry.json();
+    assert.equal(light.session_view,'workspace-v1');
+    assert.equal(light.authenticated,true);
+    assert(!('scopes' in light)&&!('roles_by_account' in light));
     assert.equal(light.revision,scoped.revision);
     assert.equal(light.user.id,scoped.user.id);
     await welcome.waitFor();
     await page.getByTestId('home-iam').waitFor();
     await page.getByTestId('home-account').waitFor();
     page.off('request',track);
-    assert.deepEqual(pageRequests,['GET /api/session','POST /api/scoped/workspace-context']);
+    assert.deepEqual(pageRequests,['POST /api/scoped/workspace-context']);
     const readActions=new Set(['iam:GetOwnSession','iam:ListOwnWorkspaces','iam:ListWorkspace','iam:GetAccount','iam:GetProject']);
     function launcherChecks(){
       return fs.readFileSync(policyLog).subarray(offset).toString().split('\n').flatMap(line=>{
@@ -106,6 +111,7 @@ const host=service=>{
         await new Promise(resolve=>setTimeout(resolve,25));
       }while(Date.now()<stop);
       const actions=rows.map(row=>row.action);
+      assert.equal(actions.filter(action=>action==='iam:GetOwnSession').length,1,JSON.stringify(actions));
       assert(actions.includes('iam:GetOwnSession')&&actions.includes('iam:GetAccount'),JSON.stringify(actions));
       assert(actions.every(action=>readActions.has(action)),JSON.stringify(actions));
       console.log('Launcher reload: HTTP requests='+pageRequests.length+
@@ -113,6 +119,30 @@ const host=service=>{
         ', read actions='+[...new Set(actions)].sort().join(', '));
     }
     await page.screenshot({path:path.join(process.env.ACLOUD_CONSOLE_OUT,'01-首页轻量会话.png'),animations:'disabled'});
+    await page.goto(origin+'/?scope='+encodeURIComponent('a/compact-test'));
+    await page.getByTestId('home-iam').waitFor();
+    const linked=new URL(await page.getByTestId('home-iam').getAttribute('href'));
+    assert.equal(linked.searchParams.get('account'),'compact-test');
+
+    await page.goto(origin+'/?scope='+encodeURIComponent('a/missing-launcher'));
+    await page.getByText('链接里的账号、项目或角色不可用。',{exact:true}).waitFor();
+    await page.getByTestId('home-iam').waitFor();
+    assert.equal(new URL(await page.getByTestId('home-iam').getAttribute('href')).search,'');
+
+    await page.goto(origin+'/?account=compact-test&account=duplicate');
+    await welcome.waitFor();
+    await page.getByTestId('home-iam').waitFor();
+    assert.equal(new URL(await page.getByTestId('home-iam').getAttribute('href')).search,'');
+    // A context-only failure must not leave behind the previous account in
+    // product URLs. The independent identity session still allows navigation.
+    const contextURL=origin+'/api/scoped/workspace-context';
+    await page.route(contextURL,route=>route.fulfill({status:503,json:{error:'测试：工作区暂不可用'}}));
+    await page.goto(origin+'/?scope='+encodeURIComponent('a/compact-test'));
+    await page.getByText('测试：工作区暂不可用',{exact:true}).waitFor();
+    await page.getByTestId('home-iam').waitFor();
+    assert.equal(new URL(await page.getByTestId('home-iam').getAttribute('href')).search,'');
+    await page.unroute(contextURL);
+
     const inspections=[
       ['kubernetes','/api/session',body=>body.authenticated&&body.session_view==='home-v1'&&!('scopes' in body)],
       ['dns','/api/dns/profile?'+new URLSearchParams({scope:accountId}),body=>body.current?.id===accountId&&!('scopes' in body)],

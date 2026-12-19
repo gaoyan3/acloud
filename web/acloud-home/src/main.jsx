@@ -10,7 +10,7 @@ import { createRoot } from 'react-dom/client';
 import { ConsoleHeader, consoleResumeHref, deployedConsoleLinks } from '@acloud/console-shell';
 import '@acloud/console-shell/style.css';
 import {readWorkspaceQuery,syncWorkspaceLocation,writeWorkspaceQuery} from '@acloud/console-shell/workspace-url';
-import { api, errorText, isHomeSession } from './api.mjs';
+import { api, errorText, isHomeSession, isLauncherSession } from './api.mjs';
 import './home.css';
 
 function icon(name,size=24) {
@@ -50,7 +50,19 @@ function Login({onLogin,error,available,refresh}){
     </Card></section>
   </div>;
 }
-function Home({session,logout}){
+function readLauncher(request,signal,sessionProbe=false){
+  return api('/scoped/workspace-context',{method:'POST',signal,sessionProbe,
+    body:JSON.stringify({product:'iam',scope:request.scope,role:request.role})});
+}
+function launcherWorkspace(entry,request){
+  if(!isLauncherSession(entry))
+    throw Error('身份服务没有返回新版工作区会话');
+  if(entry.scope_unavailable||entry.role_unavailable)
+    return {error:'链接里的账号、项目或角色不可用。'};
+  const scope=entry.selected?.id;
+  return {context:scope&&scope!=='system'?{scope,role:request.role}:null,account:entry.account};
+}
+function Home({session,initialWorkspace,logout}){
   const deployed=deployedConsoleLinks();
   const kube=deployed?.kubernetes||new URL('/kubernetes/',location.origin).href;
   const kubeLink=new URL(kube,location.origin);
@@ -60,25 +72,18 @@ function Home({session,logout}){
   const iamLink=deployed?.iam??'/iam/';
   const products={iam:iamLink,kubernetes:kubeLink.href,account:accountLink,dns:dnsLink};
   const name=session.user.display_name||session.user.id;
-  const [workspace,setWorkspace]=useState({pending:true});
+  const [workspace,setWorkspace]=useState(()=>initialWorkspace??{pending:true});
   useEffect(()=>{
+    if(initialWorkspace)return;
     const request=readWorkspaceQuery(new URLSearchParams(location.search));
     if(request.error){setWorkspace({error:request.error});return;}
     const ctl=new AbortController();
-    api('/scoped/workspace-context',{method:'POST',signal:ctl.signal,
-      body:JSON.stringify({product:'iam',scope:request.scope,role:request.role})})
-      .then(entry=>{
-        if(ctl.signal.aborted)return;
-        if(entry.scope_unavailable||entry.role_unavailable){
-          setWorkspace({error:'链接里的账号、项目或角色不可用。'});return;
-        }
-        const scope=entry.selected?.id;
-        const named=scope&&scope!=='system'?{scope,role:request.role}:null;
-        if(named)syncWorkspaceLocation(named);
-        setWorkspace({context:named,account:entry.account});
-      }).catch(e=>{if(!ctl.signal.aborted)setWorkspace({error:errorText(e)});});
+    readLauncher(request,ctl.signal).then(entry=>{
+      if(!ctl.signal.aborted)setWorkspace(launcherWorkspace(entry,request));
+    }).catch(e=>{if(!ctl.signal.aborted)setWorkspace({error:errorText(e)});});
     return()=>ctl.abort();
-  },[session.user.id]);
+  },[session.user.id,initialWorkspace]);
+  useEffect(()=>{if(workspace.context)syncWorkspaceLocation(workspace.context);},[workspace.context]);
   function productHref(link){
     const url=new URL(link,location.origin);
     if(workspace.context)writeWorkspaceQuery(url.searchParams,workspace.context);
@@ -102,6 +107,7 @@ function Home({session,logout}){
 }
 function App(){
   const [session,setSession]=useState(null);
+  const [initialWorkspace,setInitialWorkspace]=useState(null);
   const [available,setAvailable]=useState(false);
   const [loading,setLoading]=useState(true);
   const [error,setError]=useState('');
@@ -111,9 +117,28 @@ function App(){
     const expired=()=>{setSession(null);setError('登录已失效，请重新登录。');};
     window.addEventListener('portal-session-expired',expired);
     setLoading(true);setError('');setAvailable(false);
-    api('/session',{signal:ctl.signal}).then(s=>{
+    const request=readWorkspaceQuery(new URLSearchParams(location.search));
+    async function load(){
+      let workspaceError=request.error;
+      if(!workspaceError){
+        try{
+          const entry=await readLauncher(request,ctl.signal,true);
+          const workspace=launcherWorkspace(entry,request);
+          return {session:entry,workspace};
+        }catch(e){
+          if(ctl.signal.aborted)throw e;
+          // Login availability is advertised only by /session. On other
+          // failures it also preserves the identity-only, no-workspace view.
+          workspaceError=errorText(e);
+        }
+      }
+      const session=await api('/session',{signal:ctl.signal});
+      return {session,workspace:{error:workspaceError}};
+    }
+    load().then(({session:s,workspace})=>{
       if(ctl.signal.aborted)return;
-      if(isHomeSession(s)){
+      setInitialWorkspace(workspace);
+      if(isHomeSession(s)||isLauncherSession(s)){
         setSession(s);setAvailable(true);
       }else if(s?.authenticated===false&&s.password_login===true){
         setSession(null);setAvailable(true);
@@ -128,10 +153,10 @@ function App(){
     catch(e){setError(errorText(e));}
   }
   if(loading)return <div className="ah-loading" role="status">正在加载 ACloud…</div>;
-  if(!session)return <Login available={available} error={error} onLogin={setSession} refresh={()=>refresh(v=>v+1)}/>;
+  if(!session)return <Login available={available} error={error} onLogin={s=>{setInitialWorkspace(null);setSession(s);}} refresh={()=>refresh(v=>v+1)}/>;
   return <>
     {error&&<div className="ah-error ah-global-error" role="alert">{error}</div>}
-    <Home session={session} logout={logout}/>
+    <Home session={session} initialWorkspace={initialWorkspace} logout={logout}/>
   </>;
 }
 createRoot(document.getElementById('root')).render(<ConfigProvider locale={zhCN}><App/></ConfigProvider>);

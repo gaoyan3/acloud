@@ -25,7 +25,8 @@ ACLOUD_TEST_PRODUCT_DOMAINS=1 ACLOUD_TEST_HOME_COMPACT=1 \
   python3 tests/default-console-local.py target/debug/acloud-iam-api "$(mktemp -d)"
 ```
 
-The signed-in reload checks the identity and the current workspace used by the
-product links. It must not fetch hidden option lists or evaluate write actions.
+The signed-in reload uses one workspace-context request to check the identity
+and current workspace used by the product links. An invalid scope or failed
+context check must not pass a scope to the destination product. It must not fetch hidden option lists or evaluate write actions.
 The test reports the browser API calls and distinct Policy request IDs
 separately, then verifies navigation to all four products with the same cookie.
