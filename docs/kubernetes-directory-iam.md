@@ -119,3 +119,5 @@ Rust `kubernetes-console` 以单独进程运行，通过 IAM 会话检查资源�
 本地验收脚本：`ACLOUD_TEST_PRODUCT_DOMAINS=1 ACLOUD_TEST_KUBERNETES_DIRECTORY=1 python3 tests/default-console-local.py target/debug/acloud-iam-api /tmp/acloud-kubernetes-directory-shots`。依赖已构建的 Web、MySQL 8.x、PyMySQL 和 Playwright Chromium，脚本会创建临时库。
 
 集群和节点列表只向 IAM 请求列表权限，不返回逐行编辑、删除或调度权限标记。相应写操作在实际提交时独立检查 Policy；列表通过不代表有权写入。
+
+目录浏览器回归还会打开、取消并重新打开修改弹窗，确认这期间没有 API 请求。弹窗保持打开时撤销操作者的修改角色，保存必须返回 403，原记录和版本保持不变，列表仍可查看。恢复角色后，同一个浏览器会话可以保存；后端日志只记录实际提交的写动作。

@@ -149,8 +149,38 @@ function policy(effect,actions,resource){return JSON.stringify({
     assert.deepEqual(limited.data.items.map(i=>i.id),[alpha,beta].sort());
     assert.equal((await request(operator,href(account,alpha,accountReader),'PATCH',{version:0,name:'只读角色不能改'})).status,403);
 
-    await operator.getByRole('button',{name:'修改 观测集群',exact:true}).click();
+    // A visible Modify action is not an authorization result. Neither opening
+    // nor cancelling the editor should call a permission-preview endpoint.
+    const editorRequests=[];
+    const recordEditorRequest=req=>{
+      if(new URL(req.url()).pathname.startsWith('/api/'))editorRequests.push(req.method()+' '+new URL(req.url()).pathname);
+    };
+    const modify=operator.getByRole('button',{name:'修改 观测集群',exact:true});
     const dialog=operator.getByRole('dialog');
+    operator.on('request',recordEditorRequest);
+    await modify.click();
+    await dialog.getByRole('textbox',{name:'集群名称'}).fill('取消时不应保存');
+    await dialog.getByRole('button',{name:'取消',exact:true}).click();
+    await dialog.waitFor({state:'hidden'});
+    await modify.click();
+    await dialog.getByRole('textbox',{name:'集群名称'}).fill('撤销后不应保存');
+    await admin.goto(home);
+    const editBinding={subject_kind:'user',subject:'directory-operator',scope:obsi,role:projectWriter};
+    await write({kind:'revoke',...editBinding});
+    assert.deepEqual(editorRequests,[],'opening/cancelling the editor must not send API requests');
+    operator.off('request',recordEditorRequest);
+    const deniedSave=operator.waitForResponse(r=>r.request().method()==='PATCH'&&new URL(r.url()).pathname==='/api/kubernetes/clusters/'+alpha);
+    await dialog.getByRole('button',{name:'保存',exact:true}).click();
+    assert.equal((await deniedSave).status(),403,'open dialog must not retain revoked write access');
+    await dialog.getByRole('button',{name:'取消',exact:true}).click();
+    await dialog.waitFor({state:'hidden'});
+    const afterRevoke=await request(operator,href(account));
+    assert.equal(afterRevoke.status,200);
+    const unchanged=afterRevoke.data.items.find(i=>i.id===alpha);
+    assert.equal(unchanged?.name,'观测集群','revoked save must not alter the directory');
+    assert.equal(unchanged?.directory_version,0);
+    await write({kind:'grant',...editBinding});
+    await modify.click();
     await dialog.getByRole('textbox',{name:'集群名称'}).fill('观测集群 · 已更新');
     await dialog.getByRole('textbox',{name:'说明'}).fill('只修改目录，对真实集群没有影响');
     await dialog.getByRole('button',{name:'保存',exact:true}).click();
@@ -203,6 +233,6 @@ function policy(effect,actions,resource){return JSON.stringify({
     assert.equal((await request(operator,href(account))).data.items.some(i=>i.id===created.id),false);
     assert.deepEqual(errors,[]);
     writeFileSync(path.join(out,'kubernetes-directory-ids.json'),JSON.stringify({alpha,beta,gamma,created:created.id}));
-    console.log('Kubernetes directory: account/group inheritance, project/user grants, explicit Deny, role narrowing, denied cross-account calls, update/soft-delete and stale overwrite all verified.');
+    console.log('Kubernetes directory: account/group inheritance, project/user grants, explicit Deny, role narrowing, denied cross-account calls, lazy editor, same-session revoke/restore, update/soft-delete and stale overwrite all verified.');
   }finally{await browser.close();}
 })().catch(e=>{console.error(e);process.exitCode=1;});
