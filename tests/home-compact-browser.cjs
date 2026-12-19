@@ -402,8 +402,70 @@ const host=service=>{
     assert.equal((await json('/api/session')).revision,fixtureRevision);
     assert.equal(writeRequests.length,2);
     page.off('request',trackConfirmation);
-    await other.close();
     console.log('Denied project on relogin: old scope stays pinned with no detail or write; explicit navigation opens the allowed sibling.');
+
+    // Product collection permissions are independent from IAM project visibility.
+    const inventorySlug='product-scope-test';
+    const inventoryProject=await adminChange({kind:'project',account:owner,code:inventorySlug,name:'产品范围测试项目'});
+    const productLists=[
+      ['dns','/api/dns/zones','dns-mutation',403,'无法显示数据'],
+      ['kubernetes','/api/kubernetes/clusters','cluster-mutation',200,'此页暂无集群'],
+    ];
+    async function openInventory(service,listPath,slug,scope,expected,{empty=false,errorText,id}={}){
+      const site=host(service), url=new URL('/',site), calls=[];
+      url.search=new URLSearchParams({account:'compact-test',project:slug,role:''});
+      const observe=req=>{
+        const reqUrl=new URL(req.url());
+        if(reqUrl.origin===site&&reqUrl.pathname===listPath)calls.push(reqUrl.searchParams.get('scope'));
+      };
+      page.on('request',observe);
+      try{
+        const pending=page.waitForResponse(r=>match(site,listPath.slice(5))(r));
+        await page.goto(url.href);
+        const res=await pending, body=await res.json();
+        assert.equal(res.status(),expected,JSON.stringify({service,scope,body}));
+        if(expected===403)assert.equal('items' in body,false);
+        else if(empty)assert.deepEqual(body.items,[]);
+        else if(id)assert.deepEqual(body.items.map(item=>item.id),[id],service);
+        else assert.ok(Array.isArray(body.items),service);
+        if(errorText)await page.getByText(errorText,{exact:true}).waitFor();
+        assert.equal(new URL(page.url()).pathname,url.pathname,service);
+        assert.deepEqual([...new URL(page.url()).searchParams].sort(),[...url.searchParams].sort(),service);
+        assert.deepEqual(calls,[scope],service+' must not read another scope or retry on denial');
+      }finally{page.off('request',observe);}
+    }
+
+    const inventoryFixtures=new Map();
+    for(const [service,listPath,intent] of productLists){
+      const ids=[];
+      for(const [slug,scope,side] of [[inventorySlug,inventoryProject,'original'],['resume-sibling',sibling,'sibling']]){
+        await openInventory(service,listPath,slug,scope,200);
+        const saved=await page.evaluate(async ({path,scope,intent,name})=>{
+          const r=await fetch(path+'?'+new URLSearchParams({scope}),{method:'POST',
+            headers:{'Content-Type':'application/json','X-ACloud-Intent':intent},
+            body:JSON.stringify({name,description:''})});
+          return {status:r.status,body:await r.json()};
+        },{path:listPath,scope,intent,name:service==='dns'?side+'-scope.test':side+' scope cluster'});
+        assert.equal(saved.status,201,JSON.stringify(saved.body));
+        assert.ok(saved.body.id);
+        ids.push(saved.body.id);
+        await openInventory(service,listPath,slug,scope,200,{id:saved.body.id});
+      }
+      inventoryFixtures.set(service,ids);
+    }
+    fixtureRevision=(await json('/api/session',undefined,200,other)).revision;
+    const inventoryDeny=await adminChange({kind:'policy',scope:inventoryProject,name:'仅拒绝当前项目产品目录',
+      document_json:JSON.stringify({Version:'2012-10-17',Statement:[
+        {Effect:'Deny',Action:['dns:ListZones','kubernetes:ListClusters'],Resource:'*'},
+      ]})});
+    const inventoryDenyRole=await adminChange({kind:'role',scope:inventoryProject,name:'当前项目产品目录拒绝角色',policies:[inventoryDeny]});
+    await adminChange({kind:'grant',scope:inventoryProject,subject_kind:'user',subject:'gaoyan',role:inventoryDenyRole});
+    for(const [service,listPath,,status,errorText] of productLists){
+      await openInventory(service,listPath,inventorySlug,inventoryProject,status,{empty:true,errorText});
+      await openInventory(service,listPath,'resume-sibling',sibling,200,{id:inventoryFixtures.get(service)[1]});
+    }
+    console.log('Denied product inventory: DNS and Kubernetes keep the requested project pinned; explicit sibling navigation succeeds.');
+    await other.close();
 
     await page.goto(origin);
     await welcome.waitFor();
