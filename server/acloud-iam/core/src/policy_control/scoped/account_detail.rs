@@ -125,6 +125,9 @@ fn users(g:&Graph,actor:&str,q:&Query,search:&str,after:Option<&Key>,items:&mut 
     let mut direct=index.direct.get(account).into_iter().flat_map(|set|set.range::<str,_>((Excluded(from),Unbounded))).peekable();
     let mut extra=index.account_extra.get(account).into_iter().flat_map(|set|set.range::<str,_>((Excluded(from),Unbounded))).peekable();
     let mut projects=BTreeMap::<&str,bool>::new();
+    let mut shared=None;
+    let mut saw_child_window=false;
+    let mut tried_shared=false;
     let mut last=None;
     let prefix=format!("{account}/");
     let mut candidates=std::iter::from_fn(move || match (direct.peek(),extra.peek()){
@@ -158,8 +161,22 @@ fn users(g:&Graph,actor:&str,q:&Query,search:&str,after:Option<&Key>,items:&mut 
                 let children:Vec<_>=missing.iter().copied().filter(|&id|
                     g.scopes.get(id).is_some_and(|s|s.kind=="project"&&s.parent==account&&g.access(actor,id))
                 ).collect();
-                let verdicts=workspace_project_authority::Authority::project_collection_window(
-                    g,actor,None,"iam:ListUsers",&children)?;
+                // Keep the compact initial window for ordinary pages.
+                // Sparse pages may need several windows before finding
+                // enough users; reuse one proof on the pinned graph there.
+                if !children.is_empty(){
+                    if saw_child_window&&!tried_shared{
+                        tried_shared=true;
+                        shared=workspace_project_authority::Authority::shared_account_user_collection(
+                            g,actor,account,&children)?;
+                    }
+                    saw_child_window=true;
+                }
+                let verdicts=if let Some(authority)=shared.as_ref(){
+                    children.iter().map(|&id|authority.visible(&g.scopes[id])).collect()
+                }else{
+                    workspace_project_authority::Authority::project_collection_window(g,actor,None,"iam:ListUsers",&children)?
+                };
                 // A denied child list cannot contribute users through its parent.
                 for id in missing{projects.insert(id,false);}
                 for (project,decision) in children.into_iter().zip(verdicts){

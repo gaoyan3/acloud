@@ -388,6 +388,18 @@ impl<'a> Authority<'a>{
         Self{fixed_arn:Some(arn.into()),..Self::for_collection(g,actor,active,"iam:ListRoleSubjects")}
     }
 
+    // Optional reusable proof for later windows in the same account-user
+    // page. Only bounded attachment families qualify. Evaluate visibility
+    // for the exact projects the caller actually needs, not all members.
+    pub(super) fn shared_account_user_collection(g:&'a Graph,actor:&'a str,account:&'a str,
+        batch:&[&'a str])->R<Option<Self>>{
+        if !ProjectAttachments::load(g,actor,account,None).reusable_for_picker(){return Ok(None);}
+        let mut proof=Self::for_collection(g,actor,None,"iam:ListUsers");
+        proof.compile(batch.iter().map(|&id|&g.scopes[id]))?;
+        if proof.programs.iter().any(Option::is_none){return Ok(None);}
+        Ok(Some(proof))
+    }
+
     pub(super) fn project_collection_window(g:&'a Graph,actor:&'a str,active:Option<&'a ActiveRole>,
         action:&'static str,batch:&[&'a str])->R<Vec<R<bool>>>{
         let mut policy=Self::for_collection(g,actor,active,action);

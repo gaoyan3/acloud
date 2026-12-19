@@ -1,0 +1,132 @@
+"""Real Account user pages whose visible project-only users are sparse."""
+import argparse
+import json
+import os
+from pathlib import Path
+import runpy
+import secrets
+from statistics import median
+from time import perf_counter
+
+helpers=runpy.run_path(str(Path(__file__).with_name("product-policy-rollover-local.py")))
+c,f=helpers["console"],helpers["fixture"]
+ACCOUNT="a/default"
+ACCOUNT_ARN="arn:acloud:iam::100000000000:account/100000000000"
+ROUTE="/api/account/details-page"
+NEEDLE="Sparse Account users fixture"
+
+
+def run(args):
+    password=secrets.token_urlsafe(24)
+    actor="sparse-account-user-reader"
+    projects=[f"{ACCOUNT}/detail-sparse-p{i:03}" for i in range(170)]
+    numbers=[f"1000000000007{i:03}" for i in range(len(projects))]
+    people=[f"zz-sparse-detail-{i:03}" for i in range(len(projects)*2)]
+    arns=[f"arn:acloud:iam::100000000000:project/{n}" for n in numbers]
+    allowed=set(range(150,170))
+    traces=[]
+    results=[]
+    args.out.mkdir(parents=True,exist_ok=True)
+    with f.servers(mysqld=os.environ["ACLOUD_REVIEW_MYSQLD"],mysql=os.environ["ACLOUD_REVIEW_MYSQL"]) as db:
+        creds=f.bootstrap(db,admin_hash=f.fixture_argon2id(password))
+        def sql(table, rows):
+            return f"INSERT INTO {table} VALUES "+",".join(rows)+";"
+        db["iam"].root("USE `acloud-iam`;" +
+            sql("scoped_scope",(f"('{p}','{ACCOUNT}','project','detail-sparse-p{i:03}','Fixture {i:03}')" for i,p in enumerate(projects))) +
+            sql("scoped_workspace_number",(f"('{n}','{p}')" for n,p in zip(numbers,projects))) +
+            sql("scoped_user",(f"('{u}','{NEEDLE} {u}')" for u in people)) +
+            sql("scoped_user_login",(f"('{u}','{u}')" for u in people)) +
+            sql("scoped_member",(f"('{u}','{projects[i//2]}')" for i,u in enumerate(people))))
+        with c.serve(args.bin_dir.resolve(),db,creds,args.out.resolve(),fixture_password=password,
+                     policy_proxy=lambda upstream:c.trace_policy_http(upstream,traces,version_proof=True)) as (ports,unavailable):
+            iam,account,pdp=(ports[k] for k in ("iam","account","policy"))
+            def login(user):
+                _,header=c.expect(c.request(iam,"/api/login",method="POST",
+                    payload={"username":user,"password":password}),{200},"fixture login")
+                return header["set-cookie"].split(";",1)[0]
+            admin=login("admin")
+            def change(kind,*,account_api=False,wait=True,**payload):
+                session,_=c.expect(c.request(iam,"/api/session",cookie=admin),{200},"current revision")
+                result,_=c.expect(c.request(account if account_api else iam,
+                    "/api/account/changes" if account_api else "/api/scoped/changes",method="POST",
+                    cookie=admin,intent="account-admin" if account_api else None,
+                    payload={"expected_revision":session["revision"],"change":{"kind":kind,**payload}}),{201},kind)
+                if wait:c.wait_policy_revision(pdp,result["revision"])
+                return result
+            def doc(projects,denied=()):
+                statements=[
+                    {"Effect":"Allow","Action":["iam:GetAccount","iam:ViewAccountConsole","iam:ListUsers"],"Resource":ACCOUNT_ARN},
+                    {"Effect":"Allow","Action":"iam:ListUsers","Resource":[arns[i] for i in sorted(projects)]},
+                ]
+                if denied:
+                    statements.append({"Effect":"Deny","Action":"iam:ListUsers","Resource":[arns[i] for i in sorted(denied)]})
+                return json.dumps({"Version":"2012-10-17","Statement":statements})
+            uid=change("user",account_api=True,username=actor,password=password)["id"]
+            change("add_member",scope=ACCOUNT,username=actor)
+            change("grant",scope="system",role="system/personal-self-service",subject_kind="user",subject=uid)
+            name="Sparse project list policy"
+            policy=change("policy",scope=ACCOUNT,name=name,document_json=doc(allowed))["id"]
+            role=change("role",scope=ACCOUNT,name=name,policies=[policy])["id"]
+            revision=change("grant",scope=ACCOUNT,role=role,subject_kind="user",subject=uid)["revision"]
+            if args.local_variants:
+                # More local families than the reusable proof supports.
+                # These unrelated list actions do not alter user visibility.
+                for i,project in enumerate(projects[:5]):
+                    variant=change("policy",scope=project,name=f"Local family {i}",document_json=json.dumps({
+                        "Version":"2012-10-17","Statement":[
+                            {"Effect":"Allow","Action":"iam:ListGroups","Resource":arns[i]}]}))["id"]
+                    local_role=change("role",scope=project,name=f"Local family {i}",policies=[variant])["id"]
+                    revision=change("grant",scope=project,role=local_role,subject_kind="user",subject=uid)["revision"]
+            cookie=login(actor)
+
+            def read(current,limit,cursor=None,status=200):
+                start=len(traces)
+                now=perf_counter()
+                result,_=c.expect(c.request(account,ROUTE,method="POST",cookie=cookie,intent="account-admin",
+                    payload={"account":ACCOUNT,"tab":"users","query":NEEDLE,"limit":limit,"cursor":cursor}),{status},"account user page")
+                elapsed=(perf_counter()-now)*1000
+                wire=traces[start:]
+                assert wire and set(wire[0][1])=={"iam:ViewAccountConsole","iam:ListUsers","iam:GetAccount"},wire
+                assert all(row[1] and set(row[1])=={"iam:ListUsers"} for row in wire[1:]),wire
+                if not args.local_variants:assert all(len(row[1])==1 for row in wire[1:]),wire
+                if status!=200:
+                    assert set(result)=={"error"} and len(wire)==1 and wire[0][0]==502,wire
+                    return None,None,len(wire),elapsed
+                assert all(code==200 and asked==used==current and exact for code,_,_,asked,used,exact in wire),wire
+                assert result["revision"]==current
+                return [row["id"] for row in result["items"]],result["next_cursor"],len(wire),elapsed
+
+            expected=[user for i,user in enumerate(people) if i//2 in allowed]
+            old=None
+            for count in (15,50):
+                ms=[]; calls=set()
+                for i in range(18):
+                    wanted=expected[:count]
+                    got,cursor,count_rpcs,elapsed=read(revision,count)
+                    assert got==wanted and bool(cursor)==(len(expected)>count)
+                    if count==15:old=cursor
+                    if i>=3:ms.append(elapsed); calls.add(count_rpcs)
+                assert len(calls)==1,calls
+                if args.max_requests is not None:assert max(calls)<=args.max_requests,calls
+                if args.local_variants:assert min(calls)>3,calls
+                results.append({"limit":count,"requests":max(calls),"p50_ms":round(median(ms),3)})
+            assert old
+            denied={160,166}
+            remaining=allowed-denied
+            changed=change("edit_policy",policy=policy,name=name,description="",
+                           document_json=doc(allowed,denied),wait=False)["revision"]
+            wanted=[user for i,user in enumerate(people) if i//2 in remaining and user>expected[14]]
+            assert read(changed,50,old)[:2]==(wanted,None)
+            with unavailable("policy"):
+                read(changed,50,old,status=503)
+            assert read(changed,50,old)[:2]==(wanted,None)
+    print(json.dumps(results,sort_keys=True))
+
+
+if __name__=="__main__":
+    p=argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--bin-dir",type=Path,required=True)
+    p.add_argument("--out",type=Path,required=True)
+    p.add_argument("--max-requests",type=int)
+    p.add_argument("--local-variants",action="store_true",help="exercise the bounded proof fallback")
+    run(p.parse_args())
