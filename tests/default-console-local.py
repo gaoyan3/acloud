@@ -114,7 +114,8 @@ with tempfile.TemporaryDirectory(prefix="acloud-products-") as d,contextlib.Exit
         options_policy=f"http://127.0.0.1:{options_fault[0]}" if options_fault else edge_base
         home_compact=os.environ.get("ACLOUD_TEST_HOME_COMPACT")=="1"
         group_page=os.environ.get("ACLOUD_TEST_GROUP_MEMBERS_PAGING")=="1"
-        if home_compact or group_page:
+        workspace_switch=os.environ.get("ACLOUD_TEST_WORKSPACE_SWITCH_PAGING")=="1"
+        if home_compact or group_page or workspace_switch:
             import runpy
             trace_policy=runpy.run_path(str(repo/"tests/four-service-console-local.py"))["trace_policy_http"]
             class ReadBudget:
@@ -474,7 +475,6 @@ with tempfile.TemporaryDirectory(prefix="acloud-products-") as d,contextlib.Exit
             def dns_status():
                 with urllib.request.urlopen(url,timeout=1) as r:return r.status
             assert wait(dns_status)==200
-        workspace_switch=os.environ.get("ACLOUD_TEST_WORKSPACE_SWITCH_PAGING")=="1"
         kube_check=os.environ.get("ACLOUD_TEST_KUBERNETES_DIRECTORY")=="1"
         inventory_check=os.environ.get("ACLOUD_TEST_KUBERNETES_INVENTORY")=="1"
         kube_env={}

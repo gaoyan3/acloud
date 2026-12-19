@@ -78,7 +78,26 @@ fn page_with_parent(g:&Graph,actor:&str,q:Query,purpose:Purpose<'_>)->R<Value>{
         }
     };
     if management&&account.is_some_and(|id|!g.access(actor,id)){return Err(forbidden());}
-    if let Some(id)=account.filter(|_|management){if !can_list(id)?{return Err(forbidden());}}
+    let mut management_label=None;
+    if let Some(id)=account.filter(|_|management){
+        if grant_options{
+            if !can_list(id)?{return Err(forbidden());}
+        }else{
+            let scope=g.scopes.get(id).filter(|scope|scope.kind=="account").ok_or_else(forbidden)?;
+            if let Some(role)=active{g.selected_at(actor,role,&scope.id)?;}
+            let collection=read_batch::Check::workspace(g,scope,"iam:ListProjects");
+            let label=read_batch::Check::one(&scope.id,IamKind::Account,g.scope_arn(scope));
+            let decisions=read_batch::parent_collection_visibility(g,actor,active,&[&collection,&label])?;
+            let [list,label]=decisions.as_slice() else{
+                return Err(Fault(StatusCode::SERVICE_UNAVAILABLE,"Policy 判定不完整"));
+            };
+            if !default_roles::check_outcome(&[*list])?{return Err(forbidden());}
+            list_coverage.borrow_mut().insert(scope.id.as_str(),true);
+            // A readable project list does not authorize its account label.
+            // Keep the independent verdict, using it only for search/render.
+            management_label=Some((scope.id.as_str(),*label));
+        }
+    }
     let after:Option<Key>=q.cursor.as_ref().map(|raw|->R<Key>{
         if raw.len()>2048{return Err(bad("分页位置无效"));}
         let bytes=URL_SAFE_NO_PAD.decode(raw).map_err(|_|bad("分页位置无效"))?;
@@ -96,11 +115,14 @@ fn page_with_parent(g:&Graph,actor:&str,q:Query,purpose:Purpose<'_>)->R<Value>{
     let mut items=Vec::with_capacity(q.limit);
     let mut last=None;
     let mut next=None;
-    // Only the nested account-detail call can seed this cache. Search,
-    // labels and project checks still use the caller's own view.
+    // The nested detail path already checked the same parent label.
+    // Management uses the independent account verdict from its paired request.
     let parent_read=std::cell::RefCell::new(BTreeMap::<&str,bool>::from_iter(
         readable_parent.filter(|p|active.is_none()&&account==Some(p.id.as_str())).map(|p|(p.id.as_str(),true))));
     let read_parent=|parent_id:&str|->R<bool>{
+        if let Some((_,decision))=management_label.filter(|(id,_)|*id==parent_id){
+            return default_roles::check_outcome(&[decision]);
+        }
         let parent=&g.scopes[parent_id];
         match parent_read.borrow_mut().entry(&parent.id){
             std::collections::btree_map::Entry::Occupied(e)=>Ok(*e.get()),

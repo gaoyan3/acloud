@@ -195,27 +195,26 @@ const showName=n=>'分页项目 '+String(n).padStart(2,'0');
     const listOnlyRole=await edit({kind:'role',scope:account,name:'仅项目目录',policies:[listOnlyPolicy]});
     await edit({kind:'grant',scope:account,subject_kind:'user',subject:loginName,role:listOnlyRole});
     const activeProjectList={...pq,active_role:{account,role:listOnlyRole}};
-    assert.deepEqual((await request(admin,projectDirectory,activeProjectList)).items.map(row=>row.id),
-      listing.items.map(row=>row.id));
+    const narrowed=await request(admin,projectDirectory,activeProjectList);
+    assert.deepEqual(narrowed.items.map(row=>row.id),listing.items.map(row=>row.id));
+    assert(narrowed.items.every(row=>row.account_name===null),'a list-only active role cannot show account labels');
     assert.deepEqual((await request(admin,projects,activeProjectList)).items,[]);
-    const policyLog=process.env.ACLOUD_CONSOLE_POLICY_LOG;
-    if(policyLog){
-      const trace=async(limit)=>{
-        const offset=fs.statSync(policyLog).size;
-        const result=await request(admin,projectDirectory,{...pq,limit});
-        assert.equal(result.items.length,limit);
-        await new Promise(resolve=>setTimeout(resolve,30));
-        const events=fs.readFileSync(policyLog).subarray(offset).toString().split('\n')
-          .filter(line=>line.startsWith('{')&&line.endsWith('}')).map(JSON.parse)
-          .filter(event=>event.event==='policy_decision'&&event.username===loginName);
-        const actions=events.map(event=>event.action).sort();
-        assert.deepEqual(actions,['iam:GetAccount','iam:ListProjects']);
-        return {actions,rpc:new Set(events.map(event=>event.policy_request_id)).size};
-      };
-      const one=await trace(1), ten=await trace(10);
-      assert.deepEqual(one,ten);
-      console.log(JSON.stringify({project_directory_rows:[1,10],...ten}));
-    }
+    const policyBudget=process.env.ACLOUD_CONSOLE_POLICY_READ_BUDGET;
+    const trace=async limit=>{
+      const offset=fs.statSync(policyBudget).size;
+      const result=await request(admin,projectDirectory,{...pq,limit});
+      assert.equal(result.items.length,limit);
+      const calls=fs.readFileSync(policyBudget).subarray(offset).toString().trim().split('\n')
+        .filter(Boolean).map(JSON.parse);
+      assert.equal(calls.length,1,JSON.stringify(calls));
+      assert.equal(calls[0].status,200);
+      assert.equal(calls[0].version_matches,true);
+      assert.deepEqual(calls[0].actions.slice().sort(),['iam:GetAccount','iam:ListProjects']);
+      return calls[0];
+    };
+    const one=await trace(1),ten=await trace(10);
+    assert.deepEqual(one,ten);
+    console.log(JSON.stringify({project_directory_rows:[1,10],actions:ten.actions,rpc:1,version_matches:true}));
     const permissionRole=async(name,action,resource)=>{
       const document_json=JSON.stringify({Version:'2012-10-17',Statement:[{Effect:'Deny',Action:action,Resource:resource}]});
       const policy=await edit({kind:'policy',scope:account,name,document_json});
@@ -232,6 +231,19 @@ const showName=n=>'分页项目 '+String(n).padStart(2,'0');
     await page.goto(ui.href);
     assert.equal((await tableRead).status(),200);
     await page.getByRole('table').getByText(showName(12),{exact:true}).waitFor();
+    const privateLabel={...pq,query:'切换分页账号'};
+    const withAccountLabel=await request(admin,projectDirectory,privateLabel);
+    assert(withAccountLabel.items.length>0&&withAccountLabel.items.every(row=>row.account_name==='切换分页账号'));
+    const labelDeny=await permissionRole('禁止账号显示名称','iam:GetAccount','*');
+    const withoutLabel=await request(admin,projectDirectory,pq);
+    assert.deepEqual(withoutLabel.items.map(row=>row.id),listing.items.map(row=>row.id));
+    assert(withoutLabel.items.every(row=>row.account_name===null));
+    assert.deepEqual((await request(admin,projectDirectory,privateLabel)).items,[]);
+    const deniedLabelNext=await request(admin,projectDirectory,{...pq,cursor:listing.next_cursor});
+    assert.deepEqual(deniedLabelNext.items.map(row=>row.id),moreProjects.items.map(row=>row.id));
+    assert(deniedLabelNext.items.every(row=>row.account_name===null));
+    await edit({kind:'revoke',...labelDeny});
+    assert.deepEqual((await request(admin,projectDirectory,privateLabel)).items,withAccountLabel.items);
     const listDeny=await permissionRole('禁止账号项目管理列表','iam:ListProjects','*');
     await request(admin,projectDirectory,pq,403);
     assert((await request(admin,projects,pq)).items.length>0);
