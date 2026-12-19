@@ -51,6 +51,7 @@ with tempfile.TemporaryDirectory(prefix="acloud-products-") as d,contextlib.Exit
         return child
     api_port,iam_port,iam_static_port,kube_static_port,kube_api_port,account_static_port,account_api_port=[port() for _ in range(7)]
     dns_capacity=int(os.environ.get("ACLOUD_TEST_DNS_LIMITED_CAPACITY","0"))
+    dns_mixed=os.environ.get("ACLOUD_TEST_DNS_CAPACITY_MIXED")=="1"
     if mysql_image := os.environ.get("ACLOUD_TEST_MYSQL_IMAGE"):
         from importlib.util import module_from_spec, spec_from_file_location
         spec=spec_from_file_location("browser_database",repo/"tests/four-service-isolation-local.py")
@@ -125,11 +126,13 @@ with tempfile.TemporaryDirectory(prefix="acloud-products-") as d,contextlib.Exit
                 def append(self,trace):
                     status,actions,_,requested,served,exact=trace
                     line=json.dumps({"status":status,"actions":actions,"version_matches":
-                                     bool(exact and requested==served)})+"\n"
+                                     bool(exact and requested==served),"requested_revision":requested,
+                                     "served_revision":served})+"\n"
                     with (tmp/"policy-read-budget.jsonl").open("a") as file:
                         file.write(line)
             (tmp/"policy-read-budget.jsonl").touch()
-            options_policy=stack.enter_context(trace_policy(edge_port,ReadBudget(),version_proof=True))
+            options_policy=stack.enter_context(trace_policy(edge_port,ReadBudget(),version_proof=True,
+                listen_backlog=64 if dns_mixed else None))
         env.update(keys,ACLOUD_SCOPED_POLICY_URL=options_policy)
         edge_bin=api.with_name("acloud-iam-policy")
         edge_cmd=[str(edge_bin),"scoped-policy",f"127.0.0.1:{edge_port}",backend,str(tmp/"scoped-policy.sqlite")]
@@ -237,7 +240,7 @@ with tempfile.TemporaryDirectory(prefix="acloud-products-") as d,contextlib.Exit
                 limited_scope_fixture["seed"](cur,dns_cur)
                 if dns_capacity:
                     dns_capacity_fixture=runpy.run_path(str(repo/"tests/dns-limited-capacity-fixture.py"))
-                    dns_capacity_fixture["seed"](cur,dns_cur,dns_capacity)
+                    dns_capacity_fixture["seed"](cur,dns_cur,dns_capacity,mixed=dns_mixed)
         assert not dns_capacity or dns_limited_scope
         dns_window_scale=int(os.environ.get("ACLOUD_TEST_DNS_PICKER_WINDOW_SCALE","0"))
         if dns_window_scale:
@@ -622,7 +625,7 @@ with tempfile.TemporaryDirectory(prefix="acloud-products-") as d,contextlib.Exit
                 dns_capacity_fixture["verify"](backend,dns_env["PORTAL_DNS_BACKEND_URL"],pw,cur,
                     tmp/"policy-read-budget.jsonl",tmp/"iam-api.log",out/"dns-limited-capacity.json",
                     dns_capacity,api.parent.name,int(os.environ.get("ACLOUD_TEST_DNS_CAPACITY_ROUNDS","30")),
-                    {"iam":api_child.pid,"policy":edge_child.pid,"dns":dns_child.pid})
+                    {"iam":api_child.pid,"policy":edge_child.pid,"dns":dns_child.pid},mixed=dns_mixed)
             sys.exit(0)
         if dns_limited_scope:
             if os.environ.get("ACLOUD_TEST_DNS_LIMITED_BROWSER")=="1":

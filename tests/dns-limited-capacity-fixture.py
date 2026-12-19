@@ -1,4 +1,5 @@
 """Compare identical sparse and whole-project DNS pages in disposable MySQL."""
+from concurrent.futures import ThreadPoolExecutor
 import json
 import math
 import os
@@ -7,6 +8,8 @@ import platform
 import re
 import statistics
 import time
+import threading
+from urllib.error import HTTPError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
@@ -28,7 +31,7 @@ def candidate_numbers(scale):
     return [i * scale // 11 for i in range(1, 12)]
 
 
-def seed(iam, dns, scale):
+def seed(iam, dns, scale, *, mixed=False):
     assert 10_000 <= scale <= 1_000_000
     numbers = set(candidate_numbers(scale))
     hidden = max(numbers)
@@ -41,7 +44,8 @@ def seed(iam, dns, scale):
     # Three applicable restricted bindings deliberately overlap. The selected
     # reader can see ten distinct zones after another role explicitly denies one.
     all_ids = sorted(map(ident, numbers))
-    for index, ids in ((1, all_ids), (3, all_ids[::2]), (5, all_ids[:3])):
+    direct, inherited = (all_ids[:6], all_ids[3:]) if mixed else (all_ids, all_ids[::2])
+    for index, ids in ((1, direct), (3, inherited), (5, all_ids[:3])):
         grant = ident(index)
         iam.execute("DELETE FROM scoped_limited_grant_resource WHERE grant_id=%s", (grant,))
         iam.executemany("INSERT INTO scoped_limited_grant_resource VALUES (%s,%s)", [(grant, item) for item in ids])
@@ -115,7 +119,7 @@ def local_host():
     }
 
 
-def verify(iam, dns, password, sql, policy_trace, iam_log, output, scale, build, rounds=30, processes=None):
+def verify(iam, dns, password, sql, policy_trace, iam_log, output, scale, build, rounds=30, processes=None, mixed=False):
     assert 10 <= rounds <= 300
     processes = processes or {}
     enable_statements(sql)
@@ -219,6 +223,96 @@ def verify(iam, dns, password, sql, policy_trace, iam_log, output, scale, build,
             "policy_requests_per_page": max(rpcs[label]), "policy_checks_per_page": max(checks[label]),
             "explain_analyze": plans[label],
         }
+    if mixed:
+        result["mixed_revocation"] = verify_mixed(iam,dns,password,sent["sparse"],reference,policy_trace)
     output.write_text(json.dumps(result, indent=2) + "\n")
     print(json.dumps({**result, **{k: {m: v for m, v in result[k].items() if m != "explain_analyze"} for k in USERS}}),
           flush=True)
+
+def verify_mixed(iam, dns, password, cookie, reference, policy_trace):
+    """Keep a selected role and one pre-change DNS cursor through a real IAM write."""
+    _, headers = call(iam + "/api/login", body={"username": "gaoyan", "password": password})
+    admin = headers["Set-Cookie"].split(";", 1)[0]
+    session, _ = call(iam + "/api/session", admin)
+    revision = session["revision"]
+    endpoint = dns + "/api/dns/zones"
+    query = {"scope": SCOPE, "role": ROLE, "limit": 20}
+    first, _ = call(endpoint, cookie, args={**query, "limit": 3})
+    cursor = first["next_after"]
+    assert [(row["id"], row["name"]) for row in first["items"]] == reference[:3]
+    assert cursor == reference[2][1]
+    older, remaining = reference[3:], reference[3:6]
+    assert len(older) == 7 and len(remaining) == 3
+    workers = 8
+    start = threading.Barrier(workers+1, timeout=15)
+    condition = threading.Condition()
+    state = {"commit_start": None,"commit_ack": None,"pre": 0,"racing": 0,"post": 0}
+    latency = {"pre": [], "racing": [], "post": []}
+    outcomes = {"pre": [], "racing": [], "post": []}
+    stop=threading.Event()
+
+    def read_loop():
+        start.wait()
+        for _ in range(60):
+            if stop.is_set():
+                return
+            begin=time.perf_counter()
+            try:
+                page, _=call(endpoint,cookie,args={**query,"after":cursor})
+                status=200
+                items=[(row["id"],row["name"]) for row in page["items"]]
+                assert page["next_after"] is None
+            except HTTPError as error:
+                status=error.code
+                data=json.load(error)
+                assert status==503 and "items" not in data, (status,data)
+                items=None
+            end=time.perf_counter()
+            with condition:
+                commit_start,commit_ack=state["commit_start"],state["commit_ack"]
+                if commit_start is None or end < commit_start:
+                    phase="pre"
+                    assert status==200 and items==older, (phase,status,items)
+                elif commit_ack is not None and begin >= commit_ack:
+                    phase="post"
+                    assert items is None or items==remaining, (phase,status,items)
+                else:
+                    phase="racing"
+                    assert items is None or items in (older,remaining), (phase,status,items)
+                state[phase]+=1
+                latency[phase].append((end-begin)*1000)
+                outcomes[phase].append(status)
+                condition.notify_all()
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        jobs=[pool.submit(read_loop) for _ in range(workers)]
+        try:
+            start.wait()
+            with condition:
+                assert condition.wait_for(lambda: state["pre"]>=16 or any(j.done() for j in jobs),timeout=25)
+                assert state["pre"]>=16,state
+                state["commit_start"]=time.perf_counter()
+            revoked,_=call(iam+"/api/scoped/changes",admin,body={"expected_revision":revision,
+                "change":{"kind":"remove_group_member","group":SCOPE+"/developers","user":USERS["sparse"]}})
+            assert revoked["revision"]==revision+1,revoked
+            with condition:
+                state["commit_ack"]=time.perf_counter()
+                assert condition.wait_for(lambda: outcomes["post"].count(200)>=48 or any(j.done() for j in jobs),timeout=30)
+                assert outcomes["post"].count(200)>=48,(state,outcomes)
+        finally:
+            stop.set()
+        for job in jobs:
+            job.result()
+    assert state["racing"]>=1, state
+    assert outcomes["post"].count(200)>=48,outcomes
+    pos=len(trace_lines(policy_trace))
+    final,_=call(endpoint,cookie,args={**query,"after":cursor})
+    assert [(row["id"],row["name"]) for row in final["items"]]==remaining
+    latest=trace_lines(policy_trace)[pos:]
+    assert len(latest)==2 and all(r["status"]==200 and r["version_matches"]
+        and r["requested_revision"]==revoked["revision"] for r in latest),latest
+    return {"concurrency":workers,"same_cookie_and_cursor":True,"old_results_after_ack":0,
+        "confirmed_revision":revoked["revision"],"reads":{phase:len(statuses) for phase,statuses in outcomes.items()},
+        "unavailable":{phase:statuses.count(503) for phase,statuses in outcomes.items()},
+        "commit_http_ms":round((state["commit_ack"]-state["commit_start"])*1000,3),
+        "post_confirmation_p95_ms":percentile(latency["post"],.95)}
