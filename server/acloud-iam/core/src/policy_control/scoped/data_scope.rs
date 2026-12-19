@@ -401,6 +401,10 @@ mod tests {
     const PROJECT: &str = "a/demo/prod";
     const OWNER: &str = "1234567890123456";
     pub(super) fn fixture() -> Graph {
+        fixture_with_exit_actors(false)
+    }
+
+    fn fixture_with_exit_actors(exit_actors: bool) -> Graph {
         let mut wire:Wire=serde_json::from_value(json!({
             "revision":7,"registry":{"actions":{"dns:ListZones":{
                 "resource_types":{"zone":"arn:acloud:dns::*:*"},"required_types":["zone"]
@@ -446,6 +450,27 @@ mod tests {
             wire.role_policies
                 .insert(role.into(), BTreeSet::from([role.into()]));
         }
+        if exit_actors {
+            let tenant = "a/demo";
+            for (role, actions, effect) in [
+                ("exit-operator", json!(["iam:RemoveAccountMember", "iam:RemoveMember", "iam:RevokeRole"]), "Allow"),
+                ("exit-membership-only", json!(["iam:RemoveAccountMember", "iam:RemoveMember"]), "Allow"),
+                ("exit-deny-revoke", json!("iam:RevokeRole"), "Deny"),
+            ] {
+                let entry = Entry {id:role.into(), owner:tenant.into(), name:role.into(), reusable:true};
+                wire.roles.insert(role.into(), entry.clone());
+                wire.role_policies.insert(role.into(), BTreeSet::from([role.into()]));
+                wire.policies.insert(role.into(), (entry, json!({"Version":"2012-10-17","Statement":[{
+                    "Effect":effect,"Action":actions,"Resource":"*"
+                }]}).to_string()));
+                if effect == "Allow" {
+                    wire.grants.push(Grant {
+                        kind:"user".into(), subject:"bob".into(), role:role.into(), scope:tenant.into()
+                    });
+                }
+            }
+            wire.members.get_mut("alice").unwrap().insert(tenant.into(),false);
+        }
         // Only the scoped compiler builds DNS child projections.
         let mut registry = wire.registry.clone();
         registry["revision"] = json!(wire.revision);
@@ -471,6 +496,32 @@ mod tests {
             "include".into(),
         ]
     }
+    #[test]
+    fn exit_cleanup_needs_current_policy_for_membership_and_every_revoke() {
+        let mut g = fixture_with_exit_actors(true);
+        let mut index = Index::default();
+        header(&g, &mut index, row(1, "user", "alice", "reader")).unwrap();
+        index.resource(1, 10).unwrap();
+        g.limited = index.finish().unwrap();
+        let check = |g: &Graph, role: Option<&str>, revision, mode| {
+            let selected = role.map(|role| ActiveRole { account:"a/demo".into(), role:role.into() });
+            let scope = if matches!(mode, MembershipExit::Exact) { PROJECT } else { "a/demo" };
+            default_roles::authorize_restricted_member_exit(
+                g, "bob", "alice", scope, selected.as_ref(), mode, revision,
+            ).map(|rows| rows.into_iter().map(|row| row.grant_id).collect::<Vec<_>>())
+                .map_err(|err| err.0)
+        };
+        for mode in [MembershipExit::Exact, MembershipExit::AccountTree] {
+            assert_eq!(check(&g, None, g.revision, mode), Ok(vec![1]));
+            assert_eq!(check(&g, Some("exit-membership-only"), g.revision, mode), Err(StatusCode::FORBIDDEN));
+            assert_eq!(check(&g, None, g.revision - 1, mode), Err(StatusCode::CONFLICT));
+        }
+        g.grants.entry(("user".into(),"bob".into())).or_default()
+            .push(("exit-deny-revoke".into(),"a/demo".into()));
+        assert_eq!(check(&g, Some("exit-operator"), g.revision, MembershipExit::AccountTree),
+            Err(StatusCode::FORBIDDEN));
+    }
+
     #[test]
     fn member_exit_distinguishes_exact_account_tree_and_group_grants() {
         let mut g = fixture();

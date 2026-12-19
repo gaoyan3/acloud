@@ -145,6 +145,37 @@ pub(super) fn member_removal_checks<'a>(g:&'a Graph,actor:&str,subject:&str,scop
     Ok(checks)
 }
 
+/// Complete submit-time proof for member cleanup. Consumers must persist the
+/// returned rows and their audit in the transaction for this same revision.
+#[allow(dead_code)] // No cleanup writer is exposed until audit and DB acceptance are ready.
+pub(super) fn authorize_restricted_member_exit<'a>(
+    g: &'a Graph, actor: &str, subject: &str, scope: &'a str, active: Option<&ActiveRole>,
+    mode: data_scope::MembershipExit, expected_revision: u64,
+)->R<Vec<data_scope::RemovedBinding<'a>>>{
+    if g.revision != expected_revision {
+        return Err(conflict());
+    }
+    let subject = g.user_id(subject).ok_or_else(not_found)?;
+    let rows = g.limited.member_exit(g, subject, scope, mode)?;
+    let mut checks = match mode {
+        data_scope::MembershipExit::Exact => {
+            g.members.get(subject).and_then(|members| members.get(scope)).ok_or_else(not_found)?;
+            member_removal_checks(g, actor, subject, scope, active)?
+        }
+        data_scope::MembershipExit::AccountTree => {
+            account_member(g, actor, scope, subject)?;
+            let arn = g.user_arn(subject).ok_or_else(not_found)?;
+            vec![read_batch::Check::target(scope, "iam:RemoveAccountMember", Some(arn))]
+        }
+    };
+    for row in &rows {
+        let role = g.roles.get(row.role).ok_or_else(forbidden)?;
+        checks.push(binding_check(g, actor, row.scope, role, true, false, active)?);
+    }
+    require_binding(g, actor, &checks, active)?;
+    Ok(rows)
+}
+
 pub(super) fn check_outcome(decisions:&[Decision])->R<bool>{
     if decisions.iter().any(|d|!matches!(d,Decision::Allow|Decision::ExplicitDeny|Decision::ImplicitDeny)){
         return Err(Fault(StatusCode::SERVICE_UNAVAILABLE,"Policy 未能完成权限判定"));
