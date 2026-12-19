@@ -1,5 +1,6 @@
 const assert=require('node:assert/strict');
 const path=require('node:path');
+const fs=require('node:fs');
 const {chromium}=require(process.env.PLAYWRIGHT_MODULE||'playwright-core');
 const origin=process.env.ACLOUD_IAM_TEST;
 const host=service=>{
@@ -67,12 +68,50 @@ const host=service=>{
     const newContext=await json('/api/scoped/workspace-context',{product:'iam',scope:accountId},200);
     assert.equal(newContext.selected.id,accountId);
 
+    // Re-enter the launcher in the same session. Only identity and the
+    // current navigation context are needed before selecting a product.
+    const pageRequests=[];
+    const track=request=>{
+      const url=new URL(request.url());
+      if(url.origin===origin&&url.pathname.startsWith('/api/'))pageRequests.push(request.method()+' '+url.pathname);
+    };
+    const policyLog=process.env.ACLOUD_CONSOLE_POLICY_LOG;
+    const offset=fs.statSync(policyLog).size;
+    page.on('request',track);
     const get=page.waitForResponse(match(origin,'session'));
     await page.goto(origin);
     const light=await expectHomeResponse(await get);
     assert.equal(light.revision,scoped.revision);
     assert.equal(light.user.id,scoped.user.id);
     await welcome.waitFor();
+    await page.getByTestId('home-iam').waitFor();
+    await page.getByTestId('home-account').waitFor();
+    page.off('request',track);
+    assert.deepEqual(pageRequests,['GET /api/session','POST /api/scoped/workspace-context']);
+    const readActions=new Set(['iam:GetOwnSession','iam:ListOwnWorkspaces','iam:ListWorkspace','iam:GetAccount','iam:GetProject']);
+    function launcherChecks(){
+      return fs.readFileSync(policyLog).subarray(offset).toString().split('\n').flatMap(line=>{
+        if(!line.startsWith('{'))return [];
+        try{const event=JSON.parse(line);return event.event==='policy_decision'?[event]:[];}
+        catch{return [];}
+      });
+    }
+    await assertPolicyReads();
+    async function assertPolicyReads(){
+      const stop=Date.now()+2000;
+      let rows=[];
+      do{
+        rows=launcherChecks();
+        if(rows.some(row=>row.action==='iam:GetAccount'))break;
+        await new Promise(resolve=>setTimeout(resolve,25));
+      }while(Date.now()<stop);
+      const actions=rows.map(row=>row.action);
+      assert(actions.includes('iam:GetOwnSession')&&actions.includes('iam:GetAccount'),JSON.stringify(actions));
+      assert(actions.every(action=>readActions.has(action)),JSON.stringify(actions));
+      console.log('Launcher reload: HTTP requests='+pageRequests.length+
+        ', Policy request IDs='+new Set(rows.map(row=>row.policy_request_id)).size+
+        ', read actions='+[...new Set(actions)].sort().join(', '));
+    }
     await page.screenshot({path:path.join(process.env.ACLOUD_CONSOLE_OUT,'01-首页轻量会话.png'),animations:'disabled'});
     const inspections=[
       ['kubernetes','/api/session',body=>body.authenticated&&body.session_view==='home-v1'&&!('scopes' in body)],
@@ -88,7 +127,7 @@ const host=service=>{
     }
     await page.goto(origin);
     await welcome.waitFor();
-    await page.getByLabel('个人菜单：'+name).click();
+    await page.getByTestId('person-menu').click();
     await page.getByRole('button',{name:'退出登录',exact:true}).click();
     await page.getByLabel('密码',{exact:true}).waitFor();
     assert.equal((await json('/api/session')).authenticated,false);
