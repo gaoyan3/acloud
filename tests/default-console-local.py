@@ -611,6 +611,16 @@ with tempfile.TemporaryDirectory(prefix="acloud-products-") as d,contextlib.Exit
             document_fixture["verify"](tmp,api,api_port,pw,keys,spawn,port,wait)
             sys.exit(0)
         if dns_limited_scope:
+            if os.environ.get("ACLOUD_TEST_DNS_LIMITED_BROWSER")=="1":
+                import runpy
+                proxy=runpy.run_path(str(repo/"tests/iam-browser-smoke.py"))["browser_origin"]
+                dist=Path(os.environ.get("ACLOUD_TEST_IAM_DIST",repo/"web/acloud-iam/dist")).resolve()
+                with proxy(dist,{"iam":api_port,"account":account_api_port,"dns":dns_http,"kubernetes":kube_api_port}) as origin:
+                    result=spawn(["node",str(repo/"tests/iam-restricted-grant-readback-browser.cjs")],
+                                 {**os.environ,"ACLOUD_SCOPE_UI":origin,"ACLOUD_CONSOLE_BROWSER_PASSWORD":pw},
+                                 label="restricted-grant-readback-browser")
+                    assert result.wait(timeout=110)==0,"restricted DNS readback browser regression failed"
+                    print((tmp/"restricted-grant-readback-browser.log").read_text(),end="",flush=True)
             with connect_root(database=test_db,ssl_disabled=True,autocommit=True) as db,db.cursor() as cur:
                 limited_scope_fixture["verify"](backend,dns_env["PORTAL_DNS_BACKEND_URL"],pw,
                                                 keys["ACLOUD_DNS_LIFECYCLE_TOKEN"],cur)
