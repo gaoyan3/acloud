@@ -509,6 +509,71 @@ const host=service=>{
     assert.equal(policyLoads.length,2,'returning to the linked-policy tab starts one current read');
     page.off('request',captureLinked);
     console.log('Role linked policies: successful group grant refresh skips the hidden list; returning to it reads the current revision exactly once.');
+
+    // Keep the editor readable, and publish a new exact write Deny while
+    // the first draft is open. The old draft must not be silently retried.
+    fixtureRevision=grantRevision;
+    const itemQuery={workspace:{scope:sibling},kind:'policy',id:lazyPolicy,view:null};
+    const originalPolicy=await json('/api/scoped/catalog-item',itemQuery,200,other);
+    assert.ok(originalPolicy.item.arn);
+    const editUrl=new URL('/policies/actions',iamSite);
+    editUrl.search=new URLSearchParams({account:'compact-test',project:'resume-sibling',role:'',action:'edit_policy',id:lazyPolicy});
+    const edit=page.getByTestId('edit-policy-metadata');
+    const editName=edit.getByRole('textbox',{name:'显示名称',exact:true});
+    const editWrites=[];
+    const observeEdit=req=>{if(match(iamSite,'scoped/changes')(req))editWrites.push(req.postDataJSON());};
+    page.on('request',observeEdit);
+    const beforeOpen=fs.statSync(policyBudget).size;
+    await page.goto(editUrl.href);
+    await editName.fill('取消的策略更名');
+    await edit.getByRole('button',{name:'取消',exact:true}).click();
+    await edit.waitFor({state:'hidden'});
+    const openActions=readChecks(beforeOpen).flatMap(row=>row.actions);
+    assert.ok(openActions.includes('iam:GetPolicy'),JSON.stringify(openActions));
+    assert(!openActions.includes('iam:UpdatePolicy'),JSON.stringify(openActions));
+    assert.deepEqual(editWrites,[]);
+    await page.goto(editUrl.href);
+    await editName.fill('禁止的策略更名');
+    const editDeny=await adminChange({kind:'policy',scope:sibling,name:'禁止编辑测试策略',
+      document_json:JSON.stringify({Version:'2012-10-17',Statement:[
+        {Effect:'Deny',Action:'iam:UpdatePolicy',Resource:originalPolicy.item.arn},
+      ]})});
+    const editDenyRole=await adminChange({kind:'role',scope:sibling,name:'禁止编辑测试角色',policies:[editDeny]});
+    await adminChange({kind:'grant',scope:sibling,subject_kind:'user',subject:'gaoyan',role:editDenyRole});
+    async function savePolicy(expected){
+      const before=fs.statSync(policyBudget).size;
+      const saved=page.waitForResponse(match(iamSite,'scoped/changes'));
+      await edit.getByRole('button',{name:'保存',exact:true}).click();
+      const res=await saved;
+      assert.equal(res.status(),expected);
+      await edit.getByRole('alert').waitFor();
+      const calls=readChecks(before);
+      if(expected===403){
+        assert.equal(calls.length,1);
+        assert.equal(calls[0].version_matches,true);
+        assert.deepEqual(calls[0].actions.slice().sort(),['iam:GetPolicy','iam:UpdatePolicy']);
+      }else assert.deepEqual(calls,[]);
+    }
+    await savePolicy(409);
+    assert.equal(editWrites.length,1);
+    assert.equal(editWrites[0].expected_revision,grantRevision);
+    assert.equal(await edit.getByRole('button',{name:'保存',exact:true}).isDisabled(),true);
+    assert.equal(await editName.inputValue(),'禁止的策略更名');
+    const refreshedItem=page.waitForResponse(match(iamSite,'scoped/catalog-item'));
+    await edit.getByRole('button',{name:'加载最新版本',exact:true}).click();
+    assert.equal((await (await refreshedItem).json()).revision,fixtureRevision);
+    await editName.fill('明确拒绝的策略更名');
+    await savePolicy(403);
+    assert.equal(editWrites.length,2);
+    assert.equal(editWrites[1].expected_revision,fixtureRevision);
+    assert.equal(editWrites[1].change.policy,lazyPolicy);
+    assert.equal(editWrites[1].change.name,'明确拒绝的策略更名');
+    const unchangedPolicy=await json('/api/scoped/catalog-item',itemQuery,200,other);
+    assert.equal(unchangedPolicy.revision,fixtureRevision);
+    assert.deepEqual(unchangedPolicy.item,originalPolicy.item);
+    page.off('request',observeEdit);
+    console.log('Policy editor: open and cancel do not check writes; stale save does not evaluate Policy; current denied save preserves the policy.');
+
     await other.close();
 
     await page.goto(origin);
