@@ -58,7 +58,12 @@ const mockRole={id:'preview-fixture-role',owner:account.id,owner_kind:'account',
     const addQuick=page.getByRole('button',{name:'新增授权 '+roleName,exact:true});
     const dialog=page.getByRole('dialog',{name:'新增授权',exact:true});
     const picker=dialog.getByTestId('quick-role-policies');
-    const candidates=[];
+    const candidates=[], writes=[], previews=[];
+    page.on('request',r=>{
+      const pathname=new URL(r.url()).pathname;
+      if(pathname==='/api/scoped/changes')writes.push(r.postDataJSON());
+      if(pathname==='/api/scoped/role-policy-preview')previews.push(r.postDataJSON());
+    });
     const observeCandidate=r=>{
       if(new URL(r.url()).pathname==='/api/scoped/catalog-page'&&r.postDataJSON()?.exclude_linked_role===role)candidates.push(r);
     };
@@ -68,6 +73,8 @@ const mockRole={id:'preview-fixture-role',owner:account.id,owner_kind:'account',
     await dialog.getByRole('button',{name:'取消',exact:true}).click();
     await dialog.waitFor({state:'hidden'});
     assert.equal(candidates.length,0,'opening and cancelling policy attach must not fetch candidate policies');
+    assert.deepEqual(previews,[],'opening/cancelling must not authorize write preview');
+    assert.deepEqual(writes,[],'opening/cancelling must not write');
     await addQuick.click();
     const opened=page.waitForResponse(r=>new URL(r.url()).pathname==='/api/scoped/catalog-page'
       &&r.request().postDataJSON()?.exclude_linked_role===role);
@@ -80,8 +87,8 @@ const mockRole={id:'preview-fixture-role',owner:account.id,owner_kind:'account',
       await page.getByRole('option',{name:policyName+' · '+policy.id,exact:true}).click();
     }
     await dialog.getByText(roleName,{exact:true}).click();
-    const writes=[];
-    page.on('request',r=>{if(new URL(r.url()).pathname==='/api/scoped/changes')writes.push(r.postDataJSON());});
+    assert.deepEqual(previews,[],'selecting a policy does not trigger preview');
+    assert.deepEqual(writes,[],'selecting a policy does not write');
     const waiting=page.waitForResponse(r=>new URL(r.url()).pathname==='/api/scoped/role-policy-preview');
     await dialog.getByRole('button',{name:'预览授权',exact:true}).click();
     const response=await waiting;
@@ -90,6 +97,7 @@ const mockRole={id:'preview-fixture-role',owner:account.id,owner_kind:'account',
     const expected=policies.map(p=>p.id);
     const change={kind:'role_policy_delta',role,attach:expected,detach:[]};
     assert.deepEqual(response.request().postDataJSON(),{expected_revision:revision,change});
+    assert.deepEqual(previews,[{expected_revision:revision,change}],'explicit preview requests exactly one Policy preview');
     assert.deepEqual(preview.attach.map(p=>p.id),expected);
     if(!dist)assert.match(preview.attach[0].arn,/^arn:acloud:iam:/);
     const list=dialog.getByRole('list',{name:'将关联以下策略',exact:true});
@@ -337,6 +345,7 @@ const mockRole={id:'preview-fixture-role',owner:account.id,owner_kind:'account',
       const chooser=page.getByRole('dialog',{name:'关联策略',exact:true});
       const previewLink=chooser.getByRole('button',{name:'预览关联',exact:true});
       const beforeCancel=writes.length;
+      const previewsBeforeChooser=previews.length;
       await add.click();
       await chooser.waitFor();
       assert.equal(await previewLink.isDisabled(),true);
@@ -360,9 +369,30 @@ const mockRole={id:'preview-fixture-role',owner:account.id,owner_kind:'account',
         },await choice.elementHandle());
       }
       if(snapshots)await page.screenshot({path:path.join(snapshots,'选择关联策略.png'),animations:'disabled'});
+      assert.equal(previews.length,previewsBeforeChooser);
+      assert.equal(writes.length,beforeCancel);
       await previewLink.click();
       await review.getByRole('list',{name:'新增关联',exact:true}).getByText(secondName,{exact:true}).waitFor();
+      assert.equal(previews.length,previewsBeforeChooser+1);
       assert.equal(writes.length,beforeCancel);
+      await review.getByRole('button',{name:'取消',exact:true}).click();
+      await review.waitFor({state:'hidden'});
+      assert.equal(writes.length,beforeCancel);
+      assert.equal(previews.length,previewsBeforeChooser+1);
+      const uncommitted=await post('/scoped/catalog-page',{workspace:{scope:account.id},kind:'policy',linked_role:role,limit:15});
+      assert.equal(uncommitted.status(),200);
+      assert.deepEqual((await uncommitted.json()).items.map(p=>p.id),expected);
+      await add.click();
+      await choice.click();
+      await choice.locator('input').fill(secondName);
+      await page.getByRole('option',{name:secondName+' · '+secondId,exact:true}).click();
+      await page.keyboard.press('Escape');
+      assert.equal(previews.length,previewsBeforeChooser+1);
+      await previewLink.click();
+      await review.getByRole('list',{name:'新增关联',exact:true}).getByText(secondName,{exact:true}).waitFor();
+      assert.equal(previews.length,previewsBeforeChooser+2);
+      assert.equal(writes.length,beforeCancel);
+      console.log('Both policy attach entries: selection never preflights, explicit preview reads once, cancelling preview preserves links.');
       const restored=page.waitForResponse(r=>new URL(r.url()).pathname==='/api/scoped/changes');
       await review.getByRole('button',{name:'确认变更',exact:true}).click();
       const restoredReply=await restored;
