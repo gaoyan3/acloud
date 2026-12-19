@@ -493,6 +493,9 @@ pub(super) fn evaluate_target(
 mod restricted_document_http_test;
 
 #[cfg(test)]
+pub(super) fn dns_create_fixture()->Graph{tests::fixture_with_exit_actors(true)}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     const PROJECT: &str = "a/demo/prod";
@@ -501,7 +504,7 @@ mod tests {
         fixture_with_exit_actors(false)
     }
 
-    fn fixture_with_exit_actors(exit_actors: bool) -> Graph {
+    pub(super) fn fixture_with_exit_actors(exit_actors: bool) -> Graph {
         let mut wire:Wire=serde_json::from_value(json!({
             "revision":7,"registry":{"actions":{"dns:ListZones":{
                 "resource_types":{"zone":"arn:acloud:dns::*:*"},"required_types":["zone"]
@@ -567,6 +570,7 @@ mod tests {
                 ("exit-operator", json!(["iam:RemoveAccountMember", "iam:RemoveMember", "iam:RevokeRole"]), "Allow"),
                 ("exit-membership-only", json!(["iam:RemoveAccountMember", "iam:RemoveMember"]), "Allow"),
                 ("exit-deny-revoke", json!("iam:RevokeRole"), "Deny"),
+                ("grant-operator", json!(["iam:GrantRole","dns:ListZones"]), "Allow"),
             ] {
                 let entry = Entry {id:role.into(), owner:tenant.into(), name:role.into(), reusable:true};
                 wire.roles.insert(role.into(), entry.clone());

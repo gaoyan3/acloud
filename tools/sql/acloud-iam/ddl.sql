@@ -130,6 +130,20 @@ CREATE TABLE IF NOT EXISTS scoped_limited_grant_audit (
  KEY limited_grant_audit_scope (scope_id,revision,grant_id),
  FOREIGN KEY (revision) REFERENCES scoped_audit(revision)
 ) ENGINE=InnoDB;
+-- Preserve the originally granted scope independently of later replacements or removal.
+CREATE TABLE IF NOT EXISTS scoped_limited_grant_creation (
+ revision BIGINT UNSIGNED PRIMARY KEY,
+ grant_id CHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+ scope_id VARCHAR(140) CHARACTER SET ascii NOT NULL,
+ owner_id VARCHAR(18) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+ subject_kind ENUM('user','group') NOT NULL,
+ subject_id VARCHAR(200) CHARACTER SET ascii NOT NULL,
+ role_id VARCHAR(200) CHARACTER SET ascii NOT NULL,
+ service ENUM('dns') NOT NULL,
+ resource_type ENUM('zone') NOT NULL,
+ resource_ids JSON NOT NULL,
+ FOREIGN KEY (revision) REFERENCES scoped_audit(revision)
+) ENGINE=InnoDB;
 CREATE TABLE IF NOT EXISTS scoped_role_policy_audit (
  revision BIGINT UNSIGNED PRIMARY KEY,
  scope_id VARCHAR(140) CHARACTER SET ascii NOT NULL,

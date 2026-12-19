@@ -201,6 +201,18 @@ fn generations(g: &Graph, scope: &str, child: Option<&str>) -> R<Vec<Generation>
 }
 
 impl Lifecycle {
+    #[cfg(test)]
+    pub(super) fn dns_grant_fixture(address:std::net::SocketAddr,token:String)->Self{
+        assert!(address.ip().is_loopback());
+        let url=reqwest::Url::parse(&format!("http://{address}{DNS_PATH}")).unwrap();
+        Self{
+            client:reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none())
+                .timeout(Duration::from_secs(2)).build().unwrap(),
+            dns:Product{url:url.clone(),token},
+            kube:Product{url,token:"unused-fixture-service".into()},
+        }
+    }
+
     pub(super) fn from_env() -> Result<Self, String> {
         let client = reqwest::Client::builder()
             .no_proxy()

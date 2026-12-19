@@ -22,6 +22,8 @@ mod catalog_page;
 mod grant_options_page;
 mod grant_page;
 mod grant_audit;
+#[allow(dead_code)] // Restricted creation is not dispatched by any public or internal route.
+mod dns_grant_create;
 mod restricted_grant_page;
 mod role_policy_audit;
 mod project_wildcard;

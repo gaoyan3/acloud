@@ -104,6 +104,13 @@ def verify(iam, dns, password, service_token, sql):
         return headers["Set-Cookie"].split(";", 1)[0]
 
     actor, full, admin = (login(user) for user in (ACTOR, FULL, "gaoyan"))
+    session, _ = request(iam+"/api/session",cookie=admin)
+    request(iam+"/api/scoped/changes",400,admin,"POST",{
+        "expected_revision":session["revision"],"change":{
+            "kind":"grant_limited","subject_kind":"user","subject":FULL,
+            "scope":PROJECT,"role":EDITOR,
+            "data_scope":{"mode":"include","service":"dns","resource_type":"zone","ids":[ZONE["b"]]},
+        }})
     def call(path, *, cookie=actor, status=200, role=None, method="GET", body=None, **params):
         query = {"scope": PROJECT, **params}
         if role:

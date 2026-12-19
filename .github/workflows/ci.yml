@@ -185,6 +185,7 @@ jobs:
           python3 -m unittest discover -s tests -p 'test_external_action_*.py'
           sudo apt-get install -y --no-install-recommends python3-argon2
           /usr/bin/python3 tests/four-service-console-local.py --mysql-image mysql:8.4 --bin-dir target/debug --out "$RUNNER_TEMP/acloud-four"
+          /usr/bin/python3 tests/dns-grant-create-mysql.py --mysql-image mysql:8.4
       - name: Print integration evidence
         if: always()
         run: |
