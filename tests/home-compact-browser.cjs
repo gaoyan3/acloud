@@ -465,6 +465,50 @@ const host=service=>{
       await openInventory(service,listPath,'resume-sibling',sibling,200,{id:inventoryFixtures.get(service)[1]});
     }
     console.log('Denied product inventory: DNS and Kubernetes keep the requested project pinned; explicit sibling navigation succeeds.');
+    // Arco retains a visited pane. A successful grant refreshes role
+    // details, but that must not fetch the now-hidden linked-policy list.
+    const lazyGroupName='角色按需加载测试组';
+    const lazyGroup=await adminChange({kind:'group',scope:sibling,code:'lazy-policy-group',name:lazyGroupName});
+    const lazyPolicyName='角色按需加载测试策略';
+    const lazyPolicy=await adminChange({kind:'policy',scope:sibling,name:lazyPolicyName,document_json:
+      JSON.stringify({Version:'2012-10-17',Statement:[{Effect:'Allow',Action:'iam:GetOwnSession',Resource:'*'}]})});
+    const lazyRole=await adminChange({kind:'role',scope:sibling,name:'角色按需加载测试角色',policies:[lazyPolicy]});
+    const lazyURL=new URL('/roles/actions',iamSite);
+    lazyURL.search=new URLSearchParams({account:'compact-test',project:'resume-sibling',role:'',action:'detail',id:lazyRole});
+    const linkedPolicyRequest=req=>{
+      const url=new URL(req.url());
+      return url.origin===iamSite&&url.pathname==='/api/scoped/catalog-page'&&req.postDataJSON()?.linked_role===lazyRole;
+    };
+    const policyLoads=[];
+    const captureLinked=req=>{if(linkedPolicyRequest(req))policyLoads.push(req.postDataJSON());};
+    page.on('request',captureLinked);
+    await page.goto(lazyURL.href);
+    const linkedPanel=roleDetail.getByRole('region',{name:'关联策略列表'});
+    await linkedPanel.getByText(lazyPolicyName,{exact:true}).waitFor();
+    assert.equal(policyLoads.length,1);
+    await roleDetail.getByRole('tab',{name:'关联用户组',exact:true}).click();
+    await roleDetail.getByRole('button',{name:'授权用户组',exact:true}).click();
+    const groupPicker=page.getByRole('dialog',{name:'授权用户组',exact:true});
+    await groupPicker.getByTestId('grant-target-group').click();
+    await page.getByRole('option',{name:new RegExp('^'+lazyGroupName+' · ')}).click();
+    const grantSaved=page.waitForResponse(match(iamSite,'scoped/changes'));
+    await groupPicker.getByRole('button',{name:'确认授权',exact:true}).click();
+    const grantReply=await grantSaved;
+    assert.equal(grantReply.status(),201);
+    assert.equal(grantReply.request().postDataJSON().change.subject,lazyGroup);
+    const grantRevision=(await grantReply.json()).revision;
+    await groupPicker.waitFor({state:'hidden'});
+    await roleDetail.getByRole('region',{name:'关联用户组列表'}).getByText(lazyGroupName,{exact:true}).waitFor();
+    assert.equal(policyLoads.length,1,'grant refresh must not read linked policies in a hidden tab');
+    const reopened=page.waitForResponse(r=>linkedPolicyRequest(r.request()));
+    await roleDetail.getByRole('tab',{name:'关联策略',exact:true}).click();
+    const reopenedReply=await reopened;
+    assert.equal(reopenedReply.status(),200);
+    assert.equal((await reopenedReply.json()).revision,grantRevision);
+    await linkedPanel.getByText(lazyPolicyName,{exact:true}).waitFor();
+    assert.equal(policyLoads.length,2,'returning to the linked-policy tab starts one current read');
+    page.off('request',captureLinked);
+    console.log('Role linked policies: successful group grant refresh skips the hidden list; returning to it reads the current revision exactly once.');
     await other.close();
 
     await page.goto(origin);
