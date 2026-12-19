@@ -102,6 +102,14 @@ with tempfile.TemporaryDirectory(prefix="acloud-products-") as d,contextlib.Exit
         backend=f"http://127.0.0.1:{api_port}"
         env=product_env({**os.environ,"POLICY_MYSQL_HOST":"127.0.0.1","POLICY_MYSQL_PORT":str(mysql_port)},passwords,"iam")
         env.pop("POLICY_MYSQL_SOCKET",None)
+        iam_readiness=os.environ.get("ACLOUD_TEST_IAM_READINESS")=="1"
+        readiness_fixture=None
+        if iam_readiness:
+            import runpy
+            readiness_fixture=runpy.run_path(str(repo/"tests/iam-replica-baseline-fixture.py"))
+            mysql_hop,db_online=stack.enter_context(readiness_fixture["loopback_gate"](mysql_port))
+            allocated_ports.add(mysql_hop)
+            env["POLICY_MYSQL_PORT"]=str(mysql_hop)
         dns_http=port()
         env.update(ACLOUD_ACCOUNT_ORIGIN=f"http://127.0.0.1:{account_api_port}",
                    ACLOUD_DNS_ORIGIN=f"http://127.0.0.1:{dns_http}",
@@ -144,6 +152,10 @@ with tempfile.TemporaryDirectory(prefix="acloud-products-") as d,contextlib.Exit
             (tmp/"policy-read-budget.jsonl").touch()
             options_policy=stack.enter_context(trace_policy(edge_port,ReadBudget(),version_proof=True,
                 listen_backlog=64 if dns_mixed else None))
+        if iam_readiness:
+            policy_hop,policy_online=stack.enter_context(readiness_fixture["loopback_gate"](edge_port))
+            allocated_ports.add(policy_hop)
+            options_policy=f"http://127.0.0.1:{policy_hop}"
         env.update(keys,ACLOUD_SCOPED_POLICY_URL=options_policy)
         edge_bin=api.with_name("acloud-iam-policy")
         edge_cmd=[str(edge_bin),"scoped-policy",f"127.0.0.1:{edge_port}",backend,str(tmp/"scoped-policy.sqlite")]
@@ -241,7 +253,7 @@ with tempfile.TemporaryDirectory(prefix="acloud-products-") as d,contextlib.Exit
             document_fixture=runpy.run_path(str(repo/"tests/document-store-review-fixture.py"))
             with connect_root(database=test_db,ssl_disabled=True,autocommit=True) as db,db.cursor() as cur:
                 document_fixture["seed"](cur)
-        iam_replica_shared=os.environ.get("ACLOUD_TEST_IAM_SHARED_SESSION")=="1"
+        iam_replica_shared=os.environ.get("ACLOUD_TEST_IAM_SHARED_SESSION")=="1" or iam_readiness
         iam_replica_catchup=os.environ.get("ACLOUD_TEST_IAM_REPLICA_CATCHUP")=="1" or iam_replica_shared
         iam_replica_baseline=os.environ.get("ACLOUD_TEST_IAM_REPLICA_BASELINE")=="1" or iam_replica_catchup
         if iam_replica_baseline:
@@ -647,6 +659,12 @@ with tempfile.TemporaryDirectory(prefix="acloud-products-") as d,contextlib.Exit
         if iam_replica_baseline:
             peer_port,peer_edge_port=port(),port()
             peer_cmd=[*api_cmd[:2],f"127.0.0.1:{peer_port}",*api_cmd[3:]]
+            if iam_readiness:
+                alternate=json.loads(registry.read_text())
+                alternate["actions"]["docs:ReadinessFixture"]=alternate["actions"]["docs:Get"]
+                alternate_path=tmp/"alternate-actions.jsonl"
+                alternate_path.write_text(json.dumps(alternate)+"\n")
+                peer_cmd[-1]=str(alternate_path)
             peer_env={**env,"ACLOUD_SCOPED_POLICY_URL":f"http://127.0.0.1:{peer_edge_port}",
                       "ACLOUD_IAM_SNAPSHOT_CATCHUP":"1" if iam_replica_catchup else "0"}
             spawn([*edge_cmd[:2],f"127.0.0.1:{peer_edge_port}",backend,str(tmp/"peer-policy.sqlite")],
@@ -685,6 +703,14 @@ with tempfile.TemporaryDirectory(prefix="acloud-products-") as d,contextlib.Exit
                         else:
                             cur.execute("RENAME TABLE scoped_console_session TO test_offline_console_session")
                 shared=dict(verify_digest_only=verify_digest_only,expire=expire,store_available=store_available)
+            if iam_readiness:
+                readiness_fixture["wait_policy_revision"](peer_edge_port,
+                    readiness_fixture["request"](edge_port,"/ready")[1]["revision"])
+                result=readiness_fixture["verify_readiness"](api_port,peer_port,edge_port,peer_edge_port,
+                    pw,db_online,policy_online,set_db_revision,shared["store_available"])
+                (out/"iam-readiness.json").write_text(json.dumps(result,indent=2)+"\n")
+                print(json.dumps(result),flush=True)
+                sys.exit(0)
             import runpy
             result=runpy.run_path(str(repo/"tests/iam-replica-baseline-fixture.py"))["verify"](
                 api_port,peer_port,edge_port,peer_edge_port,dns_http,pw,restart_peer,

@@ -193,6 +193,26 @@ impl Remote {
         let url=origin(source)?.join("/v1/scoped/evaluate").map_err(|e|e.to_string())?;
         Ok(Self{http:client(Duration::from_secs(3))?,url,key})
     }
+    /// A zero-evaluation request proves that the authenticated Policy
+    /// peer can serve this exact revision and fingerprint.
+    pub(crate) async fn probe_snapshot(&self,revision:u64,hash:&str)->Result<(),RemoteError>{
+        let mut response=self.http.post(self.url.clone()).bearer_auth(&self.key)
+            .header(CALLER_SERVICE,"acloud-iam-server")
+            .timeout(Duration::from_millis(550))
+            .json(&scoped_request_body(revision,hash,Vec::new()))
+            .send().await.map_err(|_|RemoteError::Unavailable)?;
+        if response.status()!=StatusCode::OK{return Err(RemoteError::Unavailable);}
+        let mut raw=Vec::new();
+        while let Some(chunk)=response.chunk().await.map_err(|_|RemoteError::Unavailable)?{
+            if raw.len().saturating_add(chunk.len())>2048{return Err(RemoteError::Unavailable);}
+            raw.extend_from_slice(&chunk);
+        }
+        let proof=serde_json::from_slice::<Verdicts>(&raw).map_err(|_|RemoteError::Unavailable)?;
+        if proof.revision!=revision||proof.fingerprint!=hash||!proof.decisions.is_empty(){
+            return Err(RemoteError::Unavailable);
+        }
+        Ok(())
+    }
     pub fn decide(&self,revision:u64,hash:&str,requests:Vec<Value>, log:DecisionLogContext<'_>)->Result<Vec<Decision>,RemoteError>{
         self.decide_dns(revision,hash,requests,&[],log).map(|(decisions,_)|decisions)
     }

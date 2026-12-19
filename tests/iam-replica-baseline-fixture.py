@@ -3,9 +3,13 @@
 This intentionally pins both Policy publishers to IAM A. It is a regression
 for the current single-writer design, not a multi-writer readiness claim.
 """
+from contextlib import contextmanager
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from threading import Barrier
+import select
+import socket
+import socketserver
+from threading import Barrier, Event, Thread
 from time import monotonic
 import runpy
 from urllib.parse import urlencode
@@ -15,6 +19,81 @@ dns = runpy.run_path(str(Path(__file__).with_name("dns-limited-scope-fixture.py"
 request = KIT["request"]
 wait_policy_revision = KIT["wait_policy_revision"]
 
+
+@contextmanager
+def loopback_gate(upstream):
+    """A disposable relay to one preselected fixture port, with no data logging."""
+    available=Event()
+    available.set()
+    class Handler(socketserver.BaseRequestHandler):
+        def handle(self):
+            if not available.is_set():
+                return
+            try:
+                with socket.create_connection(("127.0.0.1",upstream),timeout=2) as target:
+                    self.request.settimeout(2)
+                    while available.is_set():
+                        readable,_,_=select.select([self.request,target],[],[],.2)
+                        if not available.is_set():
+                            return
+                        for source in readable:
+                            data=source.recv(65536)
+                            if not data:
+                                return
+                            (target if source is self.request else self.request).sendall(data)
+            except OSError:
+                return
+
+    def enable(yes):
+        (available.set if yes else available.clear)()
+
+    with socketserver.ThreadingTCPServer(("127.0.0.1",0),Handler) as gate:
+        worker=Thread(target=gate.serve_forever,daemon=True)
+        worker.start()
+        try:
+            yield gate.server_address[1],enable
+        finally:
+            enable(False)
+            gate.shutdown()
+            worker.join()
+
+
+def verify_readiness(a,b,policy_a,policy_b,password,db_online,policy_online,set_db_revision,store_available):
+    def ready(replica,expect):
+        status,data,_=request(replica,"/api/ready")
+        assert (status,data)==(expect,{"status":"ready" if expect==200 else "not_ready"}),(status,data)
+        assert request(replica,"/api/health")[:2]==(200,{"status":"ok"})
+
+    status,login,headers=request(a,"/api/login",method="POST",payload={"username":"gaoyan","password":password})
+    assert status==200 and login["authenticated"] is True
+    session=headers["set-cookie"].split(";",1)[0]
+    version=login["revision"]
+    assert request(policy_a,"/ready")[1]["revision"]==request(policy_b,"/ready")[1]["revision"]==version
+    ready(a,200)
+    # Same revision isn't proof of the same snapshot. Peer B intentionally
+    # loaded one additional registered action at this fixture revision.
+    ready(b,503)
+    cases=[
+        ("db_transport",lambda:db_online(False),lambda:db_online(True)),
+        ("db_revision_mismatch",lambda:set_db_revision(version-1),lambda:set_db_revision(version)),
+        ("session_store",lambda:store_available(False),lambda:store_available(True)),
+        ("policy_transport",lambda:policy_online(False),lambda:policy_online(True)),
+    ]
+    for label,stop,start in cases:
+        try:
+            stop()
+            ready(a,503)
+            if label=="db_transport":
+                status,body,_=request(a,"/api/session",cookie=session)
+                assert status==503 and "user" not in body
+        finally:
+            start()
+        ready(a,200)
+        status,body,_=request(a,"/api/session",cookie=session)
+        assert status==200 and body["authenticated"] is True and body["revision"]==version
+    return {"readiness_healthy":200,"liveness_through_faults":200,"same_revision_wrong_fingerprint":503,
+            **{label:503 for label,_,_ in cases},"recovered_without_restart":True,
+            "original_session_survived":True}
 
 def verify(a, b, policy_a, policy_b, dns_port, password, restart_peer, *, catchup=False,
            set_db_revision=None, shared=None):

@@ -29,6 +29,7 @@ mod dns_grant_revoke;
 mod restricted_grant_page;
 mod snapshot_refresh;
 mod shared_sessions;
+mod readiness;
 mod role_policy_audit;
 mod project_wildcard;
 mod project_page;
@@ -1637,7 +1638,7 @@ struct App {
     remote:Remote, published:tokio::sync::watch::Sender<u64>, role_policy_audit:bool, group_role_batch:bool,
     auth:Mutex<HashMap<[u8;32],Session>>, fails:Mutex<(Instant,usize)>,
     passwords:tokio::sync::Semaphore, snapshot_refresh:Option<snapshot_refresh::Refresh>,
-    shared_sessions:Option<shared_sessions::Store>,
+    shared_sessions:Option<shared_sessions::Store>, readiness_slots:Arc<tokio::sync::Semaphore>,
 }
 fn digest(s:&str)->[u8;32]{Sha256::digest(s.as_bytes()).into()}
 const COOKIE:&str="acloud_scope_review";
@@ -2098,8 +2099,13 @@ async fn core(s:&Arc<App>,req:Request)->R<Response>{
             return Ok(Json(g.wire(s.registry.clone())).into_response());
         }
     }
-    if method==Method::GET&&path=="/api/health"&&req.uri().query().is_none(){
-        return Ok(Json(json!({"status":"ok"})).into_response());
+    if method==Method::GET&&req.uri().query().is_none(){
+        if path=="/api/health"{return Ok(Json(json!({"status":"ok"})).into_response());}
+        if path=="/api/ready"{
+            let ready=readiness::is_ready(s).await;
+            let status=if ready{StatusCode::OK}else{StatusCode::SERVICE_UNAVAILABLE};
+            return Ok((status,Json(json!({"status":if ready{"ready"}else{"not_ready"}}))).into_response());
+        }
     }
     let secure=browser_request(s,req.headers(),method==Method::POST)?;
     if req.uri().query().is_some(){return Err(bad("此接口不接受查询参数"));}
@@ -2555,6 +2561,7 @@ pub(crate) fn serve_console(addr:&str,registry:&str)->Result<(),String>{
 fn scoped_log_route(path: &str) -> Route {
     let quiet = &[
         "/api/health",
+        "/api/ready",
         "/api/session"
     ];
     if let Some(&route) = quiet.iter().find(|&&route| path == route) {
@@ -2666,7 +2673,8 @@ fn serve_at(addr:SocketAddr,registry:&str,origin:String,host:String,dev_console:
     drop(db);
     let (published,_)=tokio::sync::watch::channel(view.revision);
     let s=Arc::new(App{db:config,actions:resource_catalog::actions(&registry),registry,live:ArcSwap::from_pointee(view),publisher:Mutex::new(()),origin,host,dev_console,sync_token,identity,lifecycle,dns_iam_token,kube_iam_token,remote,published,role_policy_audit,group_role_batch,
-        auth:Mutex::new(HashMap::new()),fails:Mutex::new((Instant::now(),0)),passwords:tokio::sync::Semaphore::new(4),snapshot_refresh,shared_sessions});
+        auth:Mutex::new(HashMap::new()),fails:Mutex::new((Instant::now(),0)),passwords:tokio::sync::Semaphore::new(4),snapshot_refresh,shared_sessions,
+        readiness_slots:Arc::new(tokio::sync::Semaphore::new(2))});
     startup.phase("runtime");
     tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build().map_err(|e|e.to_string())?.block_on(async {
         startup.phase("listener");
