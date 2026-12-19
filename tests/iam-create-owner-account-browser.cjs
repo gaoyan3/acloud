@@ -33,12 +33,27 @@ const peer = 'a/peer-owner-demo';
     });
     async function open(kind, tab, selectedScope, within) {
       await page.goto(origin + '/iam/' + tab + '?' + new URLSearchParams({scope: selectedScope}));
+      const openForm = page.getByTestId('open-' + kind);
+      const form = page.getByTestId('form-' + kind);
+      const owner = form.getByTestId('owner-scope');
+      const requests = [];
+      const observe = r => {
+        if (new URL(r.url()).pathname === '/api/scoped/workspace-choices-page'
+            && r.postDataJSON()?.within === within) requests.push(r);
+      };
+      page.on('request', observe);
+      await openForm.click();
+      await owner.waitFor();
+      await form.getByRole('button', {name:'取消',exact:true}).click();
+      await form.waitFor({state:'hidden'});
+      assert.equal(requests.length, 0, 'unused ownership selector must not request choices');
+      await openForm.click();
       const loaded = checkChoices(within, '');
-      await page.getByTestId('open-' + kind).click();
+      await owner.click();
       const response = await loaded;
       assert.equal(response.status(), 200, await response.text());
-      const owner = page.getByTestId('owner-scope');
-      await owner.click();
+      assert.equal(requests.length, 1, 'opening ownership selector loads its first page once');
+      page.off('request', observe);
       return [owner, (await response.json()).items.map(x => x.id)];
     }
     for (const [kind, tab] of [['role', 'roles'], ['group', 'groups'], ['policy', 'policies']]) {

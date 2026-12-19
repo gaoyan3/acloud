@@ -136,7 +136,7 @@ function AddUserGroup({context,person,scopeKind,scopeName,user,close,reload}){
       <Form.Item label="用户"><strong>{person?.name||user}</strong></Form.Item>
       <Form.Item label="浏览范围">{allProjects?scopeName+' · 全部项目':scopeName}</Form.Item>
       <Form.Item label="用户组" required>
-        <RemoteOptions key={attempt} endpoint="/scoped/groups-page"
+        <RemoteOptions loadOnOpen key={attempt} endpoint="/scoped/groups-page"
           params={{scope:context.scope,active_role:context.activeRole,...(allProjects?{all_projects:true}:{project_only:true})}}
           label="选择用户组" testId="user-detail-group-picker" placeholder="搜索当前范围的用户组"
           selected={selected} pick={setSelected} disabled={busy||Boolean(recovery)}

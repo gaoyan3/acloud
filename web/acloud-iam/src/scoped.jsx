@@ -164,7 +164,7 @@ function FormBox({kind,scope,account,scopes,submit,close,activeRole,recover}) {
     <Form form={arcoForm} layout="vertical" initialValues={initialValues} onSubmit={save}>
       <div className="scope-fields">
         {owned&&<Form.Item label="归属范围" className="scope-wide" required>
-          <RemoteOptions endpoint="/scoped/workspace-choices-page" params={ownerChoices} label="归属范围"
+          <RemoteOptions loadOnOpen endpoint="/scoped/workspace-choices-page" params={ownerChoices} label="归属范围"
             testId="owner-scope" selected={ownerRow} pick={changeOwner} format={scopeText} disabled={busy}/>
         </Form.Item>}
         {names&&<>

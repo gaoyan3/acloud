@@ -231,7 +231,7 @@ export function SystemGrantForm({activeRole,submit,close}){
           <Input name="username" placeholder="输入完整登录名" disabled={locked}/>
         </Form.Item>
         <Form.Item label="角色" required className="scope-wide">
-          <RemoteOptions key={attempt} endpoint="/scoped/system-grant-options-page" params={{active_role:activeRole}}
+          <RemoteOptions loadOnOpen key={attempt} endpoint="/scoped/system-grant-options-page" params={{active_role:activeRole}}
             label="角色" testId="field-select-role" placeholder="搜索并选择角色" selected={selected} pick={pick}
             disabled={locked} emptyText={()=>'没有可授予的角色'}/>
         </Form.Item>

@@ -77,11 +77,27 @@ const password=process.env.ACLOUD_CONSOLE_BROWSER_PASSWORD;
 
     const legacy=[];
     delegate.on('request',r=>{if(new URL(r.url()).pathname.startsWith('/api/scoped/catalog/'))legacy.push(r.url());});
-    await delegate.goto(origin+'/iam/grants/actions?scope=system&action=grant');
+    const grantUrl=origin+'/iam/grants/actions?scope=system&action=grant';
+    const optionRequests=[];
+    const observeOptions=r=>{
+      if(new URL(r.url()).pathname==='/api/scoped/system-grant-options-page')optionRequests.push(r);
+    };
+    delegate.on('request',observeOptions);
     const form=delegate.getByTestId('form-grant');
-    await form.locator('input[name=username]').fill(username);
     const picker=form.getByRole('combobox',{name:'角色',exact:true});
+    await delegate.goto(grantUrl);
+    await picker.waitFor();
+    await form.getByRole('button',{name:'取消',exact:true}).click();
+    await delegate.waitForURL(u=>u.pathname==='/iam/grants');
+    assert.equal(optionRequests.length,0,'unused system-role selector must not request choices');
+    await delegate.goto(grantUrl);
+    await form.locator('input[name=username]').fill(username);
+    const initial=delegate.waitForResponse(r=>new URL(r.url()).pathname==='/api/scoped/system-grant-options-page'
+      &&r.request().postDataJSON()?.query==='');
     await picker.click();
+    assert.equal((await initial).status(),200);
+    assert.equal(optionRequests.length,1,'opening system-role selector loads its first page once');
+    delegate.off('request',observeOptions);
     const response=delegate.waitForResponse(r=>new URL(r.url()).pathname==='/api/scoped/system-grant-options-page'
       &&r.request().postDataJSON()?.query===searchable&&r.status()===200);
     await picker.locator('input').fill(searchable);
