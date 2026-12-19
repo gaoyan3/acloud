@@ -334,9 +334,76 @@ const host=service=>{
       filter:{field:'role',match_kind:'id',value:targetRole}},200);
     assert.deepEqual(finalAudit.items,[]);
     assert.equal((await json('/api/session')).revision,revoked.revision);
+    console.log('Revoked role on relogin: original scope stays blocked, no automatic fallback or write, explicit role restores access.');
+
+    // Remove access to the project itself while another project remains
+    // available. A project metadata Deny is separate from the role binding.
+    fixtureRevision=revoked.revision;
+    const adminChange=async change=>{
+      const result=await json('/api/scoped/changes',{expected_revision:fixtureRevision,change},201,other);
+      fixtureRevision=result.revision;
+      return result.id;
+    };
+    const sibling=await adminChange({kind:'project',account:owner,code:'resume-sibling',name:'另一个可访问的项目'});
+    const siblingGroup='另一个项目的对照用户组';
+    await adminChange({kind:'group',scope:sibling,code:'sibling-group',name:siblingGroup});
+    const projects=await json('/api/scoped/project-directory-page',{account:owner,limit:30},200,other);
+    const oldProjectArn=projects.items.find(item=>item.id===project)?.arn;
+    assert.ok(oldProjectArn,'the original project must be reachable before the Deny');
+    const denial=await adminChange({kind:'policy',scope:owner,name:'仅拒绝返回项目入口',
+      document_json:JSON.stringify({Version:'2012-10-17',
+        Statement:[{Effect:'Deny',Action:'iam:GetProject',Resource:oldProjectArn}]})});
+    const denialRole=await adminChange({kind:'role',scope:owner,name:'返回项目拒绝角色',policies:[denial]});
+    const oldProjectPage=new URL(beforeExpiry.href);
+    oldProjectPage.searchParams.set('role','');
+    await page.goto(oldProjectPage.href);
+    await roleDetail.getByRole('tab',{name:'关联用户组',exact:true}).waitFor();
+    assert.equal(await page.evaluate(async()=>(
+      await fetch('/api/logout',{method:'POST'})).status),204);
+    await page.goto(oldProjectPage.href);
+    await page.waitForURL(url=>url.origin===origin&&url.searchParams.get('entry_product')==='iam');
+    const pinnedProject=new URL(new URL(page.url()).searchParams.get('entry_page'),iamSite);
+    assert.equal(pinnedProject.pathname,oldProjectPage.pathname);
+    assert.deepEqual([...pinnedProject.searchParams].sort(),[...oldProjectPage.searchParams].sort());
+
+    await adminChange({kind:'grant',scope:owner,subject_kind:'user',subject:'gaoyan',role:denialRole});
+    const denyProjectEntry=page.waitForResponse(match(iamSite,'scoped/workspace-context'));
+    resumedRequests.length=0;
+    page.on('request',observeResume);
+    await page.getByTestId('login-username').fill('gaoyan');
+    await page.getByLabel('密码',{exact:true}).fill(process.env.ACLOUD_CONSOLE_BROWSER_PASSWORD);
+    await page.getByTestId('login-submit').click();
+    await page.waitForURL(url=>url.origin===iamSite&&url.pathname===oldProjectPage.pathname);
+    const missingProject=await denyProjectEntry;
+    assert.equal(missingProject.status(),200);
+    const missing=await missingProject.json();
+    assert.equal(missing.scope_unavailable,true);
+    assert.equal(missing.selected,null);
+    assert.equal(missing.revision,fixtureRevision);
+    await page.getByText('当前工作区或角色不可用，请选择有权访问的范围。',{exact:true}).waitFor();
+    assert.deepEqual([...new URL(page.url()).searchParams].sort(),[...oldProjectPage.searchParams].sort());
+    assert.deepEqual(resumedRequests,['/api/scoped/workspace-context'],'a denied project must not fetch detail or another project');
+    assert.equal(await roleDetail.count(),0);
+    assert.equal(await modal.count(),0);
+    assert.equal(writeRequests.length,2);
+    page.off('request',observeResume);
+
+    // A deliberate navigation to the sibling is still authorized normally.
+    const siblingHref=new URL('/groups',iamSite);
+    siblingHref.searchParams.set('account','compact-test');
+    siblingHref.searchParams.set('project','resume-sibling');
+    siblingHref.searchParams.set('role','');
+    const siblingEntry=page.waitForResponse(match(iamSite,'scoped/workspace-context'));
+    await page.goto(siblingHref.href);
+    const siblingReply=await siblingEntry;
+    assert.equal(siblingReply.status(),200);
+    assert.equal((await siblingReply.json()).selected?.id,sibling);
+    await page.getByRole('link',{name:'sibling-group',exact:true}).waitFor();
+    assert.equal((await json('/api/session')).revision,fixtureRevision);
+    assert.equal(writeRequests.length,2);
     page.off('request',trackConfirmation);
     await other.close();
-    console.log('Revoked role on relogin: original scope stays blocked, no automatic fallback or write, explicit role restores access.');
+    console.log('Denied project on relogin: old scope stays pinned with no detail or write; explicit navigation opens the allowed sibling.');
 
     await page.goto(origin);
     await welcome.waitFor();
