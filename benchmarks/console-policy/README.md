@@ -197,3 +197,11 @@ python3 tests/product-policy-rollover-local.py --bin-dir target/release --out /t
 ```
 
 同一会话在每次提交变更后立即并发读取工作区、DNS 导航资料和域名列表，不提前等待 Policy 同步。分别检查项目元数据、DNS 列表权限和工作区发现权限被拒绝后的行为；已选角色不得借用其他角色的元数据读取权限。停止 Policy 时不返回数据，恢复后无需重新登录。每个成功判定都核对提交后的版本和指纹；12 万是合成快照规模，不代表生产吞吐。
+
+### 授权记录与角色策略变更记录的策略版本回归
+
+```sh
+python3 tests/product-policy-rollover-local.py --bin-dir target/release --out /tmp/acloud-audit-freshness --iam-audit-freshness --policies 120000
+```
+
+授权记录每页只判定 `iam:ListGrantAudit`；角色策略变更记录将 `iam:GetRole` 和 `iam:ListRolePolicyAudit` 合在一次 Policy 请求中，不逐条鉴权。选中角色时，同一个请求还保留全角色显式拒绝检查。用同一会话和旧游标验证拒绝即时生效、不返回记录；恢复权限后继续翻页。测试也核对 Policy 停止时无数据、重启后恢复，以及实际判定使用当前版本与指纹。可用 `--policies 512` 快速回归。

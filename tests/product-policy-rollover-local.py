@@ -1397,6 +1397,101 @@ def check_entry_freshness(c,iam,dns,scope,admin,user,identity,pw,login,change,tr
                       "same_session":True},sort_keys=True))
 
 
+def check_iam_audit_freshness(c,iam,scope,peer,user,identity,pw,login,change,traced,unavailable,policies):
+    grant_actions=["iam:ListGrantAudit"]
+    history_actions=["iam:GetRole","iam:ListRolePolicyAudit"]
+
+    def doc(effect, actions):
+        return json.dumps({"Version":"2012-10-17","Statement":[
+            {"Effect":effect,"Action":actions,"Resource":"*"}]})
+
+    def role_with_policy(name, actions, effect="Allow"):
+        policy=change({"kind":"policy","scope":scope,"name":name,"document_json":doc(effect,actions)})["id"]
+        role=change({"kind":"role","scope":scope,"name":name,"policies":[policy]})
+        return policy,role["id"],role["revision"]
+
+    def bind(role, kind="grant", *, wait=True):
+        return change({"kind":kind,"scope":scope,"role":role,"subject_kind":"user","subject":identity},
+                      wait=wait)["revision"]
+
+    policy,role,created=role_with_policy("Audit freshness reader", grant_actions+history_actions)
+    first_grant=bind(role)
+    detached=change({"kind":"role_policy_delta","role":role,"attach":[],"detach":[policy]})["revision"]
+    reattached=change({"kind":"role_policy_delta","role":role,"attach":[policy],"detach":[]})["revision"]
+    _,blocker,_=role_with_policy("Audit freshness deny",grant_actions+history_actions,"Deny")
+    _,marker,_=role_with_policy("Audit freshness event",["iam:ListGroups"])
+    initial=bind(marker)
+    cookie=login(user,pw)
+    active={"account":"a/default","role":role}
+    configs={
+        "grant":("grant-audit-page",{"scope":scope,"limit":1,"filter":{"field":"subject","match_kind":"id","value":identity}},
+                 grant_actions,initial,first_grant),
+        "history":("role-policy-audit-page",{"scope":scope,"role":role,"limit":2},history_actions,None,created),
+    }
+
+    def read(key,revision,status=200,*,selected=False,cursor=None,other_scope=False):
+        path,payload,actions,_,_=configs[key]
+        body=dict(payload)
+        if selected: body["active_role"]=active
+        if cursor: body["cursor"]=cursor
+        if other_scope: body["scope"]=peer
+        offset=len(traced)
+        data,_=c.expect(c.request(iam,"/api/scoped/"+path,method="POST",cookie=cookie,payload=body),
+                        {status},"audit page "+key)
+        calls=traced[offset:]
+        expected=[action for action in actions for _ in range(2 if selected else 1)]
+        if other_scope:
+            assert not calls,calls
+        elif status==503:
+            assert len(calls)==1 and calls[0]==(502,expected,None,revision,None,False),calls
+        else:
+            assert len(calls)==1,calls
+            code,seen,decisions,requested,served,exact=calls[0]
+            assert (code,seen,requested,served,exact)==(200,expected,revision,revision,True),calls
+            per_action=["allow" if status==200 else "explicit_deny"]+(["allow"] if selected else [])
+            assert decisions==per_action*len(actions),calls
+        if status!=200:
+            assert set(data)=={"error"},data
+        else:
+            assert data["revision"]==revision,data
+            if key=="grant":
+                assert all(row["scope"]==scope for row in data["items"]),data
+            else:
+                assert data["scope"]==scope and data["role"]==role,data
+        return data
+
+    cursors={}
+    for key,(_,_,_,latest,older) in configs.items():
+        for selected in (False,True):
+            first=read(key,initial,selected=selected)
+            revisions=[row["revision"] for row in first["items"]]
+            assert revisions==([latest] if key=="grant" else [reattached,detached]),first
+            cursor=first["next_cursor"]
+            assert cursor,first
+            cursors[key,selected]=cursor
+            rows=read(key,initial,selected=selected,cursor=cursor)["items"]
+            assert [row["revision"] for row in rows]==[older],rows
+    read("history",initial,403,other_scope=True)
+
+    blocked=bind(blocker,wait=False)
+    for (key,selected),cursor in cursors.items():
+        read(key,blocked,403,selected=selected,cursor=cursor)
+
+    restored=bind(blocker,"revoke",wait=False)
+    for (key,selected),cursor in cursors.items():
+        rows=read(key,restored,selected=selected,cursor=cursor)["items"]
+        assert [row["revision"] for row in rows]==[configs[key][4]],rows
+
+    with unavailable("policy"):
+        for (key,selected),cursor in cursors.items():
+            read(key,restored,503,selected=selected,cursor=cursor)
+    for (key,selected),cursor in cursors.items():
+        rows=read(key,restored,selected=selected,cursor=cursor)["items"]
+        assert [row["revision"] for row in rows]==[configs[key][4]],rows
+    print(json.dumps({"iam_audit_freshness":True,"policies":policies,"exact_revision":True,
+                      "policy_requests_per_page":1,"same_session":True,"old_cursor":True},sort_keys=True))
+
+
 def run(args):
     password = secrets.token_urlsafe(24)
     c, f = console, fixture
@@ -1455,6 +1550,9 @@ def run(args):
                 "dns":(dns,"/api/dns/zones","dns:ListZones","system/dns-reader","dns-mutation"),
                 "kube":(kube,"/api/kubernetes/clusters","kubernetes:ListClusters","system/kubernetes-reader","cluster-mutation"),
             }
+            if args.iam_audit_freshness:
+                check_iam_audit_freshness(c,iam,scope,peer,user,identity,pw,login,change,traced,unavailable,args.policies)
+                return
             if args.entry_freshness:
                 check_entry_freshness(c,iam,dns,scope,admin,user,identity,pw,login,change,traced,unavailable,args.policies)
                 return
@@ -1677,6 +1775,8 @@ def main():
     parser.add_argument("--out", type=Path, required=True, help="new output directory for local evidence")
     parser.add_argument("--policies", type=int, default=512, choices=(512, 120000))
     scenario=parser.add_mutually_exclusive_group()
+    scenario.add_argument("--iam-audit-freshness", action="store_true",
+                          help="verify grant and role-policy audit continuations at the current Policy revision")
     scenario.add_argument("--entry-freshness", action="store_true",
                           help="verify concurrent IAM entry and DNS profile/list refresh after Policy changes")
     scenario.add_argument("--account-detail-policy", action="store_true",
