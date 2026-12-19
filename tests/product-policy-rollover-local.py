@@ -1219,6 +1219,106 @@ def check_cross_project_grants(c,iam,scope,peer,reader,user,identity,traced,chan
                       "policies":policies},sort_keys=True))
 
 
+ACCOUNT_DETAIL_SCOPE="a/default"
+ACCOUNT_DETAIL_PROJECT=ACCOUNT_DETAIL_SCOPE+"/default"
+ACCOUNT_DETAIL_TERM="Account rollover probe"
+
+
+def seed_account_detail_people(node):
+    """List-only synthetic identities; the real test actor is created via Account."""
+    people=[(f"account-rollover-{i:02}",ACCOUNT_DETAIL_SCOPE if i<16 else ACCOUNT_DETAIL_PROJECT)
+            for i in range(20)]
+    rows=lambda f: ",".join(f(user,scope) for user,scope in people)
+    node.root("USE `acloud-iam`; INSERT INTO scoped_user VALUES " +
+              rows(lambda user,_: f"('{user}','{ACCOUNT_DETAIL_TERM} {user}')") +
+              "; INSERT INTO scoped_user_login VALUES " +
+              rows(lambda user,_: f"('{user}','{user}')") +
+              "; INSERT INTO scoped_member VALUES " +
+              rows(lambda user,scope: f"('{user}','{scope}')") + ";")
+
+
+def check_account_detail_policy(c,db,account,login,change,traced,unavailable,policies):
+    """One account proof plus a child collection only if the page needs it."""
+    scope,project=ACCOUNT_DETAIL_SCOPE,ACCOUNT_DETAIL_PROJECT
+    direct=[f"account-rollover-{i:02}" for i in range(16)]
+    child=[f"account-rollover-{i:02}" for i in range(16,20)]
+    owner,passwd="account-rollover-actor",secrets.token_urlsafe(24)
+    user=change({"kind":"user","username":owner,"password":passwd},account_api=True)["id"]
+    change({"kind":"add_member","scope":scope,"username":owner})
+    change({"kind":"grant","scope":"system","role":"system/personal-self-service","subject_kind":"user","subject":user})
+    [(number,)]=db["iam"].root(
+        f"SELECT public_id FROM `acloud-iam`.scoped_workspace_number WHERE scope_id='{project}';")
+    scope_arn="arn:acloud:iam::100000000000:account/100000000000"
+    project_arn=f"arn:acloud:iam::100000000000:project/{number}"
+    base={"Effect":"Allow","Action":["iam:GetAccount","iam:ViewAccountConsole","iam:ListUsers"],"Resource":"*"}
+    def document(deny=None,resource=None):
+        statements=[base]
+        if deny:
+            statements.append({"Effect":"Deny","Action":deny,"Resource":resource})
+        return json.dumps({"Version":"2012-10-17","Statement":statements})
+    name="Scoped Account rollover test"
+    policy=change({"kind":"policy","scope":scope,"name":name,"document_json":document()})["id"]
+    role=change({"kind":"role","scope":scope,"name":name,"policies":[policy]})["id"]
+    initial=change({"kind":"grant","scope":scope,"role":role,"subject_kind":"user","subject":user})["revision"]
+    reader=login(owner,passwd)
+    budgets={"account_admission":0,"child_list":0,"outage":0,"reads":0}
+
+    def read(revision,limit=15,cursor=None,*,status=200,child_check=False):
+        start=len(traced)
+        query={"account":scope,"tab":"users","query":ACCOUNT_DETAIL_TERM,"limit":limit,"cursor":cursor}
+        result,_=c.expect(c.request(account,"/api/account/details-page",method="POST",cookie=reader,
+                                   intent="account-admin",payload=query),{status},"Account users at current Policy revision")
+        calls=traced[start:]
+        assert len(calls)==1+child_check,calls
+        admitted={"iam:GetAccount","iam:ViewAccountConsole","iam:ListUsers"}
+        assert len(calls[0][1])==3 and set(calls[0][1])==admitted,calls
+        budgets["reads"]+=1
+        if status==503:
+            assert calls[0][0]==502 and calls[0][3:]==(revision,None,False),calls
+            budgets["outage"]+=1
+        else:
+            assert all(wire_status==200 and asked==used==revision and exact
+                       for wire_status,_,_,asked,used,exact in calls),calls
+            budgets["account_admission"]+=1
+        if child_check:
+            assert calls[1][1]==["iam:ListUsers"],calls
+            budgets["child_list"]+=1
+        if status!=200:
+            assert set(result)=={"error"},result
+            return None,None
+        assert result["revision"]==revision
+        return [row["id"] for row in result["items"]],result["next_cursor"]
+
+    first,cursor=read(initial)
+    assert first==direct[:15] and cursor
+    assert read(initial,30,child_check=True)==(direct+child,None)
+    assert read(initial,15,cursor,child_check=True)==(direct[15:]+child,None)
+
+    def edit(action=None,resource=None):
+        # Do not poll Policy before reads. The endpoint must use the exact
+        # committed snapshot on the original cookie, including old cursors.
+        return change({"kind":"edit_policy","policy":policy,"name":name,"description":"",
+                       "document_json":document(action,resource)},wait=False)["revision"]
+
+    filtered=edit("iam:ListUsers",project_arn)
+    assert read(filtered,30,child_check=True)==(direct,None)
+    assert read(filtered,15,cursor,child_check=True)==(direct[15:],None)
+    for action in ("iam:GetAccount","iam:ViewAccountConsole","iam:ListUsers"):
+        denied=edit(action,scope_arn)
+        read(denied,status=403)
+        read(denied,cursor=cursor,status=403)
+
+    restored=edit()
+    assert read(restored,15,cursor,child_check=True)==(direct[15:]+child,None)
+    with unavailable("policy"):
+        read(restored,status=503)
+        read(restored,cursor=cursor,status=503)
+    assert read(restored)==(first,cursor)
+    assert read(restored,15,cursor,child_check=True)==(direct[15:]+child,None)
+    print(json.dumps({"account_detail_policy":budgets,"policies":policies,
+                      "same_session":True,"previous_cursor_rechecked":True},sort_keys=True))
+
+
 def run(args):
     password = secrets.token_urlsafe(24)
     c, f = console, fixture
@@ -1229,6 +1329,8 @@ def run(args):
     with database as db:
         creds=f.bootstrap(db,admin_hash=f.fixture_argon2id(password))
         BENCH["seed"](db["iam"], "sparse", args.policies, 128, "unbound")
+        if args.account_detail_policy:
+            seed_account_detail_people(db["iam"])
         sparse=args.iam_cross_project_sparse or (64 if args.iam_cross_project_pending_revoke else 0)
         if sparse: seed_sparse_grants(db["iam"],sparse)
         traced=[]
@@ -1261,6 +1363,9 @@ def run(args):
                 assert d["revision"]==revision+1
                 if wait: c.wait_policy_revision(pdp,d["revision"])
                 return d
+            if args.account_detail_policy:
+                check_account_detail_policy(c,db,account,login,change,traced,unavailable,args.policies)
+                return
             for code in ("release-rollover","release-neighbor"):
                 change({"kind":"project","account":"a/default","code":code,"name":code})
             scope,peer="a/default/release-rollover","a/default/release-neighbor"
@@ -1491,6 +1596,8 @@ def main():
     parser.add_argument("--out", type=Path, required=True, help="new output directory for local evidence")
     parser.add_argument("--policies", type=int, default=512, choices=(512, 120000))
     scenario=parser.add_mutually_exclusive_group()
+    scenario.add_argument("--account-detail-policy", action="store_true",
+                          help="verify Account users page freshness, scoped listing, and request budgets")
     scenario.add_argument("--iam-cross-project-pending-revoke", action="store_true", help="verify an in-flight grant page fails closed after a new Policy revision")
     scenario.add_argument("--iam-cross-project-sparse", type=int, choices=(64,128), help="benchmark sparse grant visibility across project windows")
     scenario.add_argument("--iam-cross-project-grants", action="store_true", help="count account admission and child grant Policy requests")
