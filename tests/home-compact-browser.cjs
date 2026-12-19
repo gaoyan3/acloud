@@ -653,6 +653,61 @@ const host=service=>{
     assert.deepEqual(await readRecordPage(page.getByRole('button',{name:'刷新',exact:true})),originalRecord);
     console.log('DNS records: open/cancel make zero API or Policy calls; a write Deny added while editing blocks Save and Delete in one exact Policy call each, with unchanged rows.');
 
+    const kubeSite=host('kubernetes'), kubeDirectory='/api/kubernetes/clusters';
+    const registerDeny=await adminChange({kind:'policy',scope:sibling,name:'禁止登记目录集群',
+      document_json:JSON.stringify({Version:'2012-10-17',
+        Statement:[{Effect:'Deny',Action:'kubernetes:RegisterCluster',Resource:'*'}]})});
+    const registerDenyRole=await adminChange({kind:'role',scope:sibling,name:'禁止登记目录集群',policies:[registerDeny]});
+    await adminChange({kind:'grant',scope:sibling,subject_kind:'user',subject:'gaoyan',role:registerDenyRole});
+    const existingDirectory=await openInventory('kubernetes',kubeDirectory,'resume-sibling',sibling,200,{id:inventoryFixtures.get('kubernetes')[1]});
+    await openInventory('kubernetes',kubeDirectory,'',owner,200);
+    const addCluster=page.getByRole('button',{name:'添加集群',exact:true});
+    const registerDialog=page.getByRole('dialog',{name:'添加集群',exact:true});
+    const registerName=registerDialog.getByRole('textbox',{name:'集群名称',exact:true});
+    const registerCancel=registerDialog.getByRole('button',{name:'取消',exact:true});
+    const kubernetesRequests=[];
+    const captureKube=req=>{
+      const url=new URL(req.url());
+      if(url.origin===kubeSite&&url.pathname.startsWith('/api/'))kubernetesRequests.push(req.method()+' '+url.pathname);
+    };
+    page.on('request',captureKube);
+    try{
+      const beforeOpen=fs.statSync(policyBudget).size;
+      await addCluster.click();
+      await registerName.fill('取消登记');
+      await registerCancel.click();
+      await registerDialog.waitFor({state:'hidden'});
+      await addCluster.click();
+      await registerName.waitFor();
+      assert.deepEqual(kubernetesRequests,[]);
+      assert.deepEqual(readChecks(beforeOpen),[]);
+      const beforePicker=fs.statSync(policyBudget).size;
+      await registerDialog.getByTestId('register-workspace').click();
+      await page.getByRole('option',{name:'另一个可访问的项目',exact:true}).click();
+      await registerName.fill('没有登记权限的目录集群');
+      assert.deepEqual(kubernetesRequests.splice(0),['POST /api/scoped/projects-page']);
+      const pickerChecks=readChecks(beforePicker);
+      const pickerActions=pickerChecks.flatMap(call=>call.actions);
+      assert.ok(pickerChecks.every(call=>call.version_matches));
+      assert.ok(pickerActions.length>0&&pickerActions.every(action=>
+        ['iam:ListOwnWorkspaces','iam:ListProjects','iam:GetProject','iam:GetAccount'].includes(action)),JSON.stringify(pickerChecks));
+      const beforeRegister=fs.statSync(policyBudget).size;
+      const pending=page.waitForResponse(r=>match(kubeSite,'kubernetes/clusters')(r)&&r.request().method()==='POST');
+      await registerDialog.getByRole('button',{name:'添加',exact:true}).click();
+      const denied=await pending;
+      assert.equal(denied.status(),403);
+      await registerDialog.locator('.arco-alert-error').waitFor();
+      assert.equal(new URL(denied.url()).searchParams.get('scope'),sibling);
+      assert.deepEqual(kubernetesRequests,['POST '+kubeDirectory]);
+      const checks=readChecks(beforeRegister);
+      assert.equal(checks.length,1,JSON.stringify(checks));
+      assert.ok(checks[0].version_matches,JSON.stringify(checks));
+      assert.deepEqual(checks[0].actions,['kubernetes:RegisterCluster']);
+    }finally{page.off('request',captureKube);}
+    assert.deepEqual((await openInventory('kubernetes',kubeDirectory,'resume-sibling',sibling,200,
+      {id:inventoryFixtures.get('kubernetes')[1]})).items,existingDirectory.items);
+    console.log('Kubernetes registration: open/cancel make zero calls; the project picker only reads; denied registration checks one current Policy request on submit.');
+
     // Arco retains a visited pane. A successful grant refreshes role
     // details, but that must not fetch the now-hidden linked-policy list.
     const lazyGroupName='角色按需加载测试组';

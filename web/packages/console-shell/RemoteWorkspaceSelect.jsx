@@ -29,14 +29,18 @@ export function RemoteWorkspaceSelect({kind,account,scope,value,displayName,onCh
     const timer=setTimeout(()=>{setSearch(query.trim());setCursor(null);},180);
     return()=>clearTimeout(timer);
   },[visible,query,queryPending]);
-  const key=JSON.stringify([account,scope,value,entry,search]);
+  // Project directory queries do not depend on the selected project. Arco
+  // can update the value before its popup closes; that must not fetch again.
+  // Role queries still depend on the selected role for its validity check.
+  const selectedRole=kind==='role'?(value||null):null;
+  const key=JSON.stringify([account,scope,selectedRole,entry,search]);
   const requestKey=JSON.stringify([key,cursor,retry]);
   const state=!queryPending&&result?.key===key?result:null;
   const pending=visible&&(queryPending||state?.requestKey!==requestKey);
   useEffect(()=>{
     if(!visible||queryPending)return;
     const ctl=new AbortController();
-    load({account,scope,query:search,cursor,limit:pageSize,selectedRole:value||null,signal:ctl.signal}).then(data=>{
+    load({account,scope,query:search,cursor,limit:pageSize,selectedRole,signal:ctl.signal}).then(data=>{
       if(ctl.signal.aborted)return;
       setResult(previous=>{
         const rows=new Map(cursor&&previous?.key===key?previous.rows.map(row=>[row.id,row]):[]);
