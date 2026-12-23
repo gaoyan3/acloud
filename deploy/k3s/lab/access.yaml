@@ -1,0 +1,25 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata: {name: acloud-observer, namespace: acloud}
+automountServiceAccountToken: false
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: {name: acloud-observer, namespace: acloud}
+rules:
+- apiGroups: [""]
+  resources: ["pods","services","events"]
+  verbs: ["get","list","watch"]
+- apiGroups: [""]
+  resources: ["pods/log"]
+  verbs: ["get"]
+- apiGroups: ["apps"]
+  resources: ["deployments","replicasets","statefulsets","daemonsets"]
+  verbs: ["get","list","watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: {name: acloud-observer, namespace: acloud}
+subjects:
+- {kind: ServiceAccount, name: acloud-observer, namespace: acloud}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: acloud-observer}

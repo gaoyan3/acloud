@@ -1,5 +1,7 @@
 # 在 Codex Cloud 部署单节点 K3s 和 ACloud 首页
 
+需要 MySQL、全部业务服务和观察页时，请使用[完整环境一键恢复](restore.md)。
+
 适用于 Linux amd64、可写的 /workspace、本机 rootless Docker 套接字 /var/run/docker.sock、Bash、curl、flock、Git 和 Node.js 22.12+（已用 Node 24 验证）。首次安装需要访问 dl.k8s.io、GitHub Releases、Docker Hub 和 npm。
 
 ## 通过 SSH 使用

@@ -1,5 +1,7 @@
 # ACloud 开发控制台
 
+[Codex Cloud 一键部署和恢复完整环境](deploy/k3s/restore.md) · 在 master 分支运行 `./deploy/k3s/restore.sh`，启动 K3s、MySQL、业务服务、门户与观察页。
+
 [平台能力评估与演进路线图](docs/acloud-roadmap.md) · 查看建设顺序、DNS 数据范围验收样例和高可用验证计划。
 
 **当前开发入口只有新版。** 登录后默认进入 ACloud 首页，再选 IAM 或 Kubernetes。默认部署不再读取账号目录 JSON，也不回退旧页面。
