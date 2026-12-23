@@ -1,5 +1,6 @@
 """Start detached previews and verify all same-origin routes."""
 
+from http.client import HTTPException
 import os
 from pathlib import Path
 import socket
@@ -64,7 +65,7 @@ def check(port, route, marker=b""):
                 if response.status == 200 and response.url == url and marker in response.read():
                     print("OK", url, flush=True)
                     return
-        except OSError:
+        except (OSError, HTTPException):
             pass
         time.sleep(1)
     sys.exit(f"Check failed: {url}. See {LAB}/*.log")

@@ -218,6 +218,15 @@ def main():
                 apply(doc)
     for resource in resources:
         rollout(resource)
+    # A service port-forward can keep serving the old Pod during its termination grace period.
+    # Wait until that Pod has gone before probing the new portal.
+    for _ in range(90):
+        pods = json.loads(kubectl("get", "pods", "-l", "app=acloud-home-web", "-o", "json"))["items"]
+        if pods and not any(p["metadata"].get("deletionTimestamp") for p in pods):
+            break
+        time.sleep(2)
+    else:
+        sys.exit("Portal replacement still in progress")
     print(kubectl("apply", "-f", str(BASE / "lab/access.yaml")))
 
 
