@@ -1,6 +1,6 @@
 # ACloud 开发控制台
 
-[IAM 总体设计](docs/iam-architecture.md) · [31 项开发任务与依赖](docs/iam-tasks.md) · [任务分工表 CSV](docs/iam-tasks.csv)
+[IAM 资源授权模型](docs/iam-authorization-model.md) · [总体架构](docs/iam-architecture.md) · [开发任务与依赖](docs/iam-tasks.md) · [任务分工表 CSV](docs/iam-tasks.csv)
 
 [Codex Cloud 一键部署和恢复完整环境](deploy/k3s/restore.md) · 在 master 分支运行 `./deploy/k3s/restore.sh`，启动 K3s、MySQL、业务服务、门户与观察页。
 
