@@ -1,8 +1,8 @@
 # IAM 授权模型详细设计
 
-**功能评审稿 v2** · [开发任务与依赖](iam-tasks.md) · [架构与接口](iam-architecture.md) · [任务分工](iam-tasks.csv)
+**资源模型 v2** · [本轮目标与 OKR](iam-program.md) · [应用、行列与关系扩展规范](iam-rfcs/README.md) · [开发任务与依赖](iam-tasks.md) · [架构与接口](iam-architecture.md) · [任务分工](iam-tasks.csv)
 
-本设计定义预期行为。新增契约和表为提案，现有实现以 [scoped 控制面](../server/acloud-iam/core/src/policy_control/scoped.rs)、[Policy](../server/acloud-iam/core/src/scoped_policy.rs) 和 [IAM DDL](../tools/sql/acloud-iam/ddl.sql) 为准。验收以本文件的资源场景与决策表为准，排期以任务书为准。
+本设计定义预期行为。新增契约和表为提案，现有实现以 [scoped 控制面](../server/acloud-iam/core/src/policy_control/scoped.rs)、[Policy](../server/acloud-iam/core/src/scoped_policy.rs) 和 [IAM DDL](../tools/sql/acloud-iam/ddl.sql) 为准。资源场景按本文验收，新增行列权限及数据执行按 RFC-005 验收，排期以任务书为准。
 
 ## 1. 管理员应该能完成什么
 
